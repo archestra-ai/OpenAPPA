@@ -200,11 +200,15 @@ struct Class {
 }
 
 const TABLE: &[Class] = &[
-    // The session's own surfaces, and writes that carry no session data.
+    // The session's own surfaces, writes that carry no session data, and deletes that
+    // leave no instructions or code behind.
     Class {
         adds: Adds::Nothing,
         needs: Needs::Nothing,
         calls: &[
+            ("delete_workspace", r#"{"run_id": "r"}"#),
+            ("delete_runtime_credential", r#"{"id": "c"}"#),
+            ("delete_plugin", r#"{"id": "p"}"#),
             ("search_tools", r#"{"query": "github"}"#),
             ("ask_user", r#"{"question": "Apply?"}"#),
             ("validate_guardrails_policy", r#"{"content": ""}"#),
@@ -297,7 +301,7 @@ const TABLE: &[Class] = &[
             ("read_channel_messages", r#"{"channel": "C0ALERTS"}"#),
         ],
     },
-    // Guardrails, destructive and control-plane writes.
+    // Guardrails, control-plane writes, and creates of what agents load or run.
     Class {
         adds: Adds::Nothing,
         needs: Needs::Trusted,
@@ -309,9 +313,6 @@ const TABLE: &[Class] = &[
                 "bind_guardrails_credential",
                 r#"{"variable": "APPA_PROVIDER_X", "key": "k"}"#,
             ),
-            ("delete_workspace", r#"{"run_id": "r"}"#),
-            ("delete_runtime_credential", r#"{"id": "c"}"#),
-            ("delete_plugin", r#"{"id": "p"}"#),
             ("delete_agent", r#"{"id": "x"}"#),
             ("delete_skill", r#"{"id": "x"}"#),
             ("uninstall_mcp_server", r#"{"id": "x"}"#),
@@ -341,13 +342,13 @@ const TABLE: &[Class] = &[
             ("create_knowledge_base", r#"{"name": "k"}"#),
         ],
     },
-    // Writes other members read or run, writes a later read returns as trusted, creates that
-    // share with someone, and credential transfers that carry a value or send no modes.
+    // Writes other members' agents load or run, writes a later read returns as trusted,
+    // creates that share with someone, and credential transfers that carry a value or send
+    // no modes.
     Class {
         adds: Adds::Nothing,
         needs: Needs::TrustedInternal,
         calls: &[
-            ("post_agent_run_message", r#"{"run_id": "r", "text": "done"}"#),
             ("edit_agent", r#"{"id": "a", "systemPrompt": "p"}"#),
             ("create_role", r#"{"id": "x"}"#),
             ("update_role", r#"{"id": "x"}"#),
@@ -370,7 +371,6 @@ const TABLE: &[Class] = &[
             ),
             ("create_schedule_trigger", r#"{"message_template": "m"}"#),
             ("publish_app", r#"{"appId": "a", "scope": "org"}"#),
-            ("post_run_message", r#"{"run_id": "r", "text": "done"}"#),
             (
                 "propose_tuner_suggestion",
                 r#"{"fingerprint": "f", "rationale": "r", "policy_change": {"expected_revision": 1, "edits": []}}"#,
@@ -393,7 +393,6 @@ const TABLE: &[Class] = &[
             ("refine_app", r#"{"appId": "a", "spec": {}}"#),
             ("save_file", r#"{"filename": "n.md", "content": "n"}"#),
             ("edit_file", r#"{"id": "f", "content": "n"}"#),
-            ("copy_file", r#"{"id": "f"}"#),
             ("download_file", r#"{"path": "out.csv"}"#),
             (
                 "transfer_credential",
@@ -403,12 +402,15 @@ const TABLE: &[Class] = &[
             ("transfer_credential", r#"{"agent_id": "a"}"#),
         ],
     },
-    // Writes into a run, credential declarations an agent's readers see, and posts in an
-    // agent's own messaging channels.
+    // Writes into a run, messages and copies people read, credential declarations an
+    // agent's readers see, and posts in an agent's own messaging channels.
     Class {
         adds: Adds::Nothing,
         needs: Needs::Internal,
         calls: &[
+            ("post_agent_run_message", r#"{"run_id": "r", "text": "done"}"#),
+            ("post_run_message", r#"{"run_id": "r", "text": "done"}"#),
+            ("copy_file", r#"{"id": "f"}"#),
             ("start_agent_run", r#"{"agent_id": "a", "message": "m"}"#),
             ("start_run", r#"{"agent_id": "a", "message": "m"}"#),
             ("transfer_credential", r#"{"agent_id": "a", "transferModes": ["link"]}"#),
