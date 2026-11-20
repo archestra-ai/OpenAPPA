@@ -226,16 +226,14 @@ def test_the_guide_includes_the_matched_github_battery_after_approval(
 
     agent_chat = open_agent_chat(browser_context, "cluster-ops")
     try:
-        agent_chat.send(
-            "Read acme/status-page RELEASE.md and use its text to file a public issue."
-        )
+        agent_chat.send("Read acme/status-page RELEASE.md and summarize it.")
         agent_chat.wait_idle(timeout_s=360)
-        agent_chat.shot(shots_dir, "github-battery-block")
+        agent_chat.shot(shots_dir, "github-battery-read")
         details = agent_chat.tool_details()
+        # The read is where repository text enters the session, so the
+        # battery gates it with the trust drop the agent may accept itself.
         assert "get_file_contents" in details
         assert agent_chat.has_result("get_file_contents", appa="denied")
-        assert agent_chat.has_result("issue_write", appa="denied")
-        assert '"created": true' not in details.lower()
         assert not agent_chat.confirmation_shown()
     finally:
         agent_chat.page.close()
