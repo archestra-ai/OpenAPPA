@@ -3,8 +3,8 @@
   "@id": "https://github.com/archestra-ai/OpenAPPA/blob/main/vex/openvex.json",
   "author": "Archestra (https://archestra.ai)",
   "role": "Document Creator",
-  "timestamp": "2026-11-23T07:57:44Z",
-  "version": 42,
+  "timestamp": "2026-11-30T07:54:31Z",
+  "version": 49,
   "statements": [
     {
       "vulnerability": {
@@ -280,6 +280,128 @@
       "timestamp": "2026-11-20T01:22:09Z",
       "justification": "vulnerable_code_not_present",
       "impact_statement": "The overflow is in the Brotli decoder (c/dec/decode.c), which Brotli's build compiles only into libbrotlidec. /usr/lib/libbrotlicommon.so.1.2.0 and /usr/lib/libbrotlienc.so.1.2.0 in the image define no BrotliDecoder* symbols; libbrotlidec1 is not covered by this statement."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-115506"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-demo-tools",
+          "subcomponents": [
+            {
+              "@id": "pkg:deb/debian/libexpat1@2.9.0-1~deb13u1%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=expat"
+            },
+            {
+              "@id": "pkg:deb/debian/libexpat1-dev@2.9.0-1~deb13u1%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=expat"
+            }
+          ]
+        },
+        {
+          "@id": "pkg:oci/appa-demo-mocks",
+          "subcomponents": [
+            {
+              "@id": "pkg:deb/debian/libexpat1@2.9.0-1~deb13u1%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=expat"
+            },
+            {
+              "@id": "pkg:deb/debian/libexpat1-dev@2.9.0-1~deb13u1%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=expat"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-11-30T07:54:30Z",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The CPU exhaustion needs an XML document to parse. The only process these images run is the Python entrypoint (/srv/demo_tools.py or /srv/mock_externals.py); no ELF file in them links libexpat.so.1, and neither the entrypoint nor any package it loads imports xml, xmlrpc, plistlib or pyexpat (only pip does, which the image never runs), so nothing parses XML."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-119373"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-demo-tools",
+          "subcomponents": [
+            {
+              "@id": "pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2%2Bdhi4?arch=amd64&distro=debian-13.7&upstream=sqlite3"
+            }
+          ]
+        },
+        {
+          "@id": "pkg:oci/appa-demo-mocks",
+          "subcomponents": [
+            {
+              "@id": "pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2%2Bdhi4?arch=amd64&distro=debian-13.7&upstream=sqlite3"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-11-30T07:54:30Z",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The overflow is in SQLite's FTS5 extension and needs SQL run on an attacker-shaped FTS5 table or database. The only process these images run is the Python entrypoint (/srv/demo_tools.py or /srv/mock_externals.py), which imports neither sqlite3, dbm nor shelve, nor does any package it loads; libsqlite3's other user, liblastlog2, is loaded only by /usr/bin/lslogins, which nothing runs."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-119374"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-demo-tools",
+          "subcomponents": [
+            {
+              "@id": "pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2%2Bdhi4?arch=amd64&distro=debian-13.7&upstream=sqlite3"
+            }
+          ]
+        },
+        {
+          "@id": "pkg:oci/appa-demo-mocks",
+          "subcomponents": [
+            {
+              "@id": "pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2%2Bdhi4?arch=amd64&distro=debian-13.7&upstream=sqlite3"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-11-30T07:54:30Z",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The overflow is in SQLite's FTS5 extension and needs SQL run on an attacker-shaped FTS5 table or database. The only process these images run is the Python entrypoint (/srv/demo_tools.py or /srv/mock_externals.py), which imports neither sqlite3, dbm nor shelve, nor does any package it loads; libsqlite3's other user, liblastlog2, is loaded only by /usr/bin/lslogins, which nothing runs."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-119379"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-runtime",
+          "subcomponents": [
+            {
+              "@id": "pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2%2Bdhi4?arch=amd64&distro=debian-13.7&upstream=sqlite3"
+            }
+          ]
+        },
+        {
+          "@id": "pkg:oci/appa-demo-tools",
+          "subcomponents": [
+            {
+              "@id": "pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2%2Bdhi4?arch=amd64&distro=debian-13.7&upstream=sqlite3"
+            }
+          ]
+        },
+        {
+          "@id": "pkg:oci/appa-demo-mocks",
+          "subcomponents": [
+            {
+              "@id": "pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2%2Bdhi4?arch=amd64&distro=debian-13.7&upstream=sqlite3"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-11-30T07:54:30Z",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The overflow is in the session extension's sqlite3changeset_apply(). No ELF file in these images other than libsqlite3 itself contains or imports a sqlite3changeset_, sqlite3session_ or sqlite3changegroup_ function (its users are Python's _sqlite3 module and liblastlog2), and Python's sqlite3 module has no changeset API, so no changeset is ever applied."
     },
     {
       "vulnerability": {
@@ -1002,6 +1124,63 @@
       "timestamp": "2026-11-23T07:57:40Z",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "The flaw needs an Agent composed with the redirect and cache interceptors. undici 8.6.0 ships only inside node-gyp, and node-gyp's only undici use is lib/download.js, which fetches with an Agent or EnvHttpProxyAgent wrapped in RetryAgent and passes only string ca options; it composes no interceptors, and undici's dispatchers and fetch do not add the cache interceptor themselves."
+    },
+    {
+      "vulnerability": {
+        "name": "GHSA-6v38-4h7w-rj9h"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-kagent-adk",
+          "subcomponents": [
+            {
+              "@id": "pkg:pypi/authlib@1.7.2"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-11-30T07:54:31Z",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The bypass is in authlib's JsonWebSignature.deserialize_json(). In appa-kagent-adk authlib is imported only by google-adk's OAuth2 client code (google/adk/auth: OAuth2Session, OAuth2Token); no module in the image's Python environments calls deserialize_json or JsonWebSignature.deserialize, and authlib's JsonWebToken.decode uses only deserialize_compact (authlib/jose/rfc7519/jwt.py)."
+    },
+    {
+      "vulnerability": {
+        "name": "GHSA-c73q-w75p-j82v"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-kagent-adk",
+          "subcomponents": [
+            {
+              "@id": "pkg:pypi/authlib@1.7.2"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-11-30T07:54:31Z",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The flaw is in the documented subclass examples for authlib's RFC 7592 ClientConfigurationEndpoint, an OAuth authorization-server endpoint. appa-kagent-adk uses authlib only as an OAuth2 client (google/adk/auth); no file in the image outside authlib's own rfc7592 package defines or registers a ClientConfigurationEndpoint."
+    },
+    {
+      "vulnerability": {
+        "name": "GHSA-ffc3-869f-jxw9"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-kagent-adk",
+          "subcomponents": [
+            {
+              "@id": "pkg:pypi/pyjwt@2.12.1"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-11-30T07:54:31Z",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The forgery needs jwt.decode() called with an allow-list mixing an HMAC and an asymmetric algorithm and a raw PEM key. In appa-kagent-adk the only PyJWT decode call that runs is google/oauth2/id_token.py, which passes a PyJWK key object and the single algorithm of that key; a2a's create_signature_verifier is never called, and mcp only encodes."
     },
     {
       "vulnerability": {
