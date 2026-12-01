@@ -76,6 +76,12 @@ updates:
       default-days: 7
     commit-message:
       prefix: deps
+    ignore:
+      # The kagent module is pinned at the v0.10.0-rc4 commit, which only
+      # compiles against the openai-go that adk v2.3 requires. Lift this
+      # when the kagent pin moves.
+      - dependency-name: google.golang.org/adk/v2
+        versions: [">= 2.4.0"]
     groups:
       go-dependencies:
         patterns:
