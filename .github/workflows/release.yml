@@ -37,7 +37,7 @@ jobs:
     name: Create releases for merged release PRs
     if: ${{ !inputs.publish_existing_release && !inputs.publish_registry_only && !inputs.publisher_smoke_version }}
     permissions: {} # The shared workflow writes with the archestra-releaser App token only.
-    uses: archestra-ai/.github/.github/workflows/release-please.yml@f25ce262a4bbb0a43ee907bcd2b0769829972057 # v1.32.1
+    uses: archestra-ai/.github/.github/workflows/release-please.yml@5d6e90d29c17ad6f7fd04ee2ca4aa6a3218713d9 # v1.45.5
     with:
       skip-github-pull-request: true
       # The archestra-releaser App's key lives only in this environment, which
@@ -147,7 +147,7 @@ jobs:
     if: ${{ !inputs.publish_existing_release && !inputs.publish_registry_only && !inputs.publisher_smoke_version }}
     needs: release-please
     permissions: {} # The shared workflow writes with the archestra-releaser App token only.
-    uses: archestra-ai/.github/.github/workflows/release-please.yml@f25ce262a4bbb0a43ee907bcd2b0769829972057 # v1.32.1
+    uses: archestra-ai/.github/.github/workflows/release-please.yml@5d6e90d29c17ad6f7fd04ee2ca4aa6a3218713d9 # v1.45.5
     with:
       skip-github-release: true
       # The archestra-releaser App's key lives only in this environment, which
