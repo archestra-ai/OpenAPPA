@@ -150,7 +150,7 @@ dependencies = [
  "regex",
  "reqwest",
  "rig-agent",
- "rig-core",
+ "rig-core 0.46.0",
  "rig-reqwest",
  "rmcp",
  "rusqlite",
@@ -2714,15 +2714,15 @@ dependencies = [
 
 [[package]]
 name = "rig-agent"
-version = "0.46.0"
+version = "0.47.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0175c1087b491593f47de7639fb349665b4a6caceb4f65e549e9dc42dc02b7ae"
+checksum = "ea6b192f9c616fdf289a63419142d9322bd66a3336a4f64f9253064e36f7f3e1"
 dependencies = [
  "async-stream",
  "futures",
  "http",
  "indexmap",
- "rig-core",
+ "rig-core 0.47.1",
  "rig-memory",
  "schemars",
  "serde",
@@ -2750,13 +2750,44 @@ dependencies = [
  "mime",
  "mime_guess",
  "ordered-float",
- "rig-http",
+ "rig-http 0.46.0",
  "rig-reqwest",
  "schemars",
  "serde",
  "serde_json",
  "serde_path_to_error",
  "sha2 0.10.9",
+ "thiserror",
+ "tracing",
+ "url",
+ "uuid",
+ "web-time",
+]
+
+[[package]]
+name = "rig-core"
+version = "0.47.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8ea12b6d2a5d2591192636d30af2981ce180b45204e19b7f14ce1347215603c8"
+dependencies = [
+ "async-stream",
+ "base64 0.23.1",
+ "bytes",
+ "fastrand",
+ "futures",
+ "glob",
+ "http",
+ "httpdate",
+ "indexmap",
+ "mime",
+ "mime_guess",
+ "ordered-float",
+ "rig-http 0.47.1",
+ "schemars",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "sha2 0.11.1",
  "thiserror",
  "tracing",
  "url",
@@ -2781,17 +2812,31 @@ dependencies = [
 ]
 
 [[package]]
-name = "rig-memory"
-version = "0.46.0"
+name = "rig-http"
+version = "0.47.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d4423dfa0337714345615cdfefee141605f166be1c174211139bdcbbe25403c"
+checksum = "06e3c63862bb7f08460f95815ee82dc883a59409883c4e60aa19ade0556864a8"
 dependencies = [
- "base64 0.22.1",
+ "bytes",
+ "futures",
+ "futures-timer",
+ "http",
+ "mime",
+ "thiserror",
+ "url",
+]
+
+[[package]]
+name = "rig-memory"
+version = "0.47.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0a29509f0a89f4f865ecaee6296c8ff48fc39ff23ad0769515f95ea65ca0bb7e"
+dependencies = [
+ "base64 0.23.1",
  "memchr",
- "rig-core",
+ "rig-core 0.47.1",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "thiserror",
 ]
 
@@ -2805,7 +2850,7 @@ dependencies = [
  "futures",
  "http",
  "reqwest",
- "rig-http",
+ "rig-http 0.46.0",
  "thiserror",
  "url",
 ]
