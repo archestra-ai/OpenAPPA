@@ -141,6 +141,7 @@ __export(exports_model, {
   VariantID: () => VariantID,
   Variant: () => Variant,
   Type: () => Type,
+  Speed: () => Speed,
   Settings: () => Settings2,
   Ref: () => Ref3,
   ReasoningField: () => ReasoningField,
@@ -617,7 +618,7 @@ var ID6 = Schema15.String.pipe(Schema15.brand("Model.ID")), Updated4 = ephemeral
   }
 })));
 var Family = Schema15.String.pipe(Schema15.brand("Model.Family")), Type = Schema15.Union([
-  Schema15.Literals(["chat", "decision", "image"]),
+  Schema15.Literals(["chat", "decision", "image", "video"]),
   Schema15.String
 ]).annotate({ identifier: "Model.Type" }), Settings2 = Schema15.StructWithRest(Schema15.Struct(Struct3.pick(exports_provider.Settings.schema.fields, ["compaction", "cache", "encoding"])), [Schema15.Record(Schema15.String, Schema15.Any)]).annotate({ identifier: "Model.Settings" }), VariantSettings = Schema15.StructWithRest(Schema15.Struct(Struct3.omit(Settings2.schema.fields, ["cache"])), Settings2.records).annotate({ identifier: "Model.VariantSettings" }), Overlays2 = {
   settings: Settings2.pipe(optional),
@@ -646,7 +647,11 @@ var Family = Schema15.String.pipe(Schema15.brand("Model.Family")), Type = Schema
   id: VariantID,
   ...Overlays2,
   settings: VariantSettings.pipe(optional)
-}).annotate({ identifier: "Model.Variant" }), Info6 = Schema15.Struct({
+}).annotate({ identifier: "Model.Variant" }), Speed = Schema15.Struct({
+  base: ID6,
+  id: Schema15.String,
+  faster: Schema15.Boolean
+}).annotate({ identifier: "Model.Speed" }), Info6 = Schema15.Struct({
   id: ID6,
   modelID: ID6,
   providerID: exports_provider.ID,
@@ -659,6 +664,7 @@ var Family = Schema15.String.pipe(Schema15.brand("Model.Family")), Type = Schema
   ...Overlays2,
   capabilities: Capabilities,
   variants: Schema15.Array(Variant),
+  experimental: Schema15.Struct({ speed: Speed.pipe(optional) }).pipe(optional),
   time: Schema15.Struct({
     released: Schema15.Finite
   }),
