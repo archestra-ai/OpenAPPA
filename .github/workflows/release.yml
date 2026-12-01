@@ -172,7 +172,7 @@ jobs:
     steps:
       - name: Generate release PR push token
         id: release-pr-token
-        uses: archestra-ai/.github/actions/github-app-token@v1.31.1
+        uses: archestra-ai/.github/actions/github-app-token@v1.45.5
         with:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
@@ -750,7 +750,7 @@ jobs:
       # The runner's skopeo cannot copy an index whose images have zstd layers
       # (Docker Hardened Images bases) with its digests preserved.
       - name: Set up skopeo
-        uses: archestra-ai/.github/actions/setup-skopeo@v1.45.0
+        uses: archestra-ai/.github/actions/setup-skopeo@v1.45.5
 
       # A version released before OpenAPPA published to GHCR is read from
       # Artifact Registry appa-public, anonymously.
