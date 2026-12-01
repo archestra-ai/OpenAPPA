@@ -57,7 +57,7 @@ jobs:
         run: rustup toolchain install stable --profile minimal --component clippy,rustfmt --no-self-update && rustup default stable
 
       - name: Setup uv
-        uses: astral-sh/setup-uv@v10.3.3
+        uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
 
