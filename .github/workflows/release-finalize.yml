@@ -38,7 +38,7 @@ jobs:
       contents: write # Read draft releases, upload the release files and publish the release.
       actions: write # Read the release run; the sweep dispatches this workflow.
       attestations: read # Verify the published digests' attestations.
-    uses: archestra-ai/.github/.github/workflows/release-finalize.yml@f25ce262a4bbb0a43ee907bcd2b0769829972057 # v1.32.1
+    uses: archestra-ai/.github/.github/workflows/release-finalize.yml@5d6e90d29c17ad6f7fd04ee2ca4aa6a3218713d9 # v1.45.5
     with:
       # Holds the archestra-releaser App's key; main only.
       environment: releaser
