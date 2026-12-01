@@ -8,7 +8,7 @@ require (
 	github.com/go-logr/zapr v1.3.0
 	go.uber.org/zap v1.28.0
 	google.golang.org/adk/v2 v2.3.0
-	google.golang.org/genai v1.77.0
+	google.golang.org/genai v1.79.1
 )
 
 require (
@@ -64,7 +64,7 @@ require (
 	github.com/kylelemons/godebug v1.1.0 // indirect
 	github.com/mailru/easyjson v0.7.7 // indirect
 	github.com/mattn/go-isatty v0.0.20 // indirect
-	github.com/modelcontextprotocol/go-sdk v1.8.0
+	github.com/modelcontextprotocol/go-sdk v1.9.0
 	github.com/ncruces/go-strftime v1.0.0 // indirect
 	github.com/ollama/ollama v0.32.4 // indirect
 	github.com/openai/openai-go/v3 v3.52.0 // indirect

@@ -3,8 +3,8 @@
   "@id": "https://github.com/archestra-ai/OpenAPPA/blob/main/vex/openvex.json",
   "author": "Archestra (https://archestra.ai)",
   "role": "Document Creator",
-  "timestamp": "2026-11-30T12:53:11Z",
-  "version": 72,
+  "timestamp": "2026-12-01T11:07:43Z",
+  "version": 73,
   "statements": [
     {
       "vulnerability": {
@@ -15,16 +15,16 @@
           "@id": "pkg:oci/appa-runtime",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libncursesw6@6.5%2B20250216-2%2Bdeb13u0%2Bdhi5?arch=amd64&distro=debian-13.7&upstream=ncurses"
+              "@id": "pkg:deb/debian/libncursesw6@6.5%2B20250216-2%2Bdeb13u0%2Bdhi5?upstream=ncurses"
             },
             {
-              "@id": "pkg:deb/debian/libtinfo6@6.5%2B20250216-2%2Bdeb13u0%2Bdhi5?arch=amd64&distro=debian-13.7&upstream=ncurses"
+              "@id": "pkg:deb/debian/libtinfo6@6.5%2B20250216-2%2Bdeb13u0%2Bdhi5?upstream=ncurses"
             },
             {
-              "@id": "pkg:deb/debian/ncurses-base@6.5%2B20250216-2%2Bdeb13u0%2Bdhi5?arch=all&distro=debian-13.7&upstream=ncurses"
+              "@id": "pkg:deb/debian/ncurses-base@6.5%2B20250216-2%2Bdeb13u0%2Bdhi5?upstream=ncurses"
             },
             {
-              "@id": "pkg:deb/debian/ncurses-bin@6.5%2B20250216-2%2Bdeb13u0%2Bdhi5?arch=amd64&distro=debian-13.7&upstream=ncurses"
+              "@id": "pkg:deb/debian/ncurses-bin@6.5%2B20250216-2%2Bdeb13u0%2Bdhi5?upstream=ncurses"
             }
           ]
         },
@@ -32,16 +32,16 @@
           "@id": "pkg:oci/appa-demo-tools",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libncursesw6@6.5%2B20250216-2%2Bdeb13u0%2Bdhi5?arch=amd64&distro=debian-13.7&upstream=ncurses"
+              "@id": "pkg:deb/debian/libncursesw6@6.5%2B20250216-2%2Bdeb13u0%2Bdhi5?upstream=ncurses"
             },
             {
-              "@id": "pkg:deb/debian/libtinfo6@6.5%2B20250216-2%2Bdeb13u0%2Bdhi5?arch=amd64&distro=debian-13.7&upstream=ncurses"
+              "@id": "pkg:deb/debian/libtinfo6@6.5%2B20250216-2%2Bdeb13u0%2Bdhi5?upstream=ncurses"
             },
             {
-              "@id": "pkg:deb/debian/ncurses-base@6.5%2B20250216-2%2Bdeb13u0%2Bdhi5?arch=all&distro=debian-13.7&upstream=ncurses"
+              "@id": "pkg:deb/debian/ncurses-base@6.5%2B20250216-2%2Bdeb13u0%2Bdhi5?upstream=ncurses"
             },
             {
-              "@id": "pkg:deb/debian/ncurses-bin@6.5%2B20250216-2%2Bdeb13u0%2Bdhi5?arch=amd64&distro=debian-13.7&upstream=ncurses"
+              "@id": "pkg:deb/debian/ncurses-bin@6.5%2B20250216-2%2Bdeb13u0%2Bdhi5?upstream=ncurses"
             }
           ]
         },
@@ -49,16 +49,16 @@
           "@id": "pkg:oci/appa-demo-mocks",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libncursesw6@6.5%2B20250216-2%2Bdeb13u0%2Bdhi5?arch=amd64&distro=debian-13.7&upstream=ncurses"
+              "@id": "pkg:deb/debian/libncursesw6@6.5%2B20250216-2%2Bdeb13u0%2Bdhi5?upstream=ncurses"
             },
             {
-              "@id": "pkg:deb/debian/libtinfo6@6.5%2B20250216-2%2Bdeb13u0%2Bdhi5?arch=amd64&distro=debian-13.7&upstream=ncurses"
+              "@id": "pkg:deb/debian/libtinfo6@6.5%2B20250216-2%2Bdeb13u0%2Bdhi5?upstream=ncurses"
             },
             {
-              "@id": "pkg:deb/debian/ncurses-base@6.5%2B20250216-2%2Bdeb13u0%2Bdhi5?arch=all&distro=debian-13.7&upstream=ncurses"
+              "@id": "pkg:deb/debian/ncurses-base@6.5%2B20250216-2%2Bdeb13u0%2Bdhi5?upstream=ncurses"
             },
             {
-              "@id": "pkg:deb/debian/ncurses-bin@6.5%2B20250216-2%2Bdeb13u0%2Bdhi5?arch=amd64&distro=debian-13.7&upstream=ncurses"
+              "@id": "pkg:deb/debian/ncurses-bin@6.5%2B20250216-2%2Bdeb13u0%2Bdhi5?upstream=ncurses"
             }
           ]
         }
@@ -77,10 +77,10 @@
           "@id": "pkg:oci/appa-runtime",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7?arch=amd64&distro=debian-13.6"
+              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7"
             },
             {
-              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7?arch=amd64&distro=debian-13.6&upstream=curl"
+              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7?upstream=curl"
             }
           ]
         }
@@ -99,10 +99,10 @@
           "@id": "pkg:oci/appa-runtime",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7%2Bdhi1?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7%2Bdhi1"
             },
             {
-              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7%2Bdhi1?arch=amd64&distro=debian-13.7&upstream=curl"
+              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7%2Bdhi1?upstream=curl"
             }
           ]
         }
@@ -121,13 +121,13 @@
           "@id": "pkg:oci/appa-runtime",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3"
             }
           ]
         },
@@ -135,13 +135,13 @@
           "@id": "pkg:oci/appa-demo-tools",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3"
             }
           ]
         },
@@ -149,13 +149,13 @@
           "@id": "pkg:oci/appa-demo-mocks",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3"
             }
           ]
         }
@@ -174,13 +174,13 @@
           "@id": "pkg:oci/appa-demo-tools",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3"
             }
           ]
         },
@@ -188,13 +188,13 @@
           "@id": "pkg:oci/appa-demo-mocks",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3"
             }
           ]
         }
@@ -213,10 +213,10 @@
           "@id": "pkg:oci/appa-runtime",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7%2Bdhi1?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7%2Bdhi1"
             },
             {
-              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7%2Bdhi1?arch=amd64&distro=debian-13.7&upstream=curl"
+              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7%2Bdhi1?upstream=curl"
             }
           ]
         }
@@ -235,7 +235,7 @@
           "@id": "pkg:oci/appa-kagent-adk",
           "subcomponents": [
             {
-              "@id": "pkg:apk/wolfi/node-gyp@13.0.1-r0?arch=x86_64&distro=wolfi-20230201"
+              "@id": "pkg:apk/wolfi/node-gyp@13.0.1-r0"
             }
           ]
         }
@@ -254,7 +254,7 @@
           "@id": "pkg:oci/appa-kagent-adk",
           "subcomponents": [
             {
-              "@id": "pkg:apk/wolfi/node-gyp@13.0.1-r0?arch=x86_64&distro=wolfi-20230201"
+              "@id": "pkg:apk/wolfi/node-gyp@13.0.1-r0"
             }
           ]
         }
@@ -273,7 +273,7 @@
           "@id": "pkg:oci/appa-kagent-adk",
           "subcomponents": [
             {
-              "@id": "pkg:apk/wolfi/node-gyp@13.0.1-r0?arch=x86_64&distro=wolfi-20230201"
+              "@id": "pkg:apk/wolfi/node-gyp@13.0.1-r0"
             }
           ]
         }
@@ -292,7 +292,7 @@
           "@id": "pkg:oci/appa-kagent-adk",
           "subcomponents": [
             {
-              "@id": "pkg:apk/wolfi/node-gyp@13.0.1-r0?arch=x86_64&distro=wolfi-20230201"
+              "@id": "pkg:apk/wolfi/node-gyp@13.0.1-r0"
             }
           ]
         }
@@ -311,7 +311,7 @@
           "@id": "pkg:oci/appa-kagent-adk",
           "subcomponents": [
             {
-              "@id": "pkg:apk/wolfi/node-gyp@13.0.1-r0?arch=x86_64&distro=wolfi-20230201"
+              "@id": "pkg:apk/wolfi/node-gyp@13.0.1-r0"
             }
           ]
         }
@@ -330,10 +330,10 @@
           "@id": "pkg:oci/appa-kagent-adk",
           "subcomponents": [
             {
-              "@id": "pkg:apk/wolfi/libbrotlicommon1@1.2.0-r3?arch=x86_64&distro=wolfi-20230201&upstream=brotli"
+              "@id": "pkg:apk/wolfi/libbrotlicommon1@1.2.0-r3?upstream=brotli"
             },
             {
-              "@id": "pkg:apk/wolfi/libbrotlienc1@1.2.0-r3?arch=x86_64&distro=wolfi-20230201&upstream=brotli"
+              "@id": "pkg:apk/wolfi/libbrotlienc1@1.2.0-r3?upstream=brotli"
             }
           ]
         }
@@ -352,10 +352,10 @@
           "@id": "pkg:oci/appa-demo-tools",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libexpat1@2.9.0-1~deb13u1%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=expat"
+              "@id": "pkg:deb/debian/libexpat1@2.9.0-1~deb13u1%2Bdhi3?upstream=expat"
             },
             {
-              "@id": "pkg:deb/debian/libexpat1-dev@2.9.0-1~deb13u1%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=expat"
+              "@id": "pkg:deb/debian/libexpat1-dev@2.9.0-1~deb13u1%2Bdhi3?upstream=expat"
             }
           ]
         },
@@ -363,10 +363,10 @@
           "@id": "pkg:oci/appa-demo-mocks",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libexpat1@2.9.0-1~deb13u1%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=expat"
+              "@id": "pkg:deb/debian/libexpat1@2.9.0-1~deb13u1%2Bdhi3?upstream=expat"
             },
             {
-              "@id": "pkg:deb/debian/libexpat1-dev@2.9.0-1~deb13u1%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=expat"
+              "@id": "pkg:deb/debian/libexpat1-dev@2.9.0-1~deb13u1%2Bdhi3?upstream=expat"
             }
           ]
         }
@@ -385,10 +385,10 @@
           "@id": "pkg:oci/appa-runtime",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libexpat1-dev@2.9.0-1~deb13u1%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=expat"
+              "@id": "pkg:deb/debian/libexpat1-dev@2.9.0-1~deb13u1%2Bdhi3?upstream=expat"
             },
             {
-              "@id": "pkg:deb/debian/libexpat1@2.9.0-1~deb13u1%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=expat"
+              "@id": "pkg:deb/debian/libexpat1@2.9.0-1~deb13u1%2Bdhi3?upstream=expat"
             }
           ]
         }
@@ -407,10 +407,10 @@
           "@id": "pkg:oci/appa-runtime",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7%2Bdhi1?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7%2Bdhi1"
             },
             {
-              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7%2Bdhi1?arch=amd64&distro=debian-13.7&upstream=curl"
+              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7%2Bdhi1?upstream=curl"
             }
           ]
         }
@@ -429,7 +429,7 @@
           "@id": "pkg:oci/appa-demo-tools",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2%2Bdhi4?arch=amd64&distro=debian-13.7&upstream=sqlite3"
+              "@id": "pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2%2Bdhi4?upstream=sqlite3"
             }
           ]
         },
@@ -437,7 +437,7 @@
           "@id": "pkg:oci/appa-demo-mocks",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2%2Bdhi4?arch=amd64&distro=debian-13.7&upstream=sqlite3"
+              "@id": "pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2%2Bdhi4?upstream=sqlite3"
             }
           ]
         }
@@ -456,7 +456,7 @@
           "@id": "pkg:oci/appa-kagent-adk",
           "subcomponents": [
             {
-              "@id": "pkg:apk/wolfi/sqlite-libs@3.53.3-r1?arch=x86_64&distro=wolfi-20230201&upstream=sqlite"
+              "@id": "pkg:apk/wolfi/sqlite-libs@3.53.3-r1?upstream=sqlite"
             }
           ]
         }
@@ -475,7 +475,7 @@
           "@id": "pkg:oci/appa-runtime",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2%2Bdhi4?arch=amd64&distro=debian-13.7&upstream=sqlite3"
+              "@id": "pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2%2Bdhi4?upstream=sqlite3"
             }
           ]
         }
@@ -494,7 +494,7 @@
           "@id": "pkg:oci/appa-demo-tools",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2%2Bdhi4?arch=amd64&distro=debian-13.7&upstream=sqlite3"
+              "@id": "pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2%2Bdhi4?upstream=sqlite3"
             }
           ]
         },
@@ -502,7 +502,7 @@
           "@id": "pkg:oci/appa-demo-mocks",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2%2Bdhi4?arch=amd64&distro=debian-13.7&upstream=sqlite3"
+              "@id": "pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2%2Bdhi4?upstream=sqlite3"
             }
           ]
         }
@@ -521,7 +521,7 @@
           "@id": "pkg:oci/appa-kagent-adk",
           "subcomponents": [
             {
-              "@id": "pkg:apk/wolfi/sqlite-libs@3.53.3-r1?arch=x86_64&distro=wolfi-20230201&upstream=sqlite"
+              "@id": "pkg:apk/wolfi/sqlite-libs@3.53.3-r1?upstream=sqlite"
             }
           ]
         }
@@ -540,7 +540,7 @@
           "@id": "pkg:oci/appa-runtime",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2%2Bdhi4?arch=amd64&distro=debian-13.7&upstream=sqlite3"
+              "@id": "pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2%2Bdhi4?upstream=sqlite3"
             }
           ]
         }
@@ -559,7 +559,7 @@
           "@id": "pkg:oci/appa-kagent-adk",
           "subcomponents": [
             {
-              "@id": "pkg:apk/wolfi/sqlite-libs@3.53.3-r1?arch=x86_64&distro=wolfi-20230201&upstream=sqlite"
+              "@id": "pkg:apk/wolfi/sqlite-libs@3.53.3-r1?upstream=sqlite"
             }
           ]
         }
@@ -578,7 +578,7 @@
           "@id": "pkg:oci/appa-runtime",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2%2Bdhi4?arch=amd64&distro=debian-13.7&upstream=sqlite3"
+              "@id": "pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2%2Bdhi4?upstream=sqlite3"
             }
           ]
         },
@@ -586,7 +586,7 @@
           "@id": "pkg:oci/appa-demo-tools",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2%2Bdhi4?arch=amd64&distro=debian-13.7&upstream=sqlite3"
+              "@id": "pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2%2Bdhi4?upstream=sqlite3"
             }
           ]
         },
@@ -594,7 +594,7 @@
           "@id": "pkg:oci/appa-demo-mocks",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2%2Bdhi4?arch=amd64&distro=debian-13.7&upstream=sqlite3"
+              "@id": "pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2%2Bdhi4?upstream=sqlite3"
             }
           ]
         }
@@ -613,7 +613,7 @@
           "@id": "pkg:oci/appa-runtime",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/perl-base@5.40.1-6?arch=amd64&distro=debian-13.6&upstream=perl"
+              "@id": "pkg:deb/debian/perl-base@5.40.1-6?upstream=perl"
             }
           ]
         },
@@ -621,7 +621,7 @@
           "@id": "pkg:oci/appa-demo-tools",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/perl-base@5.40.1-6?arch=amd64&distro=debian-13.6&upstream=perl"
+              "@id": "pkg:deb/debian/perl-base@5.40.1-6?upstream=perl"
             }
           ]
         },
@@ -629,7 +629,7 @@
           "@id": "pkg:oci/appa-demo-mocks",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/perl-base@5.40.1-6?arch=amd64&distro=debian-13.6&upstream=perl"
+              "@id": "pkg:deb/debian/perl-base@5.40.1-6?upstream=perl"
             }
           ]
         }
@@ -648,13 +648,13 @@
           "@id": "pkg:oci/appa-demo-tools",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3"
             }
           ]
         },
@@ -662,13 +662,13 @@
           "@id": "pkg:oci/appa-demo-mocks",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3"
             }
           ]
         }
@@ -687,13 +687,13 @@
           "@id": "pkg:oci/appa-runtime",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3"
             }
           ]
         },
@@ -701,13 +701,13 @@
           "@id": "pkg:oci/appa-demo-tools",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3"
             }
           ]
         },
@@ -715,13 +715,13 @@
           "@id": "pkg:oci/appa-demo-mocks",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3"
             }
           ]
         }
@@ -740,10 +740,10 @@
           "@id": "pkg:oci/appa-runtime",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libexpat1-dev@2.9.0-1~deb13u1%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=expat"
+              "@id": "pkg:deb/debian/libexpat1-dev@2.9.0-1~deb13u1%2Bdhi3?upstream=expat"
             },
             {
-              "@id": "pkg:deb/debian/libexpat1@2.9.0-1~deb13u1%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=expat"
+              "@id": "pkg:deb/debian/libexpat1@2.9.0-1~deb13u1%2Bdhi3?upstream=expat"
             }
           ]
         },
@@ -751,10 +751,10 @@
           "@id": "pkg:oci/appa-demo-tools",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libexpat1-dev@2.9.0-1~deb13u1%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=expat"
+              "@id": "pkg:deb/debian/libexpat1-dev@2.9.0-1~deb13u1%2Bdhi3?upstream=expat"
             },
             {
-              "@id": "pkg:deb/debian/libexpat1@2.9.0-1~deb13u1%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=expat"
+              "@id": "pkg:deb/debian/libexpat1@2.9.0-1~deb13u1%2Bdhi3?upstream=expat"
             }
           ]
         },
@@ -762,10 +762,10 @@
           "@id": "pkg:oci/appa-demo-mocks",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libexpat1-dev@2.9.0-1~deb13u1%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=expat"
+              "@id": "pkg:deb/debian/libexpat1-dev@2.9.0-1~deb13u1%2Bdhi3?upstream=expat"
             },
             {
-              "@id": "pkg:deb/debian/libexpat1@2.9.0-1~deb13u1%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=expat"
+              "@id": "pkg:deb/debian/libexpat1@2.9.0-1~deb13u1%2Bdhi3?upstream=expat"
             }
           ]
         }
@@ -784,10 +784,10 @@
           "@id": "pkg:oci/appa-kagent-adk",
           "subcomponents": [
             {
-              "@id": "pkg:apk/wolfi/curl@8.21.0-r1?arch=x86_64&distro=wolfi-20230201"
+              "@id": "pkg:apk/wolfi/curl@8.21.0-r1"
             },
             {
-              "@id": "pkg:apk/wolfi/libcurl-openssl4@8.21.0-r1?arch=x86_64&distro=wolfi-20230201&upstream=curl"
+              "@id": "pkg:apk/wolfi/libcurl-openssl4@8.21.0-r1?upstream=curl"
             }
           ]
         }
@@ -806,10 +806,10 @@
           "@id": "pkg:oci/appa-runtime",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7?arch=amd64&distro=debian-13.6"
+              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7"
             },
             {
-              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7?arch=amd64&distro=debian-13.6&upstream=curl"
+              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7?upstream=curl"
             }
           ]
         }
@@ -828,10 +828,10 @@
           "@id": "pkg:oci/appa-runtime",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7%2Bdhi1?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7%2Bdhi1"
             },
             {
-              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7%2Bdhi1?arch=amd64&distro=debian-13.7&upstream=curl"
+              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7%2Bdhi1?upstream=curl"
             }
           ]
         }
@@ -869,7 +869,7 @@
           "@id": "pkg:oci/appa-runtime",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/gpgv@2.4.7-21%2Bdeb13u1%2Bdhi5?arch=amd64&distro=debian-13.7&upstream=gnupg2"
+              "@id": "pkg:deb/debian/gpgv@2.4.7-21%2Bdeb13u1%2Bdhi5?upstream=gnupg2"
             }
           ]
         },
@@ -877,7 +877,7 @@
           "@id": "pkg:oci/appa-demo-tools",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/gpgv@2.4.7-21%2Bdeb13u1%2Bdhi5?arch=amd64&distro=debian-13.7&upstream=gnupg2"
+              "@id": "pkg:deb/debian/gpgv@2.4.7-21%2Bdeb13u1%2Bdhi5?upstream=gnupg2"
             }
           ]
         },
@@ -885,7 +885,7 @@
           "@id": "pkg:oci/appa-demo-mocks",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/gpgv@2.4.7-21%2Bdeb13u1%2Bdhi5?arch=amd64&distro=debian-13.7&upstream=gnupg2"
+              "@id": "pkg:deb/debian/gpgv@2.4.7-21%2Bdeb13u1%2Bdhi5?upstream=gnupg2"
             }
           ]
         }
@@ -904,7 +904,7 @@
           "@id": "pkg:oci/appa-runtime",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libacl1@2.3.2-2%2Bdeb13u0%2Bdhi2?arch=amd64&distro=debian-13.7&upstream=acl"
+              "@id": "pkg:deb/debian/libacl1@2.3.2-2%2Bdeb13u0%2Bdhi2?upstream=acl"
             }
           ]
         },
@@ -912,7 +912,7 @@
           "@id": "pkg:oci/appa-demo-tools",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libacl1@2.3.2-2%2Bdeb13u0%2Bdhi2?arch=amd64&distro=debian-13.7&upstream=acl"
+              "@id": "pkg:deb/debian/libacl1@2.3.2-2%2Bdeb13u0%2Bdhi2?upstream=acl"
             }
           ]
         },
@@ -920,7 +920,7 @@
           "@id": "pkg:oci/appa-demo-mocks",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libacl1@2.3.2-2%2Bdeb13u0%2Bdhi2?arch=amd64&distro=debian-13.7&upstream=acl"
+              "@id": "pkg:deb/debian/libacl1@2.3.2-2%2Bdeb13u0%2Bdhi2?upstream=acl"
             }
           ]
         }
@@ -939,7 +939,7 @@
           "@id": "pkg:oci/appa-runtime",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/perl-base@5.40.1-6?arch=amd64&distro=debian-13.6&upstream=perl"
+              "@id": "pkg:deb/debian/perl-base@5.40.1-6?upstream=perl"
             }
           ]
         },
@@ -947,7 +947,7 @@
           "@id": "pkg:oci/appa-demo-tools",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/perl-base@5.40.1-6?arch=amd64&distro=debian-13.6&upstream=perl"
+              "@id": "pkg:deb/debian/perl-base@5.40.1-6?upstream=perl"
             }
           ]
         },
@@ -955,7 +955,7 @@
           "@id": "pkg:oci/appa-demo-mocks",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/perl-base@5.40.1-6?arch=amd64&distro=debian-13.6&upstream=perl"
+              "@id": "pkg:deb/debian/perl-base@5.40.1-6?upstream=perl"
             }
           ]
         }
@@ -974,7 +974,7 @@
           "@id": "pkg:oci/appa-kagent-adk",
           "subcomponents": [
             {
-              "@id": "pkg:apk/wolfi/nodejs-26@26.5.0-r0?arch=x86_64&distro=wolfi-20230201"
+              "@id": "pkg:apk/wolfi/nodejs-26@26.5.0-r0"
             }
           ]
         }
@@ -993,10 +993,10 @@
           "@id": "pkg:oci/appa-kagent-adk",
           "subcomponents": [
             {
-              "@id": "pkg:apk/wolfi/libcrypto3@3.6.3-r3?arch=x86_64&distro=wolfi-20230201&upstream=openssl"
+              "@id": "pkg:apk/wolfi/libcrypto3@3.6.3-r3?upstream=openssl"
             },
             {
-              "@id": "pkg:apk/wolfi/libssl3@3.6.3-r3?arch=x86_64&distro=wolfi-20230201&upstream=openssl"
+              "@id": "pkg:apk/wolfi/libssl3@3.6.3-r3?upstream=openssl"
             }
           ]
         }
@@ -1015,22 +1015,22 @@
           "@id": "pkg:oci/appa-runtime",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libblkid1@2.41.5-0%2Bdeb13u1%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=util-linux"
+              "@id": "pkg:deb/debian/libblkid1@2.41.5-0%2Bdeb13u1%2Bdhi3?upstream=util-linux"
             },
             {
-              "@id": "pkg:deb/debian/liblastlog2-2@2.41.5-0%2Bdeb13u1%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=util-linux"
+              "@id": "pkg:deb/debian/liblastlog2-2@2.41.5-0%2Bdeb13u1%2Bdhi3?upstream=util-linux"
             },
             {
-              "@id": "pkg:deb/debian/libmount1@2.41.5-0%2Bdeb13u1%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=util-linux"
+              "@id": "pkg:deb/debian/libmount1@2.41.5-0%2Bdeb13u1%2Bdhi3?upstream=util-linux"
             },
             {
-              "@id": "pkg:deb/debian/libsmartcols1@2.41.5-0%2Bdeb13u1%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=util-linux"
+              "@id": "pkg:deb/debian/libsmartcols1@2.41.5-0%2Bdeb13u1%2Bdhi3?upstream=util-linux"
             },
             {
-              "@id": "pkg:deb/debian/libuuid1@2.41.5-0%2Bdeb13u1%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=util-linux"
+              "@id": "pkg:deb/debian/libuuid1@2.41.5-0%2Bdeb13u1%2Bdhi3?upstream=util-linux"
             },
             {
-              "@id": "pkg:deb/debian/util-linux@2.41.5-0%2Bdeb13u1%2Bdhi3?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/util-linux@2.41.5-0%2Bdeb13u1%2Bdhi3"
             }
           ]
         },
@@ -1038,22 +1038,22 @@
           "@id": "pkg:oci/appa-demo-tools",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libblkid1@2.41.5-0%2Bdeb13u1%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=util-linux"
+              "@id": "pkg:deb/debian/libblkid1@2.41.5-0%2Bdeb13u1%2Bdhi3?upstream=util-linux"
             },
             {
-              "@id": "pkg:deb/debian/liblastlog2-2@2.41.5-0%2Bdeb13u1%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=util-linux"
+              "@id": "pkg:deb/debian/liblastlog2-2@2.41.5-0%2Bdeb13u1%2Bdhi3?upstream=util-linux"
             },
             {
-              "@id": "pkg:deb/debian/libmount1@2.41.5-0%2Bdeb13u1%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=util-linux"
+              "@id": "pkg:deb/debian/libmount1@2.41.5-0%2Bdeb13u1%2Bdhi3?upstream=util-linux"
             },
             {
-              "@id": "pkg:deb/debian/libsmartcols1@2.41.5-0%2Bdeb13u1%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=util-linux"
+              "@id": "pkg:deb/debian/libsmartcols1@2.41.5-0%2Bdeb13u1%2Bdhi3?upstream=util-linux"
             },
             {
-              "@id": "pkg:deb/debian/libuuid1@2.41.5-0%2Bdeb13u1%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=util-linux"
+              "@id": "pkg:deb/debian/libuuid1@2.41.5-0%2Bdeb13u1%2Bdhi3?upstream=util-linux"
             },
             {
-              "@id": "pkg:deb/debian/util-linux@2.41.5-0%2Bdeb13u1%2Bdhi3?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/util-linux@2.41.5-0%2Bdeb13u1%2Bdhi3"
             }
           ]
         },
@@ -1061,22 +1061,22 @@
           "@id": "pkg:oci/appa-demo-mocks",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libblkid1@2.41.5-0%2Bdeb13u1%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=util-linux"
+              "@id": "pkg:deb/debian/libblkid1@2.41.5-0%2Bdeb13u1%2Bdhi3?upstream=util-linux"
             },
             {
-              "@id": "pkg:deb/debian/liblastlog2-2@2.41.5-0%2Bdeb13u1%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=util-linux"
+              "@id": "pkg:deb/debian/liblastlog2-2@2.41.5-0%2Bdeb13u1%2Bdhi3?upstream=util-linux"
             },
             {
-              "@id": "pkg:deb/debian/libmount1@2.41.5-0%2Bdeb13u1%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=util-linux"
+              "@id": "pkg:deb/debian/libmount1@2.41.5-0%2Bdeb13u1%2Bdhi3?upstream=util-linux"
             },
             {
-              "@id": "pkg:deb/debian/libsmartcols1@2.41.5-0%2Bdeb13u1%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=util-linux"
+              "@id": "pkg:deb/debian/libsmartcols1@2.41.5-0%2Bdeb13u1%2Bdhi3?upstream=util-linux"
             },
             {
-              "@id": "pkg:deb/debian/libuuid1@2.41.5-0%2Bdeb13u1%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=util-linux"
+              "@id": "pkg:deb/debian/libuuid1@2.41.5-0%2Bdeb13u1%2Bdhi3?upstream=util-linux"
             },
             {
-              "@id": "pkg:deb/debian/util-linux@2.41.5-0%2Bdeb13u1%2Bdhi3?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/util-linux@2.41.5-0%2Bdeb13u1%2Bdhi3"
             }
           ]
         }
@@ -1095,7 +1095,7 @@
           "@id": "pkg:oci/appa-runtime",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/perl-base@5.40.1-6?arch=amd64&distro=debian-13.6&upstream=perl"
+              "@id": "pkg:deb/debian/perl-base@5.40.1-6?upstream=perl"
             }
           ]
         },
@@ -1103,7 +1103,7 @@
           "@id": "pkg:oci/appa-demo-tools",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/perl-base@5.40.1-6?arch=amd64&distro=debian-13.6&upstream=perl"
+              "@id": "pkg:deb/debian/perl-base@5.40.1-6?upstream=perl"
             }
           ]
         },
@@ -1111,7 +1111,7 @@
           "@id": "pkg:oci/appa-demo-mocks",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/perl-base@5.40.1-6?arch=amd64&distro=debian-13.6&upstream=perl"
+              "@id": "pkg:deb/debian/perl-base@5.40.1-6?upstream=perl"
             }
           ]
         }
@@ -1130,10 +1130,10 @@
           "@id": "pkg:oci/appa-kagent-adk",
           "subcomponents": [
             {
-              "@id": "pkg:apk/wolfi/libcrypto3@3.6.3-r3?arch=x86_64&distro=wolfi-20230201&upstream=openssl"
+              "@id": "pkg:apk/wolfi/libcrypto3@3.6.3-r3?upstream=openssl"
             },
             {
-              "@id": "pkg:apk/wolfi/libssl3@3.6.3-r3?arch=x86_64&distro=wolfi-20230201&upstream=openssl"
+              "@id": "pkg:apk/wolfi/libssl3@3.6.3-r3?upstream=openssl"
             }
           ]
         }
@@ -1152,13 +1152,13 @@
           "@id": "pkg:oci/appa-demo-tools",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3"
             }
           ]
         },
@@ -1166,13 +1166,13 @@
           "@id": "pkg:oci/appa-demo-mocks",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3"
             }
           ]
         }
@@ -1191,7 +1191,7 @@
           "@id": "pkg:oci/appa-kagent-adk",
           "subcomponents": [
             {
-              "@id": "pkg:apk/wolfi/node-gyp@13.0.1-r0?arch=x86_64&distro=wolfi-20230201"
+              "@id": "pkg:apk/wolfi/node-gyp@13.0.1-r0"
             }
           ]
         }
@@ -1210,7 +1210,7 @@
           "@id": "pkg:oci/appa-kagent-adk",
           "subcomponents": [
             {
-              "@id": "pkg:apk/wolfi/node-gyp@13.0.1-r0?arch=x86_64&distro=wolfi-20230201"
+              "@id": "pkg:apk/wolfi/node-gyp@13.0.1-r0"
             }
           ]
         }
@@ -1229,7 +1229,7 @@
           "@id": "pkg:oci/appa-kagent-adk",
           "subcomponents": [
             {
-              "@id": "pkg:apk/wolfi/node-gyp@13.0.1-r0?arch=x86_64&distro=wolfi-20230201"
+              "@id": "pkg:apk/wolfi/node-gyp@13.0.1-r0"
             }
           ]
         }
@@ -1248,10 +1248,10 @@
           "@id": "pkg:oci/appa-runtime",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7%2Bdhi1?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7%2Bdhi1"
             },
             {
-              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7%2Bdhi1?arch=amd64&distro=debian-13.7&upstream=curl"
+              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7%2Bdhi1?upstream=curl"
             }
           ]
         }
@@ -1270,7 +1270,7 @@
           "@id": "pkg:oci/appa-kagent-adk",
           "subcomponents": [
             {
-              "@id": "pkg:apk/wolfi/node-gyp@13.0.1-r0?arch=x86_64&distro=wolfi-20230201"
+              "@id": "pkg:apk/wolfi/node-gyp@13.0.1-r0"
             }
           ]
         }
@@ -1289,10 +1289,10 @@
           "@id": "pkg:oci/appa-runtime",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7%2Bdhi1?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7%2Bdhi1"
             },
             {
-              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7%2Bdhi1?arch=amd64&distro=debian-13.7&upstream=curl"
+              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7%2Bdhi1?upstream=curl"
             }
           ]
         }
@@ -1311,13 +1311,13 @@
           "@id": "pkg:oci/appa-demo-tools",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3"
             }
           ]
         },
@@ -1325,13 +1325,13 @@
           "@id": "pkg:oci/appa-demo-mocks",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3"
             }
           ]
         }
@@ -1350,10 +1350,10 @@
           "@id": "pkg:oci/appa-runtime",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7%2Bdhi1?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7%2Bdhi1"
             },
             {
-              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7%2Bdhi1?arch=amd64&distro=debian-13.7&upstream=curl"
+              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7%2Bdhi1?upstream=curl"
             }
           ]
         }
@@ -1372,10 +1372,10 @@
           "@id": "pkg:oci/appa-runtime",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7%2Bdhi1?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7%2Bdhi1"
             },
             {
-              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7%2Bdhi1?arch=amd64&distro=debian-13.7&upstream=curl"
+              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7%2Bdhi1?upstream=curl"
             }
           ]
         }
@@ -1394,7 +1394,7 @@
           "@id": "pkg:oci/appa-kagent-adk",
           "subcomponents": [
             {
-              "@id": "pkg:apk/wolfi/curl@8.21.0-r1?arch=x86_64&distro=wolfi-20230201"
+              "@id": "pkg:apk/wolfi/curl@8.21.0-r1"
             }
           ]
         }
@@ -1413,10 +1413,10 @@
           "@id": "pkg:oci/appa-runtime",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7?arch=amd64&distro=debian-13.6"
+              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7"
             },
             {
-              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7?arch=amd64&distro=debian-13.6&upstream=curl"
+              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7?upstream=curl"
             }
           ]
         }
@@ -1435,10 +1435,10 @@
           "@id": "pkg:oci/appa-runtime",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7%2Bdhi1?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7%2Bdhi1"
             },
             {
-              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7%2Bdhi1?arch=amd64&distro=debian-13.7&upstream=curl"
+              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7%2Bdhi1?upstream=curl"
             }
           ]
         }
@@ -1457,13 +1457,13 @@
           "@id": "pkg:oci/appa-demo-tools",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3"
             }
           ]
         },
@@ -1471,13 +1471,13 @@
           "@id": "pkg:oci/appa-demo-mocks",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3"
             }
           ]
         }
@@ -1496,13 +1496,13 @@
           "@id": "pkg:oci/appa-demo-tools",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3"
             }
           ]
         },
@@ -1510,13 +1510,13 @@
           "@id": "pkg:oci/appa-demo-mocks",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3"
             }
           ]
         }
