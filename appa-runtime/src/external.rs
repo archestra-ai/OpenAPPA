@@ -1958,7 +1958,10 @@ printf '%s' '{"version":1,"answer":{"delta.trust":"trusted"}}'"#,
                 } else if properties.contains_key("body") {
                     serde_json::json!({"body": "clean"})
                 } else {
-                    assert!(properties.contains_key("delta"), "the remaining consult is an annotation");
+                    assert!(
+                        properties.contains_key("delta"),
+                        "the remaining consult is an annotation"
+                    );
                     serde_json::json!({
                         "delta": {"trust": "suspicious", "audience": null},
                         "forwards": {"trust": null, "audience": null},
