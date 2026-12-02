@@ -234,6 +234,7 @@ const TABLE: &[Class] = &[
             ),
             ("read_file", r#"{"id": "f"}"#),
             ("get_agent", r#"{"id": "a"}"#),
+            ("get_resource_permissions", r#"{"resource": "skill", "scope": "*"}"#),
             ("get_agent_run", r#"{"run_id": "r"}"#),
             ("get_run", r#"{"run_id": "r"}"#),
             ("get_mcp_servers", "{}"),
@@ -286,6 +287,10 @@ const TABLE: &[Class] = &[
         calls: &[
             ("post_agent_run_message", r#"{"run_id": "r", "text": "done"}"#),
             ("edit_agent", r#"{"id": "a", "systemPrompt": "p"}"#),
+            (
+                "update_resource_permissions",
+                r#"{"resource": "skill", "scope": "*", "revision": 1, "grants": []}"#,
+            ),
             ("create_schedule_trigger", r#"{"message_template": "m"}"#),
             ("publish_app", r#"{"appId": "a", "scope": "org"}"#),
             ("post_run_message", r#"{"run_id": "r", "text": "done"}"#),

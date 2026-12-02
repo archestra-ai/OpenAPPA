@@ -617,6 +617,19 @@ name = "mcp/archestra/add_team_member"
 delta = {}
 requires = { trust = "trusted", audience = { contains = ["@archestra:user/$user"] } }
 
+# --- access: who may reach one object, or every object of a type. An update
+# sends the complete list of grants, so like a create that sends grants it
+# requires `internal`, which holds every principal a grant can name ---
+
+[[policy.tool]]
+name = "mcp/archestra/get_resource_permissions"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/update_resource_permissions"
+delta = {}
+requires = { trust = "trusted", audience = { contains = ["internal"] } }
+
 # --- limits and usage ---
 
 [[policy.tool]]
