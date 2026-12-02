@@ -146,11 +146,16 @@ impl LlmBackend {
     async fn prompt(&self, client: &LlmClient, prompt: &ModelPrompt) -> Result<String, NoAnswerReason> {
         let max_tokens = answer_budget(&prompt.input, self.max_body_bytes);
         match client {
-            LlmClient::Anthropic(client) => run(client.completion(&self.model), prompt, max_tokens).await,
-            LlmClient::OpenAi(client) => run(client.chat(&self.model), prompt, max_tokens).await,
-            LlmClient::Gemini(client) => run(client.completion(&self.model), prompt, max_tokens).await,
-            LlmClient::Ollama(client) => run(client.native_completion(&self.model), prompt, max_tokens).await,
+            LlmClient::Anthropic(client) => run(client.completion(&self.model), prompt, max_tokens),
+            LlmClient::OpenAi(client) => run(client.chat(&self.model), prompt, max_tokens),
+            LlmClient::Gemini(client) => run(client.completion(&self.model), prompt, max_tokens),
+            LlmClient::Ollama(client) => run(client.native_completion(&self.model), prompt, max_tokens),
         }
+        .await
+        .map_err(|error| {
+            tracing::debug!(%error, "the llm consult failed");
+            no_answer(error, self.max_body_bytes)
+        })
     }
 }
 
@@ -162,7 +167,7 @@ fn run(
     model: impl Into<DynModel<Completion>>,
     prompt: &ModelPrompt,
     max_tokens: u64,
-) -> BoxFuture<'_, Result<String, NoAnswerReason>> {
+) -> BoxFuture<'_, Result<String, PromptError>> {
     let model = model.into();
     // Bound the provider future here so callers do not inherit Rig's deeply nested types.
     async move {
@@ -176,17 +181,13 @@ fn run(
             .prompt(prompt.input.as_str())
             .await
             .map(|response| response.output())
-            .map_err(|error| {
-                tracing::debug!(%error, "the llm consult failed");
-                no_answer(error)
-            })
     }
     .boxed()
 }
 
 /// A provider's non-success status is a non-success, however rig carried it; a
 /// response rig could not read is malformed; everything else is a transport failure.
-fn no_answer(error: PromptError) -> NoAnswerReason {
+fn no_answer(error: PromptError, max_body_bytes: usize) -> NoAnswerReason {
     if let Some(status) = error.provider_response_status() {
         return NoAnswerReason::NonSuccess {
             status: status.as_u16(),
@@ -194,6 +195,10 @@ fn no_answer(error: PromptError) -> NoAnswerReason {
         };
     }
     match error {
+        // Rig validates native output before returning it. Preserve the byte cap
+        // and classify a schema refusal as malformed, never a retryable transport error.
+        PromptError::OutputSchemaMismatch { output, .. } if output.len() > max_body_bytes => NoAnswerReason::Oversized,
+        PromptError::OutputSchemaMismatch { .. } => NoAnswerReason::Malformed,
         PromptError::Provider(ProviderError::Json(_) | ProviderError::Response(_)) => NoAnswerReason::Malformed,
         PromptError::Report(report) if matches!(report.kind, ErrorKind::Json | ErrorKind::Response) => {
             NoAnswerReason::Malformed
@@ -571,6 +576,32 @@ mod tests {
         drop(closed);
         let backend = built(LlmProvider::Anthropic, unreachable, 4);
         assert!(backend.consult(&prompt(), "judge", None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn invalid_native_output_is_not_retried_and_its_limit_counts_bytes() {
+        let (addr, stub) = serve("/v1/messages", anthropic_reply, Duration::ZERO).await;
+        let backend = built_under(LlmProvider::Anthropic, format!("http://{addr}"), 4, 48);
+
+        for text in ["not json", r#"{"ruling":"unknown"}"#] {
+            stub.answering(StubAnswer::Text(text.to_string()));
+            let before = stub.requests().len();
+            assert_eq!(
+                backend.consult(&prompt(), "judge", None).await,
+                Err(NoAnswerReason::Malformed)
+            );
+            assert_eq!(stub.requests().len(), before + 1, "invalid output is not transient");
+        }
+
+        let text = format!("{{\"ruling\":\"{}\"}}", "é".repeat(24));
+        assert!(text.chars().count() < 48 && text.len() > 48);
+        stub.answering(StubAnswer::Text(text));
+        let before = stub.requests().len();
+        assert_eq!(
+            backend.consult(&prompt(), "judge", None).await,
+            Err(NoAnswerReason::Oversized)
+        );
+        assert_eq!(stub.requests().len(), before + 1, "oversized output is not transient");
     }
 
     #[tokio::test]

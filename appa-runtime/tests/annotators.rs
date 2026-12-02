@@ -1364,8 +1364,15 @@ async fn serve_ollama(content: &'static str) -> (String, Arc<Mutex<Vec<serde_jso
 async fn a_declared_llm_annotator_consults_the_llm_profile_and_no_binding() {
     let dir = tempfile::tempdir().expect("a temp dir is creatable");
     let (endpoint_url, annotator) = serve_annotator().await;
-    let (llm_url, llm_requests) =
-        serve_ollama(r#"{"delta":{"trust":"trusted"},"requires":{"history":[],"attention":[]},"emits":[]}"#).await;
+    let (llm_url, llm_requests) = serve_ollama(
+        r#"{
+            "delta": {"trust": "trusted", "audience": null},
+            "forwards": {"trust": null, "audience": null},
+            "requires": {"trust": null, "audience": null, "history": [], "attention": []},
+            "emits": []
+        }"#,
+    )
+    .await;
     let config = format!(
         r#"
 [policy]
