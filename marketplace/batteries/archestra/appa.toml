@@ -630,6 +630,279 @@ name = "mcp/archestra/update_resource_permissions"
 delta = {}
 requires = { trust = "trusted", audience = { contains = ["internal"] } }
 
+# --- organization administration: roles, service accounts, members, audit
+# logs, LLM provider keys, models, model pools, virtual keys, OAuth clients,
+# identity providers, environments and settings. A read returns the
+# organization's records, so it adds `internal`; none returns a secret.
+# Deletes, removals and settings that only switch or select something are
+# control-plane writes. A write that stores names, descriptions, labels or
+# grants other members read, or hands a resource to another member, also
+# requires `internal` ---
+
+[[policy.tool]]
+name = "mcp/archestra/list_roles"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/get_role"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/list_service_accounts"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/get_service_account"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/list_audit_logs"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/get_audit_log"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/list_members"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/get_member"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/get_member_owned_resources"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/list_model_pools"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/list_environments"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/get_environment"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/list_virtual_keys"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/get_virtual_key"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/list_llm_provider_keys"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/get_llm_provider_key"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/list_oauth_clients"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/get_oauth_client"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/list_identity_providers"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/get_identity_provider"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/get_organization_settings"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/delete_agent"
+delta = {}
+requires = { trust = "trusted" }
+
+[[policy.tool]]
+name = "mcp/archestra/delete_skill"
+delta = {}
+requires = { trust = "trusted" }
+
+[[policy.tool]]
+name = "mcp/archestra/uninstall_mcp_server"
+delta = {}
+requires = { trust = "trusted" }
+
+[[policy.tool]]
+name = "mcp/archestra/delete_mcp_registry_entry"
+delta = {}
+requires = { trust = "trusted" }
+
+[[policy.tool]]
+name = "mcp/archestra/delete_role"
+delta = {}
+requires = { trust = "trusted" }
+
+[[policy.tool]]
+name = "mcp/archestra/delete_service_account"
+delta = {}
+requires = { trust = "trusted" }
+
+[[policy.tool]]
+name = "mcp/archestra/delete_model_pool"
+delta = {}
+requires = { trust = "trusted" }
+
+[[policy.tool]]
+name = "mcp/archestra/delete_environment"
+delta = {}
+requires = { trust = "trusted" }
+
+[[policy.tool]]
+name = "mcp/archestra/delete_virtual_key"
+delta = {}
+requires = { trust = "trusted" }
+
+[[policy.tool]]
+name = "mcp/archestra/delete_llm_model"
+delta = {}
+requires = { trust = "trusted" }
+
+[[policy.tool]]
+name = "mcp/archestra/delete_llm_provider_key"
+delta = {}
+requires = { trust = "trusted" }
+
+[[policy.tool]]
+name = "mcp/archestra/delete_oauth_client"
+delta = {}
+requires = { trust = "trusted" }
+
+[[policy.tool]]
+name = "mcp/archestra/remove_members"
+delta = {}
+requires = { trust = "trusted" }
+
+[[policy.tool]]
+name = "mcp/archestra/update_llm_model"
+delta = {}
+requires = { trust = "trusted" }
+
+[[policy.tool]]
+name = "mcp/archestra/update_security_settings"
+delta = {}
+requires = { trust = "trusted" }
+
+[[policy.tool]]
+name = "mcp/archestra/update_auth_settings"
+delta = {}
+requires = { trust = "trusted" }
+
+[[policy.tool]]
+name = "mcp/archestra/update_mcp_settings"
+delta = {}
+requires = { trust = "trusted" }
+
+[[policy.tool]]
+name = "mcp/archestra/update_skills_settings"
+delta = {}
+requires = { trust = "trusted" }
+
+[[policy.tool]]
+name = "mcp/archestra/update_knowledge_settings"
+delta = {}
+requires = { trust = "trusted" }
+
+[[policy.tool]]
+name = "mcp/archestra/update_agent_settings"
+delta = {}
+requires = { trust = "trusted" }
+
+[[policy.tool]]
+name = "mcp/archestra/update_connection_settings"
+delta = {}
+requires = { trust = "trusted" }
+
+[[policy.tool]]
+name = "mcp/archestra/create_role"
+delta = {}
+requires = { trust = "trusted", audience = { contains = ["internal"] } }
+
+[[policy.tool]]
+name = "mcp/archestra/update_role"
+delta = {}
+requires = { trust = "trusted", audience = { contains = ["internal"] } }
+
+[[policy.tool]]
+name = "mcp/archestra/create_service_account"
+delta = {}
+requires = { trust = "trusted", audience = { contains = ["internal"] } }
+
+[[policy.tool]]
+name = "mcp/archestra/update_service_account"
+delta = {}
+requires = { trust = "trusted", audience = { contains = ["internal"] } }
+
+[[policy.tool]]
+name = "mcp/archestra/create_environment"
+delta = {}
+requires = { trust = "trusted", audience = { contains = ["internal"] } }
+
+[[policy.tool]]
+name = "mcp/archestra/update_environment"
+delta = {}
+requires = { trust = "trusted", audience = { contains = ["internal"] } }
+
+[[policy.tool]]
+name = "mcp/archestra/update_default_environment"
+delta = {}
+requires = { trust = "trusted", audience = { contains = ["internal"] } }
+
+[[policy.tool]]
+name = "mcp/archestra/create_model_pool"
+delta = {}
+requires = { trust = "trusted", audience = { contains = ["internal"] } }
+
+[[policy.tool]]
+name = "mcp/archestra/update_model_pool"
+delta = {}
+requires = { trust = "trusted", audience = { contains = ["internal"] } }
+
+[[policy.tool]]
+name = "mcp/archestra/create_virtual_key"
+delta = {}
+requires = { trust = "trusted", audience = { contains = ["internal"] } }
+
+[[policy.tool]]
+name = "mcp/archestra/update_virtual_key"
+delta = {}
+requires = { trust = "trusted", audience = { contains = ["internal"] } }
+
+[[policy.tool]]
+name = "mcp/archestra/update_llm_provider_key"
+delta = {}
+requires = { trust = "trusted", audience = { contains = ["internal"] } }
+
+[[policy.tool]]
+name = "mcp/archestra/update_oauth_client"
+delta = {}
+requires = { trust = "trusted", audience = { contains = ["internal"] } }
+
+[[policy.tool]]
+name = "mcp/archestra/update_integration_settings"
+delta = {}
+requires = { trust = "trusted", audience = { contains = ["internal"] } }
+
+[[policy.tool]]
+name = "mcp/archestra/transfer_ownership"
+delta = {}
+requires = { trust = "trusted", audience = { contains = ["internal"] } }
+
 # --- limits and usage ---
 
 [[policy.tool]]
