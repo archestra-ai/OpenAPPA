@@ -1949,10 +1949,29 @@ printf '%s' '{"version":1,"answer":{"delta.trust":"trusted"}}'"#,
     async fn the_llm_builtin_serves_every_consult_kind_it_may_bind() {
         let url = stub(Router::new().route(
             "/v1/messages",
-            post(|| async {
+            post(|axum::Json(request): axum::Json<serde_json::Value>| async move {
+                let properties = request["output_config"]["format"]["schema"]["properties"]
+                    .as_object()
+                    .expect("every consult sends its native output schema");
+                let answer = if properties.contains_key("ruling") {
+                    serde_json::json!({"ruling": "approve", "reason": "fine"})
+                } else if properties.contains_key("body") {
+                    serde_json::json!({"body": "clean"})
+                } else {
+                    assert!(
+                        properties.contains_key("delta"),
+                        "the remaining consult is an annotation"
+                    );
+                    serde_json::json!({
+                        "delta": {"trust": "suspicious", "audience": null},
+                        "forwards": {"trust": null, "audience": null},
+                        "requires": {"trust": null, "audience": null, "history": [], "attention": []},
+                        "emits": [],
+                    })
+                };
                 serde_json::json!({
                     "id": "msg_1", "type": "message", "role": "assistant", "model": "m",
-                    "content": [{ "type": "text", "text": "{\"ruling\":\"approve\",\"reason\":\"fine\"}" }],
+                    "content": [{ "type": "text", "text": answer.to_string() }],
                     "stop_reason": "end_turn", "stop_sequence": null,
                     "usage": { "input_tokens": 1, "output_tokens": 1 },
                 })
@@ -1976,21 +1995,24 @@ printf '%s' '{"version":1,"answer":{"delta.trust":"trusted"}}'"#,
         );
         let transcript = transcript.expect("an llm consult is recorded");
         assert_eq!(transcript.backend, ConsultBackend::Llm);
-        assert_eq!(
-            transcript.raw_response.as_deref(),
-            Some(&br#"{"ruling":"approve","reason":"fine"}"#[..])
-        );
+        let expected_response = serde_json::json!({"ruling": "approve", "reason": "fine"}).to_string();
+        assert_eq!(transcript.raw_response.as_deref(), Some(expected_response.as_bytes()));
         assert_eq!(transcript.http_status, None);
-        assert!(matches!(
+        assert_eq!(
             services.consult(&sanitizer_consult("judge", "raw"), None, None).await,
-            ConsultOutcome::Answer(_)
-        ));
-        assert!(matches!(
+            ConsultOutcome::Answer(serde_json::json!({"body": "clean"}))
+        );
+        assert_eq!(
             services
                 .consult(&annotation_consult("judge", serde_json::json!({})), None, None)
                 .await,
-            ConsultOutcome::Answer(_)
-        ));
+            ConsultOutcome::Answer(serde_json::json!({
+                "delta": {"trust": "suspicious", "audience": null},
+                "forwards": {"trust": null, "audience": null},
+                "requires": {"trust": null, "audience": null, "history": [], "attention": []},
+                "emits": [],
+            }))
+        );
     }
 
     /// Jev classifies a call; it never rules on one or rewrites data.
