@@ -680,6 +680,28 @@ impl ResolvedCall {
         self.held.as_ref()
     }
 
+    /// This call under the chain `crossing` arrives at: the ranks its annotation and its held
+    /// message name. Its callee and arguments, and so its digest, are the same call.
+    pub(crate) fn cross(&mut self, crossing: &crate::label::TrustCrossing) {
+        let ResolvedCall {
+            tool: _,
+            arguments: _,
+            annotation,
+            held,
+        } = self;
+        if let Some(annotation) = annotation {
+            annotation.cross(crossing);
+        }
+        if let Some(HeldMessage {
+            id: _,
+            digest: _,
+            label,
+        }) = held
+        {
+            label.cross_value(crossing);
+        }
+    }
+
     pub(crate) fn with_held(mut self, held: Option<HeldMessage>) -> Self {
         self.held = held;
         self

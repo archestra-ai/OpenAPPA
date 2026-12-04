@@ -89,6 +89,25 @@ pub(crate) struct DecidedBatch {
     pub(crate) evidence: AudienceEvidence,
 }
 
+impl DecidedBatch {
+    /// The batch under the chain `crossing` arrives at. Its payload is derived from its calls,
+    /// so a repeat that carries the same answers under the arriving chain names this batch.
+    fn cross(&mut self, crossing: &crate::label::TrustCrossing) {
+        let DecidedBatch {
+            trajectory: _,
+            payload,
+            proposals,
+            spawn,
+            released: _,
+            evidence: _,
+        } = self;
+        for call in proposals.iter_mut() {
+            call.cross(crossing);
+        }
+        *payload = CanonicalDigest::of_batch(proposals.iter(), *spawn);
+    }
+}
+
 /// One offer the log has opened. Whether it is still *pending* is not stored: that is
 /// the comparison between `basis` and what its subject stands at now, which only the versions can
 /// answer — so an offer cannot be marked fresh by a record.
@@ -188,13 +207,15 @@ impl RecordedCandidate {
             generation: _,
         } = self;
         match derived {
-            // The call is a recorded identity and is not rewritten.
             DerivedCandidate::Call {
                 source: _,
                 from: _,
-                call: _,
+                call,
                 label,
-            } => label.cross_value(crossing),
+            } => {
+                call.cross(crossing);
+                label.cross_value(crossing);
+            }
             DerivedCandidate::Result {
                 dispatch,
                 source: _,
@@ -517,10 +538,11 @@ impl Projection {
     }
 
     /// Carry every label this projection decides from into the trust chain `crossing` arrives
-    /// at. Values, bounds, seeds, pinned releases and candidates cross as values; a fork's return floor crosses as
-    /// a requirement. What the log recorded as an identity — a call, an offer's plan, an
-    /// approval's terms — is not rewritten: it either still matches what the arriving policy
-    /// derives when it is used, or it retires there. A cached local fold is rebuilt from its
+    /// at. Values, bounds, seeds, pinned releases and candidates cross as values; a fork's
+    /// return floor crosses as a requirement. A recorded call keeps its callee and arguments,
+    /// and the ranks its annotation and held message name cross, so a later proposal is
+    /// compared with it under one chain. An offer's plan and an approval's terms are not
+    /// rewritten: the revision that changes the chain retires them. A cached local fold is rebuilt from its
     /// crossed terms, never crossed itself: crossing by rank name need not keep the order of
     /// ranks, so a crossed meet is not the meet of the crossed terms.
     pub(crate) fn cross(&mut self, crossing: &crate::label::TrustCrossing) {
@@ -541,9 +563,9 @@ impl Projection {
             local_label,
             local,
             fork_of,
-            // Recorded identities keep the chain of the revision that wrote them.
-            dispatch_calls: _,
-            decided: _,
+            dispatch_calls,
+            decided,
+            // Retired by the revision that changes the chain.
             offers: _,
             approvals: _,
             // No trust rank.
@@ -587,6 +609,8 @@ impl Projection {
             label.cross_value(crossing);
         }
         each_mut(candidates, |candidate| candidate.cross(crossing, receiving_bounds));
+        each_mut(dispatch_calls, |call| call.cross(crossing));
+        each_mut(decided, |batch| batch.cross(crossing));
         let trajectories: Vec<TrajectoryId> = local_label.keys().cloned().collect();
         for trajectory in trajectories {
             let snapshot = fork_of
@@ -1976,6 +2000,152 @@ mod tests {
             None,
             "a decided call with no open offer and no unspent approval is history, not a standing act"
         );
+    }
+
+    /// `lookup` under the answer `classifier` gave it: results at the trust rank `rank`.
+    fn answered_at(rank: u8, call: &ResolvedCall) -> ResolvedCall {
+        call.clone()
+            .with_annotation(Some(crate::contract::PinnedAnnotation::new(
+                crate::names::AnnotatorName::new("classifier"),
+                call.digest(),
+                crate::contract::ProducedAnnotation {
+                    evidence: None,
+                    delta: crate::contract::Delta {
+                        trust: Some(Trust::new(rank)),
+                        audience: None,
+                    },
+                    forwards: crate::contract::Delta::NONE,
+                    emits: EffectSet::default(),
+                    requires: crate::contract::Requires::default(),
+                },
+            )))
+    }
+
+    /// The view of `log` after a revision added a rank below `low`.
+    fn with_a_rank_added_below_low(log: &[Fact]) -> Projection {
+        let chain =
+            |ranks: &[&str]| crate::registry::TrustChain::new(ranks.iter().map(|rank| rank.to_string()).collect());
+        let mut projection = build(log);
+        projection.cross(
+            &chain(&["untrusted", "low", "high"])
+                .crossing_to(&chain(&["untrusted", "added", "low", "high"]))
+                .expect("the chains differ"),
+        );
+        projection
+    }
+
+    /// A staged call stands for the call its Annotator answered. After a revision renumbers the
+    /// answered rank, a proposal carrying the same answer still takes the derivation.
+    #[test]
+    fn a_staged_call_is_taken_by_the_same_answer_after_its_rank_is_renumbered() {
+        let lookup = |id: u8| {
+            ResolvedCall::new(
+                ToolName::new("lookup"),
+                crate::params::test_arguments(&json!({ "id": id })),
+            )
+        };
+        let batch = crate::transition::ProposalBatchId::new("b1");
+        let subject = SubjectKey::Call {
+            trajectory: traj("a"),
+            batch: batch.clone(),
+            position: 0,
+        };
+        let rewritten = lookup(8);
+        let log = vec![
+            opened("a"),
+            Fact::ProposalBatchDecided {
+                trajectory: traj("a"),
+                batch: batch.clone(),
+                proposals: vec![answered_at(1, &lookup(7))],
+                spawn: None,
+                released: vec![],
+                evidence: crate::audience::AudienceEvidence::default(),
+            },
+            Fact::CandidateDerived {
+                trajectory: traj("a"),
+                subject: subject.clone(),
+                sanitizer: crate::names::SanitizerName::new("redact"),
+                derived: DerivedCandidate::Call {
+                    source: crate::value::RawResultDigest::of(b"7"),
+                    from: crate::value::OfferId::of_plan(
+                        &crate::value::BlockId::of_proposal(
+                            &crate::value::OfferNonce::new([7u8; 32]),
+                            &traj("a"),
+                            &batch,
+                            0,
+                            &lookup(7).digest(),
+                        ),
+                        0,
+                        b"plan",
+                    ),
+                    call: answered_at(1, &rewritten),
+                    label: Label::new(Trust::new(1), Audience::public()),
+                },
+                lineage: Default::default(),
+                evidence: crate::audience::AudienceEvidence::default(),
+            },
+        ];
+        let projection = with_a_rank_added_below_low(&log);
+        let family = traj("a");
+        let views = projection.view(&family);
+        let taken = |call: &ResolvedCall| -> Vec<SubjectKey> {
+            views
+                .call_candidates_for(call)
+                .map(|(subject, _)| subject.clone())
+                .collect()
+        };
+        assert_eq!(taken(&answered_at(2, &rewritten)), vec![subject]);
+        assert_eq!(taken(&answered_at(1, &rewritten)), vec![], "`added` is another answer");
+    }
+
+    /// A decided batch is named by its calls and their answers. After a revision renumbers an
+    /// answered rank, a repeat carrying the same answers names the same batch and the same
+    /// released call.
+    #[test]
+    fn a_decided_batch_is_named_by_the_same_answers_after_a_rank_is_renumbered() {
+        let lookup = ResolvedCall::new(
+            ToolName::new("lookup"),
+            crate::params::test_arguments(&json!({ "id": 7 })),
+        );
+        let batch = crate::transition::ProposalBatchId::new("b1");
+        let released = DispatchId::new(traj("a"), lookup.digest(), 0);
+        let opening = Fact::DispatchOpened {
+            terms: crate::fact::ReleaseTerms::none(),
+            trajectory: traj("a"),
+            dispatch: released.clone(),
+            tool: lookup.tool().clone(),
+            arguments: lookup.canonical_arguments().clone(),
+            proposed_label: Label::top(),
+            receiving: Label::top(),
+            proposed_effects: EffectSet::default(),
+            annotation: answered_at(1, &lookup).annotation().cloned(),
+            held: None,
+            subject: SubjectKey::Call {
+                trajectory: traj("a"),
+                batch: batch.clone(),
+                position: 0,
+            },
+            evidence: crate::audience::AudienceEvidence::default(),
+        };
+        let log = vec![
+            opened("a"),
+            Fact::ProposalBatchDecided {
+                trajectory: traj("a"),
+                batch: batch.clone(),
+                proposals: vec![answered_at(1, &lookup)],
+                spawn: None,
+                released: vec![released.clone()],
+                evidence: crate::audience::AudienceEvidence::default(),
+            },
+            opening,
+        ];
+        let projection = with_a_rank_added_below_low(&log);
+        let family = traj("a");
+        let views = projection.view(&family);
+        let repeated = answered_at(2, &lookup);
+        let decided = views.decided_batch(&batch).expect("the batch was decided");
+        assert_eq!(decided.payload, CanonicalDigest::of_batch([&repeated], None));
+        assert_eq!(views.dispatch_call(&released), Some(&repeated));
     }
 
     #[test]

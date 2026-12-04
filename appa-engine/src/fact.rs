@@ -388,11 +388,8 @@ impl ReleaseTerms {
             forwards,
             tags: _,
         } = self;
-        for declared in [delta, forwards] {
-            if let Some(trust) = &mut declared.trust {
-                *trust = crossing.value(*trust);
-            }
-        }
+        delta.cross(crossing);
+        forwards.cross(crossing);
     }
 }
 

@@ -140,6 +140,9 @@
 //! and a return floor at such a rank rises to its highest. Audience atoms are symbolic and cross
 //! unchanged. What a view derives from labels is derived again from the crossed labels, never
 //! crossed itself: a trajectory's fold, and what a confined candidate still narrows of its bound.
+//! A recorded call crosses the ranks its annotation and its held message name, and stays the
+//! same call: a repeat of its batch, and a proposal that takes a derivation staged for it,
+//! are compared with it under one chain.
 //!
 //! Deferred authorizations do not cross. A view that crosses to a later revision advances its
 //! family basis, so no offer or approval an earlier revision recorded is current: executing such
@@ -152,8 +155,9 @@
 //! declaration of the call: the result's label is the meet of both, and the effects are those
 //! the release reserved. The view holds those terms, and the label of a held message the call
 //! reads, under its current chain. An Annotator's answer reaches the outcome through them alone:
-//! the later revision adds only what its own declaration states. A result whose release bound an output sanitizer that the later
-//! revision no longer registers, or no longer applies to that result, is withheld.
+//! the later revision adds only what its own declaration states. A result whose release bound
+//! an output sanitizer that the later revision no longer registers, or no longer applies to
+//! that result, is withheld.
 //!
 //! ## Value bodies
 //!

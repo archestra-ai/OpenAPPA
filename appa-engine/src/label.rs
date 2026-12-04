@@ -87,7 +87,8 @@ impl TrustCrossing {
             .unwrap_or(Trust(0))
     }
 
-    fn floor(&self, trust: Trust) -> Trust {
+    /// Where a required trust lands: a rank the arriving chain lacks rises to its highest.
+    pub(crate) fn floor(&self, trust: Trust) -> Trust {
         if trust.0 == u8::MAX {
             return trust;
         }
