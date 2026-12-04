@@ -680,6 +680,29 @@ impl ResolvedCall {
         self.held.as_ref()
     }
 
+    /// This call under the chain `crossing` arrives at: the ranks its annotation and its held
+    /// message name. Its callee and arguments, and so its digest, are the same call. For a
+    /// call the view compares with later proposals; a recorded identity is not crossed.
+    pub(crate) fn cross(&mut self, crossing: &crate::label::TrustCrossing) {
+        let ResolvedCall {
+            tool: _,
+            arguments: _,
+            annotation,
+            held,
+        } = self;
+        if let Some(annotation) = annotation {
+            annotation.cross(crossing);
+        }
+        if let Some(HeldMessage {
+            id: _,
+            digest: _,
+            label,
+        }) = held
+        {
+            label.cross_value(crossing);
+        }
+    }
+
     pub(crate) fn with_held(mut self, held: Option<HeldMessage>) -> Self {
         self.held = held;
         self
@@ -690,10 +713,10 @@ impl ResolvedCall {
         self.output_label_from(&contract.output_label())
     }
 
-    /// [`ResolvedCall::output_label`] from a declared output label already resolved: the one an
-    /// outcome reads, which meets the terms that released the call with the judging policy's.
     /// A read of a held message returns that message, so its result carries the message's label.
-    pub(crate) fn output_label_from(&self, declared: &Label) -> Label {
+    /// An outcome does not come here: it reads [`crate::admit::OutcomeContract::result_label`],
+    /// whose held label has crossed with the view.
+    fn output_label_from(&self, declared: &Label) -> Label {
         match &self.held {
             None => declared.clone(),
             Some(held) => held.label.combine(declared),

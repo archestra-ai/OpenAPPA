@@ -97,8 +97,9 @@ impl ReturnPolicy {
     /// The policy under the trust chain a policy crossing arrives at. A crossing return's floor
     /// is a requirement, so a rank the arriving chain lacks rises rather than drops.
     pub(crate) fn cross(&mut self, crossing: &crate::label::TrustCrossing) {
-        if let ReturnPolicy::Crossing(returned) = self {
-            returned.floor.cross_floor(crossing);
+        match self {
+            ReturnPolicy::Crossing(CrossingReturn { floor, sanitizer: _ }) => floor.cross_floor(crossing),
+            ReturnPolicy::Void | ReturnPolicy::Deferred => {}
         }
     }
 }
@@ -202,8 +203,13 @@ pub struct ForkSnapshot {
 impl ForkSnapshot {
     /// The snapshot under the trust chain a policy crossing arrives at.
     pub(crate) fn cross(&mut self, crossing: &crate::label::TrustCrossing) {
-        self.base.cross_value(crossing);
-        self.seed.cross_value(crossing);
+        let ForkSnapshot {
+            base,
+            inherited: _,
+            seed,
+        } = self;
+        base.cross_value(crossing);
+        seed.cross_value(crossing);
     }
 
     /// Freeze a basis: the base plus every contributing source with its label at this
@@ -382,11 +388,8 @@ impl ReleaseTerms {
             forwards,
             tags: _,
         } = self;
-        for declared in [delta, forwards] {
-            if let Some(trust) = &mut declared.trust {
-                *trust = crossing.value(*trust);
-            }
-        }
+        delta.cross(crossing);
+        forwards.cross(crossing);
     }
 }
 

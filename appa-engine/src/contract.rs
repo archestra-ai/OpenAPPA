@@ -31,6 +31,15 @@ impl Delta {
         audience: None,
     };
 
+    /// This delta under the chain `crossing` arrives at. A delta labels a value, so a rank the
+    /// arriving chain lacks drops to its lowest; an audience names no rank.
+    pub(crate) fn cross(&mut self, crossing: &crate::label::TrustCrossing) {
+        let Delta { trust, audience: _ } = self;
+        if let Some(trust) = trust {
+            *trust = crossing.value(*trust);
+        }
+    }
+
     /// The delta as a label — the output label a raw result carries, and the meet operand a
     /// successful call narrows the trajectory by. Absent dimensions fill with the fold identity,
     /// so they neither narrow the trajectory nor lower the value's own label. A symbolic
@@ -367,6 +376,22 @@ pub struct Requires {
 }
 
 impl Requires {
+    /// These requirements under the chain `crossing` arrives at: the trust floor crosses as a
+    /// requirement, and nothing else names a rank.
+    fn cross(&mut self, crossing: &crate::label::TrustCrossing) {
+        let Requires {
+            label: LabelRequirements {
+                trust_floor,
+                audience: _,
+            },
+            history: _,
+            attention: _,
+        } = self;
+        if let Some(floor) = trust_floor {
+            *floor = crossing.floor(*floor);
+        }
+    }
+
     /// The trust floor, when the policy stated one.
     pub fn trust_floor(&self) -> Option<Trust> {
         self.label.trust_floor
@@ -640,6 +665,32 @@ impl PinnedAnnotation {
             produced,
             context: AnnotationContext::default(),
         }))
+    }
+
+    /// The same answer under the chain `crossing` arrives at. The pin still binds its call:
+    /// a call's digest covers its callee and arguments alone.
+    pub(crate) fn cross(&mut self, crossing: &crate::label::TrustCrossing) {
+        let (PinnedParts::Annotator {
+            annotator: _,
+            call: _,
+            produced,
+            context: _,
+        }
+        | PinnedParts::NoAnswerFallback {
+            call: _,
+            produced,
+            context: _,
+        }) = &mut *self.0;
+        let ProducedAnnotation {
+            delta,
+            forwards,
+            emits: _,
+            requires,
+            evidence: _,
+        } = produced;
+        delta.cross(crossing);
+        forwards.cross(crossing);
+        requires.cross(crossing);
     }
 
     /// The same pin, recording the context its Annotator was given.

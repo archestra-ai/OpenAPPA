@@ -1865,6 +1865,27 @@ impl Registry {
             .map(|(_, declaration)| declaration)
     }
 
+    /// What this registry's own declaration says a result of `call` carries, beside what the
+    /// call's release pinned: a static declaration's delta for a call that carries no pin, and
+    /// an Annotated declaration's `delta_trust` for a call that carries one. `None` where it
+    /// declares no such call. A pin's produced fields are never read here: they keep the trust
+    /// chain of the revision that pinned them, and the release's terms already carry them.
+    pub(crate) fn declared_output(&self, call: &crate::value::ResolvedCall) -> Option<crate::label::Label> {
+        match (self.declaration(call)?, call.annotation()) {
+            (ToolDeclaration::Declared(_), None) => {
+                self.annotation_of(call).map(|annotation| annotation.output_label())
+            }
+            (ToolDeclaration::Annotated { delta_trust, .. }, Some(_)) => Some(
+                crate::contract::Delta {
+                    trust: *delta_trust,
+                    audience: None,
+                }
+                .output_label(),
+            ),
+            (ToolDeclaration::Declared(_), Some(_)) | (ToolDeclaration::Annotated { .. }, None) => None,
+        }
+    }
+
     /// The one annotation this call is judged under: its declaration's static annotation,
     /// borrowed, or the annotation its pin materializes under the declaration — the
     /// declaration's operational metadata around the pinned semantic fields. `None` when the
