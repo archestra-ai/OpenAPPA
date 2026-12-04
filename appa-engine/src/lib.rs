@@ -172,6 +172,7 @@
 //! `attest-schema` validates their text on replay. A detached body cannot be serialized.
 //!
 pub mod admit;
+pub mod analysis;
 pub mod audience;
 pub mod authority;
 pub mod basis;

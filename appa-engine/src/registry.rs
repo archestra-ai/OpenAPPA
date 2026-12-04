@@ -46,6 +46,10 @@ impl ArgumentPatterns {
     fn and(&mut self, argument: String, pattern: Pattern) -> Option<()> {
         self.0.insert(argument, pattern).is_none().then_some(())
     }
+
+    pub(crate) fn clauses(&self) -> &BTreeMap<String, Pattern> {
+        &self.0
+    }
 }
 
 /// One clause's pattern: the alternatives `|` separates, of which a value matches any. The set
@@ -56,6 +60,10 @@ impl ArgumentPatterns {
 pub(crate) struct Pattern(BTreeSet<Vec<PatternPart>>);
 
 impl Pattern {
+    pub(crate) fn alternatives(&self) -> &BTreeSet<Vec<PatternPart>> {
+        &self.0
+    }
+
     fn matches(&self, value: &str) -> bool {
         self.0.iter().any(|alternative| wildcard_matches(alternative, value))
     }
@@ -147,7 +155,7 @@ fn wildcard_in_url_host(pattern: &[PatternPart]) -> bool {
     })
 }
 
-fn wildcard_matches(pattern: &[PatternPart], value: &str) -> bool {
+pub(crate) fn wildcard_matches(pattern: &[PatternPart], value: &str) -> bool {
     let mut part = 0;
     let mut offset = 0;
     let mut wildcard = None;
@@ -251,7 +259,7 @@ impl ContractName {
 
 /// Split an authored declaration name into the contract it names and the matcher that selects
 /// it: `Tool` alone, or `Tool(argument:pattern[,argument:pattern...])`.
-fn parse_tool_selector(authored: &str) -> Result<(ContractName, ToolMatcher), LoadError> {
+pub(crate) fn parse_tool_selector(authored: &str) -> Result<(ContractName, ToolMatcher), LoadError> {
     let malformed = || LoadError::MalformedToolSelector(authored.to_string());
     if !authored.contains(['(', ')']) {
         return (!authored.is_empty())
@@ -1229,6 +1237,13 @@ fn worst_case_return_options(sanitizers: &[Sanitizer]) -> usize {
 /// has no matching explicit contract for, and routes each covered call through its annotator.
 pub(crate) const WILDCARD_SPELLING: &str = "*";
 
+/// A selected declaration: a named one by its key in the registry's `tools`, or the wildcard.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SelectedRule {
+    Declared((ToolName, usize)),
+    Wildcard,
+}
+
 /// How the registry classifies a proposed tool name: declared and checkable, declared as
 /// provider-run (never checked), or covered by the wildcard — annotated per call. A name in
 /// none of these classes has no contract at all, and a proposal naming it is refused.
@@ -1952,19 +1967,23 @@ impl Registry {
 
     /// The recorder the declaration this registry selects for `call` names, where it names one.
     pub fn recorder(&self, call: &crate::value::ResolvedCall) -> Option<&crate::names::RecorderName> {
-        let (name, arguments) = (call.tool(), call.arguments());
+        match self.selected_rule(call.tool(), call.arguments())? {
+            SelectedRule::Declared(key) => self.recorders.get(&key),
+            SelectedRule::Wildcard => self.wildcard_recorder.as_ref(),
+        }
+    }
+
+    /// The declaration [`Registry::select_tool`] selects, by its key in `tools`.
+    pub(crate) fn selected_rule(&self, name: &ToolName, arguments: &serde_json::Value) -> Option<SelectedRule> {
+        let wildcard = self.wildcard.as_ref().map(|_| SelectedRule::Wildcard);
         match self.classify(name)? {
-            ToolKind::Declared => {
-                let selected = self
-                    .matching_keys(name.clone())
-                    .find(|(matcher, _)| matcher.matches(arguments));
-                match selected {
-                    Some((_, key)) => self.recorders.get(&key),
-                    None => self.wildcard.as_ref().and(self.wildcard_recorder.as_ref()),
-                }
-            }
+            ToolKind::Declared => self
+                .matching_keys(name.clone())
+                .find(|(matcher, _)| matcher.matches(arguments))
+                .map(|(_, key)| SelectedRule::Declared(key))
+                .or(wildcard),
             ToolKind::ProviderRun => None,
-            ToolKind::Wildcard => self.wildcard_recorder.as_ref(),
+            ToolKind::Wildcard => wildcard,
         }
     }
 
@@ -2067,6 +2086,12 @@ impl Registry {
 
     pub(crate) fn tool_names(&self) -> impl Iterator<Item = &ToolName> {
         self.tools.keys().filter(|name| !name.is_name_selector())
+    }
+
+    /// The declarations in selection order: any two whose names a call can share are tried in
+    /// this relative order, so a position here ranks a declaration against every rival.
+    pub(crate) fn selection_order(&self) -> &[(ToolName, usize)] {
+        &self.tool_order
     }
 
     /// Every declaration the policy identity hashes over: the ordered contracts and, when
