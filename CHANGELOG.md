@@ -1,5 +1,55 @@
 # Changelog
 
+## [0.49.0](https://github.com/archestra-ai/OpenAPPA/compare/v0.48.0...v0.49.0) (2026-12-04)
+
+
+### Features
+
+* **archestra:** rule the resource permission tools ([#1057](https://github.com/archestra-ai/OpenAPPA/issues/1057)) ([e8c9a7e](https://github.com/archestra-ai/OpenAPPA/commit/e8c9a7e752acff413c4209ece6a47da70bcf32aa))
+* **engine:** structural analysis of a policy change ([#1068](https://github.com/archestra-ai/OpenAPPA/issues/1068)) ([6d94980](https://github.com/archestra-ai/OpenAPPA/commit/6d94980beacdbfed0f0f5f4ce79226eb09ecc25d))
+
+
+### Bug Fixes
+
+* **ci:** let the Archestra updater pin appa-engine and appa-policy ([#1031](https://github.com/archestra-ai/OpenAPPA/issues/1031)) ([2351f89](https://github.com/archestra-ai/OpenAPPA/commit/2351f897a0a457fc13a11b9b8c4f0dffdac269a8))
+* **engine:** read an outcome's labels from what the view crossed, not from the recorded call ([#1066](https://github.com/archestra-ai/OpenAPPA/issues/1066)) ([9040bf4](https://github.com/archestra-ai/OpenAPPA/commit/9040bf4216cd04f7e82bc4e99945fc78accf50c2))
+* **engine:** read Annotator pins that earlier logs stored untagged ([#1033](https://github.com/archestra-ai/OpenAPPA/issues/1033)) ([061900a](https://github.com/archestra-ai/OpenAPPA/commit/061900a84cb3913419e703730f729199115f22c9))
+* **engine:** refuse a group within self, and cross a release's forwards with its chain ([#1065](https://github.com/archestra-ai/OpenAPPA/issues/1065)) ([639364c](https://github.com/archestra-ai/OpenAPPA/commit/639364cafdf0c779cc4a09649f1c3a24895aec09))
+* **eventlog:** store member lists once per family and queue steps before pool checkout ([#1067](https://github.com/archestra-ai/OpenAPPA/issues/1067)) ([b3b2654](https://github.com/archestra-ai/OpenAPPA/commit/b3b265476d7cb37afc4e7a84ab54ac6e3a0d6573))
+
+
+### Documentation
+
+* **website:** drop Annotator caveat from intro ([#1060](https://github.com/archestra-ai/OpenAPPA/issues/1060)) ([6c00c3c](https://github.com/archestra-ai/OpenAPPA/commit/6c00c3cb5918454143f20827caf89526d2daff0e))
+
+
+### Dependencies
+
+* bump archestra-ai/.github from 1.31.1 to 1.45.5 ([#1046](https://github.com/archestra-ai/OpenAPPA/issues/1046)) ([9f1a05e](https://github.com/archestra-ai/OpenAPPA/commit/9f1a05e6b57dd5259069ed635dfd583a057e922e))
+* bump archestra-ai/.github/.github/workflows/attest-provenance.yml from 1.45.2 to 1.45.5 ([#1047](https://github.com/archestra-ai/OpenAPPA/issues/1047)) ([a12c4ef](https://github.com/archestra-ai/OpenAPPA/commit/a12c4ef1c2fee2ef7b1f3e576dda74a137d0e34f))
+* bump archestra-ai/.github/.github/workflows/release-finalize.yml from 1.32.1 to 1.45.5 ([#1049](https://github.com/archestra-ai/OpenAPPA/issues/1049)) ([7b1684b](https://github.com/archestra-ai/OpenAPPA/commit/7b1684b34d13c87999e1a00dcc464a8366bad96b))
+* bump archestra-ai/.github/.github/workflows/release-please.yml from 1.32.1 to 1.45.5 ([#1048](https://github.com/archestra-ai/OpenAPPA/issues/1048)) ([5a97295](https://github.com/archestra-ai/OpenAPPA/commit/5a97295f03c04d53bae9faad01bb73151c88bfed))
+* bump astral-sh/setup-uv from 10.3.3 to 10.4.0 ([#1051](https://github.com/archestra-ai/OpenAPPA/issues/1051)) ([a380de2](https://github.com/archestra-ai/OpenAPPA/commit/a380de22725c9091caaeae76a983e145bd19282f))
+* bump docker/login-action from 4.7.0 to 4.8.0 ([#929](https://github.com/archestra-ai/OpenAPPA/issues/929)) ([855a593](https://github.com/archestra-ai/OpenAPPA/commit/855a59310d15a5e99d506ea244eaf9b61ba0d13d))
+* bump genai and the MCP go-sdk in /integrations/kagent/appa-kagent-adk-go ([#1050](https://github.com/archestra-ai/OpenAPPA/issues/1050)) ([279fad5](https://github.com/archestra-ai/OpenAPPA/commit/279fad5e1f6ec16f77159923faf0db0df72af9c1))
+* bump jsonschema from 0.61.2 to 0.63.1 ([#1053](https://github.com/archestra-ai/OpenAPPA/issues/1053)) ([3302858](https://github.com/archestra-ai/OpenAPPA/commit/330285871ebd92d46ac1445318c10dfbf605a893))
+* bump node-forge from 1.4.3 to 1.4.4 in /appa-file-tracker/sandbox-runtime ([#1056](https://github.com/archestra-ai/OpenAPPA/issues/1056)) ([63bf3fc](https://github.com/archestra-ai/OpenAPPA/commit/63bf3fc497555743ec7fc84b4d8aa2bb42ac36e4))
+* bump OpenCode to 2.3.0 ([#1023](https://github.com/archestra-ai/OpenAPPA/issues/1023)) ([ec3a3ed](https://github.com/archestra-ai/OpenAPPA/commit/ec3a3ed21616fa7c5fb584cce50a6cfbb4cd70f1))
+* bump rusqlite from 0.41.1 to 0.43.0 ([4d72984](https://github.com/archestra-ai/OpenAPPA/commit/4d729846cd42ce0b804ef1983c4d57c5b71c125e))
+* bump the bun-dependencies group across 2 directories with 5 updates ([#1052](https://github.com/archestra-ai/OpenAPPA/issues/1052)) ([4bfb82d](https://github.com/archestra-ai/OpenAPPA/commit/4bfb82dab5cc7560d1f2de6faa2fd724590e07c3))
+* bump the rust-dependencies group with 6 updates ([#1041](https://github.com/archestra-ai/OpenAPPA/issues/1041)) ([0c2afcb](https://github.com/archestra-ai/OpenAPPA/commit/0c2afcbd36803955d77caecdf56c520f629f5abd))
+* update coupled Rig crates to 0.47.1 ([#1045](https://github.com/archestra-ai/OpenAPPA/issues/1045)) ([6477e53](https://github.com/archestra-ai/OpenAPPA/commit/6477e534b91c70d2df1b7be709b99b2cc7ea49f3))
+
+
+### Miscellaneous Chores
+
+* **deps:** bump aiohttp, anyio, certifi, urllib3, zlib and ca-certificates in appa-kagent-adk ([#1040](https://github.com/archestra-ai/OpenAPPA/issues/1040)) ([fa7a634](https://github.com/archestra-ai/OpenAPPA/commit/fa7a634090bfd8eb806f0008f5ce4402fd918203))
+* **deps:** bump semver from 3.0.4 to 3.1.3 in /bench/agentthreatbench ([#1055](https://github.com/archestra-ai/OpenAPPA/issues/1055)) ([60b4895](https://github.com/archestra-ai/OpenAPPA/commit/60b48950c311c013911c1a75f7e2d00e479fb380))
+* **vex:** rewrite package URLs without arch and distro so statements cover arm64 ([#1054](https://github.com/archestra-ai/OpenAPPA/issues/1054)) ([8d38cbf](https://github.com/archestra-ai/OpenAPPA/commit/8d38cbfdcd3141b34c6744e6becea1ba52b2f65b))
+* **vex:** triage vulnerabilities of v0.47.0 ([#1015](https://github.com/archestra-ai/OpenAPPA/issues/1015)) ([ba14177](https://github.com/archestra-ai/OpenAPPA/commit/ba1417723bd89447bbdff18066ef1587a336d69e))
+* **vex:** triage vulnerabilities of v0.48.0 ([#1038](https://github.com/archestra-ai/OpenAPPA/issues/1038)) ([1d655d1](https://github.com/archestra-ai/OpenAPPA/commit/1d655d17ccce01d64f34885f2333b29accc1aa59))
+* **vex:** triage vulnerabilities of v0.48.0 ([#1039](https://github.com/archestra-ai/OpenAPPA/issues/1039)) ([629ce53](https://github.com/archestra-ai/OpenAPPA/commit/629ce535d1e8a0d2314ef9d7ecc5b96be0849db1))
+
 ## [0.48.0](https://github.com/archestra-ai/OpenAPPA/compare/v0.47.0...v0.48.0) (2026-11-26)
 
 
