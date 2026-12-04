@@ -373,6 +373,21 @@ impl ReleaseTerms {
             && self.tags == contract.tags
             && (self.forwards.is_none() || self.forwards == contract.forwards)
     }
+
+    /// These terms under the chain `crossing` arrives at. Both deltas label values, so a rank
+    /// the arriving chain lacks drops to its lowest; audience atoms and tags name no rank.
+    pub(crate) fn cross(&mut self, crossing: &crate::label::TrustCrossing) {
+        let ReleaseTerms {
+            delta,
+            forwards,
+            tags: _,
+        } = self;
+        for declared in [delta, forwards] {
+            if let Some(trust) = &mut declared.trust {
+                *trust = crossing.value(*trust);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
