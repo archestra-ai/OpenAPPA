@@ -3986,6 +3986,39 @@ mod tests {
     #[cfg(feature = "postgres")]
     #[test]
     #[ignore = "requires OPENAPPA_TEST_DATABASE_URL and host migrations"]
+    fn postgres_a_step_waiting_for_its_family_leaves_the_pool_to_other_families() {
+        let store = std::sync::Arc::new(postgres_store(2));
+        let busy = postgres_root(&store, "busy");
+        let other = postgres_root(&store, "other");
+        let held = store.step(&busy).expect("the first step holds its family");
+        let waiter = {
+            let (store, busy) = (store.clone(), busy.clone());
+            std::thread::spawn(move || {
+                let step = store
+                    .step(&busy)
+                    .expect("the queued step begins once the family is free");
+                step.log().expect("the queued step reads").basis()
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(200));
+
+        let started = std::time::Instant::now();
+        let step = store
+            .step(&other)
+            .expect("another family's step gets the free connection");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "the queued step holds no connection while it waits"
+        );
+        drop(step);
+        drop(held);
+        assert_eq!(waiter.join().expect("the queued step finishes"), 1);
+        forget_postgres_roots(&store, vec![busy, other]);
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    #[ignore = "requires OPENAPPA_TEST_DATABASE_URL and host migrations"]
     fn postgres_concurrent_steps_of_one_family_all_append() {
         let writers = 12;
         let store = std::sync::Arc::new(postgres_store(writers + 1));

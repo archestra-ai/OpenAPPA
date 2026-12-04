@@ -96,6 +96,8 @@ pub enum LeaseError {
     Connect(#[from] PostgresError),
     #[error("only a PostgreSQL store leases connections")]
     NotPostgres,
+    #[error("another step of this process held the root for {0:?}")]
+    RootBusy(Duration),
 }
 
 impl From<LeaseError> for PostgresError {
@@ -356,7 +358,60 @@ pub(crate) struct PostgresStore {
     lease: Option<LeasedPostgres>,
     /// Shared with every view and lease of this store.
     logs: Arc<LogCache>,
+    /// Shared with every view and lease of this store.
+    held_roots: Arc<HeldRoots>,
     pub(crate) cipher: StorageCipher,
+}
+
+/// The roots this process's unleased steps hold. A step waits here for its root before it
+/// checks a connection out, so steps queued behind one family's row lock hold no connection
+/// and the rest of the pool keeps serving other families.
+#[derive(Default)]
+struct HeldRoots {
+    held: Mutex<std::collections::HashSet<String>>,
+    freed: Condvar,
+}
+
+/// One root held in [`HeldRoots`] until it drops.
+struct HeldRoot {
+    roots: Arc<HeldRoots>,
+    root: String,
+}
+
+impl HeldRoots {
+    fn held(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<String>> {
+        self.held
+            .lock()
+            .expect("the held-roots mutex is never poisoned: no panic runs while it is held")
+    }
+
+    fn hold(self: &Arc<Self>, root: &str, wait: Duration) -> Result<HeldRoot, LeaseError> {
+        let deadline = Instant::now() + wait;
+        let mut held = self.held();
+        while held.contains(root) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(LeaseError::RootBusy(wait));
+            }
+            held = self
+                .freed
+                .wait_timeout(held, remaining)
+                .expect("the held-roots mutex is never poisoned: no panic runs while it is held")
+                .0;
+        }
+        held.insert(root.to_owned());
+        Ok(HeldRoot {
+            roots: Arc::clone(self),
+            root: root.to_owned(),
+        })
+    }
+}
+
+impl Drop for HeldRoot {
+    fn drop(&mut self) {
+        self.roots.held().remove(&self.root);
+        self.roots.freed.notify_all();
+    }
 }
 
 /// How many facts the cached logs of one store hold at most, together. A log read past the
@@ -509,6 +564,9 @@ pub(crate) struct PostgresStep<'a> {
     own: Option<Lease>,
     root: TrajectoryId,
     open: bool,
+    /// Declared after `own`, so the connection is back in the pool before the next waiter for
+    /// this root wakes.
+    _held: Option<HeldRoot>,
 }
 
 /// The connection a leased store runs on, for the host's own SQL. Only a leased store hands
@@ -553,6 +611,7 @@ impl PostgresStore {
             pool,
             lease: None,
             logs: Arc::default(),
+            held_roots: Arc::default(),
             cipher: StorageCipher::Plain,
         })
     }
@@ -564,6 +623,7 @@ impl PostgresStore {
             pool: Arc::clone(&self.pool),
             lease: None,
             logs: Arc::clone(&self.logs),
+            held_roots: Arc::clone(&self.held_roots),
             cipher,
         }
     }
@@ -581,6 +641,7 @@ impl PostgresStore {
                 lease: self.pool.checkout()?,
             }),
             logs: Arc::clone(&self.logs),
+            held_roots: Arc::clone(&self.held_roots),
             cipher: self.cipher.clone(),
         })
     }
@@ -1691,9 +1752,13 @@ impl PostgresStore {
     /// A leased store runs the step on its own connection, so the host must not have a
     /// transaction of its own open there until the step ends.
     pub(super) fn step(&self, root: &TrajectoryId) -> Result<PostgresStep<'_>, PostgresError> {
-        let own = match &self.lease {
-            Some(_) => None,
-            None => Some(self.pool.checkout()?),
+        let (held, own) = match &self.lease {
+            Some(_) => (None, None),
+            None => {
+                let wait = self.pool.state().checkout_wait;
+                let held = self.held_roots.hold(root.as_str(), wait)?;
+                (Some(held), Some(self.pool.checkout()?))
+            }
         };
         // Open from the first statement on, so a failed lock still rolls the transaction back.
         let step = PostgresStep {
@@ -1701,6 +1766,7 @@ impl PostgresStore {
             own,
             root: root.clone(),
             open: true,
+            _held: held,
         };
         let key = root.as_str().to_owned();
         step.worker().run(move |state| {
