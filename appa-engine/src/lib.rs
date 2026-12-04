@@ -140,9 +140,9 @@
 //! and a return floor at such a rank rises to its highest. Audience atoms are symbolic and cross
 //! unchanged. What a view derives from labels is derived again from the crossed labels, never
 //! crossed itself: a trajectory's fold, and what a confined candidate still narrows of its bound.
-//! A recorded call crosses the ranks its annotation and its held message name, and stays the
-//! same call: a repeat of its batch, and a proposal that takes a derivation staged for it,
-//! are compared with it under one chain.
+//! A staged call crosses the ranks its annotation names, so the proposal that takes its
+//! derivation is compared with it under one chain. A decided batch and a released call are
+//! recorded identities and keep their bytes: a repeat names them by those.
 //!
 //! Deferred authorizations do not cross. A view that crosses to a later revision advances its
 //! family basis, so no offer or approval an earlier revision recorded is current: executing such

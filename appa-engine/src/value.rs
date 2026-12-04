@@ -681,7 +681,8 @@ impl ResolvedCall {
     }
 
     /// This call under the chain `crossing` arrives at: the ranks its annotation and its held
-    /// message name. Its callee and arguments, and so its digest, are the same call.
+    /// message name. Its callee and arguments, and so its digest, are the same call. For a
+    /// call the view compares with later proposals; a recorded identity is not crossed.
     pub(crate) fn cross(&mut self, crossing: &crate::label::TrustCrossing) {
         let ResolvedCall {
             tool: _,

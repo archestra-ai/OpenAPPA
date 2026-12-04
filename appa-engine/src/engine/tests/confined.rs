@@ -716,6 +716,77 @@ fn a_narrowing_derivation_stages_its_candidate_instead_of_admitting_it() {
     assert_eq!(confined_of(&again.follow_up), confined);
 }
 
+/// A revision that drops the rank a staged candidate's bound stood at leaves the candidate
+/// nothing to narrow: the crossed bound is the lowest rank. The repeated success admits the
+/// candidate as it stands, and the admission replays.
+#[test]
+fn a_staged_candidate_a_later_revision_leaves_no_residual_is_admitted() {
+    let first = staged_engine().at(DeploymentName::new("default"), PolicyRevision::new(1));
+    let (log, dispatch, derived, staged) = staged_candidate(&first);
+    let log = [log, appended_facts(staged)].concat();
+    let second = open_engine(RegistryConfig {
+        recorders: Default::default(),
+        trust_chain: TrustChain::new(vec!["secret".into(), "suspicious".into()]),
+        sanitizers: vec![crate::authority::Sanitizer {
+            name: crate::names::SanitizerName::new("redactor"),
+            on: crate::authority::SanitizerPoints {
+                input: false,
+                output: true,
+            },
+            transition: crate::authority::DeclaredTransition::Trust {
+                from_floor: Trust::new(0),
+                to: Trust::new(1),
+            },
+            scope: crate::authority::Scope::default(),
+            hint: None,
+        }],
+        ..test_config(vec![
+            ToolAnnotation {
+                delta: Delta {
+                    trust: Some(Trust::new(0)),
+                    audience: None,
+                },
+                emits: EffectSet::new([EffectKind::new("web.read")]).unwrap(),
+                ..plain_tool("fetch")
+            },
+            restrictable_tool("ping"),
+        ])
+    })
+    .at(DeploymentName::new("default"), PolicyRevision::new(2));
+    let under_second = |batches: &[(u64, &[Fact])]| {
+        let batches: Vec<StampedBatch<'_>> = batches
+            .iter()
+            .map(|(revision, facts)| StampedBatch {
+                revision: Some(PolicyRevision::new(*revision)),
+                facts,
+            })
+            .collect();
+        second.replay(&traj(), &batches, &[&first]).expect("the log replays")
+    };
+    let closed = second
+        .handle(
+            &under_second(&[(1, &log)]),
+            EngineEvent::Outcome(ToolReport {
+                dispatch,
+                outcome: ToolOutcome::Success {
+                    body: OutcomeBody::Available(ValueBody::new("page bytes")),
+                },
+                evidence: Vec::new(),
+                offer_nonce: nonce(),
+                audience: crate::audience::AudienceEvidence::default(),
+            }),
+        )
+        .expect("the repeated success decides at the later revision");
+    assert_eq!(
+        closed.follow_up,
+        FollowUp::Outcome(OutcomeFollowUp::Closed {
+            admitted: Some(derived),
+            withheld: None,
+        })
+    );
+    under_second(&[(1, &log), (2, &appended_facts(closed))]);
+}
+
 #[test]
 fn a_spend_of_an_offer_the_log_never_accepted_is_refused() {
     let without_acceptance = |log: &[Fact], batch: Vec<Fact>| {

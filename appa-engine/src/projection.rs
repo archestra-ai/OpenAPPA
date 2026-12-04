@@ -89,25 +89,6 @@ pub(crate) struct DecidedBatch {
     pub(crate) evidence: AudienceEvidence,
 }
 
-impl DecidedBatch {
-    /// The batch under the chain `crossing` arrives at. Its payload is derived from its calls,
-    /// so a repeat that carries the same answers under the arriving chain names this batch.
-    fn cross(&mut self, crossing: &crate::label::TrustCrossing) {
-        let DecidedBatch {
-            trajectory: _,
-            payload,
-            proposals,
-            spawn,
-            released: _,
-            evidence: _,
-        } = self;
-        for call in proposals.iter_mut() {
-            call.cross(crossing);
-        }
-        *payload = CanonicalDigest::of_batch(proposals.iter(), *spawn);
-    }
-}
-
 /// One offer the log has opened. Whether it is still *pending* is not stored: that is
 /// the comparison between `basis` and what its subject stands at now, which only the versions can
 /// answer — so an offer cannot be marked fresh by a record.
@@ -539,10 +520,11 @@ impl Projection {
 
     /// Carry every label this projection decides from into the trust chain `crossing` arrives
     /// at. Values, bounds, seeds, pinned releases and candidates cross as values; a fork's
-    /// return floor crosses as a requirement. A recorded call keeps its callee and arguments,
-    /// and the ranks its annotation and held message name cross, so a later proposal is
-    /// compared with it under one chain. An offer's plan and an approval's terms are not
-    /// rewritten: the revision that changes the chain retires them. A cached local fold is rebuilt from its
+    /// return floor crosses as a requirement. A staged call crosses the ranks its annotation
+    /// names, so the proposal that takes its derivation is compared with it under one chain.
+    /// What the log recorded as an identity is not rewritten: a decided batch and a released
+    /// call are named by their recorded bytes, and the revision that changes the chain retires
+    /// an offer's plan and an approval's terms. A cached local fold is rebuilt from its
     /// crossed terms, never crossed itself: crossing by rank name need not keep the order of
     /// ranks, so a crossed meet is not the meet of the crossed terms.
     pub(crate) fn cross(&mut self, crossing: &crate::label::TrustCrossing) {
@@ -563,8 +545,10 @@ impl Projection {
             local_label,
             local,
             fork_of,
-            dispatch_calls,
-            decided,
+            // Recorded identities: a repeat names its batch and its released call by the bytes
+            // the log holds, and reads no rank from them.
+            dispatch_calls: _,
+            decided: _,
             // Retired by the revision that changes the chain.
             offers: _,
             approvals: _,
@@ -609,8 +593,6 @@ impl Projection {
             label.cross_value(crossing);
         }
         each_mut(candidates, |candidate| candidate.cross(crossing, receiving_bounds));
-        each_mut(dispatch_calls, |call| call.cross(crossing));
-        each_mut(decided, |batch| batch.cross(crossing));
         let trajectories: Vec<TrajectoryId> = local_label.keys().cloned().collect();
         for trajectory in trajectories {
             let snapshot = fork_of
@@ -2098,11 +2080,10 @@ mod tests {
         assert_eq!(taken(&answered_at(1, &rewritten)), vec![], "`added` is another answer");
     }
 
-    /// A decided batch is named by its calls and their answers. After a revision renumbers an
-    /// answered rank, a repeat carrying the same answers names the same batch and the same
-    /// released call.
+    /// A repeat names a decided batch, and the call it released, by the bytes the log recorded.
+    /// A crossing rewrites neither, so the same bytes still name them.
     #[test]
-    fn a_decided_batch_is_named_by_the_same_answers_after_a_rank_is_renumbered() {
+    fn a_decided_batch_keeps_its_recorded_identity_after_a_rank_is_renumbered() {
         let lookup = ResolvedCall::new(
             ToolName::new("lookup"),
             crate::params::test_arguments(&json!({ "id": 7 })),
@@ -2142,7 +2123,7 @@ mod tests {
         let projection = with_a_rank_added_below_low(&log);
         let family = traj("a");
         let views = projection.view(&family);
-        let repeated = answered_at(2, &lookup);
+        let repeated = answered_at(1, &lookup);
         let decided = views.decided_batch(&batch).expect("the batch was decided");
         assert_eq!(decided.payload, CanonicalDigest::of_batch([&repeated], None));
         assert_eq!(views.dispatch_call(&released), Some(&repeated));
