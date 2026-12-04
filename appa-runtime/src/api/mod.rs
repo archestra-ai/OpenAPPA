@@ -1,6 +1,7 @@
 //! The runtime API: `Runtime` and `Session` — the harness-agnostic
 //! event model this crate declares.
 
+mod analysis;
 mod embedded;
 mod host;
 mod launch;
@@ -4949,7 +4950,11 @@ fn compile_policy(config: &Config, naming: ToolNaming) -> Result<appa_policy::Co
         Coverage::Required,
     )
     .map_err(OpenError::UnsupportedPolicy)?;
-    let text = toml::to_string(&policy)
+    compile_resolved(config, &policy)
+}
+
+fn compile_resolved(config: &Config, policy: &toml::Value) -> Result<appa_policy::Config, OpenError> {
+    let text = toml::to_string(policy)
         .map_err(|error| OpenError::UnsupportedPolicy(format!("the policy table does not serialize: {error}")))?;
     appa_policy::Config::from_toml_str_routed(
         &text,
