@@ -318,13 +318,33 @@ pub struct SourceRegistration {
     pub templates: Vec<DeclaredTemplate>,
 }
 
+/// The built-in audience a named audience can be asserted within: `internal` alone. `self` is
+/// whoever one session acts for, which no configured collection names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Within {
+    Internal,
+}
+
+impl Within {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Within::Internal => "internal",
+        }
+    }
+
+    pub fn parse(token: &str) -> Option<Within> {
+        (token == Within::Internal.as_str()).then_some(Within::Internal)
+    }
+}
+
 /// One configured named audience: `[audience.group.<name>] within / from`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NamedAudience {
     pub name: GroupName,
-    /// The trusted policy assertion `@name ⊆ within-target`. `None` reads as `public` — no
+    /// The trusted policy assertion `@name ⊆ internal`. `None` reads as `public` — no
     /// assertion.
-    pub within: Option<ChainAudience>,
+    pub within: Option<Within>,
     pub from: Vec<SelectorSpec>,
 }
 
@@ -421,7 +441,8 @@ impl AudienceRegistry {
                 config
                     .groups
                     .iter()
-                    .filter_map(|group| group.within.map(|target| (group.name.clone(), target))),
+                    .filter(|group| group.within == Some(Within::Internal))
+                    .map(|group| group.name.clone()),
             ),
             direct: BTreeSet::new(),
         }
@@ -484,9 +505,11 @@ impl AudienceRegistry {
         &self.within
     }
 
-    /// Every group asserted within `level` — the members the symmetric closure folds in.
-    fn groups_within(&self, level: ChainAudience) -> impl Iterator<Item = &NamedAudience> {
-        self.groups.values().filter(move |group| group.within == Some(level))
+    /// Every group asserted within `internal` — the members the symmetric closure folds in.
+    fn groups_within_internal(&self) -> impl Iterator<Item = &NamedAudience> {
+        self.groups
+            .values()
+            .filter(|group| group.within == Some(Within::Internal))
     }
 
     /// The one routing rule for a selector: its provider is registered and one of that
@@ -509,23 +532,22 @@ impl AudienceRegistry {
         }
     }
 
-    /// Every selector whose answer the extensional closure of `level` reads: its own `from`,
-    /// the groups asserted within it, and — for `internal` — the whole closure of `self`. A
-    /// session principal is the whole of `self`, so nothing asserted of `self` is read under
-    /// one; its groups still widen `internal`. `None` when the level has neither selectors nor
-    /// a principal to answer it.
+    /// Every selector whose answer the extensional closure of `level` reads: its own `from`
+    /// and — for `internal` — the groups asserted within it and the whole of `self`. A session
+    /// principal is the whole of `self`, so no `self` source is read under one. `None` when
+    /// the level has neither selectors nor a principal to answer it.
     fn chain_selectors(&self, level: ChainAudience, principal: Option<&ReaderId>) -> Option<BTreeSet<SelectorSpec>> {
-        let groups = |level| self.groups_within(level).flat_map(|group| group.from.iter().cloned());
         let self_from = self.self_from.iter().filter(|_| principal.is_none()).cloned();
         let selectors: BTreeSet<SelectorSpec> = match level {
-            ChainAudience::Self_ if principal.is_some() => BTreeSet::new(),
-            ChainAudience::Self_ => self_from.chain(groups(ChainAudience::Self_)).collect(),
+            ChainAudience::Self_ => self_from.collect(),
             ChainAudience::Internal => self
                 .internal_from
                 .iter()
                 .cloned()
-                .chain(groups(ChainAudience::Internal))
-                .chain(groups(ChainAudience::Self_))
+                .chain(
+                    self.groups_within_internal()
+                        .flat_map(|group| group.from.iter().cloned()),
+                )
                 .chain(self_from)
                 .collect(),
         };
@@ -911,7 +933,7 @@ mod tests {
             internal_from: vec![spec("google-workspace", "full-members"), spec("slack", "full-members")],
             groups: vec![NamedAudience {
                 name: GroupName::new("finance"),
-                within: Some(ChainAudience::Internal),
+                within: Some(Within::Internal),
                 from: vec![spec("google-workspace", "group/finance@corp.com")],
             }],
             lookup_targets: BTreeMap::new(),
@@ -1230,48 +1252,6 @@ mod tests {
             registry.only_requested(&viewer, &AudienceEvidence::default(), &[self_], Some(&alice)),
             Err(EvidenceRefusal::UnrequestedEvidence { .. })
         ));
-    }
-
-    /// A group asserted within `self` is not a member of `self` under a principal, but it still
-    /// widens `internal`, which contains `self`'s closure without a principal.
-    #[test]
-    fn under_a_principal_groups_within_self_widen_only_internal() {
-        let mut config = corp_config();
-        config.groups[0].within = Some(ChainAudience::Self_);
-        let registry = registry(config);
-        let alice = reader("alice@corp.com");
-        let finance = spec("google-workspace", "group/finance@corp.com");
-        let self_ = SymbolicAtom::Chain(ChainAudience::Self_);
-        let internal = SymbolicAtom::Chain(ChainAudience::Internal);
-
-        let needed = registry
-            .needed_primitives(std::slice::from_ref(&self_), Some(&alice))
-            .unwrap();
-        assert_eq!(needed, NeededPrimitives::default());
-        let needed = registry
-            .needed_primitives(std::slice::from_ref(&internal), Some(&alice))
-            .unwrap();
-        assert!(needed.selectors.contains(&finance));
-
-        let answered = sources(vec![
-            SourceClaims {
-                provider: "google-workspace".into(),
-                selector: "full-members".into(),
-                members: vec![],
-            },
-            slack("full-members", &[]),
-            SourceClaims {
-                provider: "google-workspace".into(),
-                selector: "group/finance@corp.com".into(),
-                members: vec![reader("cfo@corp.com")],
-            },
-        ]);
-        let expansions = registry.expansions(&answered, Some(&alice)).unwrap();
-        assert_eq!(expansions.members(&self_), Some(&BTreeSet::from([alice.clone()])));
-        assert_eq!(
-            expansions.members(&internal),
-            Some(&BTreeSet::from([alice, reader("cfo@corp.com")]))
-        );
     }
 
     /// Without a principal and without sources, `self` is a policy gap; a principal fills it.

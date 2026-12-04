@@ -193,7 +193,7 @@ pub enum ChainAudience {
     /// configured `viewer` sources.
     Self_,
     /// The organization: extensionally the union of the configured `internal` sources, the
-    /// members of `self`, and every group declared `within` either.
+    /// members of `self`, and every group declared `within` it.
     Internal,
 }
 
@@ -462,9 +462,7 @@ impl Clause {
         chain_ok
             && self.groups.iter().all(|group| {
                 other.groups.contains(group)
-                    || other
-                        .chain
-                        .is_some_and(|theirs| within.target(group).is_some_and(|target| target <= theirs))
+                    || (other.chain == Some(ChainAudience::Internal) && within.asserts_internal(group))
             })
             && self.readers.is_subset(&other.readers)
     }
@@ -627,26 +625,26 @@ impl DeclaredAudience {
     }
 }
 
-/// The declared `within` assertions: each configured named audience's chain target. A trusted
-/// policy assertion — `@finance within internal` makes every finance member internal, whoever
-/// the source reports — consulted by derivation and by extensional closure, never by
-/// canonicalization.
+/// The declared `within` assertions: the configured named audiences asserted within
+/// `internal`. A trusted policy assertion — `@finance within internal` makes every finance
+/// member internal, whoever the source reports — consulted by derivation and by extensional
+/// closure, never by canonicalization.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct WithinAssertions {
-    targets: BTreeMap<GroupName, ChainAudience>,
+    internal: BTreeSet<GroupName>,
 }
 
 impl WithinAssertions {
-    pub(crate) fn new(targets: impl IntoIterator<Item = (GroupName, ChainAudience)>) -> WithinAssertions {
+    pub(crate) fn new(internal: impl IntoIterator<Item = GroupName>) -> WithinAssertions {
         WithinAssertions {
-            targets: targets.into_iter().collect(),
+            internal: internal.into_iter().collect(),
         }
     }
 
-    fn target(&self, group: &GroupRef) -> Option<ChainAudience> {
+    fn asserts_internal(&self, group: &GroupRef) -> bool {
         match group {
-            GroupRef::Named(name) => self.targets.get(name).copied(),
-            GroupRef::Source { .. } => None,
+            GroupRef::Named(name) => self.internal.contains(name),
+            GroupRef::Source { .. } => false,
         }
     }
 }
@@ -1115,7 +1113,7 @@ mod tests {
     }
 
     /// A membership assignment every deployment could really produce: `self ⊆ internal`
-    /// always, each group asserted `within` a chain level lands inside that level's set (the
+    /// always, a group asserted `within` `internal` lands inside its set (the
     /// runtime's symmetric closure guarantees exactly that), and the one qualified test
     /// reader has one pinned principal — possibly colliding with a plain reader, which is
     /// exactly the cross-provider matching the canonicalization exists for.
@@ -1126,26 +1124,19 @@ mod tests {
             reader_set_strategy(),
             reader_set_strategy(),
             reader_set_strategy(),
-            prop::option::of(prop_oneof![Just(ChainAudience::Self_), Just(ChainAudience::Internal)]),
+            any::<bool>(),
             prop_oneof![Just(ReaderId::new("a")), Just(ReaderId::new("u1@corp.example")),],
         )
             .prop_map(
                 |(self_members, extra_internal, finance, legal, eng, finance_within, principal)| {
-                    let within =
-                        WithinAssertions::new(finance_within.map(|target| (GroupName::new("finance"), target)));
-                    let mut self_closed = self_members;
-                    let mut internal: BTreeSet<ReaderId> = self_closed.union(&extra_internal).cloned().collect();
-                    if let Some(target) = finance_within {
+                    let within = WithinAssertions::new(finance_within.then(|| GroupName::new("finance")));
+                    let mut internal: BTreeSet<ReaderId> = self_members.union(&extra_internal).cloned().collect();
+                    if finance_within {
                         internal.extend(finance.iter().cloned());
-                        if target == ChainAudience::Self_ {
-                            // A within="self" assertion folds the group into self's closure too.
-                            self_closed.extend(finance.iter().cloned());
-                            internal.extend(self_closed.iter().cloned());
-                        }
                     }
                     let expansions = Expansions::new(
                         [
-                            (SymbolicAtom::Chain(ChainAudience::Self_), self_closed),
+                            (SymbolicAtom::Chain(ChainAudience::Self_), self_members),
                             (SymbolicAtom::Chain(ChainAudience::Internal), internal),
                             (SymbolicAtom::Group(named("finance")), finance),
                             (SymbolicAtom::Group(named("legal")), legal),
@@ -1396,7 +1387,7 @@ mod tests {
 
     #[test]
     fn within_assertions_derive_but_never_canonicalize() {
-        let within = WithinAssertions::new([(GroupName::new("finance"), ChainAudience::Internal)]);
+        let within = WithinAssertions::new([GroupName::new("finance")]);
         let providers = providers();
         let unanswered = Expansions::default();
         let context = MembershipContext::new(&within, &providers, &unanswered);

@@ -130,7 +130,7 @@ const TERMS = {
   contains:
     "Under requires.audience: the audience of what the call sends (the current label combined with forwards and any file content the call sends) must include these readers; a whole-entry $arg placeholder is allowed only here, and a selector placeholder such as @slack:channel/$channel_id is allowed here and in delta. Under requires.effects: the trajectory already recorded this effect.",
   within:
-    "On a [policy.audience.group.<name>]: the trusted policy assertion that the group sits within a built-in audience (self or internal).",
+    "On a [policy.audience.group.<name>]: the trusted policy assertion that the group sits within the built-in audience internal.",
   excludes:
     "Blocks a call if a listed effect is already recorded or declared by another call that has been allowed but has not finished.",
   except_tags:

@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use appa_engine::audience::{AudienceConfig, NamedAudience, SelectorSpec, SourceRegistration};
+use appa_engine::audience::{AudienceConfig, NamedAudience, SelectorSpec, SourceRegistration, Within};
 use appa_engine::label::{ChainAudience, ReaderId};
 use appa_engine::names::GroupName;
 
@@ -97,13 +97,12 @@ pub(crate) fn convert_audience(
             if !ReaderId::new(name.clone()).is_literal() || SelectorSpec::parse(&name).is_some() {
                 return Err(bad("this spelling is reserved"));
             }
-            let within =
-                match &group.within {
-                    None => None,
-                    Some(target) => Some(ChainAudience::parse(target).ok_or_else(|| {
-                        bad("`within` asserts containment in a built-in audience: `self` or `internal`")
-                    })?),
-                };
+            let within = match &group.within {
+                None => None,
+                Some(target) => {
+                    Some(Within::parse(target).ok_or_else(|| bad("`within` asserts containment in `internal` only"))?)
+                }
+            };
             let from = selectors(
                 &group.from,
                 &format!("[audience.group.{name}]"),

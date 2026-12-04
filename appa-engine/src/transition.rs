@@ -4467,6 +4467,61 @@ mod tests {
         );
     }
 
+    /// What a released call forwards crosses with the rest of its release terms: forwarded at
+    /// a rank the arriving chain drops, the call publishes at the lowest rank, never at
+    /// whichever rank took the dropped one's ordinal.
+    #[test]
+    fn a_released_calls_forwards_crosses_to_the_arriving_chain() {
+        let over = |ranks: &[&str], forwards: Option<u8>, revision: u64| {
+            let config = crate::registry::RegistryConfig {
+                recorders: Default::default(),
+                trust_chain: crate::registry::TrustChain::new(ranks.iter().map(|rank| rank.to_string()).collect()),
+                tools: vec![crate::contract::ToolDeclaration::Declared(ToolAnnotation {
+                    forwards: crate::contract::Delta {
+                        trust: forwards.map(Trust::new),
+                        audience: None,
+                    },
+                    requires: Requires::default(),
+                    ..note_tool()
+                })],
+                annotators: vec![],
+                authorities: vec![],
+                sanitizers: vec![],
+                audience: crate::audience::AudienceConfig::default(),
+            };
+            let profile = crate::profile::covering_declaration(&config);
+            Engine::open(crate::profile::DeploymentPolicy {
+                registry: config,
+                planner_cap: crate::registry::PlannerCap::default(),
+                profile,
+            })
+            .expect("the test policy opens")
+            .at(line(), PolicyRevision::new(revision))
+        };
+        let first = over(&["untrusted", "low", "high"], Some(1), 1);
+        let (held, dispatch, release) = released_note(&first);
+        assert_eq!(
+            first.published_label(&held, &dispatch).map(|label| label.trust),
+            Ok(Trust::new(1)),
+            "forwarded at `low` under the chain that released it"
+        );
+
+        let second = over(&["untrusted", "high"], None, 2);
+        let opened = vec![opening(&first, &traj())];
+        let stamped = |facts| crate::engine::StampedBatch {
+            revision: Some(PolicyRevision::new(1)),
+            facts,
+        };
+        let view = second
+            .replay(&traj(), &[stamped(&opened), stamped(&release)], &[&first])
+            .expect("the release replays under the revision that decided it");
+        assert_eq!(
+            second.published_label(&view, &dispatch).map(|label| label.trust),
+            Ok(Trust::new(0)),
+            "`low` is gone, so what the call forwarded is at the lowest rank"
+        );
+    }
+
     /// A rank the arriving chain drops crosses a value to its lowest rank and a floor to its
     /// highest: a crossing never loosens.
     #[test]
