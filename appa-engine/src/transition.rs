@@ -1657,7 +1657,7 @@ impl<'a> Sequence<'a> {
         if self.projection.view(trajectory).is_succeeded(dispatch) {
             return Err(TransitionRefusal::RepeatCheckpoint);
         }
-        if effects != &contract.contract.emits {
+        if effects != contract.emits() {
             return Err(TransitionRefusal::EffectsMismatch);
         }
         Ok(())
@@ -1688,7 +1688,7 @@ impl<'a> Sequence<'a> {
             (CloseOutcome::Success { effects }, true) if effects != &EffectSet::default() => {
                 Err(TransitionRefusal::EffectsMismatch)
             }
-            (CloseOutcome::Success { effects }, false) if effects != &contract.contract.emits => {
+            (CloseOutcome::Success { effects }, false) if effects != contract.emits() => {
                 Err(TransitionRefusal::EffectsMismatch)
             }
             _ => Ok(()),
@@ -2061,7 +2061,7 @@ impl<'a> Sequence<'a> {
                 let contract = self.dispatch_contract(trajectory, dispatch)?;
                 crate::plan::confined_stage(
                     self.engine.registry(),
-                    &contract.contract,
+                    contract.tags(),
                     receiving,
                     &value.label,
                     residual,
@@ -3009,7 +3009,7 @@ impl<'a> Sequence<'a> {
                     .ok_or(TransitionRefusal::UnknownDispatch)?;
                 let views = self.projection.view(trajectory);
                 let contract =
-                    crate::admit::outcome_contract(self.engine.registry(), call, views.release_terms(dispatch))
+                    crate::admit::outcome_contract(self.engine.registry(), call, views.pinned_release(dispatch))
                         .ok_or(TransitionRefusal::UnknownDispatch)?;
                 // Admission lands with the close, and only a success admits anything.
                 if !views.closed_successfully(dispatch) && !views.failed_with_body(dispatch) {
@@ -3061,7 +3061,7 @@ impl<'a> Sequence<'a> {
                             views
                                 .receiving_bound(dispatch)
                                 .ok_or(TransitionRefusal::UnknownDispatch)?;
-                            call.output_label_from(&contract.output_label())
+                            contract.result_label()
                         }
                     },
                 };
@@ -3398,7 +3398,7 @@ impl<'a> Sequence<'a> {
         &self,
         trajectory: &TrajectoryId,
         dispatch: &DispatchId,
-    ) -> Result<crate::admit::OutcomeContract<'_>, TransitionRefusal> {
+    ) -> Result<crate::admit::OutcomeContract, TransitionRefusal> {
         if dispatch.trajectory() != trajectory {
             return Err(TransitionRefusal::ForeignDispatch);
         }
@@ -3406,16 +3406,19 @@ impl<'a> Sequence<'a> {
             .projection
             .dispatch_call_of(dispatch)
             .ok_or(TransitionRefusal::UnknownDispatch)?;
-        let pinned = self.projection.view(trajectory).release_terms(dispatch).cloned();
-        crate::admit::outcome_contract(self.engine.registry(), call, pinned.as_ref())
-            .ok_or(TransitionRefusal::UnknownDispatch)
+        crate::admit::outcome_contract(
+            self.engine.registry(),
+            call,
+            self.projection.view(trajectory).pinned_release(dispatch),
+        )
+        .ok_or(TransitionRefusal::UnknownDispatch)
     }
 
     fn open_dispatch_contract(
         &self,
         trajectory: &TrajectoryId,
         dispatch: &DispatchId,
-    ) -> Result<crate::admit::OutcomeContract<'_>, TransitionRefusal> {
+    ) -> Result<crate::admit::OutcomeContract, TransitionRefusal> {
         let contract = self.dispatch_contract(trajectory, dispatch)?;
         if !self.projection.view(trajectory).is_open(dispatch) {
             return Err(TransitionRefusal::DispatchNotOpen);
@@ -3512,18 +3515,11 @@ impl<'a> Sequence<'a> {
             Some(_) => return Err(TransitionRefusal::ObservationMismatch),
         }
         let from_label = match &predecessor {
-            None => self
-                .projection
-                .dispatch_call_of(dispatch)
-                .expect("dispatch_contract resolved this dispatch's recorded call")
-                .output_label_from(&contract.output_label()),
+            None => contract.result_label(),
             Some((body, _)) => body.label.clone(),
         };
-        let label = sanitized_label(registered.derive_output(
-            &from_label,
-            &contract.contract.tags,
-            &self.context(&expansions),
-        ))?;
+        let label =
+            sanitized_label(registered.derive_output(&from_label, contract.tags(), &self.context(&expansions)))?;
         if value.label != label {
             return Err(TransitionRefusal::ForgedLabel);
         }

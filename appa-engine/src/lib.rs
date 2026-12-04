@@ -138,7 +138,8 @@
 //! names other ranks, the labels a view holds cross into it by rank name
 //! ([`label::TrustCrossing`]): a value at a rank the new chain drops falls to its lowest rank,
 //! and a return floor at such a rank rises to its highest. Audience atoms are symbolic and cross
-//! unchanged.
+//! unchanged. What a view derives from labels is derived again from the crossed labels, never
+//! crossed itself: a trajectory's fold, and what a confined candidate still narrows of its bound.
 //!
 //! Deferred authorizations do not cross. A view that crosses to a later revision advances its
 //! family basis, so no offer or approval an earlier revision recorded is current: executing such
@@ -149,7 +150,9 @@
 //! A call released under one revision and reported under a later one is judged by the
 //! [`fact::ReleaseTerms`] its `DispatchOpened` record pinned, met with the later revision's
 //! declaration of the call: the result's label is the meet of both, and the effects are those
-//! the release reserved. A result whose release bound an output sanitizer that the later
+//! the release reserved. The view holds those terms, and the label of a held message the call
+//! reads, under its current chain. An Annotator's answer reaches the outcome through them alone:
+//! the later revision adds only what its own declaration states. A result whose release bound an output sanitizer that the later
 //! revision no longer registers, or no longer applies to that result, is withheld.
 //!
 //! ## Value bodies

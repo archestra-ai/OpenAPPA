@@ -690,10 +690,10 @@ impl ResolvedCall {
         self.output_label_from(&contract.output_label())
     }
 
-    /// [`ResolvedCall::output_label`] from a declared output label already resolved: the one an
-    /// outcome reads, which meets the terms that released the call with the judging policy's.
     /// A read of a held message returns that message, so its result carries the message's label.
-    pub(crate) fn output_label_from(&self, declared: &Label) -> Label {
+    /// An outcome does not come here: it reads [`crate::admit::OutcomeContract::result_label`],
+    /// whose held label has crossed with the view.
+    fn output_label_from(&self, declared: &Label) -> Label {
         match &self.held {
             None => declared.clone(),
             Some(held) => held.label.combine(declared),
