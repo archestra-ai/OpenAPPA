@@ -698,7 +698,12 @@ fn prior_call(log: &Log, recipient: &TrajectoryId, call_id: &str, message: &Held
                 held,
                 ..
             } if trajectory == recipient && id == &dispatch => {
-                if held.as_ref() != Some(message) {
+                // The same message by id and digest. Its label is not compared: a label names
+                // a rank in the chain of one revision.
+                if !held
+                    .as_ref()
+                    .is_some_and(|held| held.id == message.id && held.digest == message.digest)
+                {
                     return PriorCall::Foreign;
                 }
                 opened = true;
