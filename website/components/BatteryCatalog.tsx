@@ -110,6 +110,12 @@ const BATTERIES = [
     logo: "/images/batteries/xmemory.svg",
   },
   {
+    name: "LogBrew",
+    description: "Rules for 40 error, log, trace, metric, release, and analytics tools; internal reads, reviewed writes, and new keys kept with the viewer.",
+    href: "/battery-logbrew",
+    logo: "/images/batteries/logbrew.svg",
+  },
+  {
     name: "Add your own",
     href: "/write-a-battery",
     add: true,

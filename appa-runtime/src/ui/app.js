@@ -24,7 +24,7 @@ const names = {
   github: 'GitHub', slack: 'Slack', huggingface: 'Hugging Face', databricks: 'Databricks', 'claude-code': 'Claude Code',
   grain: 'Grain', linear: 'Linear', notion: 'Notion', sentry: 'Sentry', posthog: 'PostHog', pagerduty: 'PagerDuty',
   launchdarkly: 'LaunchDarkly', cloudflare: 'Cloudflare', monday: 'monday.com', archestra: 'Archestra', jev: 'Jev',
-  xmemory: 'xmemory', 'google-workspace': 'Google Workspace', 'microsoft-learn': 'Microsoft Learn',
+  xmemory: 'xmemory', logbrew: 'LogBrew', 'google-workspace': 'Google Workspace', 'microsoft-learn': 'Microsoft Learn',
 };
 function displayName(name) { return names[name] ?? name; }
 
