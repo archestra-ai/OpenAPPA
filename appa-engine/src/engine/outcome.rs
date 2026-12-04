@@ -98,25 +98,11 @@ impl Engine {
             }
             _ => {}
         }
-        match views.candidate(&crate::basis::SubjectKey::ConfinedResult(dispatch.clone())) {
-            Some(DerivedCandidate::Result { residual: Some(_), .. }) => {
-                return self.restage(view, &views, dispatch, report.offer_nonce, act);
-            }
-            // A crossing left this candidate nothing to narrow of its bound: it is admitted as
-            // it stands.
-            Some(DerivedCandidate::Result { residual: None, .. }) if withheld.is_none() => {
-                return self.admitting_outcome(
-                    view,
-                    &views,
-                    dispatch,
-                    &call,
-                    ResultAdmission::CandidateAdmissible,
-                    act,
-                );
-            }
-            Some(DerivedCandidate::Result { residual: None, .. })
-            | Some(DerivedCandidate::Call { .. } | DerivedCandidate::Return { .. })
-            | None => {}
+        if views
+            .candidate(&crate::basis::SubjectKey::ConfinedResult(dispatch.clone()))
+            .is_some()
+        {
+            return self.restage(view, &views, dispatch, report.offer_nonce, act);
         }
 
         let admission = match (&report.outcome, withheld.is_some()) {

@@ -593,6 +593,17 @@ impl Projection {
             label.cross_value(crossing);
         }
         each_mut(candidates, |candidate| candidate.cross(crossing, receiving_bounds));
+        // A standing confined candidate owes a residual: one that owes none is admitted by the
+        // act that derives it. A candidate the crossing leaves nothing to narrow is dropped, and
+        // the arriving revision derives its result again.
+        let settled: Vec<SubjectKey> = candidates
+            .iter()
+            .filter(|(_, candidate)| matches!(candidate.derived, DerivedCandidate::Result { residual: None, .. }))
+            .map(|(subject, _)| subject.clone())
+            .collect();
+        for subject in settled {
+            candidates.remove(&subject);
+        }
         let trajectories: Vec<TrajectoryId> = local_label.keys().cloned().collect();
         for trajectory in trajectories {
             let snapshot = fork_of

@@ -717,10 +717,10 @@ fn a_narrowing_derivation_stages_its_candidate_instead_of_admitting_it() {
 }
 
 /// A revision that drops the rank a staged candidate's bound stood at leaves the candidate
-/// nothing to narrow: the crossed bound is the lowest rank. The repeated success admits the
-/// candidate as it stands, and the admission replays.
+/// nothing to narrow: the crossed bound is the lowest rank. The candidate is dropped, the
+/// repeated success asks for the derivation again, and that derivation is admitted.
 #[test]
-fn a_staged_candidate_a_later_revision_leaves_no_residual_is_admitted() {
+fn a_staged_candidate_a_later_revision_leaves_no_residual_is_derived_again() {
     let first = staged_engine().at(DeploymentName::new("default"), PolicyRevision::new(1));
     let (log, dispatch, derived, staged) = staged_candidate(&first);
     let log = [log, appended_facts(staged)].concat();
@@ -763,20 +763,37 @@ fn a_staged_candidate_a_later_revision_leaves_no_residual_is_admitted() {
             .collect();
         second.replay(&traj(), &batches, &[&first]).expect("the log replays")
     };
+    let raw = ValueBody::new("page bytes");
+    let report = |evidence: Vec<crate::transition::Evidence>| {
+        EngineEvent::Outcome(ToolReport {
+            dispatch: dispatch.clone(),
+            outcome: ToolOutcome::Success {
+                body: OutcomeBody::Available(raw.clone()),
+            },
+            evidence,
+            offer_nonce: nonce(),
+            audience: crate::audience::AudienceEvidence::default(),
+        })
+    };
+    let asked = second
+        .handle(&under_second(&[(1, &log)]), report(Vec::new()))
+        .expect("the repeated success decides at the later revision");
+    assert!(
+        matches!(asked.follow_up, FollowUp::Outcome(OutcomeFollowUp::Resolve(_))),
+        "{:?}",
+        asked.follow_up
+    );
+    assert_eq!(asked.append, None);
     let closed = second
         .handle(
             &under_second(&[(1, &log)]),
-            EngineEvent::Outcome(ToolReport {
-                dispatch,
-                outcome: ToolOutcome::Success {
-                    body: OutcomeBody::Available(ValueBody::new("page bytes")),
-                },
-                evidence: Vec::new(),
-                offer_nonce: nonce(),
-                audience: crate::audience::AudienceEvidence::default(),
-            }),
+            report(vec![crate::transition::Evidence::Sanitizer {
+                sanitizer: crate::names::SanitizerName::new("redactor"),
+                source: raw.digest(),
+                derived: derived.clone(),
+            }]),
         )
-        .expect("the repeated success decides at the later revision");
+        .expect("the derivation decides at the later revision");
     assert_eq!(
         closed.follow_up,
         FollowUp::Outcome(OutcomeFollowUp::Closed {

@@ -818,46 +818,6 @@ mod tests {
         );
         assert_eq!(admitted_trust(&reg, &projection, &dispatch, &call), Trust::new(2));
     }
-
-    /// A confined candidate's residual is what it still narrows of its receiving bound, read
-    /// from both as they cross: once the bound has dropped below the candidate, none is left.
-    #[test]
-    fn a_confined_residual_is_measured_after_the_crossing() {
-        let call = get_call();
-        let (mut record, dispatch) = dispatch_opened(&call);
-        let high = Label::new(Trust::new(2), Audience::public());
-        let mid = Label::new(Trust::new(1), Audience::public());
-        let Fact::DispatchOpened { receiving, .. } = &mut record else {
-            unreachable!("the fixture opens a dispatch");
-        };
-        *receiving = high.clone();
-        let subject = crate::basis::SubjectKey::ConfinedResult(dispatch.clone());
-        let sanitizer = crate::names::SanitizerName::new("declassify");
-        let derived = Fact::CandidateDerived {
-            trajectory: traj(),
-            subject: subject.clone(),
-            sanitizer: sanitizer.clone(),
-            derived: DerivedCandidate::Result {
-                dispatch: dispatch.clone(),
-                source: RawResultDigest::of(b"raw"),
-                from: ConfinedFrom::Bound,
-                value: LabeledValue::new(ValueBody::new(BODY), mid.clone()),
-                residual: confined_residual(&high, &mid),
-            },
-            lineage: SanitizerLineage::default()
-                .extend(sanitizer)
-                .expect("an empty lineage spends no sanitizer yet"),
-            evidence: AudienceEvidence::default(),
-        };
-        let projection = crossed(&[opened(), record, derived], &["low", "mid", "high"], &["low", "mid"]);
-        let family = traj();
-        let views = projection.view(&family);
-        let Some(DerivedCandidate::Result { residual, .. }) = views.candidate(&subject) else {
-            panic!("the candidate stands");
-        };
-        assert_eq!(residual, &None);
-    }
-
     #[test]
     fn swapped_call_and_unopened_rejected() {
         let reg = registry();

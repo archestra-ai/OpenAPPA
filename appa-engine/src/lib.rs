@@ -140,6 +140,8 @@
 //! and a return floor at such a rank rises to its highest. Audience atoms are symbolic and cross
 //! unchanged. What a view derives from labels is derived again from the crossed labels, never
 //! crossed itself: a trajectory's fold, and what a confined candidate still narrows of its bound.
+//! A confined candidate that a crossing leaves nothing to narrow is dropped: the later revision
+//! derives its result again.
 //! A staged call crosses the ranks its annotation names, so the proposal that takes its
 //! derivation is compared with it under one chain. A decided batch and a released call are
 //! recorded identities and keep their bytes: a repeat names them by those.
