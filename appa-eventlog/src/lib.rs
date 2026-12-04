@@ -235,6 +235,8 @@ struct LogData {
     /// detached body lengths), maintained incrementally on push so cache checks are O(1) and
     /// include call arguments and host payloads.
     retained_batch_bytes: usize,
+    /// Every member list the log's records pin, once, by digest.
+    rosters: std::collections::HashMap<appa_engine::audience::RosterDigest, appa_engine::audience::Roster>,
 }
 
 /// One thing a harness observed or did, recorded beside the engine's facts.
@@ -974,7 +976,7 @@ impl<'a> Batch<'a> {
             return Err(AppendError::Unstamped);
         }
         Ok(Batch {
-            bytes: encode(facts, observation),
+            bytes: encoding::encode_after(based_on, facts, observation),
             key: observation.and_then(HostObservation::key),
             fence: stamp.map(|revision| Fence {
                 deployment: based_on.deployment(),

@@ -1,6 +1,9 @@
 //! The stored batch encoding, and the read that rebuilds a [`Log`] from its batches. Both
 //! backends store and read the same bytes.
 
+use std::collections::{HashMap, HashSet};
+
+use appa_engine::audience::{Roster, RosterDigest};
 use appa_engine::fact::{Fact, TrajectoryOpening};
 use appa_engine::profile::{PolicyFileKey, PolicyRevision};
 use appa_engine::value::TrajectoryId;
@@ -38,6 +41,61 @@ pub(crate) fn encode(facts: &[Fact], host: Option<&HostObservation>) -> Vec<u8> 
         None => serde_json::to_vec(facts).expect(expectation),
         Some(host) => serde_json::to_vec(&HostRowRef { facts, host }).expect(expectation),
     }
+}
+
+/// `facts` as a batch after `based_on` stores them: a member list the log already holds, or
+/// that an earlier record of the batch carries, is written by digest alone.
+pub(crate) fn encode_after(based_on: &Log, facts: &[Fact], host: Option<&HostObservation>) -> Vec<u8> {
+    let mut written: HashSet<RosterDigest> = HashSet::new();
+    let mut stored = facts.to_vec();
+    for evidence in stored.iter_mut().filter_map(Fact::audience_evidence_mut) {
+        for roster in evidence.rosters_mut() {
+            if based_on.data.rosters.contains_key(&roster.digest()) || !written.insert(roster.digest()) {
+                *roster = roster.by_digest();
+            }
+        }
+    }
+    encode(&stored, host)
+}
+
+/// Resolve every member list `record` names by digest from the lists the log holds, and
+/// share every list it carries inline with an equal one already held. Returns the encoded
+/// bytes of the inline lists that became shared, which the log no longer retains.
+fn share_rosters(
+    rosters: &mut HashMap<RosterDigest, Roster>,
+    record: &mut Record,
+    seq: u64,
+) -> Result<usize, ReadError> {
+    let mut shared = 0usize;
+    for evidence in record.facts.iter_mut().filter_map(Fact::audience_evidence_mut) {
+        for roster in evidence.rosters_mut() {
+            match (rosters.get(&roster.digest()), roster.readers()) {
+                (Some(held), inline) => {
+                    if let Some(readers) = inline {
+                        shared = shared.saturating_add(encoded_len(readers));
+                    }
+                    roster.share(held);
+                }
+                (None, Some(_)) => {
+                    rosters.insert(roster.digest(), roster.clone());
+                }
+                (None, None) => {
+                    return Err(ReadError::Undecodable {
+                        seq,
+                        detail: "a record names a member list the log does not hold".to_string(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(shared)
+}
+
+fn encoded_len(readers: &[appa_engine::label::ReaderId]) -> usize {
+    readers
+        .iter()
+        .map(|reader| reader.as_str().len().saturating_add(3))
+        .fold(0usize, usize::saturating_add)
 }
 
 /// Which of the two shapes the stored row at `seq` is, from its first token. A row that is
@@ -174,9 +232,11 @@ pub(crate) fn open_log(root: &TrajectoryId, first: &[u8], policy_file: Vec<u8>) 
         policy_file,
         host: Vec::new(),
         retained_batch_bytes: 0,
+        rosters: HashMap::new(),
     };
+    let shared = share_rosters(&mut data.rosters, &mut record, 0)?;
     appa_engine::fact::detach_batch_bodies(&mut record.facts, 0, appa_engine::value::DETACH_AT);
-    push(&mut data, record, first.len());
+    push(&mut data, record, first.len().saturating_sub(shared));
     Ok(Log {
         data: std::sync::Arc::new(data),
         lineage: None,
@@ -189,8 +249,9 @@ pub(crate) fn open_log(root: &TrajectoryId, first: &[u8], policy_file: Vec<u8>) 
 pub(crate) fn push_batch(log: &mut Log, batch: &[u8]) -> Result<(), ReadError> {
     let data = std::sync::Arc::make_mut(&mut log.data);
     let mut record = decode(data.basis, batch)?;
+    let shared = share_rosters(&mut data.rosters, &mut record, data.basis)?;
     appa_engine::fact::detach_batch_bodies(&mut record.facts, data.basis, appa_engine::value::DETACH_AT);
-    push(data, record, batch.len());
+    push(data, record, batch.len().saturating_sub(shared));
     Ok(())
 }
 
@@ -612,6 +673,119 @@ mod tests {
         assert!(matches!(
             decoded(&root(), batches, crate::tests::POLICY.as_bytes().to_vec()),
             Err(ReadError::Undecodable { seq: 2, .. })
+        ));
+    }
+
+    fn roster(count: usize) -> Vec<appa_engine::label::ReaderId> {
+        (0..count)
+            .map(|i| appa_engine::label::ReaderId::new(format!("member-{i}@corp.example")))
+            .collect()
+    }
+
+    fn ruling(readers: &[appa_engine::label::ReaderId]) -> Fact {
+        Fact::Ruling {
+            trajectory: root(),
+            dispatch: DispatchId::new(
+                root(),
+                serde_json::from_value(serde_json::json!("ab".repeat(32))).expect("a digest decodes"),
+                0,
+            ),
+            plan: appa_engine::plan::PlanId::new(0),
+            authority: appa_engine::names::AuthorityName::new("reviewer"),
+            covers: vec![],
+            reviewed: appa_engine::execute::AuthorityReview {
+                tool: appa_engine::value::ToolName::new("note"),
+                trajectory_label: Label::new(Trust::new(1), Audience::public()),
+            },
+            evidence: appa_engine::audience::AudienceEvidence {
+                sources: vec![appa_engine::audience::SourceClaims {
+                    provider: "corp".to_string(),
+                    selector: "members".to_string(),
+                    members: readers.to_vec().into(),
+                }],
+                lookups: vec![],
+            },
+        }
+    }
+
+    fn opened_log() -> Log {
+        open_log(
+            &root(),
+            &encode(&crate::tests::opening(&root()), None),
+            crate::tests::POLICY.as_bytes().to_vec(),
+        )
+        .expect("the opening decodes")
+    }
+
+    fn mentions(bytes: &[u8], reader: &appa_engine::label::ReaderId) -> usize {
+        String::from_utf8_lossy(bytes).matches(reader.as_str()).count()
+    }
+
+    fn shared_readers(fact: &Fact) -> std::sync::Arc<[appa_engine::label::ReaderId]> {
+        let mut fact = fact.clone();
+        let evidence = fact.audience_evidence_mut().expect("a ruling pins evidence");
+        let roster = evidence.rosters_mut().next().expect("the ruling pins one roster");
+        std::sync::Arc::clone(roster.readers().expect("a decoded roster is resolved"))
+    }
+
+    #[test]
+    fn a_family_stores_each_member_list_once_and_reads_it_back_whole() {
+        let members = roster(500);
+        let mut log = opened_log();
+        let first = encode_after(&log, &[ruling(&members), ruling(&members)], None);
+        assert_eq!(mentions(&first, &members[0]), 1, "a batch writes a repeated list once");
+        push_batch(&mut log, &first).expect("the first batch decodes");
+        let second = encode_after(&log, &[ruling(&members)], None);
+        assert_eq!(
+            mentions(&second, &members[0]),
+            0,
+            "a later batch names a held list by digest"
+        );
+        push_batch(&mut log, &second).expect("the second batch decodes");
+
+        let rulings = &log.facts()[log.facts().len() - 3..];
+        assert!(rulings.iter().all(|fact| *fact == ruling(&members)));
+        let readers = shared_readers(&rulings[0]);
+        assert_eq!(&*readers, members.as_slice());
+        assert!(
+            rulings
+                .iter()
+                .all(|fact| std::sync::Arc::ptr_eq(&shared_readers(fact), &readers))
+        );
+    }
+
+    #[test]
+    fn inline_copies_an_earlier_build_wrote_are_shared_and_charged_once() {
+        let members = roster(500);
+        let copies = encode(&[ruling(&members), ruling(&members), ruling(&members)], None);
+        let mut log = opened_log();
+        let before = log.retained_bytes();
+        push_batch(&mut log, &copies).expect("inline copies decode");
+
+        let readers = shared_readers(log.facts().last().expect("the batch landed"));
+        let rulings = &log.facts()[log.facts().len() - 3..];
+        assert!(
+            rulings
+                .iter()
+                .all(|fact| std::sync::Arc::ptr_eq(&shared_readers(fact), &readers))
+        );
+        assert!(
+            log.retained_bytes() - before < copies.len() / 2,
+            "only one copy of the list counts toward the retained bytes"
+        );
+    }
+
+    #[test]
+    fn a_record_naming_a_list_the_family_never_stored_refuses_the_read() {
+        let mut held = opened_log();
+        let named = encode_after(&held, &[ruling(&roster(3))], None);
+        push_batch(&mut held, &named).expect("the list lands inline");
+        let by_digest = encode_after(&held, &[ruling(&roster(3))], None);
+
+        let mut fresh = opened_log();
+        assert!(matches!(
+            push_batch(&mut fresh, &by_digest),
+            Err(ReadError::Undecodable { seq: 1, .. })
         ));
     }
 }

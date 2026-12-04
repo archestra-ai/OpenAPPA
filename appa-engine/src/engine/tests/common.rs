@@ -1090,7 +1090,7 @@ pub(super) fn user_group(handle: &str, members: Vec<ReaderId>) -> crate::audienc
     crate::audience::SourceClaims {
         provider: "slack".to_string(),
         selector: format!("user-group/{handle}"),
-        members,
+        members: members.into(),
     }
 }
 

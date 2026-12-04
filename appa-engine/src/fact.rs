@@ -703,6 +703,25 @@ impl Fact {
         }
     }
 
+    /// Every audience evidence this record pins, its provenance's included.
+    pub fn audience_evidence_mut(&mut self) -> Option<&mut crate::audience::AudienceEvidence> {
+        match self {
+            Fact::DispatchOpened { evidence, .. }
+            | Fact::Ruling { evidence, .. }
+            | Fact::OutputSanitizerBound { evidence, .. }
+            | Fact::CandidateDerived { evidence, .. }
+            | Fact::ChildReturn { evidence, .. }
+            | Fact::ProposalBatchDecided { evidence, .. }
+            | Fact::OfferOpened { evidence, .. }
+            | Fact::CallApproved { evidence, .. }
+            | Fact::ValueAdmitted {
+                provenance: Provenance::ProviderRun { evidence, .. },
+                ..
+            } => Some(evidence),
+            _ => None,
+        }
+    }
+
     /// The label this record folds into a trajectory's own: an admitted value's, or the
     /// parent's as a resume hands it to the child. No other record moves a label.
     pub(crate) fn inflow(&self) -> Option<(&TrajectoryId, &Label)> {
