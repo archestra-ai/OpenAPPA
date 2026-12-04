@@ -704,6 +704,17 @@ impl Fact {
     }
 
     /// Every audience evidence this record pins, its provenance's included.
+    pub fn pinned_evidence(&self) -> Option<&crate::audience::AudienceEvidence> {
+        match self {
+            Fact::ValueAdmitted {
+                provenance: Provenance::ProviderRun { evidence, .. },
+                ..
+            } => Some(evidence),
+            other => other.audience_evidence(),
+        }
+    }
+
+    /// Every audience evidence this record pins, its provenance's included.
     pub fn audience_evidence_mut(&mut self) -> Option<&mut crate::audience::AudienceEvidence> {
         match self {
             Fact::DispatchOpened { evidence, .. }

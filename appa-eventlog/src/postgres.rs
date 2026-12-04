@@ -96,8 +96,6 @@ pub enum LeaseError {
     Connect(#[from] PostgresError),
     #[error("only a PostgreSQL store leases connections")]
     NotPostgres,
-    #[error("another step of this process held the root for {0:?}")]
-    RootBusy(Duration),
 }
 
 impl From<LeaseError> for PostgresError {
@@ -385,13 +383,15 @@ impl HeldRoots {
             .expect("the held-roots mutex is never poisoned: no panic runs while it is held")
     }
 
-    fn hold(self: &Arc<Self>, root: &str, wait: Duration) -> Result<HeldRoot, LeaseError> {
+    fn hold(self: &Arc<Self>, root: &str, wait: Duration) -> Result<HeldRoot, PostgresError> {
         let deadline = Instant::now() + wait;
         let mut held = self.held();
         while held.contains(root) {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(LeaseError::RootBusy(wait));
+                return Err(PostgresError(format!(
+                    "another step of this process held the root for {wait:?}"
+                )));
             }
             held = self
                 .freed

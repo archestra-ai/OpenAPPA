@@ -107,38 +107,66 @@ impl FromIterator<ReaderId> for Roster {
 }
 
 impl PartialEq for Roster {
+    /// An unresolved roster equals no resolved one, so it can never stand in for a pinned list.
     fn eq(&self, other: &Self) -> bool {
-        self.digest == other.digest
+        self.digest == other.digest && self.readers.is_some() == other.readers.is_some()
     }
 }
 
 impl Eq for Roster {}
 
-#[derive(Serialize, Deserialize)]
-#[serde(untagged)]
-enum StoredRoster {
-    Readers(Vec<ReaderId>),
-    ByDigest {
-        #[serde(rename = "same_as")]
-        digest: RosterDigest,
-    },
-}
+const BY_DIGEST: &str = "same_as";
 
 impl Serialize for Roster {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
         match &self.readers {
             Some(readers) => readers.serialize(serializer),
-            None => StoredRoster::ByDigest { digest: self.digest }.serialize(serializer),
+            None => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry(BY_DIGEST, &self.digest)?;
+                map.end()
+            }
         }
+    }
+}
+
+/// A stored roster is either its member array or `{"same_as": <digest>}`, told apart by the
+/// first token so a large list decodes straight into readers.
+struct RosterVisitor;
+
+impl<'de> serde::de::Visitor<'de> for RosterVisitor {
+    type Value = Roster;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("a member array or an object naming a stored member list")
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Roster, A::Error> {
+        let mut readers = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+        while let Some(reader) = seq.next_element::<ReaderId>()? {
+            readers.push(reader);
+        }
+        Ok(Roster::new(readers))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Roster, A::Error> {
+        use serde::de::Error;
+        let digest = match map.next_key::<String>()? {
+            Some(key) if key == BY_DIGEST => map.next_value::<RosterDigest>()?,
+            Some(key) => return Err(A::Error::unknown_field(&key, &[BY_DIGEST])),
+            None => return Err(A::Error::missing_field(BY_DIGEST)),
+        };
+        if let Some(key) = map.next_key::<String>()? {
+            return Err(A::Error::unknown_field(&key, &[BY_DIGEST]));
+        }
+        Ok(Roster { digest, readers: None })
     }
 }
 
 impl<'de> Deserialize<'de> for Roster {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Ok(match StoredRoster::deserialize(deserializer)? {
-            StoredRoster::Readers(readers) => Roster::new(readers),
-            StoredRoster::ByDigest { digest } => Roster { digest, readers: None },
-        })
+        deserializer.deserialize_any(RosterVisitor)
     }
 }
 
@@ -1450,6 +1478,15 @@ mod tests {
 
     /// Which refusal a case expects.
     type Refuses = fn(&EvidenceRefusal) -> bool;
+
+    #[test]
+    fn an_unresolved_roster_stands_in_for_no_pinned_list() {
+        let pinned = Roster::new(vec![reader("a@corp.example")]);
+        assert_ne!(pinned, pinned.by_digest());
+        let mut resolved = pinned.by_digest();
+        resolved.share(&pinned);
+        assert_eq!(resolved, pinned);
+    }
 
     #[test]
     fn evidence_validation_refuses_duplicates_and_malformed_readers() {
