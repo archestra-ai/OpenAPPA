@@ -235,6 +235,8 @@ struct LogData {
     /// detached body lengths), maintained incrementally on push so cache checks are O(1) and
     /// include call arguments and host payloads.
     retained_batch_bytes: usize,
+    /// Every member list the log's records pin, once, by digest.
+    rosters: std::collections::HashMap<appa_engine::audience::RosterDigest, appa_engine::audience::Roster>,
 }
 
 /// One thing a harness observed or did, recorded beside the engine's facts.
@@ -666,7 +668,9 @@ impl From<&AppendError> for StoreErrorClass {
             AppendError::Conflict { .. } => StoreErrorClass::Conflict,
             AppendError::ReadClaimLost => StoreErrorClass::Conflict,
             AppendError::PolicyMoved { .. } => StoreErrorClass::PolicyMoved,
-            AppendError::Unstamped | AppendError::DetachedBody => StoreErrorClass::Malformed,
+            AppendError::Unstamped | AppendError::DetachedBody | AppendError::UnresolvedRoster => {
+                StoreErrorClass::Malformed
+            }
             AppendError::Storage(_) => StoreErrorClass::Storage,
             #[cfg(feature = "postgres")]
             AppendError::Postgres(_) => StoreErrorClass::Storage,
@@ -802,6 +806,9 @@ pub enum AppendError {
     /// A batch carried a detached body, which cannot be persisted.
     #[error("a batch cannot carry a detached body")]
     DetachedBody,
+    /// A batch named a member list by digest that its family does not hold.
+    #[error("a batch names a member list its family does not hold")]
+    UnresolvedRoster,
     #[error("storage failure: {0}")]
     Storage(#[from] rusqlite::Error),
     #[cfg(feature = "postgres")]
@@ -974,7 +981,8 @@ impl<'a> Batch<'a> {
             return Err(AppendError::Unstamped);
         }
         Ok(Batch {
-            bytes: encode(facts, observation),
+            bytes: encoding::encode_after(based_on, facts, observation)
+                .map_err(|encoding::UnresolvedRoster| AppendError::UnresolvedRoster)?,
             key: observation.and_then(HostObservation::key),
             fence: stamp.map(|revision| Fence {
                 deployment: based_on.deployment(),
@@ -3981,6 +3989,39 @@ mod tests {
             "a dropped step wrote nothing"
         );
         forget_postgres_roots(&store, vec![root]);
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    #[ignore = "requires OPENAPPA_TEST_DATABASE_URL and host migrations"]
+    fn postgres_a_step_waiting_for_its_family_leaves_the_pool_to_other_families() {
+        let store = std::sync::Arc::new(postgres_store(2));
+        let busy = postgres_root(&store, "busy");
+        let other = postgres_root(&store, "other");
+        let held = store.step(&busy).expect("the first step holds its family");
+        let waiter = {
+            let (store, busy) = (store.clone(), busy.clone());
+            std::thread::spawn(move || {
+                let step = store
+                    .step(&busy)
+                    .expect("the queued step begins once the family is free");
+                step.log().expect("the queued step reads").basis()
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(200));
+
+        let started = std::time::Instant::now();
+        let step = store
+            .step(&other)
+            .expect("another family's step gets the free connection");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "the queued step holds no connection while it waits"
+        );
+        drop(step);
+        drop(held);
+        assert_eq!(waiter.join().expect("the queued step finishes"), 1);
+        forget_postgres_roots(&store, vec![busy, other]);
     }
 
     #[cfg(feature = "postgres")]

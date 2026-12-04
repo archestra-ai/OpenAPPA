@@ -341,7 +341,7 @@ fn evidence_is_scoped_to_the_asked_atoms_and_the_registered_sources() {
     let foreign = source_evidence(vec![crate::audience::SourceClaims {
         provider: "github".to_string(),
         selector: "org/x/members".to_string(),
-        members: vec![],
+        members: vec![].into(),
     }]);
     assert!(matches!(
         e.handle(
@@ -1983,7 +1983,7 @@ fn a_contains_placeholder_requires_the_collection_the_call_spells() {
         source_evidence(vec![crate::audience::SourceClaims {
             provider: "slack".to_string(),
             selector: "channel/C1".to_string(),
-            members: readers,
+            members: readers.into(),
         }])
     };
     let decision = e
@@ -2059,12 +2059,12 @@ fn a_contains_placeholder_filled_from_an_array_requires_every_collection() {
             crate::audience::SourceClaims {
                 provider: "slack".to_string(),
                 selector: "channel/C1".to_string(),
-                members: vec![corp_reader("alice")],
+                members: vec![corp_reader("alice")].into(),
             },
             crate::audience::SourceClaims {
                 provider: "slack".to_string(),
                 selector: "channel/C2".to_string(),
-                members: c2,
+                members: c2.into(),
             },
         ])
     };
