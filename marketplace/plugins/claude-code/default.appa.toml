@@ -244,6 +244,9 @@ builtin = "claude-code"
 [externals.sanitizers."linear.redact-for-public"]
 builtin = "claude-code"
 
+[externals.sanitizers."logbrew.strip-instructions"]
+builtin = "claude-code"
+
 [externals.sanitizers."microsoft-learn.strip-instructions"]
 builtin = "claude-code"
 
