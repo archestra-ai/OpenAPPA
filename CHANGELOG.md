@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.49.1](https://github.com/archestra-ai/OpenAPPA/compare/v0.49.0...v0.49.1) (2026-12-05)
+
+
+### Performance Improvements
+
+* **runtime:** reduce token overhead in block feedback and remedy replies ([#1070](https://github.com/archestra-ai/OpenAPPA/issues/1070)) ([abe5ed4](https://github.com/archestra-ai/OpenAPPA/commit/abe5ed4b4b931556a304e7347bce038d83ff574b))
+
+
+### Miscellaneous Chores
+
+* **dev:** run OpenAPPA in the zona VM ([#1036](https://github.com/archestra-ai/OpenAPPA/issues/1036)) ([0e2d408](https://github.com/archestra-ai/OpenAPPA/commit/0e2d408e2205e5f670bedad7e7cfd337f7d85563))
+
 ## [0.49.0](https://github.com/archestra-ai/OpenAPPA/compare/v0.48.0...v0.49.0) (2026-12-04)
 
 
