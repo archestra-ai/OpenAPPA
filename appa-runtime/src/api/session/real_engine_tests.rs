@@ -173,12 +173,13 @@ async fn authorize_spawn_as(
         .expect("the menu offers the requested return route");
     let log = session.inner.log(&session.root).expect("the log reads");
     let offer = crate::engine::resolve_rendered(&log, &quoted).expect("the quoted id resolves");
-    let RemedyDecision::Authorized { call } = session
+    let RemedyDecision::Authorized { call, .. } = session
         .on_remedy(
             offer,
             RemedyArguments {
                 label,
                 return_schema: None,
+                no_return: false,
             },
             None,
             None,
@@ -642,12 +643,13 @@ async fn ordinary_calls_overlap_an_unbound_spawn_but_a_second_spawn_does_not() {
     let quoted = OfferId(offers[0].id.clone());
     let log = session.inner.log(&session.root).expect("the log reads");
     let offer = crate::engine::resolve_rendered(&log, &quoted).expect("the quoted id resolves");
-    let RemedyDecision::Authorized { call: second } = session
+    let RemedyDecision::Authorized { call: second, .. } = session
         .on_remedy(
             offer,
             RemedyArguments {
                 label: Some(crate::engine::LabelSpelling::default()),
                 return_schema: None,
+                no_return: false,
             },
             None,
             None,
@@ -1810,7 +1812,7 @@ async fn an_authority_approval_authorizes_the_exact_call() {
         .on_remedy(offer.clone(), RemedyArguments::default(), None, None)
         .await
         .expect("the remedy executes");
-    let RemedyDecision::Authorized { call } = authorized else {
+    let RemedyDecision::Authorized { call, .. } = authorized else {
         panic!("an approval must authorize the call");
     };
     assert_eq!(call.tool, "wire");
@@ -2251,6 +2253,7 @@ const RAW_BODY: &str = "mail alice@corp.example today";
 fn substituted_send(decision: &RemedyDecision) -> ProposedCall {
     let RemedyDecision::Authorized {
         call: ExactCall { tool, bytes },
+        ..
     } = decision
     else {
         panic!("the remedy authorizes the replaced call: {decision:?}");

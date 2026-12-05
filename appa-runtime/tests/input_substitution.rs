@@ -157,7 +157,7 @@ async fn narrowed_and_blocked(dir: &tempfile::TempDir, policy: &str, raw_body: &
 /// Takes the input sanitizer's hop and returns the `send` body it derived. The body is checked
 /// only against the raw one: what the redactor writes in place of the address is its own choice.
 async fn take_hop(runtime: &Runtime, hop: OfferId) -> String {
-    let RemedyOutcome::Authorized { call } = runtime.execute_remedy(&actor(), hop).await else {
+    let RemedyOutcome::Authorized { call, .. } = runtime.execute_remedy(&actor(), hop).await else {
         panic!("the input sanitizer's hop approves the substituted call");
     };
     assert_eq!(call.tool, "send");
@@ -287,7 +287,7 @@ async fn a_secret_masked_out_of_the_arguments_leaves_a_call_that_runs() {
     let dir = tempfile::tempdir().expect("a temp dir is creatable");
     let policy = POLICY.replace("builtin = \"redact-email\"", "builtin = \"redact-secrets\"");
     let (runtime, hop) = narrowed_and_blocked(&dir, &policy, r#"export PASSWORD="a\"b" && deploy"#).await;
-    let RemedyOutcome::Authorized { call } = runtime.execute_remedy(&actor(), hop).await else {
+    let RemedyOutcome::Authorized { call, .. } = runtime.execute_remedy(&actor(), hop).await else {
         panic!("the masker's hop approves the substituted call");
     };
     let derived = r#"export PASSWORD="[redacted-secret]" && deploy"#;

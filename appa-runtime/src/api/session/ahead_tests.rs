@@ -137,6 +137,7 @@ fn bare() -> RemedyArguments {
     RemedyArguments {
         label: Some(LabelSpelling::default()),
         return_schema: None,
+        no_return: false,
     }
 }
 
@@ -350,6 +351,7 @@ async fn one_attempt_declares_once_across_replicas() {
             audience: None,
         }),
         return_schema: None,
+        no_return: false,
     };
     assert!(matches!(
         declare(b, "r1", other).await,
@@ -482,6 +484,38 @@ async fn a_settlement_a_round_commits_is_its_answer() {
     assert_eq!(settlements(a), 1);
 }
 
+#[tokio::test]
+async fn a_no_return_declaration_ahead_applies_to_the_next_spawn_and_rejects_a_label() {
+    let replicas = replicas();
+    let Replicas { a, .. } = &replicas;
+    let bad = RemedyArguments {
+        label: Some(LabelSpelling::default()),
+        return_schema: None,
+        no_return: true,
+    };
+    assert!(
+        matches!(declare(a, "r-bad", bad).await, RemedyOutcome::Refused { .. }),
+        "no_return with label is refused"
+    );
+    let void = RemedyArguments {
+        label: None,
+        return_schema: None,
+        no_return: true,
+    };
+    let outcome = declare(a, "r-void", void).await;
+    match outcome {
+        RemedyOutcome::Returned { value } => {
+            assert!(value.contains("Declared no return"), "{value}");
+        }
+        other => panic!("expected void declaration to succeed, got {other:?}"),
+    }
+    assert!(released(&spawn(a, Some("toolu-void")).await));
+    assert_eq!(
+        ahead(a).settlement(&root(), &host("r-void")),
+        Some(AheadOutcome::Applied)
+    );
+}
+
 fn schema_bound() -> RemedyArguments {
     RemedyArguments {
         label: Some(LabelSpelling::default()),
@@ -490,6 +524,7 @@ fn schema_bound() -> RemedyArguments {
             "properties": { "ok": { "type": "boolean" } },
             "required": ["ok"],
         })),
+        no_return: false,
     }
 }
 
@@ -627,6 +662,7 @@ async fn a_declaration_whose_floor_the_new_policy_cannot_read_settles_unfit() {
             audience: None,
         }),
         return_schema: None,
+        no_return: false,
     };
     let declared = declare(a, "r1", floored).await;
     assert!(matches!(declared, RemedyOutcome::Returned { .. }), "{declared:?}");
@@ -779,6 +815,7 @@ mod daemon {
                 audience: None,
             }),
             return_schema: None,
+            no_return: false,
         }
     }
 

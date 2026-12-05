@@ -800,17 +800,21 @@ impl Run<'_> {
                 },
                 value,
             ),
-            RemedyOutcome::Authorized { call } => (
+            RemedyOutcome::Authorized { call, rewritten } => (
                 Record::OfferTaken {
                     call: id,
                     detail: format!("{} may now run", call.tool),
                     value: None,
                 },
-                format!(
-                    "Authorized. Call the {} tool with exactly these arguments to run it: {}",
-                    call.tool,
-                    call.arguments.get(),
-                ),
+                if rewritten {
+                    format!(
+                        "Authorized. Call the {} tool with exactly these arguments to run it: {}",
+                        call.tool,
+                        call.arguments.get(),
+                    )
+                } else {
+                    format!("Authorized. Retry the same {} call now.", call.tool)
+                },
             ),
             RemedyOutcome::Returned { value } => (
                 Record::OfferTaken {

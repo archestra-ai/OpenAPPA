@@ -1897,6 +1897,7 @@ mod tests {
         let arguments = crate::engine::RemedyArguments {
             label: Some(crate::engine::LabelSpelling::default()),
             return_schema: None,
+            no_return: false,
         };
         let outcome = runtime
             .execute_remedy_with(&actor, OfferId(offer.id.clone()), arguments)
@@ -2878,6 +2879,7 @@ mod tests {
                 audience: None,
             }),
             return_schema: None,
+            no_return: false,
         };
         runtime.store().fail_commit_after(0);
         let refused = control(serde_json::json!({})).await;

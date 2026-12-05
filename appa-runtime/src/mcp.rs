@@ -198,6 +198,7 @@ impl RuntimeTools {
                        session accepts from the return, unless it takes no return; a plan \
                        that attests it also takes `return_schema`. Omit `offer_id` to declare \
                        the return right before a subagent call, with no tool call between: \
+                       execute_remedy_plan(no_return: true) takes no return, or \
                        execute_remedy_plan(label: {}) keeps this session's label as the floor. \
                        After execution succeeds, propose the call again with \
                        exactly the arguments the reply gives, or receive the admitted output.")]
@@ -325,6 +326,7 @@ impl RuntimeToolService {
                        session accepts from the return, unless it takes no return; a plan \
                        that attests it also takes `return_schema`. Omit `offer_id` to declare \
                        the return right before a subagent call, with no tool call between: \
+                       execute_remedy_plan(no_return: true) takes no return, or \
                        execute_remedy_plan(label: {}) keeps this session's label as the floor. \
                        After execution succeeds, propose the call again with \
                        exactly the arguments the reply gives, or receive the admitted output.")]
@@ -1125,6 +1127,7 @@ mod tests {
             offer_id: Some(quoted.0.clone()),
             label: None,
             return_schema: None,
+            no_return: false,
         };
         let reply = runtime.execute_remedy_plan(args, None, None).await;
         assert!(
@@ -1178,6 +1181,7 @@ mod tests {
                 audience: None,
             }),
             return_schema: None,
+            no_return: false,
         };
         let unvouched = runtime.execute_remedy_plan(args(), None, None).await;
         assert!(unvouched.is_error, "no hook vouched for it: {unvouched:?}");
@@ -1533,6 +1537,7 @@ mod tests {
             offer_id: Some(quoted.0.clone()),
             label: None,
             return_schema: None,
+            no_return: false,
         };
 
         assert!(matches!(
@@ -1553,6 +1558,7 @@ mod tests {
                     offer_id: Some(quoted.0),
                     label: None,
                     return_schema: None,
+                    no_return: false,
                 },
             )
             .await;
@@ -1579,6 +1585,7 @@ mod tests {
                         offer_id: Some("not-an-offer".to_owned()),
                         label: None,
                         return_schema: None,
+                        no_return: false,
                     },
                 )
                 .await,
@@ -1594,6 +1601,7 @@ mod tests {
                     offer_id: Some(quoted.0),
                     label: None,
                     return_schema: None,
+                    no_return: false,
                 },
             )
             .await;
@@ -1656,6 +1664,7 @@ max_body_bytes = 4096
             offer_id: Some(offer.0.clone()),
             label: None,
             return_schema: None,
+            no_return: false,
         };
         assert!(matches!(
             crate::hooks::handle(&runtime, control_act(&actor, &offer)).await,

@@ -165,10 +165,11 @@ async fn release_spawn(runtime: &Runtime) -> appa_runtime_api::SpawnBinding {
             RemedyArguments {
                 label: Some(LabelSpelling::default()),
                 return_schema: None,
+                no_return: false,
             },
         )
         .await;
-    let RemedyOutcome::Authorized { call: authorized } = declared else {
+    let RemedyOutcome::Authorized { call: authorized, .. } = declared else {
         panic!("the declaration releases the spawn, got {declared:?}");
     };
     let released = hooks::handle(

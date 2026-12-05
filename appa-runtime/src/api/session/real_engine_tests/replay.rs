@@ -719,6 +719,7 @@ async fn another_attempt_waits_out_a_running_consult() {
         offer_id: Some(quoted.0.clone()),
         label: None,
         return_schema: None,
+        no_return: false,
     };
 
     runtime.vouch(&key, &actor, None);
@@ -775,6 +776,7 @@ async fn a_spent_embedded_offer_answers_no_other_attempt() {
         offer_id: Some(quoted.0.clone()),
         label: None,
         return_schema: None,
+        no_return: false,
     };
     let first = runtime.execute_embedded_remedy(&actor, args()).await;
     assert!(
@@ -830,11 +832,12 @@ async fn a_sibling_offer_outrun_by_an_admitted_narrowing_is_superseded() {
                 offer_id: Some(quoted.0.clone()),
                 label: None,
                 return_schema: None,
+                no_return: false,
             },
         )
     };
 
-    let RemedyOutcome::Authorized { call } = execute(&blocked[0]).await else {
+    let RemedyOutcome::Authorized { call, .. } = execute(&blocked[0]).await else {
         panic!("the first acceptance executes");
     };
     assert!(matches!(

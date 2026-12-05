@@ -2176,6 +2176,7 @@ mod tests {
         let declares = DeclaredReturn::Arguments(crate::DeclaredArguments {
             label: Some(crate::LabelSpelling::default()),
             return_schema: Some(serde_json::json!({ "type": "object" })),
+            no_return: false,
         });
         let call = HookEvent::ToolCall {
             actor: Actor {

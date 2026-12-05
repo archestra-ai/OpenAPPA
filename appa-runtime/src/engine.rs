@@ -413,6 +413,7 @@ pub enum Next {
     Approved {
         tool: String,
         bytes: Vec<u8>,
+        rewritten: bool,
     },
     ResolveExternal(Vec<ExternalRequest>),
 }
@@ -1854,6 +1855,7 @@ impl RuntimeEngine {
         let then = self.deliver_proposals(
             &batch_id(entropy),
             decision.follow_up,
+            &views,
             &self.return_bounds(&views),
             presentation,
         )?;
@@ -1978,7 +1980,7 @@ impl RuntimeEngine {
                         feedback: Vec::new(),
                     }
                 } else if let Some(block) = blocked.into_iter().next() {
-                    let feedback = self.block_delivery(&block, &self.return_bounds(&views), presentation);
+                    let feedback = self.block_delivery(&block, &views, &self.return_bounds(&views), presentation);
                     Next::ModelResponse {
                         invocations: Vec::new(),
                         feedback: vec![feedback],
@@ -2005,6 +2007,7 @@ impl RuntimeEngine {
         &self,
         batch: &ProposalBatchId,
         follow_up: FollowUp,
+        views: &Views,
         bounds: &ReturnBounds,
         presentation: &EmbeddedPresentationOptions,
     ) -> Result<Next, EngineRefusal> {
@@ -2023,7 +2026,7 @@ impl RuntimeEngine {
                     });
                 }
                 if let Some(block) = blocked.into_iter().next() {
-                    let feedback = self.block_delivery(&block, bounds, presentation);
+                    let feedback = self.block_delivery(&block, views, bounds, presentation);
                     return Ok(Next::ModelResponse {
                         invocations: Vec::new(),
                         feedback: vec![feedback],
@@ -2051,6 +2054,7 @@ impl RuntimeEngine {
     fn block_delivery(
         &self,
         block: &CoreBlocked,
+        views: &Views,
         bounds: &ReturnBounds,
         presentation: &EmbeddedPresentationOptions,
     ) -> Feedback {
@@ -2079,7 +2083,14 @@ impl RuntimeEngine {
             .map(|(offer, plan)| (offer_id(offer), *plan))
             .collect();
         let registry = self.engine.registry();
-        let rendered = block_feedback(
+        let current_block = Some(&block.block_id);
+        let prior = PriorGuidance {
+            seen_narrowing: views.has_prior_offer_matching(current_block, |plan| plan.narrowing().is_some()),
+            seen_return_decl: views.has_prior_offer_matching(current_block, |plan| plan.return_step().is_some()),
+            seen_output_sanitizer: views
+                .has_prior_offer_matching(current_block, |plan| plan.sanitizer().is_some() && plan.hop().is_none()),
+        };
+        let rendered = block_feedback_with_prior(
             &block.block,
             &offers,
             registry,
@@ -2088,6 +2099,7 @@ impl RuntimeEngine {
             block.call.tool().as_str(),
             block.spawn,
             presentation,
+            prior,
         );
         let review = self.pending_reviews(block, &offers);
         Feedback {
@@ -2443,6 +2455,10 @@ impl RuntimeEngine {
             FollowUp::Offer(OfferFollowUp::Approved { call }) => Next::Approved {
                 tool: call.tool().as_str().to_string(),
                 bytes: call.canonical_arguments().canonical_bytes().to_vec(),
+                rewritten: self
+                    .engine
+                    .offer_plan(view, trajectory, &engine_offer)
+                    .is_some_and(|plan| plan.hop().is_some()),
             },
             FollowUp::Offer(OfferFollowUp::Admitted { value }) => Next::PresentToModel(Presentation::Value {
                 value: self.body_text(&value)?.to_string(),
@@ -2453,6 +2469,7 @@ impl RuntimeEngine {
             FollowUp::Offer(OfferFollowUp::Denied { block } | OfferFollowUp::Substituted { block }) => {
                 Next::PresentToModel(self.offer_block_delivery(
                     &block,
+                    &views,
                     &self.return_bounds(&views),
                     presentation,
                     denied_by.as_ref(),
@@ -2549,6 +2566,7 @@ impl RuntimeEngine {
     fn offer_block_delivery(
         &self,
         block: &CoreBlocked,
+        views: &Views,
         bounds: &ReturnBounds,
         presentation: &EmbeddedPresentationOptions,
         denied_by: Option<&AuthorityName>,
@@ -2559,7 +2577,7 @@ impl RuntimeEngine {
             offers,
             display,
             review,
-        } = self.block_delivery(block, bounds, presentation);
+        } = self.block_delivery(block, views, bounds, presentation);
         let feedback = match denied_by {
             Some(authority) => format!("[appa] authority {} denied this plan.\n{text}", authority.as_str()),
             None => text,
@@ -2625,11 +2643,14 @@ impl RuntimeEngine {
         let views = view
             .views(trajectory)
             .ok_or_else(|| "this session has not opened".to_string())?;
-        let route = match &arguments.return_schema {
-            Some(_) => ReturnRoute::Sanitized(appa_engine::names::SanitizerName::new(
+        let route = if arguments.no_return {
+            ReturnRoute::Void
+        } else if arguments.return_schema.is_some() {
+            ReturnRoute::Sanitized(appa_engine::names::SanitizerName::new(
                 appa_engine::names::SanitizerName::ATTEST_SCHEMA,
-            )),
-            None => ReturnRoute::Raw,
+            ))
+        } else {
+            ReturnRoute::Raw
         };
         let policy = self.return_policy_of_route(&views, route, arguments)?;
         self.engine
@@ -2687,6 +2708,9 @@ impl RuntimeEngine {
             ReturnRoute::Raw => None,
             ReturnRoute::Sanitized(name) => Some(name),
         };
+        if arguments.no_return {
+            return Err("this plan returns a value, so omit `no_return`".to_string());
+        }
         let Some(spelling) = &arguments.label else {
             return Err(
                 "this plan declares the subagent's return: pass `label`, the lowest label this session \
@@ -5058,14 +5082,11 @@ fn return_instruction(
         Some(ranks) => format!("`trust` (one of {ranks}, lowest first) or `audience`"),
         None => "`audience`".to_string(),
     };
-    let body = match route {
+    match route {
         ReturnRoute::Void => {
             let call = remedy_call(control, id, "", description, include_display_plan);
             format!(
-                "  - Take no return when this session needs no answer from the subagent, for example when it acts \
-             through its own tools. Then call the subagent tool again with the same arguments. Nothing in its final \
-             message crosses, so this session's label never changes through it, and no floor bounds what it may read \
-             or accept. The subagent must end with an empty final message; a stop with text is blocked.\n    {call}"
+                "  - Take no return (unbounded child; nothing crosses back; child must end with empty message):\n    {call}"
             )
         }
         ReturnRoute::Raw => {
@@ -5077,9 +5098,7 @@ fn return_instruction(
                 include_display_plan,
             );
             format!(
-                "  - Declare this session's label as the floor of the subagent's return, then call the subagent tool \
-             again with the same arguments. Set {lowerable} lower only when the subagent must read data below \
-             that label. A returned value can narrow this session to its floor.\n    {call}"
+                "  - Declare return floor (lower {lowerable} only if child must read below it; return can narrow this session to floor):\n    {call}"
             )
         }
         ReturnRoute::Sanitized(name) if name.is_attest_schema() => {
@@ -5091,15 +5110,7 @@ fn return_instruction(
                 include_display_plan,
             );
             format!(
-                "  - Attest the subagent's return: declare the floor and the JSON schema its return must match. The \
-             floor must cover every audience narrowing its task needs, even when the subagent returns no final value. \
-             `attest-schema` unbinds trust by raising the return's trust; it does not widen or unbind audience. \
-             `label: {{}}` keeps this session's audience; set `audience` lower only when the subagent must read data \
-             below it, and omit `trust` because this sanitizer already unbinds it. The \
-             schema is strict: an object lists its `properties`, every one `required`, and is closed as written \
-             (no `additionalProperties`); an integer carries `minimum` and `maximum`; a string leaf carries \
-             `enum`, `const`, or `format`, never free text. The return is delivered at the attestation's \
-             label.\n    {call}"
+                "  - Attest return with JSON schema and floor (`label: {{}}` keeps audience; lower `audience` only if needed; omit `trust` as `attest-schema` unbinds it; strict closed object, all properties required, bounded integers, string leaves need `enum`/`const`/`format`):\n    {call}"
             )
         }
         ReturnRoute::Sanitized(name) => {
@@ -5111,16 +5122,11 @@ fn return_instruction(
                 include_display_plan,
             );
             format!(
-                "  - Have sanitizer {} rewrite the subagent's return before this session receives it, and declare the \
-             floor. Set {lowerable} lower only when the subagent must read data below this session's label on a \
-             dimension the sanitizer does not raise.\n    {call}",
+                "  - Sanitize return via {} and declare floor (lower {lowerable} only on dimensions it does not raise):\n    {call}",
                 terminal_safe(name.as_str()),
             )
         }
-    };
-    // The declaration binds one subagent call, not the session. A fan-out that reads it as a
-    // session-wide commitment budgets one authorization and then meets the same block N times.
-    format!("{body}\n    This declaration covers this one subagent call. Each call in a fan-out declares its own.")
+    }
 }
 
 fn return_description(route: &ReturnRoute) -> String {
@@ -5421,6 +5427,14 @@ struct RenderedBlock {
     display: RemedyDisplay,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct PriorGuidance {
+    seen_narrowing: bool,
+    seen_return_decl: bool,
+    seen_output_sanitizer: bool,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 fn block_feedback(
     planned: &PlannedBlock,
@@ -5431,6 +5445,31 @@ fn block_feedback(
     target: &str,
     spawn: Option<appa_engine::transition::SpawnKind>,
     presentation: &EmbeddedPresentationOptions,
+) -> RenderedBlock {
+    block_feedback_with_prior(
+        planned,
+        offers,
+        registry,
+        bounds,
+        naming,
+        target,
+        spawn,
+        presentation,
+        PriorGuidance::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn block_feedback_with_prior(
+    planned: &PlannedBlock,
+    offers: &[(OfferId, PlanId)],
+    registry: &Registry,
+    bounds: &ReturnBounds,
+    naming: ToolNaming,
+    target: &str,
+    spawn: Option<appa_engine::transition::SpawnKind>,
+    presentation: &EmbeddedPresentationOptions,
+    prior: PriorGuidance,
 ) -> RenderedBlock {
     let chain = registry.trust_chain();
     // A redispatch needs no offer. Delegation can isolate a narrowing, but a child
@@ -5489,6 +5528,7 @@ fn block_feedback(
         reasons.extend(narrowing_feedback(narrowing, chain));
     }
     if !remedies.is_empty()
+        && !prior.seen_narrowing
         && let Some(impact) = &planned.narrowing_impact
     {
         // A policy can restrict dozens of tools at once; the first few say what kind of work stops.
@@ -5506,55 +5546,38 @@ fn block_feedback(
             named
         };
         if !impact.blocked.is_empty() {
-            reasons.push(format!(
-                "Accepting the narrowing blocks these tools for the rest of this session: {}.",
-                spell(&impact.blocked)
-            ));
+            reasons.push(format!("Accepting blocks these tools: {}.", spell(&impact.blocked)));
         }
         if !impact.sign_off.is_empty() {
-            reasons.push(format!(
-                "Accepting the narrowing makes these tools need an authority's sign-off for the rest of this \
-                 session: {}.",
-                spell(&impact.sign_off)
-            ));
+            reasons.push(format!("Accepting requires sign-off for: {}.", spell(&impact.sign_off)));
         }
         if !impact.recipient_checked.is_empty() {
             let tools = spell(&impact.recipient_checked);
-            reasons.push(format!(
-                "{tools} can check recipients against the readers of what they send. After accepting, a recipient \
-                 outside this session's readers fails that check unless a remedy covers it."
-            ));
+            reasons.push(format!("{tools}: recipients outside readers fail after accepting."));
         }
         if !impact.per_call.is_empty() {
-            reasons.push(
-                "Tools labeled per call, such as shell commands, are not judged here: after accepting, their calls \
-                 may also need an authority's sign-off."
-                    .to_string(),
-            );
+            reasons.push("Per-call tools (e.g. shell) may also need sign-off.".to_string());
         }
     }
-    if planned.plans.iter().any(|plan| match plan {
+    let has_return_decl = planned.plans.iter().any(|plan| match plan {
         RemedyPlan::Executable(plan) => plan.return_step().is_some(),
         RemedyPlan::Redispatch(_) => false,
-    }) {
-        let mut reason = "This call starts a subagent, and this session has not declared what its return may carry. \
-             Declare it first; any other reason here gets its own plan when you call again."
-            .to_string();
+    });
+    if has_return_decl {
+        let mut reason = "Subagent return not yet declared; declare it first, then retry this call.".to_string();
         // Steer toward declaring ahead, so the next spawn meets no block for it. A fan-out spawn
-        // declares at its block.
-        if spawn == Some(appa_engine::transition::SpawnKind::Single) {
+        // declares at its block. Omit after the first return-declaration block in this trajectory.
+        if !prior.seen_return_decl && spawn == Some(appa_engine::transition::SpawnKind::Single) {
             let control = control_spelling(naming, presentation);
             reason.push_str(&format!(
-                " Next time, declare right before the subagent call: {control}(label: {}) when the subagent does \
-                 only what this session may.",
+                " Next time, declare right before the subagent call: {control}(label: {}) for this session's label, \
+                 or {control}(no_return: true) for no return",
                 spelling.floor,
             ));
             if let Some(lowest) = &spelling.lowest_trust_floor {
-                reason.push_str(&format!(
-                    " When the subagent must be able to lower its trust, declare {control}(label: {lowest}) \
-                     instead; its return can then lower this session's trust to that floor."
-                ));
+                reason.push_str(&format!(" ({control}(label: {lowest}) if it lowers trust)"));
             }
+            reason.push('.');
         }
         reasons.push(reason);
     }
@@ -5582,18 +5605,21 @@ fn block_feedback(
         lines.push(String::new());
         lines.push("Continue:".to_string());
         lines.extend(remedies);
-        if matches!(
-            planned.fork_advice,
-            Some(ForkAdvice::Narrowing {
-                standing: FloorStanding::Unbound | FloorStanding::Within,
-                preserving_output: true,
-                ..
-            })
-        ) {
+        if has_return_decl && !prior.seen_return_decl {
+            lines.push("  Each declaration covers one subagent call (fan-out calls declare separately).".to_string());
+        }
+        if !prior.seen_output_sanitizer
+            && matches!(
+                planned.fork_advice,
+                Some(ForkAdvice::Narrowing {
+                    standing: FloorStanding::Unbound | FloorStanding::Within,
+                    preserving_output: true,
+                    ..
+                })
+            )
+        {
             lines.push(
-                "  An output sanitizer above can admit this result without changing this session's label, if its \
-                 required steps succeed. You then receive its rewrite, not the raw result: choose it when the \
-                 rewrite still serves the task."
+                "  An output sanitizer above can admit this result without changing this session's label (you receive its rewrite)."
                     .to_string(),
             );
         }
@@ -5604,14 +5630,23 @@ fn block_feedback(
         && presentation.supports_delegation
         && let Some(advice) = planned.fork_advice
     {
-        let remedies_required = !planned.raw.requirement_gaps.is_empty();
-        let sanitizer_offered = output_sanitizer_offered(planned, offers);
-        lines.push(String::new());
-        lines.push(fork_heading(advice).to_string());
-        lines.push(format!(
-            "  {}",
-            fork_advice_text(advice, remedies_required, sanitizer_offered).replace('\n', "\n  ")
-        ));
+        let is_below_floor = matches!(
+            advice,
+            ForkAdvice::Narrowing {
+                standing: FloorStanding::Below,
+                ..
+            }
+        );
+        if is_below_floor || !prior.seen_narrowing {
+            let remedies_required = !planned.raw.requirement_gaps.is_empty();
+            let sanitizer_offered = output_sanitizer_offered(planned, offers);
+            lines.push(String::new());
+            lines.push(fork_heading(advice).to_string());
+            lines.push(format!(
+                "  {}",
+                fork_advice_text(advice, remedies_required, sanitizer_offered).replace('\n', "\n  ")
+            ));
+        }
     }
     if let Some(yell) = &presentation.yell_tool {
         lines.push(String::new());
@@ -5676,57 +5711,40 @@ fn fork_advice_text(advice: ForkAdvice, remedies_required: bool, sanitizer_offer
             .to_string();
     };
     let delegated = if remedies_required {
-        "this call, its required remedies, and all work that uses its result"
+        "this call, its required remedies, and dependent work"
     } else {
-        "this call and all work that uses its result"
+        "this call and dependent work"
     };
-    let declare_floor = "When the spawn asks for a return declaration and this session needs no answer from the \
-                         delegated work, take no return: no floor then bounds what the child may read or accept, and \
-                         nothing crosses back. Otherwise choose a floor and sanitizer whose combined route permits \
-                         every narrowing the delegated work needs. A sanitizer unbinds only the dimension it raises. \
-                         Under a floor, an empty final message controls what crosses back; it does not relax what the \
-                         child may read or accept.";
     let raw_refused = if sanitizer_offered {
-        "The parent does not allow this session to admit the raw result. This restriction does not forbid an \
-         output sanitizer offered under Continue: execute that offer and retry the call."
+        "The parent does not allow this session to admit the raw result (an output sanitizer under Continue is still allowed)."
     } else {
         "The parent does not allow this session to admit the raw result."
     };
-    let returned = "A final message the parent admits crosses to it and can narrow its label. When the task needs \
-                    no return, end with an empty final message to leave the parent's label unchanged.";
     match (standing, sanitized_return) {
         (FloorStanding::Unbound, true) => format!(
-            "If a child-session or subagent tool is available, delegate {delegated} there.\n{declare_floor}\nFinish \
-             there by returning nothing, or choose a registered return sanitizer whose declared permit covers the \
-             narrowed dimensions. Returning the raw value applies the same change to this session."
+            "Delegate {delegated} to a child/subagent. Take no return (unbounded; nothing crosses back), or declare a \
+             floor + return sanitizer covering the narrowed dimensions."
         ),
         (FloorStanding::Unbound, false) => format!(
-            "If a child-session or subagent tool is available, delegate {delegated} there.\n{declare_floor}\nNo \
-             registered return sanitizer carries this change back without applying it here, so finish there by \
-             returning nothing: a returned value applies the same change to this session."
+            "Delegate {delegated} to a child/subagent with no return (unbounded; nothing crosses back), or declare a \
+             return floor covering the narrowing."
         ),
         (FloorStanding::Within, true) => format!(
-            "This session is a subagent, and the floor its parent declared allows this change: accept it here.\nTo \
-             keep this session unchanged instead, delegate {delegated} to a further subagent declared with a \
-             return sanitizer; one declared with the bare floor would apply the same change here on its return.\n\
-             {returned}"
+            "This subagent's floor allows this change: accept it here, or delegate {delegated} to a further subagent \
+             with a return sanitizer."
         ),
-        (FloorStanding::Within, false) => format!(
-            "This session is a subagent, and the floor its parent declared allows this change: accept it here.\nA \
-             further subagent's return would apply the same change to this session, so delegating gains nothing.\n\
-             {returned}"
-        ),
+        (FloorStanding::Within, false) => {
+            "This subagent's floor allows this change: accept it here (delegating gains nothing). End with an empty \
+             message if no return is needed."
+                .to_string()
+        }
         (FloorStanding::Below, true) => format!(
-            "{raw_refused}\nWithout an output sanitizer, a further subagent under the bare floor cannot admit the \
-             raw result either. A subagent started here with a return sanitizer can: delegate {delegated} there, \
-             and declare that sanitizer when the spawn asks for the return declaration. When this session needs no \
-             answer from that work, a subagent declared with no return can do it too."
+            "{raw_refused} Without an output sanitizer, delegate {delegated} to a subagent with a return sanitizer or \
+             no return."
         ),
         (FloorStanding::Below, false) => format!(
-            "{raw_refused}\nIf no output sanitizer is offered and this session needs no answer from the work, \
-             delegate it to a further subagent declared with no return: nothing it holds crosses back. Otherwise \
-             finish without the raw result, because no registered return sanitizer carries the change back. Tell \
-             the parent that the work needs a child declared with a lower floor, a return sanitizer, or no return."
+            "{raw_refused} If no answer is needed, delegate to a subagent with no return, or tell the parent it needs \
+             a lower floor or no return."
         ),
     }
 }
@@ -5970,6 +5988,87 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn subsequent_blocks_in_a_trajectory_omit_repeated_static_guidance() {
+        use super::{FloorStanding, PriorGuidance, block_feedback_with_prior};
+        use appa_engine::check::Narrowing;
+        use appa_engine::label::Label;
+
+        let narrowing = Narrowing {
+            from: Label::new(Trust::new(2), Audience::public()),
+            to: Label::new(Trust::new(2), restricted(&["alice"])),
+        };
+        let planned = PlannedBlock {
+            raw: RawBlock {
+                requirement_gaps: vec![],
+                narrowing: Some(narrowing.clone()),
+            },
+            plans: vec![
+                RemedyPlan::Executable(ExecutableRemedyPlan {
+                    id: PlanId::new(1),
+                    steps: vec![RemedyStep::Accept(narrowing)],
+                    required: vec![],
+                }),
+                RemedyPlan::Executable(ExecutableRemedyPlan {
+                    id: PlanId::new(2),
+                    steps: vec![RemedyStep::Sanitize(SanitizerName::new("strip"))],
+                    required: vec![],
+                }),
+            ],
+            fork_advice: Some(super::ForkAdvice::Narrowing {
+                standing: FloorStanding::Unbound,
+                sanitized_return: true,
+                preserving_output: true,
+            }),
+            narrowing_impact: None,
+        };
+        let policy = appa_policy::Config::from_toml_str("version = 2").expect("the policy compiles");
+        let offers = [
+            (OfferId("0123456789abcdef".to_string()), PlanId::new(1)),
+            (OfferId("fedcba9876543210".to_string()), PlanId::new(2)),
+        ];
+        let bounds = ReturnBounds {
+            label: Label::top(),
+            lowest: Trust::new(0),
+        };
+        let first = block_feedback_with_prior(
+            &planned,
+            &offers,
+            policy.engine().registry(),
+            &bounds,
+            ToolNaming::AsAuthored,
+            "read",
+            None,
+            &EmbeddedPresentationOptions::default(),
+            PriorGuidance::default(),
+        )
+        .text;
+        let repeat = block_feedback_with_prior(
+            &planned,
+            &offers,
+            policy.engine().registry(),
+            &bounds,
+            ToolNaming::AsAuthored,
+            "read",
+            None,
+            &EmbeddedPresentationOptions::default(),
+            PriorGuidance {
+                seen_narrowing: true,
+                seen_return_decl: true,
+                seen_output_sanitizer: true,
+            },
+        )
+        .text;
+        assert!(first.contains("Keep this session unchanged:"), "{first}");
+        assert!(first.contains("An output sanitizer above"), "{first}");
+        assert!(!repeat.contains("Keep this session unchanged:"), "{repeat}");
+        assert!(!repeat.contains("An output sanitizer above"), "{repeat}");
+        assert!(
+            repeat.contains("0123456789abcdef") && repeat.contains("fedcba9876543210"),
+            "{repeat}"
+        );
     }
 
     #[test]
@@ -6787,7 +6886,7 @@ mod tests {
                 !instruction.contains('<'),
                 "the call carries no placeholder: {instruction}"
             );
-            assert!(instruction.contains("lower only when the subagent must read data below that label"));
+            assert!(instruction.contains("only if child must read below it"));
             assert!(
                 !instruction.contains("asks the configured authority") && !instruction.contains("confirmation card")
             );

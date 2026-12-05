@@ -511,11 +511,15 @@ impl SessionInner {
             ),
         };
         match outcome {
-            RemedyOutcome::Authorized { call } => ControlReply::of(format!(
-                "Authorized. Call the {} tool with exactly these arguments to run it: {}",
-                call.tool,
-                call.arguments.get(),
-            )),
+            RemedyOutcome::Authorized { call, rewritten } => ControlReply::of(if rewritten {
+                format!(
+                    "Authorized. Call the {} tool with exactly these arguments to run it: {}",
+                    call.tool,
+                    call.arguments.get(),
+                )
+            } else {
+                format!("Authorized. Retry the same {} call now.", call.tool)
+            }),
             RemedyOutcome::Returned { value } => ControlReply::of(value),
             RemedyOutcome::Declined { presentation } => ControlReply {
                 retry: presentation.outcomes.as_ref().and_then(Outcomes::retry),
@@ -856,13 +860,14 @@ impl SessionInner {
         let arguments = RemedyArguments {
             label: Some(LabelSpelling::default()),
             return_schema,
+            no_return: false,
         };
         match self.tokio.block_on(self.runtime.execute_remedy_with(
             &self.actor(None),
             OfferId(offer.id.clone()),
             arguments,
         )) {
-            RemedyOutcome::Authorized { call } => Ok(Some(call)),
+            RemedyOutcome::Authorized { call, .. } => Ok(Some(call)),
             RemedyOutcome::Declined { presentation } => failed(format!(
                 "the return declaration was not taken: {}",
                 presentation.feedback

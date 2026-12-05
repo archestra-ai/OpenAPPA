@@ -1003,6 +1003,8 @@ pub struct LabelSpelling {
 pub struct DeclaredArguments {
     pub label: Option<LabelSpelling>,
     pub return_schema: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_return: bool,
 }
 
 /// The return a single spawn's proposal declares for its subagent: the arguments its block's
@@ -1022,6 +1024,8 @@ struct DeclaredReturnRecord {
     label: Option<LabelSpelling>,
     return_schema: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    no_return: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     deferred: bool,
 }
 
@@ -1033,16 +1037,22 @@ impl TryFrom<DeclaredReturnRecord> for DeclaredReturn {
             DeclaredReturnRecord {
                 label: None,
                 return_schema: None,
+                no_return: false,
                 deferred: true,
             } => Ok(DeclaredReturn::Deferred),
             DeclaredReturnRecord { deferred: true, .. } => {
-                Err("a deferred return takes no `label` and no `return_schema`")
+                Err("a deferred return takes no `label`, `return_schema`, or `no_return`")
             }
             DeclaredReturnRecord {
                 label,
                 return_schema,
+                no_return,
                 deferred: false,
-            } => Ok(DeclaredReturn::Arguments(DeclaredArguments { label, return_schema })),
+            } => Ok(DeclaredReturn::Arguments(DeclaredArguments {
+                label,
+                return_schema,
+                no_return,
+            })),
         }
     }
 }
@@ -1050,14 +1060,20 @@ impl TryFrom<DeclaredReturnRecord> for DeclaredReturn {
 impl From<DeclaredReturn> for DeclaredReturnRecord {
     fn from(declared: DeclaredReturn) -> DeclaredReturnRecord {
         match declared {
-            DeclaredReturn::Arguments(DeclaredArguments { label, return_schema }) => DeclaredReturnRecord {
+            DeclaredReturn::Arguments(DeclaredArguments {
                 label,
                 return_schema,
+                no_return,
+            }) => DeclaredReturnRecord {
+                label,
+                return_schema,
+                no_return,
                 deferred: false,
             },
             DeclaredReturn::Deferred => DeclaredReturnRecord {
                 label: None,
                 return_schema: None,
+                no_return: false,
                 deferred: true,
             },
         }

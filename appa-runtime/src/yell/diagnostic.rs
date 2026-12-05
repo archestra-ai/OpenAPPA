@@ -614,6 +614,7 @@ mod tests {
                 let arguments = crate::engine::RemedyArguments {
                     label: Some(crate::engine::LabelSpelling::default()),
                     return_schema: None,
+                    no_return: false,
                 };
                 let actor = crate::api::Actor {
                     root: id.clone(),

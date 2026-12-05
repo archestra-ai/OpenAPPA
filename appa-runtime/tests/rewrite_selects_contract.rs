@@ -184,7 +184,7 @@ async fn narrowed_under(
 }
 
 fn rewritten_path(outcome: RemedyOutcome) -> String {
-    let RemedyOutcome::Authorized { call } = outcome else {
+    let RemedyOutcome::Authorized { call, .. } = outcome else {
         panic!("the input sanitizer's hop approves the substituted call, got {outcome:?}")
     };
     assert_eq!(call.tool, "read_file");
