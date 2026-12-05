@@ -258,6 +258,7 @@ fn as_spoken() -> RemedyArguments {
     RemedyArguments {
         label: Some(LabelSpelling::default()),
         return_schema: None,
+        no_return: false,
     }
 }
 
@@ -268,6 +269,7 @@ fn floored_at(trust: &str) -> RemedyArguments {
             audience: None,
         }),
         return_schema: None,
+        no_return: false,
     }
 }
 
@@ -282,6 +284,7 @@ fn attested_at(audience: Option<&str>) -> RemedyArguments {
             "properties": { "status": { "type": "string", "enum": ["posted", "failed"] } },
             "required": ["status"],
         })),
+        no_return: false,
     }
 }
 
@@ -880,6 +883,7 @@ fn void() -> RemedyArguments {
     RemedyArguments {
         label: None,
         return_schema: None,
+        no_return: false,
     }
 }
 

@@ -193,6 +193,7 @@ async fn postgres_a_declaration_ahead_lands_on_a_single_connection_pool() {
             RemedyArguments {
                 label: Some(crate::engine::LabelSpelling::default()),
                 return_schema: None,
+                no_return: false,
             },
             RemedyAttempt("r1".to_string()),
         )
@@ -224,6 +225,7 @@ async fn postgres_two_spawns_of_one_family_take_one_declaration() {
             RemedyArguments {
                 label: Some(crate::engine::LabelSpelling::default()),
                 return_schema: None,
+                no_return: false,
             },
             RemedyAttempt("r1".to_string()),
         )
@@ -269,6 +271,7 @@ async fn postgres_concurrent_named_admission_declares_once() {
             audience: None,
         }),
         return_schema: None,
+        no_return: false,
     };
     let (first, store, root) = opened(4);
     let path = std::env::temp_dir().join(format!("appa-p2-{}.toml", std::process::id()));

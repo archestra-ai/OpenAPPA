@@ -420,11 +420,14 @@ impl Decided<'_> {
     /// schema, as spoken without one. Only an offer that declares and asks no authority fits.
     pub(super) fn fitting_offer(&self, offers: &[appa_runtime_api::OfferedRemedy], arguments: &RemedyArguments) -> Fit {
         let trajectory = &self.session.trajectory;
-        let route = match arguments.return_schema {
-            Some(_) => appa_runtime_api::OfferedReturn::Sanitized {
+        let route = if arguments.no_return {
+            appa_runtime_api::OfferedReturn::Void
+        } else if arguments.return_schema.is_some() {
+            appa_runtime_api::OfferedReturn::Sanitized {
                 sanitizer: appa_engine::names::SanitizerName::ATTEST_SCHEMA.to_string(),
-            },
-            None => appa_runtime_api::OfferedReturn::AsSpoken,
+            }
+        } else {
+            appa_runtime_api::OfferedReturn::AsSpoken
         };
         let fitting: Vec<(OfferId, crate::api::OfferStanding)> = offers
             .iter()

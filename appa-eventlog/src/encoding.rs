@@ -485,6 +485,7 @@ mod tests {
                         audience: None,
                     }),
                     return_schema: Some(serde_json::json!({ "type": "string" })),
+                    no_return: false,
                 },
                 label: stored_label(),
                 spends: Some(SpentVouch {

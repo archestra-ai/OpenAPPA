@@ -1448,7 +1448,7 @@ async fn stage_group_rewrites(runtime: &Runtime, groups: u32) -> String {
             })
             .map(|offer| appa_runtime::api::OfferId(offer.id.clone()))
             .unwrap_or_else(|| panic!("{name} is offered: {:?}", presentation.offers));
-        let RemedyOutcome::Authorized { call } = runtime.execute_remedy(&actor(), hop).await else {
+        let RemedyOutcome::Authorized { call, .. } = runtime.execute_remedy(&actor(), hop).await else {
             panic!("{name}'s hop stages a derivation");
         };
         let arguments: serde_json::Value = serde_json::from_str(call.arguments.get()).expect("canonical JSON");

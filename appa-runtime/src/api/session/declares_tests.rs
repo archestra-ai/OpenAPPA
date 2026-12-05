@@ -105,6 +105,7 @@ fn as_spoken() -> RemedyArguments {
     RemedyArguments {
         label: Some(LabelSpelling::default()),
         return_schema: None,
+        no_return: false,
     }
 }
 
@@ -116,6 +117,7 @@ fn attested() -> RemedyArguments {
             "properties": { "days": { "type": "integer", "minimum": 0, "maximum": 30 } },
             "required": ["days"],
         })),
+        no_return: false,
     }
 }
 
@@ -563,6 +565,7 @@ async fn the_prepared_fork_carries_the_declared_floor_and_the_attested_shape() {
             audience: None,
         }),
         return_schema: Some(schema.clone()),
+        no_return: false,
     };
     binding(declaring(&runtime, call("fetch", 1), "toolu-1", declares).await);
     let suspicious = session(&runtime)

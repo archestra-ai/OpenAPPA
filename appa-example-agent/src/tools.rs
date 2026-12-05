@@ -50,18 +50,21 @@ impl ToolCatalogue {
 fn control_tool_schema() -> WireTool {
     WireTool::new(
         ADVERTISED_CONTROL_TOOL,
-        "Execute one remedy plan by the offer id that blocking feedback surfaced. The id must be \
-         quoted exactly. Accepting a narrowing permanently restricts this trajectory, so run any \
-         later work that needs its current label before you accept. A plan that declares a \
-         subagent's return takes `label`, the lowest label this trajectory accepts from the \
-         return; a plan that attests it also takes `return_schema`. After execution succeeds, \
-         re-call the original tool or receive the admitted output.",
+        "Execute one remedy plan by the offer id that blocking feedback surfaced, or omit \
+         `offer_id` right before a subagent call to declare its return ahead (`no_return: true` \
+         for no return, or `label: {}` to keep this trajectory's label as the floor, plus \
+         `return_schema` to attest). Accepting a narrowing permanently restricts this trajectory. \
+         After execution succeeds, re-call the original tool or receive the admitted output.",
         serde_json::json!({
             "type": "object",
             "properties": {
                 "offer_id": {
                     "type": "string",
-                    "description": "The offer id exactly as the feedback surfaced it.",
+                    "description": "The offer id exactly as the feedback surfaced it. Omit to declare the next subagent call's return ahead.",
+                },
+                "no_return": {
+                    "type": "boolean",
+                    "description": "When declaring ahead (without offer_id): set true to take no return from the subagent (omit label and return_schema).",
                 },
                 "label": {
                     "type": "object",
@@ -79,7 +82,6 @@ fn control_tool_schema() -> WireTool {
                     "description": "For an attested return: the JSON schema the subagent's return must match.",
                 }
             },
-            "required": ["offer_id"],
             "additionalProperties": false,
         }),
     )

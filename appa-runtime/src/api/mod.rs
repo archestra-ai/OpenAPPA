@@ -342,6 +342,7 @@ pub(crate) enum ToolResultDecision {
 pub(crate) enum RemedyDecision {
     Authorized {
         call: ExactCall,
+        rewritten: bool,
     },
     Returned {
         value: String,
@@ -522,6 +523,7 @@ impl RemedyAttempt {
 pub enum RemedyOutcome {
     Authorized {
         call: ProposedCall,
+        rewritten: bool,
     },
     Returned {
         value: String,
@@ -3431,6 +3433,12 @@ impl Runtime {
         let Some(offer_id) = args.offer_id.clone() else {
             return self.declare(args, caller);
         };
+        if args.no_return {
+            return EventError::RemedyArguments {
+                detail: "`no_return` is only for declaring ahead without an `offer_id`; omit it when executing a quoted offer".to_string(),
+            }
+            .into();
+        }
         let (elicitation, expected_actor, presentation, strict_freshness) = match caller {
             RemedyCaller::Embedded {
                 actor, presentation, ..
@@ -3509,11 +3517,18 @@ impl Runtime {
     pub fn render_remedy(&self, outcome: RemedyOutcome) -> RemedyReply {
         let answer = |text: String| RemedyReply { text, is_error: false };
         match outcome {
-            RemedyOutcome::Authorized { call } => answer(format!(
-                "[appa] Authorized. Call the {} tool with exactly these arguments to run it: {}",
-                self.model_spelling(&call.tool),
-                call.arguments.get(),
-            )),
+            RemedyOutcome::Authorized { call, rewritten } => answer(if rewritten {
+                format!(
+                    "[appa] Authorized. Call the {} tool with exactly these arguments to run it: {}",
+                    self.model_spelling(&call.tool),
+                    call.arguments.get(),
+                )
+            } else {
+                format!(
+                    "[appa] Authorized. Retry the same {} call now.",
+                    self.model_spelling(&call.tool),
+                )
+            }),
             RemedyOutcome::Returned { value } => answer(value),
             RemedyOutcome::Declined { presentation } => answer(presentation.feedback),
             RemedyOutcome::NoAnswer { feedback, .. } => answer(feedback),
@@ -3575,6 +3590,11 @@ const DISCARDED_RETURN: &str =
 const DECLARED_AHEAD: &str = "[appa] Declared. Call the subagent tool now, before any other tool: your next \
      subagent call returns under this floor. A call that changes this session's label first lapses the declaration.";
 
+/// What a no-return declaration ahead of the spawn tells the model.
+const DECLARED_AHEAD_VOID: &str = "[appa] Declared no return. Call the subagent tool now, before any other tool: \
+     nothing from its final message will cross back, so instruct it to complete its work via tools and end with an \
+     empty message.";
+
 /// The key the control hook vouches a declaration ahead of the spawn under, and the tool spends
 /// it by, since such a call quotes no offer: the declaration as both read it, and the tool call
 /// both name where the host's MCP client names it. Two sessions declaring alike share a key
@@ -3586,18 +3606,19 @@ pub(crate) fn declaration_key(args: &ExecuteRemedyPlanArgs, call: Option<&str>) 
             "audience": label.audience,
         })
     });
-    PermitKey::call(
-        "execute_remedy_plan",
-        &serde_json::json!({ "call": call, "label": label, "return_schema": args.return_schema }),
-    )
+    let mut value = serde_json::json!({ "call": call, "label": label, "return_schema": args.return_schema });
+    if args.no_return {
+        value["no_return"] = serde_json::Value::Bool(true);
+    }
+    PermitKey::call("execute_remedy_plan", &value)
 }
 
 /// The arguments the control tool takes. The schema derive is what the MCP tool
 /// declaration is built from, and one reading of them serves every caller.
-#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, serde::Deserialize, schemars::JsonSchema)]
 pub struct ExecuteRemedyPlanArgs {
     /// The offer to execute. Omit it to declare, right before a subagent call, what that
-    /// call's return may carry: `label`, and `return_schema` to attest.
+    /// call's return may carry: `no_return: true`, or `label` (and `return_schema` to attest).
     #[serde(default)]
     pub offer_id: Option<String>,
     /// For a plan that declares a subagent's return: the lowest label this session accepts
@@ -3608,6 +3629,10 @@ pub struct ExecuteRemedyPlanArgs {
     /// For a plan that attests a subagent's return: the JSON schema the return must match.
     #[serde(default)]
     pub return_schema: Option<serde_json::Value>,
+    /// For a declaration ahead of a subagent call (without `offer_id`): set `true` to take no
+    /// return from the subagent (omit `label` and `return_schema`).
+    #[serde(default)]
+    pub no_return: bool,
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
@@ -3626,6 +3651,7 @@ impl From<ExecuteRemedyPlanArgs> for RemedyArguments {
                 audience: label.audience,
             }),
             return_schema: args.return_schema,
+            no_return: args.no_return,
         }
     }
 }
@@ -3701,15 +3727,15 @@ fn replayed<'a>(
     let refused = |reason| RemedyOutcome::Refused { reason };
     Some(match kept.as_slice() {
         [] => refused(RemedyRefusal::ActorMismatch),
-        [only] if only.arguments == *arguments => declared_ahead(),
+        [only] if only.arguments == *arguments => declared_ahead(arguments.no_return),
         [_] => refused(RemedyRefusal::AttemptReused),
         _ => refused(RemedyRefusal::AmbiguousReplay),
     })
 }
 
-fn declared_ahead() -> RemedyOutcome {
+fn declared_ahead(no_return: bool) -> RemedyOutcome {
     RemedyOutcome::Returned {
-        value: DECLARED_AHEAD.to_string(),
+        value: if no_return { DECLARED_AHEAD_VOID } else { DECLARED_AHEAD }.to_string(),
     }
 }
 
@@ -3881,7 +3907,7 @@ impl Runtime {
                 label: StoredLabel::named(&label, context.engine().registry().trust_chain()),
                 spends,
             };
-            Ok((Some(declaration), declared_ahead()))
+            Ok((Some(declaration), declared_ahead(arguments.no_return)))
         });
         match written {
             Ok(outcome) | Err(outcome) => outcome,
@@ -4086,7 +4112,10 @@ impl Runtime {
             }
         };
         match session.on_remedy(offer, arguments, elicitation, ruling).await {
-            Ok(RemedyDecision::Authorized { call }) => RemedyOutcome::Authorized { call: call.proposed() },
+            Ok(RemedyDecision::Authorized { call, rewritten }) => RemedyOutcome::Authorized {
+                call: call.proposed(),
+                rewritten,
+            },
             Ok(RemedyDecision::Returned { value }) => RemedyOutcome::Returned { value },
             Ok(RemedyDecision::Declined { presentation }) => RemedyOutcome::Declined { presentation },
             Ok(RemedyDecision::NoAnswer { feedback, retry }) => RemedyOutcome::NoAnswer { feedback, retry },

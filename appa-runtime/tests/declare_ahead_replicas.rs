@@ -71,6 +71,7 @@ async fn a_declaration_ahead_on_one_replica_releases_the_spawn_proposed_on_anoth
                     audience: None,
                 }),
                 return_schema: None,
+                no_return: false,
             },
             EmbeddedPresentationOptions::default(),
             Some(RemedyAttempt("remedy:toolu_test_declare_ahead".to_string())),

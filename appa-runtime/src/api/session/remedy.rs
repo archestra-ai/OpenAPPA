@@ -251,8 +251,9 @@ impl Session {
             .await?;
 
         match decision.then {
-            Next::Approved { tool, bytes } => Ok(RemedyDecision::Authorized {
+            Next::Approved { tool, bytes, rewritten } => Ok(RemedyDecision::Authorized {
                 call: ExactCall { tool, bytes },
+                rewritten,
             }),
             Next::PresentToModel(Presentation::Value { value }) => Ok(RemedyDecision::Returned { value }),
             Next::PresentToModel(Presentation::Declined { feedback }) => Ok(RemedyDecision::Declined {

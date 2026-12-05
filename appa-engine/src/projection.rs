@@ -1304,6 +1304,33 @@ impl Views<'_> {
         self.trajectory
     }
 
+    /// Whether this trajectory already opened an offer on an earlier block (other than
+    /// `current_block`) whose plan matches `predicate`. Used to avoid repeating static
+    /// guidance prose across multiple blocks in the same trajectory.
+    pub fn has_prior_offer_matching(
+        &self,
+        current_block: Option<&crate::value::BlockId>,
+        predicate: impl Fn(&crate::plan::ExecutableRemedyPlan) -> bool,
+    ) -> bool {
+        self.projection.offers.values().any(|offer| {
+            &offer.trajectory == self.trajectory && current_block != Some(&offer.block) && predicate(&offer.plan)
+        })
+    }
+
+    /// Whether `approved` has the same tool and canonical arguments as the call originally
+    /// proposed for `offer` (before any input sanitizer hop rewrote it). Returns `false` if
+    /// the call was rewritten or no original proposal exists, failing safe toward echoing the
+    /// approved arguments.
+    pub fn offer_matches_original_proposal(&self, offer: &crate::value::OfferId, approved: &ResolvedCall) -> bool {
+        let Some(recorded) = self.offer(offer) else {
+            return false;
+        };
+        self.proposed_call(&recorded.subject).is_some_and(|original| {
+            original.tool() == approved.tool()
+                && original.canonical_arguments().canonical_bytes() == approved.canonical_arguments().canonical_bytes()
+        })
+    }
+
     /// The provenance of an admitted value by id — what an Authority reviews for a referenced
     /// argument. Read-only audit context; the fold never consumes it.
     pub fn value_provenance(&self, id: ValueId) -> Option<&Provenance> {

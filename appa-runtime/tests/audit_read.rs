@@ -74,6 +74,7 @@ fn as_spoken() -> RemedyArguments {
     RemedyArguments {
         label: Some(LabelSpelling::default()),
         return_schema: None,
+        no_return: false,
     }
 }
 
@@ -194,7 +195,7 @@ async fn open_child(
     let declared = runtime
         .execute_remedy_with(&acting(), OfferId(offer.id.clone()), arguments)
         .await;
-    let RemedyOutcome::Authorized { call } = declared else {
+    let RemedyOutcome::Authorized { call, .. } = declared else {
         panic!("the declaration approves the spawn, got {declared:?}");
     };
     let released = propose(call).await;
@@ -526,6 +527,7 @@ async fn a_child_bound_attest_schema_return_crosses_in_engine() {
             "properties": { "verdict": { "type": "string", "enum": ["allow", "deny"] } },
             "required": ["verdict"],
         })),
+        no_return: false,
     };
     assert!(
         matches!(

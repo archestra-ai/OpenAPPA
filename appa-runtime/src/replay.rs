@@ -770,7 +770,7 @@ async fn take_offer(
     proposed: &RawValue,
 ) -> Result<Option<serde_json::Value>, String> {
     let call = match runtime.execute_remedy(actor, offer).await {
-        RemedyOutcome::Authorized { call } => call,
+        RemedyOutcome::Authorized { call, .. } => call,
         RemedyOutcome::Returned { .. } => return Ok(None),
         RemedyOutcome::Declined { presentation } => {
             return Err(format!(

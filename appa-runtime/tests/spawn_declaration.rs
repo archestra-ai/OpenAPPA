@@ -110,6 +110,7 @@ fn ahead(label: LabelArgs) -> ExecuteRemedyPlanArgs {
         offer_id: None,
         label: Some(label),
         return_schema: None,
+        no_return: false,
     }
 }
 
@@ -166,6 +167,7 @@ async fn a_spawn_blocked_only_for_its_return_declares_without_review_and_is_stee
             RemedyArguments {
                 label: Some(LabelSpelling::default()),
                 return_schema: None,
+                no_return: false,
             },
         )
         .await;
@@ -327,6 +329,7 @@ async fn a_declaration_ahead_that_no_offer_fits_is_dropped_and_the_block_says_so
             RemedyArguments {
                 label: Some(LabelSpelling::default()),
                 return_schema: None,
+                no_return: false,
             },
         )
         .await;
@@ -527,6 +530,7 @@ fn this_floor() -> RemedyArguments {
     RemedyArguments {
         label: Some(LabelSpelling::default()),
         return_schema: None,
+        no_return: false,
     }
 }
 
