@@ -1270,7 +1270,7 @@ pub(crate) fn confined_hop_helps(receiving: &Label, candidate: &Label, derived: 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn confined_stage(
     registry: &Registry,
-    contract: &ToolAnnotation,
+    tags: &[TagName],
     receiving: &Label,
     candidate: &Label,
     residual: &Narrowing,
@@ -1283,7 +1283,7 @@ pub(crate) fn confined_stage(
     let unspent = registry
         .sanitizers()
         .filter(|sanitizer| !lineage.contains(&sanitizer.name));
-    let hops = output_derivations(unspent, &contract.tags, candidate, context, &mut needs)
+    let hops = output_derivations(unspent, tags, candidate, context, &mut needs)
         .filter(|(_, derived)| confined_hop_helps(receiving, candidate, derived));
     for (sanitizer, _) in hops {
         plans.push(ExecutableRemedyPlan {

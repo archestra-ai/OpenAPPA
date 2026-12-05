@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
-use appa_engine::audience::{AudienceConfig, DeclaredTemplate, NamedAudience, SelectorSpec, SourceRegistration};
+use appa_engine::audience::{
+    AudienceConfig, DeclaredTemplate, NamedAudience, SelectorSpec, SourceRegistration, Within,
+};
 use appa_engine::authority::{Attends, DeclaredTransition, Hint};
 use appa_engine::contract::{AudienceRequirement, DeltaAudience, RecipientSpec, SelectorPlaceholder, ToolDeclaration};
 use appa_engine::fact::EffectKind;
@@ -306,7 +308,7 @@ fn the_audience_tables_compile_into_the_registered_configuration() {
         audience.groups,
         [NamedAudience {
             name: GroupName::new("finance"),
-            within: Some(ChainAudience::Internal),
+            within: Some(Within::Internal),
             from: vec![spec("google-workspace:group/finance@corp.com")],
         }]
     );
@@ -363,8 +365,13 @@ fn an_audience_source_selector_must_fit_its_level() {
             "group",
         ),
         (
-            "within targets the built-in chain only",
+            "within targets internal only",
             "[audience.group.g]\nwithin = \"public\"\nfrom = [\"slack:user-group/g\"]\n",
+            "group",
+        ),
+        (
+            "no group is within self, which is one session's principal",
+            "[audience.group.g]\nwithin = \"self\"\nfrom = [\"slack:user-group/g\"]\n",
             "group",
         ),
     ] {

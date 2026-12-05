@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
+use appa_engine::analysis::{RuleOrigin, RuleSource};
 use appa_engine::audience::{DeclaredTemplate, SelectorTemplate, SourceRegistration, well_formed_reader};
 use appa_engine::authority::{ContextHint, HintTooLong};
 use appa_engine::label::{ChainAudience, ReaderId};
@@ -64,6 +65,9 @@ pub struct Config {
     /// that every session's opening binds to.
     pub reporting: Reporting,
     included_batteries: Vec<String>,
+    /// Where each `[[policy.tool]]` rule of the stored policy was written, in order; empty for
+    /// a configuration not composed here, whose rules read as the root's.
+    pub(crate) rule_origins: Vec<RuleOrigin>,
     /// Whether the deployment serves `appa/do_something`. Never read from the document: a
     /// replay opts in with [`Config::with_do_something`], so no policy file can serve it.
     pub(crate) do_something: crate::do_something::DoSomething,
@@ -784,6 +788,8 @@ pub enum ConfigError {
     AbsoluteInclude { path: String },
     #[error("include path {path:?} must not contain a \"..\" component")]
     TraversingInclude { path: String },
+    #[error("a [[policy.tool]] rule sets the reserved key {RULE_MARK:?}")]
+    ReservedRuleKey,
     #[error("the root config includes {path:?} more than once")]
     DuplicateInclude { path: String },
     #[error("include path {path:?} is not a valid glob: {reason}")]
@@ -1393,7 +1399,7 @@ impl Config {
                 }
             }
         }
-        let (mut document, origins) = composition.finish()?;
+        let (mut document, origins, rule_origins) = composition.finish()?;
         // Carrying the local knobs forward explicitly is what keeps them from reverting to
         // their defaults when the composed text is parsed back.
         let reporting = Reporting {
@@ -1403,14 +1409,15 @@ impl Config {
         let raw: RawConfig = toml::from_str(&composed).map_err(|source| ConfigError::UnparsablePolicy { source })?;
         add_composed_metadata(&mut document, &raw.externals, &origins)?;
         let stored = toml::to_string(&document).map_err(|source| ConfigError::UnrenderablePolicy { source })?;
-        Config::validate_composed(
+        let config = Config::validate_composed(
             stored,
             raw,
             reporting,
             origins,
             included_batteries.into_iter().collect(),
             keys,
-        )
+        )?;
+        Ok(Config { rule_origins, ..config })
     }
 
     /// The configuration of a host that holds its document in memory rather than reading
@@ -1525,7 +1532,7 @@ impl Config {
                 composition.include(included, Path::new(battery.name), origin)?;
             }
         }
-        let (mut document, _) = composition.finish()?;
+        let (mut document, _, rule_origins) = composition.finish()?;
         let document_table = document.as_table_mut().expect("a TOML document parses as a table");
         let timeout_ms = i64::try_from(defaults.consult_timeout.as_millis()).map_err(|_| {
             ConfigError::UnrepresentableHostDefault {
@@ -1580,7 +1587,7 @@ impl Config {
             },
             ..config
         };
-        Ok(config)
+        Ok(Config { rule_origins, ..config })
     }
 
     pub(crate) fn keys_deferred(&self) -> bool {
@@ -1727,6 +1734,7 @@ impl Config {
             inventory: raw.appa_inventory,
             reporting,
             included_batteries,
+            rule_origins: Vec::new(),
             do_something: crate::do_something::DoSomething::Refused,
             externals: Externals {
                 timeout: Duration::from_millis(timeout_ms),
@@ -2290,6 +2298,9 @@ impl Composition {
             .filter_map(toml::Value::as_str)
             .map(str::to_owned)
             .collect();
+        if let Some(policy) = document.get_mut("policy") {
+            mark_rule_source(policy, None)?;
+        }
         // Fragments append their externals to the root's table, so an absent one is the
         // empty table a root file without fragment externals holds.
         let table = document.as_table_mut().expect("a TOML document parses as a table");
@@ -2342,6 +2353,9 @@ impl Composition {
             }
             Some(_) => return Err(refused("aliases".to_string())),
         };
+        if let (tool_aliases::MapOrigin::Battery(battery), Some(policy)) = (&origin, fragment.get_mut("policy")) {
+            mark_rule_source(policy, Some(battery))?;
+        }
         self.merge_policy(&mut fragment, path, &display)?;
         self.merge_externals(fragment, path, &display)?;
         self.tool_maps.extend(maps.map(|maps| (origin, maps)));
@@ -2527,7 +2541,9 @@ impl Composition {
         Ok(())
     }
 
-    fn finish(self) -> Result<(toml::Value, BTreeMap<String, PathBuf>), ConfigError> {
+    /// The composed document, the command origins, and where each of its rules was written,
+    /// which the document no longer carries.
+    fn finish(self) -> Result<Composed, ConfigError> {
         let mut document = self.document;
         leave_out_unbound_included_sanitizers(
             &mut document,
@@ -2536,10 +2552,83 @@ impl Composition {
             &self.root_confined,
             &self.included_confined,
         );
+        let policy = document
+            .get_mut("policy")
+            .expect("a composition's root policy is a table");
+        let mut counts: BTreeMap<RuleSource, usize> = BTreeMap::new();
+        let authored: Vec<RuleOrigin> = marked_rules(policy)
+            .map(|rule| {
+                let source = match rule.remove(RULE_MARK) {
+                    Some(toml::Value::String(battery)) => RuleSource::Included(battery),
+                    _ => RuleSource::Root,
+                };
+                let count = counts.entry(source.clone()).or_default();
+                *count += 1;
+                RuleOrigin {
+                    source,
+                    index: *count - 1,
+                }
+            })
+            .collect();
+        number_rules(policy);
         let aliases = aliases::of_document(&document)?;
         tool_aliases::lower(&mut document, self.tool_maps, &aliases)?;
-        Ok((document, self.origins))
+        let policy = document
+            .get_mut("policy")
+            .expect("a composition's root policy is a table");
+        let origins = take_rule_origins(policy, &authored);
+        Ok((document, self.origins, origins))
     }
+}
+
+type Composed = (toml::Value, BTreeMap<String, PathBuf>, Vec<RuleOrigin>);
+
+/// The key a rule carries its mark under while composition and tool resolution move, lower and
+/// fan rules out: every copy of a rule keeps it. A battery's rule is marked with the battery's
+/// name, then every rule with its position.
+const RULE_MARK: &str = "appa_rule";
+
+fn marked_rules(policy: &mut toml::Value) -> impl Iterator<Item = &mut toml::Table> {
+    let rules = policy.get_mut("tool").and_then(toml::Value::as_array_mut);
+    rules.into_iter().flatten().filter_map(toml::Value::as_table_mut)
+}
+
+/// Mark `policy`'s rules as `battery`'s, or check that the root's carry no mark.
+fn mark_rule_source(policy: &mut toml::Value, battery: Option<&str>) -> Result<(), ConfigError> {
+    for rule in marked_rules(policy) {
+        if rule.contains_key(RULE_MARK) {
+            return Err(ConfigError::ReservedRuleKey);
+        }
+        if let Some(battery) = battery {
+            rule.insert(RULE_MARK.to_owned(), toml::Value::String(battery.to_owned()));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn number_rules(policy: &mut toml::Value) {
+    for (position, rule) in marked_rules(policy).enumerate() {
+        let position = i64::try_from(position).expect("a policy holds fewer than i64::MAX rules");
+        rule.insert(RULE_MARK.to_owned(), toml::Value::Integer(position));
+    }
+}
+
+/// Remove every rule's number from `policy`, returning in rule order the origin `authored`
+/// holds at that number.
+pub(crate) fn take_rule_origins(policy: &mut toml::Value, authored: &[RuleOrigin]) -> Vec<RuleOrigin> {
+    marked_rules(policy)
+        .enumerate()
+        .map(|(position, rule)| {
+            let number = rule.remove(RULE_MARK).and_then(|mark| mark.as_integer());
+            number
+                .and_then(|number| authored.get(usize::try_from(number).ok()?))
+                .cloned()
+                .unwrap_or(RuleOrigin {
+                    source: RuleSource::Root,
+                    index: position,
+                })
+        })
+        .collect()
 }
 
 /// The one deployment setting a fragment may carry: `confined_results` over tools the

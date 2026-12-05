@@ -9,8 +9,10 @@
 //! cross-audience invariants (`@finance ⊆ internal`) hold by construction.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::label::{ChainAudience, Expansions, GroupRef, ReaderId, SymbolicAtom, address_parts};
 use crate::names::{GroupName, ProviderName};
@@ -23,7 +25,149 @@ use crate::names::{GroupName, ProviderName};
 pub struct SourceClaims {
     pub provider: String,
     pub selector: String,
-    pub members: Vec<ReaderId>,
+    pub members: Roster,
+}
+
+/// The digest of one member list, in order: two rosters are equal exactly when their digests are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct RosterDigest(#[serde(with = "crate::hex32")] [u8; 32]);
+
+impl RosterDigest {
+    fn of(readers: &[ReaderId]) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(b"appa/roster/v1");
+        for reader in readers {
+            hasher.update((reader.as_str().len() as u64).to_be_bytes());
+            hasher.update(reader.as_str().as_bytes());
+        }
+        RosterDigest(hasher.finalize().into())
+    }
+}
+
+/// One selector's member list, shared by every record that pins the same answer. A stored
+/// log writes a list once per family and names it by digest after that
+/// ([`Roster::by_digest`]); decoding the log resolves every such name before the engine
+/// reads the record, so the engine only meets an unresolved roster in evidence that did not
+/// come through a log, and refuses it.
+#[derive(Clone, Debug)]
+pub struct Roster {
+    digest: RosterDigest,
+    readers: Option<Arc<[ReaderId]>>,
+}
+
+impl Roster {
+    pub fn new(readers: Vec<ReaderId>) -> Self {
+        Self::shared(readers.into())
+    }
+
+    pub fn shared(readers: Arc<[ReaderId]>) -> Self {
+        Roster {
+            digest: RosterDigest::of(&readers),
+            readers: Some(readers),
+        }
+    }
+
+    pub fn digest(&self) -> RosterDigest {
+        self.digest
+    }
+
+    /// The members in the source's order; `None` for a roster stored by digest alone.
+    pub fn readers(&self) -> Option<&Arc<[ReaderId]>> {
+        self.readers.as_ref()
+    }
+
+    /// Take `held`'s list when it is this roster's: the resolution of a roster stored by
+    /// digest, or one shared copy for equal lists.
+    pub fn share(&mut self, held: &Roster) {
+        if held.digest == self.digest && held.readers.is_some() {
+            self.readers.clone_from(&held.readers);
+        }
+    }
+
+    /// This roster named by its digest alone, as a stored record writes a list its log
+    /// already holds.
+    pub fn by_digest(&self) -> Roster {
+        Roster {
+            digest: self.digest,
+            readers: None,
+        }
+    }
+}
+
+impl From<Vec<ReaderId>> for Roster {
+    fn from(readers: Vec<ReaderId>) -> Self {
+        Roster::new(readers)
+    }
+}
+
+impl FromIterator<ReaderId> for Roster {
+    fn from_iter<I: IntoIterator<Item = ReaderId>>(readers: I) -> Self {
+        Roster::new(readers.into_iter().collect())
+    }
+}
+
+impl PartialEq for Roster {
+    /// An unresolved roster equals no resolved one, so it can never stand in for a pinned list.
+    fn eq(&self, other: &Self) -> bool {
+        self.digest == other.digest && self.readers.is_some() == other.readers.is_some()
+    }
+}
+
+impl Eq for Roster {}
+
+const BY_DIGEST: &str = "same_as";
+
+impl Serialize for Roster {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        match &self.readers {
+            Some(readers) => readers.serialize(serializer),
+            None => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry(BY_DIGEST, &self.digest)?;
+                map.end()
+            }
+        }
+    }
+}
+
+/// A stored roster is either its member array or `{"same_as": <digest>}`, told apart by the
+/// first token so a large list decodes straight into readers.
+struct RosterVisitor;
+
+impl<'de> serde::de::Visitor<'de> for RosterVisitor {
+    type Value = Roster;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("a member array or an object naming a stored member list")
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Roster, A::Error> {
+        let mut readers = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+        while let Some(reader) = seq.next_element::<ReaderId>()? {
+            readers.push(reader);
+        }
+        Ok(Roster::new(readers))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Roster, A::Error> {
+        use serde::de::Error;
+        let digest = match map.next_key::<String>()? {
+            Some(key) if key == BY_DIGEST => map.next_value::<RosterDigest>()?,
+            Some(key) => return Err(A::Error::unknown_field(&key, &[BY_DIGEST])),
+            None => return Err(A::Error::missing_field(BY_DIGEST)),
+        };
+        if let Some(key) = map.next_key::<String>()? {
+            return Err(A::Error::unknown_field(&key, &[BY_DIGEST]));
+        }
+        Ok(Roster { digest, readers: None })
+    }
+}
+
+impl<'de> Deserialize<'de> for Roster {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(RosterVisitor)
+    }
 }
 
 /// One member lookup's pinned answer: the principal the answering entry reports for one
@@ -57,6 +201,10 @@ pub struct AudienceEvidence {
 impl AudienceEvidence {
     pub fn is_empty(&self) -> bool {
         self.sources.is_empty() && self.lookups.is_empty()
+    }
+
+    pub fn rosters_mut(&mut self) -> impl Iterator<Item = &mut Roster> {
+        self.sources.iter_mut().map(|claims| &mut claims.members)
     }
 
     /// Does this evidence carry every entry of `other`? An operation may extend what an
@@ -144,6 +292,8 @@ pub enum EvidenceRefusal {
         selector: String,
         id: String,
     },
+    #[error("the member list of {provider}:{selector} is named by digest but not resolved")]
+    UnresolvedRoster { provider: String, selector: String },
     #[error("no registered audience source serves selector {provider}:{selector}")]
     UnroutableSelector { provider: String, selector: String },
     #[error("no registered audience provider {provider} serves the lookup of {member:?}")]
@@ -318,13 +468,33 @@ pub struct SourceRegistration {
     pub templates: Vec<DeclaredTemplate>,
 }
 
+/// The built-in audience a named audience can be asserted within: `internal` alone. `self` is
+/// whoever one session acts for, which no configured collection names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Within {
+    Internal,
+}
+
+impl Within {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Within::Internal => "internal",
+        }
+    }
+
+    pub fn parse(token: &str) -> Option<Within> {
+        (token == Within::Internal.as_str()).then_some(Within::Internal)
+    }
+}
+
 /// One configured named audience: `[audience.group.<name>] within / from`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NamedAudience {
     pub name: GroupName,
-    /// The trusted policy assertion `@name ⊆ within-target`. `None` reads as `public` — no
+    /// The trusted policy assertion `@name ⊆ internal`. `None` reads as `public` — no
     /// assertion.
-    pub within: Option<ChainAudience>,
+    pub within: Option<Within>,
     pub from: Vec<SelectorSpec>,
 }
 
@@ -421,7 +591,8 @@ impl AudienceRegistry {
                 config
                     .groups
                     .iter()
-                    .filter_map(|group| group.within.map(|target| (group.name.clone(), target))),
+                    .filter(|group| group.within == Some(Within::Internal))
+                    .map(|group| group.name.clone()),
             ),
             direct: BTreeSet::new(),
         }
@@ -484,9 +655,11 @@ impl AudienceRegistry {
         &self.within
     }
 
-    /// Every group asserted within `level` — the members the symmetric closure folds in.
-    fn groups_within(&self, level: ChainAudience) -> impl Iterator<Item = &NamedAudience> {
-        self.groups.values().filter(move |group| group.within == Some(level))
+    /// Every group asserted within `internal` — the members the symmetric closure folds in.
+    fn groups_within_internal(&self) -> impl Iterator<Item = &NamedAudience> {
+        self.groups
+            .values()
+            .filter(|group| group.within == Some(Within::Internal))
     }
 
     /// The one routing rule for a selector: its provider is registered and one of that
@@ -509,23 +682,22 @@ impl AudienceRegistry {
         }
     }
 
-    /// Every selector whose answer the extensional closure of `level` reads: its own `from`,
-    /// the groups asserted within it, and — for `internal` — the whole closure of `self`. A
-    /// session principal is the whole of `self`, so nothing asserted of `self` is read under
-    /// one; its groups still widen `internal`. `None` when the level has neither selectors nor
-    /// a principal to answer it.
+    /// Every selector whose answer the extensional closure of `level` reads: its own `from`
+    /// and — for `internal` — the groups asserted within it and the whole of `self`. A session
+    /// principal is the whole of `self`, so no `self` source is read under one. `None` when
+    /// the level has neither selectors nor a principal to answer it.
     fn chain_selectors(&self, level: ChainAudience, principal: Option<&ReaderId>) -> Option<BTreeSet<SelectorSpec>> {
-        let groups = |level| self.groups_within(level).flat_map(|group| group.from.iter().cloned());
         let self_from = self.self_from.iter().filter(|_| principal.is_none()).cloned();
         let selectors: BTreeSet<SelectorSpec> = match level {
-            ChainAudience::Self_ if principal.is_some() => BTreeSet::new(),
-            ChainAudience::Self_ => self_from.chain(groups(ChainAudience::Self_)).collect(),
+            ChainAudience::Self_ => self_from.collect(),
             ChainAudience::Internal => self
                 .internal_from
                 .iter()
                 .cloned()
-                .chain(groups(ChainAudience::Internal))
-                .chain(groups(ChainAudience::Self_))
+                .chain(
+                    self.groups_within_internal()
+                        .flat_map(|group| group.from.iter().cloned()),
+                )
                 .chain(self_from)
                 .collect(),
         };
@@ -647,7 +819,13 @@ impl AudienceRegistry {
             };
             let mut members = Some(BTreeSet::new());
             let mut seen = BTreeSet::new();
-            for member in &claims.members {
+            let Some(readers) = claims.members.readers() else {
+                return Err(EvidenceRefusal::UnresolvedRoster {
+                    provider: claims.provider.clone(),
+                    selector: claims.selector.clone(),
+                });
+            };
+            for member in readers.iter() {
                 if !well_formed_reader(&claims.provider, member) {
                     return Err(EvidenceRefusal::MalformedMember {
                         provider: claims.provider.clone(),
@@ -737,7 +915,9 @@ impl AudienceRegistry {
             .flat_map(|claims| {
                 claims
                     .members
-                    .iter()
+                    .readers()
+                    .into_iter()
+                    .flat_map(|readers| readers.iter())
                     .filter(|member| needs_lookup(member))
                     .map(|member| LookupSpec {
                         provider: claims.provider.clone(),
@@ -911,7 +1091,7 @@ mod tests {
             internal_from: vec![spec("google-workspace", "full-members"), spec("slack", "full-members")],
             groups: vec![NamedAudience {
                 name: GroupName::new("finance"),
-                within: Some(ChainAudience::Internal),
+                within: Some(Within::Internal),
                 from: vec![spec("google-workspace", "group/finance@corp.com")],
             }],
             lookup_targets: BTreeMap::new(),
@@ -964,7 +1144,7 @@ mod tests {
             SourceClaims {
                 provider: provider.to_string(),
                 selector: selector.to_string(),
-                members: vec![reader(&format!("{provider}:u1"))],
+                members: vec![reader(&format!("{provider}:u1"))].into(),
             }
         }
 
@@ -1232,48 +1412,6 @@ mod tests {
         ));
     }
 
-    /// A group asserted within `self` is not a member of `self` under a principal, but it still
-    /// widens `internal`, which contains `self`'s closure without a principal.
-    #[test]
-    fn under_a_principal_groups_within_self_widen_only_internal() {
-        let mut config = corp_config();
-        config.groups[0].within = Some(ChainAudience::Self_);
-        let registry = registry(config);
-        let alice = reader("alice@corp.com");
-        let finance = spec("google-workspace", "group/finance@corp.com");
-        let self_ = SymbolicAtom::Chain(ChainAudience::Self_);
-        let internal = SymbolicAtom::Chain(ChainAudience::Internal);
-
-        let needed = registry
-            .needed_primitives(std::slice::from_ref(&self_), Some(&alice))
-            .unwrap();
-        assert_eq!(needed, NeededPrimitives::default());
-        let needed = registry
-            .needed_primitives(std::slice::from_ref(&internal), Some(&alice))
-            .unwrap();
-        assert!(needed.selectors.contains(&finance));
-
-        let answered = sources(vec![
-            SourceClaims {
-                provider: "google-workspace".into(),
-                selector: "full-members".into(),
-                members: vec![],
-            },
-            slack("full-members", &[]),
-            SourceClaims {
-                provider: "google-workspace".into(),
-                selector: "group/finance@corp.com".into(),
-                members: vec![reader("cfo@corp.com")],
-            },
-        ]);
-        let expansions = registry.expansions(&answered, Some(&alice)).unwrap();
-        assert_eq!(expansions.members(&self_), Some(&BTreeSet::from([alice.clone()])));
-        assert_eq!(
-            expansions.members(&internal),
-            Some(&BTreeSet::from([alice, reader("cfo@corp.com")]))
-        );
-    }
-
     /// Without a principal and without sources, `self` is a policy gap; a principal fills it.
     #[test]
     fn an_unsourced_self_is_routable_only_under_a_principal() {
@@ -1340,6 +1478,15 @@ mod tests {
 
     /// Which refusal a case expects.
     type Refuses = fn(&EvidenceRefusal) -> bool;
+
+    #[test]
+    fn an_unresolved_roster_stands_in_for_no_pinned_list() {
+        let pinned = Roster::new(vec![reader("a@corp.example")]);
+        assert_ne!(pinned, pinned.by_digest());
+        let mut resolved = pinned.by_digest();
+        resolved.share(&pinned);
+        assert_eq!(resolved, pinned);
+    }
 
     #[test]
     fn evidence_validation_refuses_duplicates_and_malformed_readers() {

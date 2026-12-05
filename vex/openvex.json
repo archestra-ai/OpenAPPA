@@ -3,9 +3,71 @@
   "@id": "https://github.com/archestra-ai/OpenAPPA/blob/main/vex/openvex.json",
   "author": "Archestra (https://archestra.ai)",
   "role": "Document Creator",
-  "timestamp": "2026-11-23T07:57:44Z",
-  "version": 42,
+  "timestamp": "2026-12-01T11:07:43Z",
+  "version": 73,
   "statements": [
+    {
+      "vulnerability": {
+        "name": "CVE-2025-69720"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-runtime",
+          "subcomponents": [
+            {
+              "@id": "pkg:deb/debian/libncursesw6@6.5%2B20250216-2%2Bdeb13u0%2Bdhi5?upstream=ncurses"
+            },
+            {
+              "@id": "pkg:deb/debian/libtinfo6@6.5%2B20250216-2%2Bdeb13u0%2Bdhi5?upstream=ncurses"
+            },
+            {
+              "@id": "pkg:deb/debian/ncurses-base@6.5%2B20250216-2%2Bdeb13u0%2Bdhi5?upstream=ncurses"
+            },
+            {
+              "@id": "pkg:deb/debian/ncurses-bin@6.5%2B20250216-2%2Bdeb13u0%2Bdhi5?upstream=ncurses"
+            }
+          ]
+        },
+        {
+          "@id": "pkg:oci/appa-demo-tools",
+          "subcomponents": [
+            {
+              "@id": "pkg:deb/debian/libncursesw6@6.5%2B20250216-2%2Bdeb13u0%2Bdhi5?upstream=ncurses"
+            },
+            {
+              "@id": "pkg:deb/debian/libtinfo6@6.5%2B20250216-2%2Bdeb13u0%2Bdhi5?upstream=ncurses"
+            },
+            {
+              "@id": "pkg:deb/debian/ncurses-base@6.5%2B20250216-2%2Bdeb13u0%2Bdhi5?upstream=ncurses"
+            },
+            {
+              "@id": "pkg:deb/debian/ncurses-bin@6.5%2B20250216-2%2Bdeb13u0%2Bdhi5?upstream=ncurses"
+            }
+          ]
+        },
+        {
+          "@id": "pkg:oci/appa-demo-mocks",
+          "subcomponents": [
+            {
+              "@id": "pkg:deb/debian/libncursesw6@6.5%2B20250216-2%2Bdeb13u0%2Bdhi5?upstream=ncurses"
+            },
+            {
+              "@id": "pkg:deb/debian/libtinfo6@6.5%2B20250216-2%2Bdeb13u0%2Bdhi5?upstream=ncurses"
+            },
+            {
+              "@id": "pkg:deb/debian/ncurses-base@6.5%2B20250216-2%2Bdeb13u0%2Bdhi5?upstream=ncurses"
+            },
+            {
+              "@id": "pkg:deb/debian/ncurses-bin@6.5%2B20250216-2%2Bdeb13u0%2Bdhi5?upstream=ncurses"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-11-30T12:53:10Z",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The overflow is in analyze_string() in ncurses progs/infocmp.c, which is built only into /usr/bin/infocmp, not into libtinfo or libncursesw. No process these images run invokes infocmp: no file in them besides the infocmp binary and its dpkg records references it."
+    },
     {
       "vulnerability": {
         "name": "CVE-2026-10536"
@@ -15,10 +77,10 @@
           "@id": "pkg:oci/appa-runtime",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7?arch=amd64&distro=debian-13.6"
+              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7"
             },
             {
-              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7?arch=amd64&distro=debian-13.6&upstream=curl"
+              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7?upstream=curl"
             }
           ]
         }
@@ -37,10 +99,10 @@
           "@id": "pkg:oci/appa-runtime",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7%2Bdhi1?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7%2Bdhi1"
             },
             {
-              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7%2Bdhi1?arch=amd64&distro=debian-13.7&upstream=curl"
+              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7%2Bdhi1?upstream=curl"
             }
           ]
         }
@@ -59,13 +121,13 @@
           "@id": "pkg:oci/appa-runtime",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3"
             }
           ]
         },
@@ -73,13 +135,13 @@
           "@id": "pkg:oci/appa-demo-tools",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3"
             }
           ]
         },
@@ -87,13 +149,13 @@
           "@id": "pkg:oci/appa-demo-mocks",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3"
             }
           ]
         }
@@ -112,13 +174,13 @@
           "@id": "pkg:oci/appa-demo-tools",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3"
             }
           ]
         },
@@ -126,13 +188,13 @@
           "@id": "pkg:oci/appa-demo-mocks",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3"
             }
           ]
         }
@@ -151,10 +213,10 @@
           "@id": "pkg:oci/appa-runtime",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7%2Bdhi1?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7%2Bdhi1"
             },
             {
-              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7%2Bdhi1?arch=amd64&distro=debian-13.7&upstream=curl"
+              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7%2Bdhi1?upstream=curl"
             }
           ]
         }
@@ -173,7 +235,7 @@
           "@id": "pkg:oci/appa-kagent-adk",
           "subcomponents": [
             {
-              "@id": "pkg:apk/wolfi/node-gyp@13.0.1-r0?arch=x86_64&distro=wolfi-20230201"
+              "@id": "pkg:apk/wolfi/node-gyp@13.0.1-r0"
             }
           ]
         }
@@ -192,7 +254,7 @@
           "@id": "pkg:oci/appa-kagent-adk",
           "subcomponents": [
             {
-              "@id": "pkg:apk/wolfi/node-gyp@13.0.1-r0?arch=x86_64&distro=wolfi-20230201"
+              "@id": "pkg:apk/wolfi/node-gyp@13.0.1-r0"
             }
           ]
         }
@@ -211,7 +273,7 @@
           "@id": "pkg:oci/appa-kagent-adk",
           "subcomponents": [
             {
-              "@id": "pkg:apk/wolfi/node-gyp@13.0.1-r0?arch=x86_64&distro=wolfi-20230201"
+              "@id": "pkg:apk/wolfi/node-gyp@13.0.1-r0"
             }
           ]
         }
@@ -230,7 +292,7 @@
           "@id": "pkg:oci/appa-kagent-adk",
           "subcomponents": [
             {
-              "@id": "pkg:apk/wolfi/node-gyp@13.0.1-r0?arch=x86_64&distro=wolfi-20230201"
+              "@id": "pkg:apk/wolfi/node-gyp@13.0.1-r0"
             }
           ]
         }
@@ -249,7 +311,7 @@
           "@id": "pkg:oci/appa-kagent-adk",
           "subcomponents": [
             {
-              "@id": "pkg:apk/wolfi/node-gyp@13.0.1-r0?arch=x86_64&distro=wolfi-20230201"
+              "@id": "pkg:apk/wolfi/node-gyp@13.0.1-r0"
             }
           ]
         }
@@ -268,10 +330,10 @@
           "@id": "pkg:oci/appa-kagent-adk",
           "subcomponents": [
             {
-              "@id": "pkg:apk/wolfi/libbrotlicommon1@1.2.0-r3?arch=x86_64&distro=wolfi-20230201&upstream=brotli"
+              "@id": "pkg:apk/wolfi/libbrotlicommon1@1.2.0-r3?upstream=brotli"
             },
             {
-              "@id": "pkg:apk/wolfi/libbrotlienc1@1.2.0-r3?arch=x86_64&distro=wolfi-20230201&upstream=brotli"
+              "@id": "pkg:apk/wolfi/libbrotlienc1@1.2.0-r3?upstream=brotli"
             }
           ]
         }
@@ -283,22 +345,17 @@
     },
     {
       "vulnerability": {
-        "name": "CVE-2026-12087"
+        "name": "CVE-2026-115506"
       },
       "products": [
-        {
-          "@id": "pkg:oci/appa-runtime",
-          "subcomponents": [
-            {
-              "@id": "pkg:deb/debian/perl-base@5.40.1-6?arch=amd64&distro=debian-13.6&upstream=perl"
-            }
-          ]
-        },
         {
           "@id": "pkg:oci/appa-demo-tools",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/perl-base@5.40.1-6?arch=amd64&distro=debian-13.6&upstream=perl"
+              "@id": "pkg:deb/debian/libexpat1@2.9.0-1~deb13u1%2Bdhi3?upstream=expat"
+            },
+            {
+              "@id": "pkg:deb/debian/libexpat1-dev@2.9.0-1~deb13u1%2Bdhi3?upstream=expat"
             }
           ]
         },
@@ -306,7 +363,273 @@
           "@id": "pkg:oci/appa-demo-mocks",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/perl-base@5.40.1-6?arch=amd64&distro=debian-13.6&upstream=perl"
+              "@id": "pkg:deb/debian/libexpat1@2.9.0-1~deb13u1%2Bdhi3?upstream=expat"
+            },
+            {
+              "@id": "pkg:deb/debian/libexpat1-dev@2.9.0-1~deb13u1%2Bdhi3?upstream=expat"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-11-30T07:54:30Z",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The CPU exhaustion needs an XML document to parse. The only process these images run is the Python entrypoint (/srv/demo_tools.py or /srv/mock_externals.py); no ELF file in them links libexpat.so.1, and neither the entrypoint nor any package it loads imports xml, xmlrpc, plistlib or pyexpat (only pip does, which the image never runs), so nothing parses XML."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-115506"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-runtime",
+          "subcomponents": [
+            {
+              "@id": "pkg:deb/debian/libexpat1-dev@2.9.0-1~deb13u1%2Bdhi3?upstream=expat"
+            },
+            {
+              "@id": "pkg:deb/debian/libexpat1@2.9.0-1~deb13u1%2Bdhi3?upstream=expat"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-11-30T12:53:11Z",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The CPU exhaustion needs an XML document to parse. No ELF file in the image links libexpat.so.1; the entrypoint /usr/local/bin/appa is a Rust binary that needs only libc, libm and libgcc_s, and its Python helpers (/opt/appa/appa-guide-runtime, /usr/local/bin/appa-refresh-batteries, PyYAML) import neither xml, xmlrpc, plistlib nor pyexpat, so nothing parses XML."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-11856"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-runtime",
+          "subcomponents": [
+            {
+              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7%2Bdhi1"
+            },
+            {
+              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7%2Bdhi1?upstream=curl"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-11-30T12:53:10Z",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "curl's advisory limits this flaw to libcurl applications that reuse one easy handle for a second transfer to a different origin. The only libcurl user in the image is /usr/bin/curl, and the curl tool (curl 8.14.1 src/tool_operate.c) creates a new easy handle with curl_easy_init() for every transfer, so a handle never carries Digest state to another origin."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-119373"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-demo-tools",
+          "subcomponents": [
+            {
+              "@id": "pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2%2Bdhi4?upstream=sqlite3"
+            }
+          ]
+        },
+        {
+          "@id": "pkg:oci/appa-demo-mocks",
+          "subcomponents": [
+            {
+              "@id": "pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2%2Bdhi4?upstream=sqlite3"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-11-30T07:54:30Z",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The overflow is in SQLite's FTS5 extension and needs SQL run on an attacker-shaped FTS5 table or database. The only process these images run is the Python entrypoint (/srv/demo_tools.py or /srv/mock_externals.py), which imports neither sqlite3, dbm nor shelve, nor does any package it loads; libsqlite3's other user, liblastlog2, is loaded only by /usr/bin/lslogins, which nothing runs."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-119373"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-kagent-adk",
+          "subcomponents": [
+            {
+              "@id": "pkg:apk/wolfi/sqlite-libs@3.53.3-r1?upstream=sqlite"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-11-30T12:53:11Z",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The overflow is in SQLite's FTS5 extension and needs SQL that creates or queries an FTS5 table. libsqlite3 is linked only by Heimdal's libkrb5 and libhdb and the Cyrus SASL sql plugin, whose fixed SQL contains no FTS or MATCH text; Python and Node.js carry their own SQLite builds, and no Python or JavaScript code in the image mentions fts5."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-119373"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-runtime",
+          "subcomponents": [
+            {
+              "@id": "pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2%2Bdhi4?upstream=sqlite3"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-11-30T12:53:11Z",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The overflow is in SQLite's FTS5 extension and needs SQL run on an attacker-shaped FTS5 table or database. libsqlite3 is linked only by Python's _sqlite3 module and liblastlog2 (used by /usr/bin/lslogins, which nothing runs); the entrypoint /usr/local/bin/appa does not link it, and the Python helpers (/opt/appa/appa-guide-runtime, /usr/local/bin/appa-refresh-batteries) import neither sqlite3, dbm nor shelve."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-119374"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-demo-tools",
+          "subcomponents": [
+            {
+              "@id": "pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2%2Bdhi4?upstream=sqlite3"
+            }
+          ]
+        },
+        {
+          "@id": "pkg:oci/appa-demo-mocks",
+          "subcomponents": [
+            {
+              "@id": "pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2%2Bdhi4?upstream=sqlite3"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-11-30T07:54:30Z",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The overflow is in SQLite's FTS5 extension and needs SQL run on an attacker-shaped FTS5 table or database. The only process these images run is the Python entrypoint (/srv/demo_tools.py or /srv/mock_externals.py), which imports neither sqlite3, dbm nor shelve, nor does any package it loads; libsqlite3's other user, liblastlog2, is loaded only by /usr/bin/lslogins, which nothing runs."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-119374"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-kagent-adk",
+          "subcomponents": [
+            {
+              "@id": "pkg:apk/wolfi/sqlite-libs@3.53.3-r1?upstream=sqlite"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-11-30T12:53:11Z",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The overflow is in SQLite's FTS5 extension and needs SQL that creates or queries an FTS5 table. libsqlite3 is linked only by Heimdal's libkrb5 and libhdb and the Cyrus SASL sql plugin, whose fixed SQL contains no FTS or MATCH text; Python and Node.js carry their own SQLite builds, and no Python or JavaScript code in the image mentions fts5."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-119374"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-runtime",
+          "subcomponents": [
+            {
+              "@id": "pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2%2Bdhi4?upstream=sqlite3"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-11-30T12:53:11Z",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The overflow is in SQLite's FTS5 extension and needs SQL run on an attacker-shaped FTS5 table or database. libsqlite3 is linked only by Python's _sqlite3 module and liblastlog2 (used by /usr/bin/lslogins, which nothing runs); the entrypoint /usr/local/bin/appa does not link it, and the Python helpers (/opt/appa/appa-guide-runtime, /usr/local/bin/appa-refresh-batteries) import neither sqlite3, dbm nor shelve."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-119379"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-kagent-adk",
+          "subcomponents": [
+            {
+              "@id": "pkg:apk/wolfi/sqlite-libs@3.53.3-r1?upstream=sqlite"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-11-30T12:53:11Z",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The overflow is in the session extension's sqlite3changeset_apply(). libsqlite3's users in the image (Heimdal's libkrb5 and libhdb, the Cyrus SASL sql plugin) import no sqlite3changeset_, sqlite3session_ or sqlite3changegroup_ function; Python's sqlite3 module has no changeset API, and no JavaScript in the image uses node:sqlite sessions or applyChangeset."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-119379"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-runtime",
+          "subcomponents": [
+            {
+              "@id": "pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2%2Bdhi4?upstream=sqlite3"
+            }
+          ]
+        },
+        {
+          "@id": "pkg:oci/appa-demo-tools",
+          "subcomponents": [
+            {
+              "@id": "pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2%2Bdhi4?upstream=sqlite3"
+            }
+          ]
+        },
+        {
+          "@id": "pkg:oci/appa-demo-mocks",
+          "subcomponents": [
+            {
+              "@id": "pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2%2Bdhi4?upstream=sqlite3"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-11-30T07:54:30Z",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The overflow is in the session extension's sqlite3changeset_apply(). No ELF file in these images other than libsqlite3 itself contains or imports a sqlite3changeset_, sqlite3session_ or sqlite3changegroup_ function (its users are Python's _sqlite3 module and liblastlog2), and Python's sqlite3 module has no changeset API, so no changeset is ever applied."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-12087"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-runtime",
+          "subcomponents": [
+            {
+              "@id": "pkg:deb/debian/perl-base@5.40.1-6?upstream=perl"
+            }
+          ]
+        },
+        {
+          "@id": "pkg:oci/appa-demo-tools",
+          "subcomponents": [
+            {
+              "@id": "pkg:deb/debian/perl-base@5.40.1-6?upstream=perl"
+            }
+          ]
+        },
+        {
+          "@id": "pkg:oci/appa-demo-mocks",
+          "subcomponents": [
+            {
+              "@id": "pkg:deb/debian/perl-base@5.40.1-6?upstream=perl"
             }
           ]
         }
@@ -325,13 +648,13 @@
           "@id": "pkg:oci/appa-demo-tools",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3"
             }
           ]
         },
@@ -339,13 +662,13 @@
           "@id": "pkg:oci/appa-demo-mocks",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3"
             }
           ]
         }
@@ -364,13 +687,13 @@
           "@id": "pkg:oci/appa-runtime",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3"
             }
           ]
         },
@@ -378,13 +701,13 @@
           "@id": "pkg:oci/appa-demo-tools",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3"
             }
           ]
         },
@@ -392,13 +715,13 @@
           "@id": "pkg:oci/appa-demo-mocks",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3"
             }
           ]
         }
@@ -410,6 +733,50 @@
     },
     {
       "vulnerability": {
+        "name": "CVE-2026-137992"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-runtime",
+          "subcomponents": [
+            {
+              "@id": "pkg:deb/debian/libexpat1-dev@2.9.0-1~deb13u1%2Bdhi3?upstream=expat"
+            },
+            {
+              "@id": "pkg:deb/debian/libexpat1@2.9.0-1~deb13u1%2Bdhi3?upstream=expat"
+            }
+          ]
+        },
+        {
+          "@id": "pkg:oci/appa-demo-tools",
+          "subcomponents": [
+            {
+              "@id": "pkg:deb/debian/libexpat1-dev@2.9.0-1~deb13u1%2Bdhi3?upstream=expat"
+            },
+            {
+              "@id": "pkg:deb/debian/libexpat1@2.9.0-1~deb13u1%2Bdhi3?upstream=expat"
+            }
+          ]
+        },
+        {
+          "@id": "pkg:oci/appa-demo-mocks",
+          "subcomponents": [
+            {
+              "@id": "pkg:deb/debian/libexpat1-dev@2.9.0-1~deb13u1%2Bdhi3?upstream=expat"
+            },
+            {
+              "@id": "pkg:deb/debian/libexpat1@2.9.0-1~deb13u1%2Bdhi3?upstream=expat"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-11-30T12:53:11Z",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The CPU exhaustion needs an XML document to parse. No ELF file in these images links libexpat.so.1. Their entrypoints (/usr/local/bin/appa, a Rust binary, in appa-runtime; /srv/demo_tools.py or /srv/mock_externals.py in the demo images) and the Python helpers and packages they load import neither xml, xmlrpc, plistlib nor pyexpat (only pip does, which nothing runs), so nothing parses XML."
+    },
+    {
+      "vulnerability": {
         "name": "CVE-2026-18924"
       },
       "products": [
@@ -417,10 +784,10 @@
           "@id": "pkg:oci/appa-kagent-adk",
           "subcomponents": [
             {
-              "@id": "pkg:apk/wolfi/curl@8.21.0-r1?arch=x86_64&distro=wolfi-20230201"
+              "@id": "pkg:apk/wolfi/curl@8.21.0-r1"
             },
             {
-              "@id": "pkg:apk/wolfi/libcurl-openssl4@8.21.0-r1?arch=x86_64&distro=wolfi-20230201&upstream=curl"
+              "@id": "pkg:apk/wolfi/libcurl-openssl4@8.21.0-r1?upstream=curl"
             }
           ]
         }
@@ -439,10 +806,10 @@
           "@id": "pkg:oci/appa-runtime",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7?arch=amd64&distro=debian-13.6"
+              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7"
             },
             {
-              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7?arch=amd64&distro=debian-13.6&upstream=curl"
+              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7?upstream=curl"
             }
           ]
         }
@@ -461,10 +828,10 @@
           "@id": "pkg:oci/appa-runtime",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7%2Bdhi1?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7%2Bdhi1"
             },
             {
-              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7%2Bdhi1?arch=amd64&distro=debian-13.7&upstream=curl"
+              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7%2Bdhi1?upstream=curl"
             }
           ]
         }
@@ -495,14 +862,14 @@
     },
     {
       "vulnerability": {
-        "name": "CVE-2026-57433"
+        "name": "CVE-2026-24882"
       },
       "products": [
         {
           "@id": "pkg:oci/appa-runtime",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/perl-base@5.40.1-6?arch=amd64&distro=debian-13.6&upstream=perl"
+              "@id": "pkg:deb/debian/gpgv@2.4.7-21%2Bdeb13u1%2Bdhi5?upstream=gnupg2"
             }
           ]
         },
@@ -510,7 +877,7 @@
           "@id": "pkg:oci/appa-demo-tools",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/perl-base@5.40.1-6?arch=amd64&distro=debian-13.6&upstream=perl"
+              "@id": "pkg:deb/debian/gpgv@2.4.7-21%2Bdeb13u1%2Bdhi5?upstream=gnupg2"
             }
           ]
         },
@@ -518,7 +885,77 @@
           "@id": "pkg:oci/appa-demo-mocks",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/perl-base@5.40.1-6?arch=amd64&distro=debian-13.6&upstream=perl"
+              "@id": "pkg:deb/debian/gpgv@2.4.7-21%2Bdeb13u1%2Bdhi5?upstream=gnupg2"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-11-30T12:53:11Z",
+      "justification": "vulnerable_code_not_present",
+      "impact_statement": "The overflow is in GnuPG's tpm2daemon. These images ship only the gpgv package from gnupg2, which contains just /usr/bin/gpgv; there is no tpm2daemon file in them."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-54369"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-runtime",
+          "subcomponents": [
+            {
+              "@id": "pkg:deb/debian/libacl1@2.3.2-2%2Bdeb13u0%2Bdhi2?upstream=acl"
+            }
+          ]
+        },
+        {
+          "@id": "pkg:oci/appa-demo-tools",
+          "subcomponents": [
+            {
+              "@id": "pkg:deb/debian/libacl1@2.3.2-2%2Bdeb13u0%2Bdhi2?upstream=acl"
+            }
+          ]
+        },
+        {
+          "@id": "pkg:oci/appa-demo-mocks",
+          "subcomponents": [
+            {
+              "@id": "pkg:deb/debian/libacl1@2.3.2-2%2Bdeb13u0%2Bdhi2?upstream=acl"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-11-30T12:53:11Z",
+      "justification": "vulnerable_code_cannot_be_controlled_by_adversary",
+      "impact_statement": "The escalation needs a more privileged process to call libacl's pathname functions on a path a less privileged user controls. In these images every process runs as the image user 65532:65532, and the only set-ID program (unix_chkpwd, setgid shadow) does not link libacl, so no libacl caller (cp, mv, install, sed, tar) has privileges an attacker in the container lacks."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-57433"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-runtime",
+          "subcomponents": [
+            {
+              "@id": "pkg:deb/debian/perl-base@5.40.1-6?upstream=perl"
+            }
+          ]
+        },
+        {
+          "@id": "pkg:oci/appa-demo-tools",
+          "subcomponents": [
+            {
+              "@id": "pkg:deb/debian/perl-base@5.40.1-6?upstream=perl"
+            }
+          ]
+        },
+        {
+          "@id": "pkg:oci/appa-demo-mocks",
+          "subcomponents": [
+            {
+              "@id": "pkg:deb/debian/perl-base@5.40.1-6?upstream=perl"
             }
           ]
         }
@@ -530,6 +967,25 @@
     },
     {
       "vulnerability": {
+        "name": "CVE-2026-58043"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-kagent-adk",
+          "subcomponents": [
+            {
+              "@id": "pkg:apk/wolfi/nodejs-26@26.5.0-r0"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-11-30T12:53:11Z",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The flaw is in Node.js's Permission Model, which is enforced only when node starts with --permission. Nothing in the image starts node with it: the image's environment sets no NODE_OPTIONS, and neither /opt/sandbox-runtime, the kagent packages nor appa_kagent_adk passes --permission or --allow-fs-* flags."
+    },
+    {
+      "vulnerability": {
         "name": "CVE-2026-63073"
       },
       "products": [
@@ -537,10 +993,10 @@
           "@id": "pkg:oci/appa-kagent-adk",
           "subcomponents": [
             {
-              "@id": "pkg:apk/wolfi/libcrypto3@3.6.3-r3?arch=x86_64&distro=wolfi-20230201&upstream=openssl"
+              "@id": "pkg:apk/wolfi/libcrypto3@3.6.3-r3?upstream=openssl"
             },
             {
-              "@id": "pkg:apk/wolfi/libssl3@3.6.3-r3?arch=x86_64&distro=wolfi-20230201&upstream=openssl"
+              "@id": "pkg:apk/wolfi/libssl3@3.6.3-r3?upstream=openssl"
             }
           ]
         }
@@ -552,14 +1008,29 @@
     },
     {
       "vulnerability": {
-        "name": "CVE-2026-8376"
+        "name": "CVE-2026-76642"
       },
       "products": [
         {
           "@id": "pkg:oci/appa-runtime",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/perl-base@5.40.1-6?arch=amd64&distro=debian-13.6&upstream=perl"
+              "@id": "pkg:deb/debian/libblkid1@2.41.5-0%2Bdeb13u1%2Bdhi3?upstream=util-linux"
+            },
+            {
+              "@id": "pkg:deb/debian/liblastlog2-2@2.41.5-0%2Bdeb13u1%2Bdhi3?upstream=util-linux"
+            },
+            {
+              "@id": "pkg:deb/debian/libmount1@2.41.5-0%2Bdeb13u1%2Bdhi3?upstream=util-linux"
+            },
+            {
+              "@id": "pkg:deb/debian/libsmartcols1@2.41.5-0%2Bdeb13u1%2Bdhi3?upstream=util-linux"
+            },
+            {
+              "@id": "pkg:deb/debian/libuuid1@2.41.5-0%2Bdeb13u1%2Bdhi3?upstream=util-linux"
+            },
+            {
+              "@id": "pkg:deb/debian/util-linux@2.41.5-0%2Bdeb13u1%2Bdhi3"
             }
           ]
         },
@@ -567,7 +1038,22 @@
           "@id": "pkg:oci/appa-demo-tools",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/perl-base@5.40.1-6?arch=amd64&distro=debian-13.6&upstream=perl"
+              "@id": "pkg:deb/debian/libblkid1@2.41.5-0%2Bdeb13u1%2Bdhi3?upstream=util-linux"
+            },
+            {
+              "@id": "pkg:deb/debian/liblastlog2-2@2.41.5-0%2Bdeb13u1%2Bdhi3?upstream=util-linux"
+            },
+            {
+              "@id": "pkg:deb/debian/libmount1@2.41.5-0%2Bdeb13u1%2Bdhi3?upstream=util-linux"
+            },
+            {
+              "@id": "pkg:deb/debian/libsmartcols1@2.41.5-0%2Bdeb13u1%2Bdhi3?upstream=util-linux"
+            },
+            {
+              "@id": "pkg:deb/debian/libuuid1@2.41.5-0%2Bdeb13u1%2Bdhi3?upstream=util-linux"
+            },
+            {
+              "@id": "pkg:deb/debian/util-linux@2.41.5-0%2Bdeb13u1%2Bdhi3"
             }
           ]
         },
@@ -575,7 +1061,57 @@
           "@id": "pkg:oci/appa-demo-mocks",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/perl-base@5.40.1-6?arch=amd64&distro=debian-13.6&upstream=perl"
+              "@id": "pkg:deb/debian/libblkid1@2.41.5-0%2Bdeb13u1%2Bdhi3?upstream=util-linux"
+            },
+            {
+              "@id": "pkg:deb/debian/liblastlog2-2@2.41.5-0%2Bdeb13u1%2Bdhi3?upstream=util-linux"
+            },
+            {
+              "@id": "pkg:deb/debian/libmount1@2.41.5-0%2Bdeb13u1%2Bdhi3?upstream=util-linux"
+            },
+            {
+              "@id": "pkg:deb/debian/libsmartcols1@2.41.5-0%2Bdeb13u1%2Bdhi3?upstream=util-linux"
+            },
+            {
+              "@id": "pkg:deb/debian/libuuid1@2.41.5-0%2Bdeb13u1%2Bdhi3?upstream=util-linux"
+            },
+            {
+              "@id": "pkg:deb/debian/util-linux@2.41.5-0%2Bdeb13u1%2Bdhi3"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-11-30T12:53:11Z",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The flaw is in libmount's post-mount hooks, which run only when a program mounts a filesystem through libmount. These images ship no mount(8) (the mount package is not installed), and none of libmount's users in them (fsck, fstrim, lslocks, lsns, findmnt, mountpoint, lsblk) imports mnt_context_mount or any other mounting function."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-8376"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-runtime",
+          "subcomponents": [
+            {
+              "@id": "pkg:deb/debian/perl-base@5.40.1-6?upstream=perl"
+            }
+          ]
+        },
+        {
+          "@id": "pkg:oci/appa-demo-tools",
+          "subcomponents": [
+            {
+              "@id": "pkg:deb/debian/perl-base@5.40.1-6?upstream=perl"
+            }
+          ]
+        },
+        {
+          "@id": "pkg:oci/appa-demo-mocks",
+          "subcomponents": [
+            {
+              "@id": "pkg:deb/debian/perl-base@5.40.1-6?upstream=perl"
             }
           ]
         }
@@ -587,6 +1123,28 @@
     },
     {
       "vulnerability": {
+        "name": "CVE-2026-84782"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-kagent-adk",
+          "subcomponents": [
+            {
+              "@id": "pkg:apk/wolfi/libcrypto3@3.6.3-r3?upstream=openssl"
+            },
+            {
+              "@id": "pkg:apk/wolfi/libssl3@3.6.3-r3?upstream=openssl"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-11-30T12:53:11Z",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The flaw is in OpenSSL's DTLS retransmission. The only ELF in the image that imports DTLS_client_method or DTLS_server_method is /usr/bin/socat1, and the only code that runs socat (/opt/sandbox-runtime) gives it UNIX-LISTEN, UNIX-CONNECT, TCP and TCP-LISTEN addresses, never an OPENSSL-DTLS address; node, libldap, krb5 and the other libssl users never use DTLS."
+    },
+    {
+      "vulnerability": {
         "name": "CVE-2026-84786"
       },
       "products": [
@@ -594,13 +1152,13 @@
           "@id": "pkg:oci/appa-demo-tools",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3"
             }
           ]
         },
@@ -608,13 +1166,13 @@
           "@id": "pkg:oci/appa-demo-mocks",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3"
             }
           ]
         }
@@ -633,7 +1191,7 @@
           "@id": "pkg:oci/appa-kagent-adk",
           "subcomponents": [
             {
-              "@id": "pkg:apk/wolfi/node-gyp@13.0.1-r0?arch=x86_64&distro=wolfi-20230201"
+              "@id": "pkg:apk/wolfi/node-gyp@13.0.1-r0"
             }
           ]
         }
@@ -652,7 +1210,7 @@
           "@id": "pkg:oci/appa-kagent-adk",
           "subcomponents": [
             {
-              "@id": "pkg:apk/wolfi/node-gyp@13.0.1-r0?arch=x86_64&distro=wolfi-20230201"
+              "@id": "pkg:apk/wolfi/node-gyp@13.0.1-r0"
             }
           ]
         }
@@ -671,7 +1229,7 @@
           "@id": "pkg:oci/appa-kagent-adk",
           "subcomponents": [
             {
-              "@id": "pkg:apk/wolfi/node-gyp@13.0.1-r0?arch=x86_64&distro=wolfi-20230201"
+              "@id": "pkg:apk/wolfi/node-gyp@13.0.1-r0"
             }
           ]
         }
@@ -690,10 +1248,10 @@
           "@id": "pkg:oci/appa-runtime",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7%2Bdhi1?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7%2Bdhi1"
             },
             {
-              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7%2Bdhi1?arch=amd64&distro=debian-13.7&upstream=curl"
+              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7%2Bdhi1?upstream=curl"
             }
           ]
         }
@@ -712,7 +1270,7 @@
           "@id": "pkg:oci/appa-kagent-adk",
           "subcomponents": [
             {
-              "@id": "pkg:apk/wolfi/node-gyp@13.0.1-r0?arch=x86_64&distro=wolfi-20230201"
+              "@id": "pkg:apk/wolfi/node-gyp@13.0.1-r0"
             }
           ]
         }
@@ -731,10 +1289,10 @@
           "@id": "pkg:oci/appa-runtime",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7%2Bdhi1?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7%2Bdhi1"
             },
             {
-              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7%2Bdhi1?arch=amd64&distro=debian-13.7&upstream=curl"
+              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7%2Bdhi1?upstream=curl"
             }
           ]
         }
@@ -753,13 +1311,13 @@
           "@id": "pkg:oci/appa-demo-tools",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3"
             }
           ]
         },
@@ -767,13 +1325,13 @@
           "@id": "pkg:oci/appa-demo-mocks",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3"
             }
           ]
         }
@@ -785,6 +1343,28 @@
     },
     {
       "vulnerability": {
+        "name": "CVE-2026-9079"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-runtime",
+          "subcomponents": [
+            {
+              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7%2Bdhi1"
+            },
+            {
+              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7%2Bdhi1?upstream=curl"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-11-30T12:53:10Z",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "curl's advisory limits this flaw to libcurl applications that clear proxy credentials on a handle and then reuse it. The only libcurl user in the image is /usr/bin/curl, which creates a new easy handle with curl_easy_init() for every transfer (curl 8.14.1 src/tool_operate.c) and sets CURLOPT_PROXYUSERPWD once per handle, never clearing it."
+    },
+    {
+      "vulnerability": {
         "name": "CVE-2026-9080"
       },
       "products": [
@@ -792,10 +1372,10 @@
           "@id": "pkg:oci/appa-runtime",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7%2Bdhi1?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7%2Bdhi1"
             },
             {
-              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7%2Bdhi1?arch=amd64&distro=debian-13.7&upstream=curl"
+              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7%2Bdhi1?upstream=curl"
             }
           ]
         }
@@ -814,7 +1394,7 @@
           "@id": "pkg:oci/appa-kagent-adk",
           "subcomponents": [
             {
-              "@id": "pkg:apk/wolfi/curl@8.21.0-r1?arch=x86_64&distro=wolfi-20230201"
+              "@id": "pkg:apk/wolfi/curl@8.21.0-r1"
             }
           ]
         }
@@ -833,10 +1413,10 @@
           "@id": "pkg:oci/appa-runtime",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7?arch=amd64&distro=debian-13.6"
+              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7"
             },
             {
-              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7?arch=amd64&distro=debian-13.6&upstream=curl"
+              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7?upstream=curl"
             }
           ]
         }
@@ -855,10 +1435,10 @@
           "@id": "pkg:oci/appa-runtime",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7%2Bdhi1?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/curl@8.14.1-2%2Bdeb13u7%2Bdhi1"
             },
             {
-              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7%2Bdhi1?arch=amd64&distro=debian-13.7&upstream=curl"
+              "@id": "pkg:deb/debian/libcurl4t64@8.14.1-2%2Bdeb13u7%2Bdhi1?upstream=curl"
             }
           ]
         }
@@ -877,13 +1457,13 @@
           "@id": "pkg:oci/appa-demo-tools",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3"
             }
           ]
         },
@@ -891,13 +1471,13 @@
           "@id": "pkg:oci/appa-demo-mocks",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3"
             }
           ]
         }
@@ -916,13 +1496,13 @@
           "@id": "pkg:oci/appa-demo-tools",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3"
             }
           ]
         },
@@ -930,13 +1510,13 @@
           "@id": "pkg:oci/appa-demo-mocks",
           "subcomponents": [
             {
-              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7&upstream=openssl"
+              "@id": "pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3%2Bdhi3?upstream=openssl"
             },
             {
-              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3?arch=amd64&distro=debian-13.7"
+              "@id": "pkg:deb/debian/openssl@3.5.7-1~deb13u3%2Bdhi3"
             }
           ]
         }
@@ -964,6 +1544,44 @@
       "timestamp": "2026-11-23T07:57:40Z",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "The flaw drops function-valued TLS options such as checkServerIdentity. undici 8.6.0 ships only inside node-gyp, and node-gyp's only undici use is lib/download.js, which fetches with an Agent or EnvHttpProxyAgent wrapped in RetryAgent and passes only string ca options (connect, requestTls, proxyTls = { ca }); it passes no function-valued TLS option."
+    },
+    {
+      "vulnerability": {
+        "name": "GHSA-2m5v-pch6-74hx"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-kagent-adk",
+          "subcomponents": [
+            {
+              "@id": "pkg:npm/undici@6.27.0"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-11-30T12:53:10Z",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "undici 6.27.0 sits in npm's bundled node_modules (/usr/lib/node_modules/npm/node_modules/undici), but no file in npm, or anywhere else in the image, requires or imports it, so it is never loaded. Node.js's own fetch uses the copy compiled into the node binary, not this package."
+    },
+    {
+      "vulnerability": {
+        "name": "GHSA-395f-4hp3-45gv"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-kagent-adk",
+          "subcomponents": [
+            {
+              "@id": "pkg:npm/shell-quote@1.8.3"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-11-30T12:53:11Z",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The quadratic cost is in shell-quote's parse(). The only user of shell-quote in the image is /opt/sandbox-runtime, whose code calls shellquote.quote() only (seven call sites in dist/sandbox) and never parse(); quote.js does not require parse.js."
     },
     {
       "vulnerability": {
@@ -1002,6 +1620,177 @@
       "timestamp": "2026-11-23T07:57:40Z",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "The flaw needs an Agent composed with the redirect and cache interceptors. undici 8.6.0 ships only inside node-gyp, and node-gyp's only undici use is lib/download.js, which fetches with an Agent or EnvHttpProxyAgent wrapped in RetryAgent and passes only string ca options; it composes no interceptors, and undici's dispatchers and fetch do not add the cache interceptor themselves."
+    },
+    {
+      "vulnerability": {
+        "name": "GHSA-6v38-4h7w-rj9h"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-kagent-adk",
+          "subcomponents": [
+            {
+              "@id": "pkg:pypi/authlib@1.7.2"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-11-30T07:54:31Z",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The bypass is in authlib's JsonWebSignature.deserialize_json(). In appa-kagent-adk authlib is imported only by google-adk's OAuth2 client code (google/adk/auth: OAuth2Session, OAuth2Token); no module in the image's Python environments calls deserialize_json or JsonWebSignature.deserialize, and authlib's JsonWebToken.decode uses only deserialize_compact (authlib/jose/rfc7519/jwt.py)."
+    },
+    {
+      "vulnerability": {
+        "name": "GHSA-7vr2-2fgp-9w7p"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-kagent-adk",
+          "subcomponents": [
+            {
+              "@id": "pkg:pypi/authlib@1.7.2"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-11-30T12:53:10Z",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The algorithm confusion needs authlib to verify a JWS/JWT. The only importers of authlib in the image are google.adk.auth modules, which use the requests OAuth2Session client (create_authorization_url, fetch_token, refresh_token) and OAuth2Token; that client never verifies a JWS. authlib verifies tokens only in its OpenID mixins for Flask, Django and Starlette and in server-side grants, none of which anything in the image imports."
+    },
+    {
+      "vulnerability": {
+        "name": "GHSA-8m4g-j4wp-wgcg"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-kagent-adk",
+          "subcomponents": [
+            {
+              "@id": "pkg:pypi/authlib@1.7.2"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-11-30T12:53:10Z",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The forgery needs authlib to verify a JWS/JWT. The only importers of authlib in the image are google.adk.auth modules, which use the requests OAuth2Session client (create_authorization_url, fetch_token, refresh_token) and OAuth2Token; that client never verifies a JWS. authlib verifies tokens only in its OpenID mixins for Flask, Django and Starlette and in server-side grants, none of which anything in the image imports."
+    },
+    {
+      "vulnerability": {
+        "name": "GHSA-9v7f-9g4p-ffgj"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-kagent-adk",
+          "subcomponents": [
+            {
+              "@id": "pkg:pypi/pyjwt@2.12.1"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-11-30T12:53:11Z",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The redirect is followed only by PyJWKClient. Its only caller in the image is google.oauth2.id_token.verify_token (and the verify_* helpers built on it), which nothing in the image calls: google.adk uses id_token.fetch_id_token, and the other PyJWT users (a2a, mcp, agentsts) only encode tokens, load PyJWK keys, or decode without signature verification."
+    },
+    {
+      "vulnerability": {
+        "name": "GHSA-c73q-w75p-j82v"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-kagent-adk",
+          "subcomponents": [
+            {
+              "@id": "pkg:pypi/authlib@1.7.2"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-11-30T07:54:31Z",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The flaw is in the documented subclass examples for authlib's RFC 7592 ClientConfigurationEndpoint, an OAuth authorization-server endpoint. appa-kagent-adk uses authlib only as an OAuth2 client (google/adk/auth); no file in the image outside authlib's own rfc7592 package defines or registers a ClientConfigurationEndpoint."
+    },
+    {
+      "vulnerability": {
+        "name": "GHSA-f2ff-p2ww-7p4p"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-kagent-adk",
+          "subcomponents": [
+            {
+              "@id": "pkg:pypi/sqlparse@0.5.5"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-11-30T12:53:11Z",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "sqlparse is imported only by google.cloud.spanner_dbapi, which only the SQLAlchemy Spanner dialect (google.cloud.sqlalchemy_spanner) loads, for a spanner:// database URL. Nothing the image runs creates a SQLAlchemy engine: the entrypoint (appa_kagent_adk, then kagent.adk) uses kagent's HTTP session service or ADK's InMemorySessionService, so sqlparse never parses anything."
+    },
+    {
+      "vulnerability": {
+        "name": "GHSA-ffc3-869f-jxw9"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-kagent-adk",
+          "subcomponents": [
+            {
+              "@id": "pkg:pypi/pyjwt@2.12.1"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-11-30T07:54:31Z",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The forgery needs jwt.decode() called with an allow-list mixing an HMAC and an asymmetric algorithm and a raw PEM key. In appa-kagent-adk the only PyJWT decode call that runs is google/oauth2/id_token.py, which passes a PyJWK key object and the single algorithm of that key; a2a's create_signature_verifier is never called, and mcp only encodes."
+    },
+    {
+      "vulnerability": {
+        "name": "GHSA-gg9x-qcx2-xmrh"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-kagent-adk",
+          "subcomponents": [
+            {
+              "@id": "pkg:pypi/joserfc@1.6.4"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-11-30T12:53:10Z",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The forgery needs joserfc to verify an HMAC-signed token. joserfc is imported only by authlib, and authlib's only importers in the image, the google.adk.auth modules, use the requests OAuth2Session client, which never verifies a token; authlib calls joserfc verification only from its Flask, Django and Starlette OpenID mixins and server-side grants, which nothing in the image imports."
+    },
+    {
+      "vulnerability": {
+        "name": "GHSA-pwgv-4x5q-6m9f"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-kagent-adk",
+          "subcomponents": [
+            {
+              "@id": "pkg:pypi/sqlparse@0.5.5"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-11-30T12:53:11Z",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "sqlparse is imported only by google.cloud.spanner_dbapi, which only the SQLAlchemy Spanner dialect (google.cloud.sqlalchemy_spanner) loads, for a spanner:// database URL. Nothing the image runs creates a SQLAlchemy engine: the entrypoint (appa_kagent_adk, then kagent.adk) uses kagent's HTTP session service or ADK's InMemorySessionService, so sqlparse never parses anything."
     },
     {
       "vulnerability": {

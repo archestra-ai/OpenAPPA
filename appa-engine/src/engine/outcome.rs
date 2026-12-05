@@ -154,7 +154,6 @@ impl Engine {
                             &self.registry,
                             &views,
                             dispatch,
-                            &call,
                             &contract,
                             &sanitizer,
                             raw_digest,
@@ -252,11 +251,7 @@ impl Engine {
         self.outcome_contract(views, dispatch, call)
             .is_ok_and(|contract| {
                 matches!(
-                    registered.derive_output(
-                        &call.output_label_from(&contract.output_label()),
-                        &contract.contract.tags,
-                        &self.context(act),
-                    ),
+                    registered.derive_output(&contract.result_label(), contract.tags(), &self.context(act)),
                     Ok(None)
                 )
             })
@@ -279,7 +274,7 @@ impl Engine {
         let outcome = self.dispatch_contract(views, dispatch)?;
         Ok(plan::confined_stage(
             &self.registry,
-            &outcome.contract,
+            outcome.tags(),
             receiving,
             label,
             residual,

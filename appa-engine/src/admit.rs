@@ -7,8 +7,8 @@ use crate::candidate::{ConfinedFrom, DerivedCandidate, SanitizerLineage};
 use crate::check::Narrowing;
 use crate::fact::{CloseOutcome, EffectSet, Fact, ObservedResult};
 use crate::label::{Label, MembershipContext};
-use crate::names::SanitizerName;
-use crate::projection::Views;
+use crate::names::{SanitizerName, TagName};
+use crate::projection::{PinnedRelease, Views};
 use crate::registry::Registry;
 use crate::value::{DispatchId, LabeledValue, Provenance, RawResultDigest, ResolvedCall, ValueBody};
 
@@ -71,63 +71,63 @@ pub enum AdmitError {
     BodyDetached(#[from] crate::value::BodyDetached),
 }
 
-/// What a dispatch's outcome is judged under: the contract its release pinned, met with what the
-/// judging policy declares for the call now.
+/// What a dispatch's outcome is judged under: what its release pinned, as the view holds it
+/// under its current trust chain, met with what the judging policy declares for the call now.
 ///
-/// A release pins the call's delta, tags and effects on its `DispatchOpened`. A result that
-/// arrives after a later revision was published is labelled by the meet of the pinned output label
-/// and the one the judging policy declares for the call, where it still declares it, and commits
-/// the effects the release reserved.
-pub(crate) struct OutcomeContract<'a> {
-    /// The contract with the release's delta, tags and effects: the judging policy's
-    /// declaration of the call, or one made from the pin where it declares the call no longer.
-    pub(crate) contract: std::borrow::Cow<'a, crate::contract::ToolAnnotation>,
+/// A release pins the call's delta, forwards, tags and effects on its `DispatchOpened`, beside
+/// the held message the call reads. A result that arrives after a later revision was published
+/// is labelled by the meet of the pinned output label and the one the judging policy declares
+/// for the call, where it still declares it, and commits the effects the release reserved.
+pub(crate) struct OutcomeContract {
+    release: PinnedRelease,
     /// The judging policy's declared output label for the call, where it still declares it.
     head_output: Option<Label>,
 }
 
-impl OutcomeContract<'_> {
+impl OutcomeContract {
+    pub(crate) fn tags(&self) -> &[TagName] {
+        &self.release.terms.tags
+    }
+
+    pub(crate) fn emits(&self) -> &EffectSet {
+        &self.release.emits
+    }
+
+    /// The label of what the call sent beyond its arguments.
+    pub(crate) fn forwarded_label(&self) -> Label {
+        self.release.terms.forwards.output_label()
+    }
+
     /// The declared output label a result of this dispatch carries, before any held message.
     pub(crate) fn output_label(&self) -> Label {
-        let pinned = self.contract.output_label();
+        let pinned = self.release.terms.delta.output_label();
         match &self.head_output {
             Some(head) => pinned.combine(head),
             None => pinned,
+        }
+    }
+
+    /// The label a result of this dispatch is admitted at. A read of a held message returns
+    /// that message, so its result carries the message's label too.
+    pub(crate) fn result_label(&self) -> Label {
+        let declared = self.output_label();
+        match &self.release.held {
+            Some(held) => held.combine(&declared),
+            None => declared,
         }
     }
 }
 
 /// The contract `call`'s outcome is judged under: see [`OutcomeContract`]. `None` for a dispatch
 /// the family never released.
-pub(crate) fn outcome_contract<'a>(
-    registry: &'a Registry,
-    call: &'a ResolvedCall,
-    pinned: Option<&(crate::fact::ReleaseTerms, EffectSet)>,
-) -> Option<OutcomeContract<'a>> {
-    let (terms, emits) = pinned?;
-    let head = registry.annotation_of(call);
-    let head_output = head.as_ref().map(|head| head.output_label());
-    let mut contract = head
-        .map(std::borrow::Cow::into_owned)
-        .unwrap_or_else(|| crate::contract::ToolAnnotation {
-            name: call.tool().clone(),
-            tags: Vec::new(),
-            description: None,
-            parameters: crate::params::ToolParameters::open(),
-            delta: crate::contract::Delta::NONE,
-            // `forwards` labels what the call sends before dispatch, checked at release.
-            // The outcome uses the pinned result delta, never that outbound label.
-            forwards: crate::contract::Delta::NONE,
-            emits: EffectSet::default(),
-            requires: crate::contract::Requires::default(),
-        });
-    contract.delta = terms.delta.clone();
-    contract.forwards = terms.forwards.clone();
-    contract.tags = terms.tags.clone();
-    contract.emits = emits.clone();
+pub(crate) fn outcome_contract(
+    registry: &Registry,
+    call: &ResolvedCall,
+    pinned: Option<&PinnedRelease>,
+) -> Option<OutcomeContract> {
     Some(OutcomeContract {
-        contract: std::borrow::Cow::Owned(contract),
-        head_output,
+        release: pinned?.clone(),
+        head_output: registry.declared_output(call),
     })
 }
 
@@ -138,7 +138,7 @@ pub(crate) fn observe_success(
     call: &ResolvedCall,
     observed: ObservedResult,
 ) -> Result<Vec<Fact>, AdmitError> {
-    let contract = outcome_contract(registry, call, views.release_terms(dispatch)).ok_or(AdmitError::NotOpen)?;
+    let contract = outcome_contract(registry, call, views.pinned_release(dispatch)).ok_or(AdmitError::NotOpen)?;
     if dispatch.digest() != &call.digest() {
         return Err(AdmitError::DigestMismatch);
     }
@@ -154,7 +154,7 @@ pub(crate) fn observe_success(
     Ok(vec![Fact::DispatchSucceeded {
         trajectory: views.trajectory().clone(),
         dispatch: dispatch.clone(),
-        effects: contract.contract.emits.clone(),
+        effects: contract.emits().clone(),
         observed,
     }])
 }
@@ -175,8 +175,7 @@ pub(crate) fn bound_candidate(
     registry: &Registry,
     views: &Views,
     dispatch: &DispatchId,
-    call: &ResolvedCall,
-    contract: &OutcomeContract<'_>,
+    contract: &OutcomeContract,
     sanitizer: &SanitizerName,
     raw_digest: RawResultDigest,
     body: ValueBody,
@@ -190,11 +189,7 @@ pub(crate) fn bound_candidate(
         .ok_or_else(|| AdmitError::UnknownTool(sanitizer.as_str().to_string()))?;
     let receiving = views.receiving_bound(dispatch).ok_or(AdmitError::NotOpen)?;
     let derived = registered
-        .derive_output(
-            &call.output_label_from(&contract.output_label()),
-            &contract.contract.tags,
-            context,
-        )
+        .derive_output(&contract.result_label(), contract.tags(), context)
         .map_err(AdmitError::MembershipNeeded)?
         .ok_or(AdmitError::SanitizerTransitionUnmet)?;
     let residual = confined_residual(receiving, &derived);
@@ -221,7 +216,7 @@ pub(crate) fn admit_result(
     context: &MembershipContext<'_>,
     evidence: &AudienceEvidence,
 ) -> Result<Vec<Fact>, AdmitError> {
-    let contract = outcome_contract(registry, call, views.release_terms(dispatch)).ok_or(AdmitError::NotOpen)?;
+    let contract = outcome_contract(registry, call, views.pinned_release(dispatch)).ok_or(AdmitError::NotOpen)?;
     if dispatch.digest() != &call.digest() {
         return Err(AdmitError::DigestMismatch);
     }
@@ -258,7 +253,7 @@ pub(crate) fn admit_result(
 
     let trajectory = views.trajectory().clone();
     views.receiving_bound(dispatch).ok_or(AdmitError::NotOpen)?;
-    let output_label = || call.output_label_from(&contract.output_label());
+    let output_label = || contract.result_label();
     let close_success = || Fact::DispatchClosed {
         trajectory: trajectory.clone(),
         dispatch: dispatch.clone(),
@@ -266,7 +261,7 @@ pub(crate) fn admit_result(
             effects: if checkpointed {
                 EffectSet::default()
             } else {
-                contract.contract.emits.clone()
+                contract.emits().clone()
             },
         },
     };
@@ -340,7 +335,7 @@ pub(crate) fn admit_result(
             raw_digest,
         } => {
             let (derived, lineage) = bound_candidate(
-                registry, views, dispatch, call, &contract, &sanitizer, raw_digest, body, context,
+                registry, views, dispatch, &contract, &sanitizer, raw_digest, body, context,
             )?;
             let DerivedCandidate::Result { value, residual, .. } = &derived else {
                 unreachable!("a bound output sanitizer derives a confined result")
@@ -700,6 +695,129 @@ mod tests {
         assert!(!projection.view(&traj()).has_effect(&EffectKind::new("read")));
     }
 
+    /// A registry over the trust chain `ranks`, lowest first, declaring `get_ticket` as `tool`.
+    fn registry_over(ranks: &[&str], tool: ToolDeclaration) -> Registry {
+        Registry::build_covered(RegistryConfig {
+            recorders: Default::default(),
+            trust_chain: TrustChain::new(ranks.iter().map(|rank| rank.to_string()).collect()),
+            tools: vec![tool],
+            annotators: vec![crate::registry::AnnotatorDeclaration {
+                name: crate::names::AnnotatorName::new("directory"),
+                trust: None,
+                audiences: None,
+                marks: None,
+                effects: None,
+            }],
+            authorities: vec![],
+            sanitizers: vec![],
+            audience: crate::audience::AudienceConfig::default(),
+        })
+        .unwrap()
+    }
+
+    /// The view of `log` carried from the chain `leaving` into the chain `arriving`.
+    fn crossed(log: &[Fact], leaving: &[&str], arriving: &[&str]) -> Projection {
+        let chain = |ranks: &[&str]| TrustChain::new(ranks.iter().map(|rank| rank.to_string()).collect());
+        let mut projection = views_of(log);
+        projection.cross(&chain(leaving).crossing_to(&chain(arriving)).expect("the chains differ"));
+        projection
+    }
+
+    /// The trust a raw success of `call` on `dispatch` is admitted at.
+    fn admitted_trust(reg: &Registry, projection: &Projection, dispatch: &DispatchId, call: &ResolvedCall) -> Trust {
+        let batch = admit(
+            reg,
+            &projection.view(&traj()),
+            dispatch,
+            call,
+            ResultAdmission::SuccessRaw {
+                body: ValueBody::new(BODY),
+            },
+        )
+        .expect("the open dispatch admits its result");
+        batch
+            .iter()
+            .find_map(|fact| match fact {
+                Fact::ValueAdmitted { value, .. } => Some(value.label.trust),
+                _ => None,
+            })
+            .expect("a raw success admits its result")
+    }
+
+    fn untyped(name: &str) -> ToolAnnotation {
+        ToolAnnotation {
+            description: None,
+            name: ToolName::new(name),
+            tags: vec![],
+            delta: Delta::NONE,
+            parameters: crate::params::ToolParameters::open(),
+            forwards: Delta::NONE,
+            emits: EffectSet::default(),
+            requires: Default::default(),
+        }
+    }
+
+    /// A held message read before a revision dropped its rank is admitted at the lowest rank:
+    /// the label it is held at crosses with the view, as every value's does.
+    #[test]
+    fn a_held_read_crosses_the_label_it_was_held_at() {
+        let held = crate::value::HeldMessage {
+            id: "v1".into(),
+            digest: "old".into(),
+            label: Label::new(Trust::new(1), Audience::public()),
+        };
+        let call = get_call().with_held(Some(held));
+        let (log, dispatch) = open_log(&call);
+        let arriving = ["untrusted", "high"];
+        let projection = crossed(&log, &["untrusted", "low", "high"], &arriving);
+        let reg = registry_over(&arriving, ToolDeclaration::Declared(untyped("get_ticket")));
+        assert_eq!(admitted_trust(&reg, &projection, &dispatch, &call), Trust::new(0));
+    }
+
+    /// An Annotator's answer is read from the terms the release pinned, which cross with the
+    /// view. A revision that adds a rank below the answered one keeps the result at that rank.
+    #[test]
+    fn an_annotated_result_keeps_its_rank_when_a_rank_is_added_below_it() {
+        let low = Delta {
+            trust: Some(Trust::new(1)),
+            audience: None,
+        };
+        let unpinned = get_call();
+        let call = unpinned
+            .clone()
+            .with_annotation(Some(crate::contract::PinnedAnnotation::new(
+                crate::names::AnnotatorName::new("directory"),
+                unpinned.digest(),
+                crate::contract::ProducedAnnotation {
+                    evidence: None,
+                    delta: low.clone(),
+                    forwards: Delta::NONE,
+                    emits: EffectSet::default(),
+                    requires: Default::default(),
+                },
+            )));
+        let (mut record, dispatch) = dispatch_opened(&call);
+        let Fact::DispatchOpened { terms, .. } = &mut record else {
+            unreachable!("the fixture opens a dispatch");
+        };
+        terms.delta = low;
+        let arriving = ["untrusted", "added", "low", "high"];
+        let projection = crossed(&[opened(), record], &["untrusted", "low", "high"], &arriving);
+        let reg = registry_over(
+            &arriving,
+            ToolDeclaration::Annotated {
+                name: ToolName::new("get_ticket"),
+                tags: vec![],
+                description: None,
+                parameters: crate::params::ToolParameters::open(),
+                annotator: crate::names::AnnotatorName::new("directory"),
+                requires: Default::default(),
+                delta_trust: None,
+                on_no_answer: None,
+            },
+        );
+        assert_eq!(admitted_trust(&reg, &projection, &dispatch, &call), Trust::new(2));
+    }
     #[test]
     fn swapped_call_and_unopened_rejected() {
         let reg = registry();

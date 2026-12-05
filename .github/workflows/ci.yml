@@ -42,7 +42,7 @@ jobs:
           persist-credentials: false
       # The rules each release applies when it attests the statements.
       - name: Validate the VEX document
-        uses: archestra-ai/.github/actions/validate-vex@v1.33.0
+        uses: archestra-ai/.github/actions/validate-vex@v1.45.5
 
   cargo-release-age:
     name: Cargo Release Age
@@ -57,7 +57,7 @@ jobs:
 
       - name: Check new Cargo dependency release ages
         if: github.event_name == 'pull_request' || github.event_name == 'push'
-        uses: archestra-ai/.github/actions/cargo-release-age@v1.31.1
+        uses: archestra-ai/.github/actions/cargo-release-age@v1.45.5
         with:
           base-sha: ${{ github.event.pull_request.base.sha || github.event.before }}
           lockfiles: |
@@ -407,7 +407,7 @@ jobs:
           retention-days: 7
 
       - name: Setup uv for OTLP verification
-        uses: astral-sh/setup-uv@v10.3.3
+        uses: astral-sh/setup-uv@v10.4.0
 
       - name: Verify value-safe OTLP export with a real runtime
         run: uv run scripts/verify-runtime-telemetry.py target/debug/appa
@@ -787,7 +787,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Setup uv
-        uses: astral-sh/setup-uv@v10.3.3
+        uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
 
@@ -830,7 +830,7 @@ jobs:
           fetch-depth: 1
 
       - name: Setup uv
-        uses: astral-sh/setup-uv@v10.3.3
+        uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
 
@@ -860,7 +860,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Setup uv
-        uses: astral-sh/setup-uv@v10.3.3
+        uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
 
@@ -894,7 +894,7 @@ jobs:
           fetch-depth: 1
 
       - name: Setup uv
-        uses: astral-sh/setup-uv@v10.3.3
+        uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
 
@@ -920,7 +920,7 @@ jobs:
           fetch-depth: 1
 
       - name: Setup uv
-        uses: astral-sh/setup-uv@v10.3.3
+        uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
 
@@ -946,7 +946,7 @@ jobs:
           fetch-depth: 1
 
       - name: Setup uv
-        uses: astral-sh/setup-uv@v10.3.3
+        uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
 
@@ -1068,7 +1068,7 @@ jobs:
         run: cargo build --package appa --locked
 
       - name: Setup uv
-        uses: astral-sh/setup-uv@v10.3.3
+        uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
 
@@ -1238,7 +1238,7 @@ jobs:
         run: bash integrations/kagent/e2e/ci/kind-up.sh
 
       - name: Authenticate to read the OpenRouter key
-        uses: archestra-ai/.github/actions/google-auth@v1.31.1
+        uses: archestra-ai/.github/actions/google-auth@v1.45.5
         with:
           service_account: ci-appa-canary@friendly-path-465518-r6.iam.gserviceaccount.com
           workload_identity_provider: projects/354887056155/locations/global/workloadIdentityPools/github-actions-pool/providers/github-actions-provider
@@ -1275,7 +1275,7 @@ jobs:
         run: bash integrations/kagent/e2e/ci/install.sh
 
       - name: Setup uv
-        uses: astral-sh/setup-uv@v10.3.3
+        uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
 
@@ -1346,7 +1346,7 @@ jobs:
           helm version
           kubectl version --client
       - name: Setup fixture test environment
-        uses: astral-sh/setup-uv@v10.3.3
+        uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: false
       - name: Check fixture and evidence contracts

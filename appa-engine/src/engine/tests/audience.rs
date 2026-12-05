@@ -341,7 +341,7 @@ fn evidence_is_scoped_to_the_asked_atoms_and_the_registered_sources() {
     let foreign = source_evidence(vec![crate::audience::SourceClaims {
         provider: "github".to_string(),
         selector: "org/x/members".to_string(),
-        members: vec![],
+        members: vec![].into(),
     }]);
     assert!(matches!(
         e.handle(
@@ -1226,6 +1226,65 @@ mod symbolic_audiences {
         assert_eq!(repeat.append, None);
     }
 
+    /// A session principal is the whole of `self`: a group asserted within `internal` derives
+    /// into `internal` and never into `self`, where only its answered members decide.
+    #[test]
+    fn under_a_principal_a_group_reaches_self_only_by_its_answered_members() {
+        let engine_at = |level| {
+            let mut cfg = config(vec![team_send()], vec![]);
+            cfg.audience.groups[0].within = Some(crate::audience::Within::Internal);
+            grouped_engine(
+                cfg,
+                &[],
+                Label::new(TRUSTED, Audience::of_declared(&chain_audience(level))),
+            )
+        };
+        let opened_for_alice = |e: &Engine| {
+            e.open_trajectory(
+                &traj(),
+                crate::profile::PolicyFileKey::of(b"policy"),
+                Some(corp_reader("alice")),
+                Default::default(),
+            )
+            .expect("the engine opens its own root")
+            .into_unsealed()
+        };
+        let send = || vec![raw(&call("send", json!({})))];
+
+        let e = engine_at(crate::label::ChainAudience::Internal);
+        let log = opened_for_alice(&e);
+        let derived = e
+            .handle(&viewing(&e, &log), act_batch("b1", vec![], send(), no_answers()))
+            .expect("the assertion derives without an answer");
+        assert_eq!(tool_names(answered(&derived).0), ["send"]);
+
+        let e = engine_at(crate::label::ChainAudience::Self_);
+        let log = opened_for_alice(&e);
+        assert_eq!(
+            e.handle(&viewing(&e, &log), act_batch("b1", vec![], send(), no_answers())),
+            Err(TransitionError::MembershipNeeded {
+                needed: vec![group_atom("team")]
+            })
+        );
+        let others = source_evidence(vec![user_group("team", vec![corp_reader("cfo")])]);
+        let decided = e
+            .handle(&viewing(&e, &log), act_batch("b1", vec![], send(), others))
+            .expect("a member answer decides");
+        let (released, blocked) = answered(&decided);
+        assert!(released.is_empty());
+        assert_eq!(
+            blocked[0].block.raw.requirement_gaps,
+            vec![crate::check::Gap::Includes {
+                recipients: grouped(&[], &["team"])
+            }]
+        );
+        let only_alice = source_evidence(vec![user_group("team", vec![corp_reader("alice")])]);
+        let released = e
+            .handle(&viewing(&e, &log), act_batch("b2", vec![], send(), only_alice))
+            .expect("a member answer decides");
+        assert_eq!(tool_names(answered(&released).0), ["send"]);
+    }
+
     #[test]
     fn a_contains_written_with_a_group_decides_by_the_answer_and_an_empty_answer_is_valid() {
         let e = grouped_engine(
@@ -1924,7 +1983,7 @@ fn a_contains_placeholder_requires_the_collection_the_call_spells() {
         source_evidence(vec![crate::audience::SourceClaims {
             provider: "slack".to_string(),
             selector: "channel/C1".to_string(),
-            members: readers,
+            members: readers.into(),
         }])
     };
     let decision = e
@@ -2000,12 +2059,12 @@ fn a_contains_placeholder_filled_from_an_array_requires_every_collection() {
             crate::audience::SourceClaims {
                 provider: "slack".to_string(),
                 selector: "channel/C1".to_string(),
-                members: vec![corp_reader("alice")],
+                members: vec![corp_reader("alice")].into(),
             },
             crate::audience::SourceClaims {
                 provider: "slack".to_string(),
                 selector: "channel/C2".to_string(),
-                members: c2,
+                members: c2.into(),
             },
         ])
     };

@@ -252,7 +252,7 @@ pub enum ExternalEvidence {
     AudienceSource {
         provider: String,
         selector: String,
-        members: Result<Vec<ReaderId>, crate::events::NoAnswerClass>,
+        members: Result<appa_engine::audience::Roster, crate::events::NoAnswerClass>,
     },
     MemberLookup {
         provider: String,
@@ -617,6 +617,9 @@ impl From<&appa_engine::audience::EvidenceRefusal> for ReplayRefusalClass {
             }
             appa_engine::audience::EvidenceRefusal::DuplicateMember { .. } => {
                 ReplayRefusalClass("evidence_duplicate_member")
+            }
+            appa_engine::audience::EvidenceRefusal::UnresolvedRoster { .. } => {
+                ReplayRefusalClass("evidence_unresolved_roster")
             }
             appa_engine::audience::EvidenceRefusal::UnroutableSelector { .. } => {
                 ReplayRefusalClass("evidence_unroutable_selector")
@@ -3812,6 +3815,9 @@ fn refusal_class(refusal: &appa_engine::audience::EvidenceRefusal) -> String {
         }
         EvidenceRefusal::UnroutableSelector { provider, selector } => {
             format!("no registered audience source serves selector {provider}:{selector}")
+        }
+        EvidenceRefusal::UnresolvedRoster { provider, selector } => {
+            format!("the member list of selector {provider}:{selector} is missing from the record")
         }
         EvidenceRefusal::UnroutableLookup { provider, .. } => {
             format!("no registered audience provider {provider} serves a member lookup")

@@ -1,6 +1,10 @@
 //! The stored batch encoding, and the read that rebuilds a [`Log`] from its batches. Both
 //! backends store and read the same bytes.
 
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+
+use appa_engine::audience::{Roster, RosterDigest};
 use appa_engine::fact::{Fact, TrajectoryOpening};
 use appa_engine::profile::{PolicyFileKey, PolicyRevision};
 use appa_engine::value::TrajectoryId;
@@ -38,6 +42,120 @@ pub(crate) fn encode(facts: &[Fact], host: Option<&HostObservation>) -> Vec<u8> 
         None => serde_json::to_vec(facts).expect(expectation),
         Some(host) => serde_json::to_vec(&HostRowRef { facts, host }).expect(expectation),
     }
+}
+
+/// `facts` as a batch after `based_on` stores them: a member list the log already holds, or
+/// that an earlier record of the batch carries, is written by digest alone.
+///
+/// A list shorter than its reference stays inline. A fact naming a list by digest that
+/// neither the log nor an earlier record of the batch holds is refused: its family would
+/// not read back.
+pub(crate) fn encode_after(
+    based_on: &Log,
+    facts: &[Fact],
+    host: Option<&HostObservation>,
+) -> Result<Vec<u8>, UnresolvedRoster> {
+    let mut written: HashSet<RosterDigest> = HashSet::new();
+    let mut stored: Vec<Cow<'_, Fact>> = Vec::with_capacity(facts.len());
+    for fact in facts {
+        let rosters = fact
+            .pinned_evidence()
+            .map(|evidence| {
+                evidence
+                    .sources
+                    .iter()
+                    .map(|claims| &claims.members)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let mut by_digest = Vec::new();
+        for (index, roster) in rosters.into_iter().enumerate() {
+            let held = based_on.data.rosters.contains_key(&roster.digest()) || written.contains(&roster.digest());
+            match roster.readers() {
+                None if held => {}
+                None => return Err(UnresolvedRoster),
+                Some(readers) if held && encoded_len(readers) > REFERENCE_LEN => by_digest.push(index),
+                Some(_) => {
+                    written.insert(roster.digest());
+                }
+            }
+        }
+        if by_digest.is_empty() {
+            stored.push(Cow::Borrowed(fact));
+            continue;
+        }
+        let mut fact = fact.clone();
+        let evidence = fact
+            .audience_evidence_mut()
+            .expect("a fact with pinned rosters has mutable evidence");
+        for (index, roster) in evidence.rosters_mut().enumerate() {
+            if by_digest.contains(&index) {
+                *roster = roster.by_digest();
+            }
+        }
+        stored.push(Cow::Owned(fact));
+    }
+    Ok(encode_records(&stored, host))
+}
+
+/// A batch named a member list by digest that its family does not hold.
+#[derive(Debug)]
+pub(crate) struct UnresolvedRoster;
+
+/// The encoded length of `{"same_as":"<64 hex>"}`.
+const REFERENCE_LEN: usize = 76;
+
+fn encode_records(facts: &[Cow<'_, Fact>], host: Option<&HostObservation>) -> Vec<u8> {
+    #[derive(serde::Serialize)]
+    struct Row<'a> {
+        facts: &'a [Cow<'a, Fact>],
+        host: &'a HostObservation,
+    }
+    let expectation = "records serialize: every field is a serde type with no float or map key";
+    match host {
+        None => serde_json::to_vec(facts).expect(expectation),
+        Some(host) => serde_json::to_vec(&Row { facts, host }).expect(expectation),
+    }
+}
+
+/// Resolve every member list `record` names by digest from the lists the log holds, and
+/// share every list it carries inline with an equal one already held. Returns the encoded
+/// bytes of the inline lists that became shared, which the log no longer retains.
+fn share_rosters(
+    rosters: &mut HashMap<RosterDigest, Roster>,
+    record: &mut Record,
+    seq: u64,
+) -> Result<usize, ReadError> {
+    let mut shared = 0usize;
+    for evidence in record.facts.iter_mut().filter_map(Fact::audience_evidence_mut) {
+        for roster in evidence.rosters_mut() {
+            match (rosters.get(&roster.digest()), roster.readers()) {
+                (Some(held), inline) => {
+                    if let Some(readers) = inline {
+                        shared = shared.saturating_add(encoded_len(readers));
+                    }
+                    roster.share(held);
+                }
+                (None, Some(_)) => {
+                    rosters.insert(roster.digest(), roster.clone());
+                }
+                (None, None) => {
+                    return Err(ReadError::Undecodable {
+                        seq,
+                        detail: "a record names a member list the log does not hold".to_string(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(shared)
+}
+
+fn encoded_len(readers: &[appa_engine::label::ReaderId]) -> usize {
+    readers
+        .iter()
+        .map(|reader| reader.as_str().len().saturating_add(3))
+        .fold(0usize, usize::saturating_add)
 }
 
 /// Which of the two shapes the stored row at `seq` is, from its first token. A row that is
@@ -174,9 +292,11 @@ pub(crate) fn open_log(root: &TrajectoryId, first: &[u8], policy_file: Vec<u8>) 
         policy_file,
         host: Vec::new(),
         retained_batch_bytes: 0,
+        rosters: HashMap::new(),
     };
+    let shared = share_rosters(&mut data.rosters, &mut record, 0)?;
     appa_engine::fact::detach_batch_bodies(&mut record.facts, 0, appa_engine::value::DETACH_AT);
-    push(&mut data, record, first.len());
+    push(&mut data, record, first.len().saturating_sub(shared));
     Ok(Log {
         data: std::sync::Arc::new(data),
         lineage: None,
@@ -189,8 +309,9 @@ pub(crate) fn open_log(root: &TrajectoryId, first: &[u8], policy_file: Vec<u8>) 
 pub(crate) fn push_batch(log: &mut Log, batch: &[u8]) -> Result<(), ReadError> {
     let data = std::sync::Arc::make_mut(&mut log.data);
     let mut record = decode(data.basis, batch)?;
+    let shared = share_rosters(&mut data.rosters, &mut record, data.basis)?;
     appa_engine::fact::detach_batch_bodies(&mut record.facts, data.basis, appa_engine::value::DETACH_AT);
-    push(data, record, batch.len());
+    push(data, record, batch.len().saturating_sub(shared));
     Ok(())
 }
 
@@ -613,5 +734,158 @@ mod tests {
             decoded(&root(), batches, crate::tests::POLICY.as_bytes().to_vec()),
             Err(ReadError::Undecodable { seq: 2, .. })
         ));
+    }
+
+    fn roster(count: usize) -> Vec<appa_engine::label::ReaderId> {
+        (0..count)
+            .map(|i| appa_engine::label::ReaderId::new(format!("member-{i}@corp.example")))
+            .collect()
+    }
+
+    fn ruling(readers: &[appa_engine::label::ReaderId]) -> Fact {
+        Fact::Ruling {
+            trajectory: root(),
+            dispatch: DispatchId::new(
+                root(),
+                serde_json::from_value(serde_json::json!("ab".repeat(32))).expect("a digest decodes"),
+                0,
+            ),
+            plan: appa_engine::plan::PlanId::new(0),
+            authority: appa_engine::names::AuthorityName::new("reviewer"),
+            covers: vec![],
+            reviewed: appa_engine::execute::AuthorityReview {
+                tool: appa_engine::value::ToolName::new("note"),
+                trajectory_label: Label::new(Trust::new(1), Audience::public()),
+            },
+            evidence: appa_engine::audience::AudienceEvidence {
+                sources: vec![appa_engine::audience::SourceClaims {
+                    provider: "corp".to_string(),
+                    selector: "members".to_string(),
+                    members: readers.to_vec().into(),
+                }],
+                lookups: vec![],
+            },
+        }
+    }
+
+    fn opened_log() -> Log {
+        open_log(
+            &root(),
+            &encode(&crate::tests::opening(&root()), None),
+            crate::tests::POLICY.as_bytes().to_vec(),
+        )
+        .expect("the opening decodes")
+    }
+
+    fn mentions(bytes: &[u8], reader: &appa_engine::label::ReaderId) -> usize {
+        String::from_utf8_lossy(bytes).matches(reader.as_str()).count()
+    }
+
+    fn shared_readers(fact: &Fact) -> std::sync::Arc<[appa_engine::label::ReaderId]> {
+        let mut fact = fact.clone();
+        let evidence = fact.audience_evidence_mut().expect("a ruling pins evidence");
+        let roster = evidence.rosters_mut().next().expect("the ruling pins one roster");
+        std::sync::Arc::clone(roster.readers().expect("a decoded roster is resolved"))
+    }
+
+    #[test]
+    fn a_family_stores_each_member_list_once_and_reads_it_back_whole() {
+        let members = roster(500);
+        let mut log = opened_log();
+        let first = encode_after(&log, &[ruling(&members), ruling(&members)], None).expect("the batch encodes");
+        assert_eq!(mentions(&first, &members[0]), 1, "a batch writes a repeated list once");
+        push_batch(&mut log, &first).expect("the first batch decodes");
+        let second = encode_after(&log, &[ruling(&members)], None).expect("the batch encodes");
+        assert_eq!(
+            mentions(&second, &members[0]),
+            0,
+            "a later batch names a held list by digest"
+        );
+        push_batch(&mut log, &second).expect("the second batch decodes");
+
+        let rulings = &log.facts()[log.facts().len() - 3..];
+        assert!(rulings.iter().all(|fact| *fact == ruling(&members)));
+        let readers = shared_readers(&rulings[0]);
+        assert_eq!(&*readers, members.as_slice());
+        assert!(
+            rulings
+                .iter()
+                .all(|fact| std::sync::Arc::ptr_eq(&shared_readers(fact), &readers))
+        );
+    }
+
+    #[test]
+    fn inline_copies_an_earlier_build_wrote_are_shared_and_charged_once() {
+        let members = roster(500);
+        let copies = encode(&[ruling(&members), ruling(&members), ruling(&members)], None);
+        let mut log = opened_log();
+        let before = log.retained_bytes();
+        push_batch(&mut log, &copies).expect("inline copies decode");
+
+        let readers = shared_readers(log.facts().last().expect("the batch landed"));
+        let rulings = &log.facts()[log.facts().len() - 3..];
+        assert!(
+            rulings
+                .iter()
+                .all(|fact| std::sync::Arc::ptr_eq(&shared_readers(fact), &readers))
+        );
+        assert!(
+            log.retained_bytes() - before < copies.len() / 2,
+            "only one copy of the list counts toward the retained bytes"
+        );
+    }
+
+    fn by_digest(fact: &Fact) -> Fact {
+        let mut fact = fact.clone();
+        let evidence = fact.audience_evidence_mut().expect("a ruling pins evidence");
+        for roster in evidence.rosters_mut() {
+            *roster = roster.by_digest();
+        }
+        fact
+    }
+
+    #[test]
+    fn a_record_naming_a_list_the_family_never_stored_refuses_the_read() {
+        let mut log = opened_log();
+        let dangling = encode(&[by_digest(&ruling(&roster(500)))], None);
+        assert!(matches!(
+            push_batch(&mut log, &dangling),
+            Err(ReadError::Undecodable { seq: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn a_batch_naming_a_list_its_family_does_not_hold_is_refused() {
+        let log = opened_log();
+        assert!(encode_after(&log, &[by_digest(&ruling(&roster(500)))], None).is_err());
+    }
+
+    #[test]
+    fn a_list_shorter_than_its_reference_stays_inline() {
+        let members = roster(1);
+        let mut log = opened_log();
+        let first = encode_after(&log, &[ruling(&members)], None).expect("the batch encodes");
+        push_batch(&mut log, &first).expect("the first batch decodes");
+        let second = encode_after(&log, &[ruling(&members)], None).expect("the batch encodes");
+        assert_eq!(mentions(&second, &members[0]), 1);
+    }
+
+    /// Stored references must keep resolving after an upgrade: the digest of a list is frozen.
+    #[test]
+    fn a_stored_reference_resolves_by_its_frozen_digest() {
+        let members = [
+            appa_engine::label::ReaderId::new("a@corp.example"),
+            appa_engine::label::ReaderId::new("b@corp.example"),
+        ];
+        let inline = serde_json::to_string(&ruling(&members)).expect("a ruling serializes");
+        let reference = inline.replace(
+            r#"["a@corp.example","b@corp.example"]"#,
+            r#"{"same_as":"c5b90a37fce004bc613b74b193b9ca01154ff040f55ddefe399386cb8204aaeb"}"#,
+        );
+        assert_ne!(inline, reference, "the fixture names the list by digest");
+        let mut log = opened_log();
+        push_batch(&mut log, format!("[{inline}]").as_bytes()).expect("the inline list decodes");
+        push_batch(&mut log, format!("[{reference}]").as_bytes()).expect("the frozen digest resolves");
+        assert_eq!(log.facts().last(), Some(&ruling(&members)));
     }
 }

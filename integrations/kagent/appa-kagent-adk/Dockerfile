@@ -54,10 +54,14 @@ ARG TARGETARCH
 # (CVE-2026-63073), so it goes. Both venvs reach Python through the
 # /python/cpython-3.13-linux-<arch>-gnu link uv made, so repointing it moves
 # them to the new interpreter; their packages are unchanged.
+# The base's world file pins ca-certificates-bundle and zlib to exact
+# versions, which apk upgrade keeps, so apk add raises those pins.
 USER root
 COPY --from=cpython --chown=python:pythongroup /out/ /python/
 RUN apk del --no-cache openssl \
  && apk upgrade --no-cache curl libcurl-openssl4 libbrotlicommon1 libbrotlidec1 libbrotlienc1 \
+      ca-certificates libexpat1 \
+ && apk add --no-cache 'ca-certificates-bundle>=20260909-r3' 'zlib>=1.3.2.1_rc20260601-r0' \
  && case "${TARGETARCH}" in amd64) arch=x86_64 ;; arm64) arch=aarch64 ;; *) exit 1 ;; esac \
  && ln -sfn "/python/cpython-3.13.18-linux-${arch}-gnu" "/python/cpython-3.13-linux-${arch}-gnu" \
  && rm -rf "/python/cpython-3.13.13-linux-${arch}-gnu" \
@@ -65,6 +69,12 @@ RUN apk del --no-cache openssl \
  && /.kagent/.venv/bin/python -c 'import sys, ssl, kagent.adk; assert sys.version_info[:3] == (3, 13, 18), sys.version' \
  && /.kagent/sandbox-venv/bin/python -c 'import sys; assert sys.version_info[:3] == (3, 13, 18), sys.version'
 USER python
+# Newer releases of packages kagent locked in its venv. The base sets
+# UV_OFFLINE, so this one install goes online; the check keeps every
+# package's requirements satisfied.
+RUN UV_OFFLINE=0 uv pip install --python /.kagent/.venv/bin/python \
+      aiohttp==3.14.4 anyio==4.14.2 certifi==2026.10.18 urllib3==2.8.0 yarl==1.25.1 \
+ && uv pip check --python /.kagent/.venv/bin/python
 COPY --from=wheel --chown=python:pythongroup /dist/ /tmp/appa-dist/
 RUN uv pip install --python /.kagent/.venv/bin/python --no-deps --offline /tmp/appa-dist/*.whl
 

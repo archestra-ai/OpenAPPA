@@ -97,8 +97,9 @@ impl ReturnPolicy {
     /// The policy under the trust chain a policy crossing arrives at. A crossing return's floor
     /// is a requirement, so a rank the arriving chain lacks rises rather than drops.
     pub(crate) fn cross(&mut self, crossing: &crate::label::TrustCrossing) {
-        if let ReturnPolicy::Crossing(returned) = self {
-            returned.floor.cross_floor(crossing);
+        match self {
+            ReturnPolicy::Crossing(CrossingReturn { floor, sanitizer: _ }) => floor.cross_floor(crossing),
+            ReturnPolicy::Void | ReturnPolicy::Deferred => {}
         }
     }
 }
@@ -202,8 +203,13 @@ pub struct ForkSnapshot {
 impl ForkSnapshot {
     /// The snapshot under the trust chain a policy crossing arrives at.
     pub(crate) fn cross(&mut self, crossing: &crate::label::TrustCrossing) {
-        self.base.cross_value(crossing);
-        self.seed.cross_value(crossing);
+        let ForkSnapshot {
+            base,
+            inherited: _,
+            seed,
+        } = self;
+        base.cross_value(crossing);
+        seed.cross_value(crossing);
     }
 
     /// Freeze a basis: the base plus every contributing source with its label at this
@@ -372,6 +378,18 @@ impl ReleaseTerms {
         self.delta == contract.delta
             && self.tags == contract.tags
             && (self.forwards.is_none() || self.forwards == contract.forwards)
+    }
+
+    /// These terms under the chain `crossing` arrives at. Both deltas label values, so a rank
+    /// the arriving chain lacks drops to its lowest; audience atoms and tags name no rank.
+    pub(crate) fn cross(&mut self, crossing: &crate::label::TrustCrossing) {
+        let ReleaseTerms {
+            delta,
+            forwards,
+            tags: _,
+        } = self;
+        delta.cross(crossing);
+        forwards.cross(crossing);
     }
 }
 
@@ -681,6 +699,36 @@ impl Fact {
             | Fact::ProposalBatchDecided { evidence, .. }
             | Fact::OfferOpened { evidence, .. }
             | Fact::CallApproved { evidence, .. } => Some(evidence),
+            _ => None,
+        }
+    }
+
+    /// Every audience evidence this record pins, its provenance's included.
+    pub fn pinned_evidence(&self) -> Option<&crate::audience::AudienceEvidence> {
+        match self {
+            Fact::ValueAdmitted {
+                provenance: Provenance::ProviderRun { evidence, .. },
+                ..
+            } => Some(evidence),
+            other => other.audience_evidence(),
+        }
+    }
+
+    /// Every audience evidence this record pins, its provenance's included.
+    pub fn audience_evidence_mut(&mut self) -> Option<&mut crate::audience::AudienceEvidence> {
+        match self {
+            Fact::DispatchOpened { evidence, .. }
+            | Fact::Ruling { evidence, .. }
+            | Fact::OutputSanitizerBound { evidence, .. }
+            | Fact::CandidateDerived { evidence, .. }
+            | Fact::ChildReturn { evidence, .. }
+            | Fact::ProposalBatchDecided { evidence, .. }
+            | Fact::OfferOpened { evidence, .. }
+            | Fact::CallApproved { evidence, .. }
+            | Fact::ValueAdmitted {
+                provenance: Provenance::ProviderRun { evidence, .. },
+                ..
+            } => Some(evidence),
             _ => None,
         }
     }

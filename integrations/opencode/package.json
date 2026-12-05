@@ -8,15 +8,15 @@
   },
   "trustedDependencies": ["@opencode/cli"],
   "dependencies": {
-    "@opencode/plugin": "2.2.7",
-    "@opencode/schema": "2.2.7",
+    "@opencode/plugin": "2.4.1",
+    "@opencode/schema": "2.4.1",
     "effect": "4.1.0"
   },
   "devDependencies": {
     "@anthropic-ai/sandbox-runtime": "0.0.83",
-    "@opencode/cli": "2.2.7",
-    "@opencode/client": "2.2.7",
-    "@types/bun": "1.4.4",
+    "@opencode/cli": "2.4.1",
+    "@opencode/client": "2.4.1",
+    "@types/bun": "1.4.5",
     "typescript": "7.0.2"
   },
   "scripts": {

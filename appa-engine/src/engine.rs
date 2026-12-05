@@ -590,7 +590,7 @@ impl Engine {
         let sent = views.sent_label(dispatch).ok_or(TransitionError::UnknownDispatch)?;
         let contract = self.outcome_contract(&views, dispatch, call)?;
         Ok(sent
-            .combine(&crate::check::forwarded_label(&contract.contract))
+            .combine(&contract.forwarded_label())
             .combine(&contract.output_label()))
     }
 
@@ -1046,29 +1046,29 @@ impl Engine {
     }
 
     /// The contract a dispatch's outcome is judged under: see [`admit::OutcomeContract`].
-    fn dispatch_contract<'c>(
-        &'c self,
-        views: &'c Views<'c>,
+    fn dispatch_contract(
+        &self,
+        views: &Views<'_>,
         dispatch: &DispatchId,
-    ) -> Result<admit::OutcomeContract<'c>, TransitionError> {
+    ) -> Result<admit::OutcomeContract, TransitionError> {
         let call = views.dispatch_call(dispatch).ok_or(TransitionError::UnknownDispatch)?;
         self.outcome_contract(views, dispatch, call)
     }
 
     /// The contract `call`'s outcome is judged under. Its arguments are not checked again: the
     /// release checked them, under the policy that released the call.
-    fn outcome_contract<'c>(
-        &'c self,
+    fn outcome_contract(
+        &self,
         views: &Views<'_>,
         dispatch: &DispatchId,
-        call: &'c ResolvedCall,
-    ) -> Result<admit::OutcomeContract<'c>, TransitionError> {
+        call: &ResolvedCall,
+    ) -> Result<admit::OutcomeContract, TransitionError> {
         if self.registry.provider_run_annotation(call.tool()).is_some() {
             return Err(TransitionError::Call(EngineError::ProviderRunTool(
                 call.tool().as_str().to_string(),
             )));
         }
-        admit::outcome_contract(&self.registry, call, views.release_terms(dispatch))
+        admit::outcome_contract(&self.registry, call, views.pinned_release(dispatch))
             .ok_or(TransitionError::UnknownDispatch)
     }
 

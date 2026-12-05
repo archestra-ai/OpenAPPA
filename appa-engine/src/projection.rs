@@ -35,6 +35,32 @@ pub(crate) struct PreparedFork {
     denials: BTreeMap<CanonicalDigest, BTreeSet<AuthorityName>>,
 }
 
+impl AdmittedValue {
+    fn cross(&mut self, crossing: &crate::label::TrustCrossing) {
+        let AdmittedValue {
+            trajectory: _,
+            label,
+            provenance: _,
+            body: _,
+        } = self;
+        label.cross_value(crossing);
+    }
+}
+
+impl PreparedFork {
+    fn cross(&mut self, crossing: &crate::label::TrustCrossing) {
+        let PreparedFork {
+            parent: _,
+            snapshot,
+            return_policy,
+            kind: _,
+            denials: _,
+        } = self;
+        snapshot.cross(crossing);
+        return_policy.cross(crossing);
+    }
+}
+
 static MISSING_SOURCE: std::sync::LazyLock<Label> = std::sync::LazyLock::new(Label::bottom);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,6 +175,60 @@ pub(crate) struct Deferral {
 
 /// A pending return holds the frozen value; a settled one keeps only the parent's decision,
 /// which a retry reads back.
+impl RecordedCandidate {
+    /// The candidate under the chain `crossing` arrives at. A confined result's residual is
+    /// measured again against its dispatch's crossed bound, never crossed: crossing by rank
+    /// name need not keep the order of ranks, so a crossed narrowing is not the narrowing of
+    /// the crossed labels.
+    fn cross(&mut self, crossing: &crate::label::TrustCrossing, receiving_bounds: &OrdMap<DispatchId, Label>) {
+        let RecordedCandidate {
+            derived,
+            lineage: _,
+            evidence: _,
+            generation: _,
+        } = self;
+        match derived {
+            DerivedCandidate::Call {
+                source: _,
+                from: _,
+                call,
+                label,
+            } => {
+                call.cross(crossing);
+                label.cross_value(crossing);
+            }
+            DerivedCandidate::Result {
+                dispatch,
+                source: _,
+                from: _,
+                value,
+                residual,
+            } => {
+                value.label.cross_value(crossing);
+                let receiving = receiving_bounds
+                    .get(dispatch)
+                    .expect("a confined candidate's dispatch pinned its receiving bound");
+                *residual = crate::admit::confined_residual(receiving, &value.label);
+            }
+            DerivedCandidate::Return { source: _, value } => value.label.cross_value(crossing),
+        }
+    }
+}
+
+impl ReturnedChild {
+    fn cross(&mut self, crossing: &crate::label::TrustCrossing) {
+        let ReturnedChild { id: _, value } = self;
+        value.label.cross_value(crossing);
+    }
+}
+
+impl Deferral {
+    fn cross(&mut self, crossing: &crate::label::TrustCrossing) {
+        let Deferral { label, standing: _ } = self;
+        label.cross_value(crossing);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DeferralStanding {
     Pending(crate::value::ValueBody),
@@ -191,8 +271,8 @@ pub struct Projection {
     /// The label each dispatch that took a staged derivation sent: the derivation's
     /// substituted label, pinned as the dispatch took it.
     sent_labels: OrdMap<DispatchId, Label>,
-    /// The terms each dispatch's release pinned, with the effects it reserved.
-    release_terms: OrdMap<DispatchId, (crate::fact::ReleaseTerms, EffectSet)>,
+    /// What each dispatch's release pinned.
+    pinned_releases: OrdMap<DispatchId, PinnedRelease>,
     dispatch_evidence: OrdMap<DispatchId, AudienceEvidence>,
     subject_dispatches: OrdMap<crate::basis::SubjectKey, DispatchId>,
     observations: OrdMap<DispatchId, ObservedResult>,
@@ -240,6 +320,27 @@ pub struct Projection {
     /// takes, so a spent approval is never current again and scans skip it.
     unspent: OrdSet<crate::value::OfferId>,
     versions: crate::basis::Versions,
+}
+
+/// What a dispatch's release pinned, as this view reads it under its current trust chain: the
+/// record's terms, the effects it reserved, and the label of the held message its call reads.
+/// An outcome reads its labels here and never from the recorded call, whose pins keep the
+/// chain of the revision that wrote them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PinnedRelease {
+    pub(crate) terms: crate::fact::ReleaseTerms,
+    pub(crate) emits: EffectSet,
+    pub(crate) held: Option<Label>,
+}
+
+impl PinnedRelease {
+    fn cross(&mut self, crossing: &crate::label::TrustCrossing) {
+        let PinnedRelease { terms, emits: _, held } = self;
+        terms.cross(crossing);
+        if let Some(held) = held {
+            held.cross_value(crossing);
+        }
+    }
 }
 
 /// The call a [`Fact::DispatchOpened`] record dispatched, rebuilt from its fields.
@@ -330,7 +431,7 @@ impl Projection {
             dispatch_calls: Default::default(),
             receiving_bounds: Default::default(),
             sent_labels: Default::default(),
-            release_terms: Default::default(),
+            pinned_releases: Default::default(),
             dispatch_evidence: Default::default(),
             subject_dispatches: Default::default(),
             observations: Default::default(),
@@ -418,60 +519,106 @@ impl Projection {
     }
 
     /// Carry every label this projection decides from into the trust chain `crossing` arrives
-    /// at. Values, bounds, seeds and candidates cross as values; a fork's return floor crosses as
-    /// a requirement. What the log recorded as an identity — a call, an offer's plan, an
-    /// approval's terms — is not rewritten: it either still matches what the arriving policy
-    /// derives when it is used, or it retires there. A cached local fold is rebuilt from its
+    /// at. Values, bounds, seeds, pinned releases and candidates cross as values; a fork's
+    /// return floor crosses as a requirement. A staged call crosses the ranks its annotation
+    /// names, so the proposal that takes its derivation is compared with it under one chain.
+    /// What the log recorded as an identity is not rewritten: a decided batch and a released
+    /// call are named by their recorded bytes, and the revision that changes the chain retires
+    /// an offer's plan and an approval's terms. A cached local fold is rebuilt from its
     /// crossed terms, never crossed itself: crossing by rank name need not keep the order of
     /// ranks, so a crossed meet is not the meet of the crossed terms.
     pub(crate) fn cross(&mut self, crossing: &crate::label::TrustCrossing) {
-        for value in self.values.iter_mut() {
-            value.label.cross_value(crossing);
+        // Every field is named: a new one does not compile until it is crossed here or listed
+        // among the fields this view reads no label from.
+        let Projection {
+            values,
+            receiving_bounds,
+            sent_labels,
+            pinned_releases,
+            prepared,
+            child_returns,
+            deferrals,
+            resumed,
+            opening,
+            candidates,
+            // Rebuilt below from the crossed terms.
+            local_label,
+            local,
+            fork_of,
+            // Recorded identities: a repeat names its batch and its released call by the bytes
+            // the log holds, and reads no rank from them.
+            dispatch_calls: _,
+            decided: _,
+            // Retired by the revision that changes the chain.
+            offers: _,
+            approvals: _,
+            // No trust rank.
+            position: _,
+            effects: _,
+            open: _,
+            reservations: _,
+            origin_reservations: _,
+            closed: _,
+            occurrences: _,
+            dispatch_evidence: _,
+            subject_dispatches: _,
+            observations: _,
+            bound: _,
+            returns_by: _,
+            resumed_since_return: _,
+            ended: _,
+            bound_sanitizers: _,
+            withheld_outputs: _,
+            admitted_results: _,
+            denials: _,
+            principal: _,
+            auto_apply: _,
+            admissions: _,
+            unspent: _,
+            versions: _,
+        } = self;
+        for value in values.iter_mut() {
+            value.cross(crossing);
         }
-        each_mut(&mut self.receiving_bounds, |bound| bound.cross_value(crossing));
-        each_mut(&mut self.sent_labels, |label| label.cross_value(crossing));
-        each_mut(&mut self.release_terms, |(terms, _)| {
-            // Audience atoms stay symbolic across revisions; only trust ranks need crossing.
-            if let Some(trust) = &mut terms.delta.trust {
-                *trust = crossing.value(*trust);
-            }
-        });
-        each_mut(&mut self.prepared, |fork| {
-            fork.snapshot.cross(crossing);
-            fork.return_policy.cross(crossing);
-        });
-        for returned in self.child_returns.iter_mut() {
-            returned.value.label.cross_value(crossing);
+        each_mut(receiving_bounds, |bound| bound.cross_value(crossing));
+        each_mut(sent_labels, |label| label.cross_value(crossing));
+        each_mut(pinned_releases, |release| release.cross(crossing));
+        each_mut(prepared, |fork| fork.cross(crossing));
+        for returned in child_returns.iter_mut() {
+            returned.cross(crossing);
         }
-        each_mut(&mut self.deferrals, |deferral| deferral.label.cross_value(crossing));
-        each_mut(&mut self.resumed, |label| label.cross_value(crossing));
-        if let Some((_, label)) = self.opening.as_mut() {
+        each_mut(deferrals, |deferral| deferral.cross(crossing));
+        each_mut(resumed, |label| label.cross_value(crossing));
+        if let Some((_, label)) = opening.as_mut() {
             label.cross_value(crossing);
         }
-        each_mut(&mut self.candidates, |candidate| candidate.derived.cross(crossing));
-        let trajectories: Vec<TrajectoryId> = self.local_label.keys().cloned().collect();
+        each_mut(candidates, |candidate| candidate.cross(crossing, receiving_bounds));
+        // A standing confined candidate owes a residual: one that owes none is admitted by the
+        // act that derives it. A candidate the crossing leaves nothing to narrow is dropped, and
+        // the arriving revision derives its result again.
+        let settled: Vec<SubjectKey> = candidates
+            .iter()
+            .filter(|(_, candidate)| matches!(candidate.derived, DerivedCandidate::Result { residual: None, .. }))
+            .map(|(subject, _)| subject.clone())
+            .collect();
+        for subject in settled {
+            candidates.remove(&subject);
+        }
+        let trajectories: Vec<TrajectoryId> = local_label.keys().cloned().collect();
         for trajectory in trajectories {
-            let snapshot = self
-                .fork_of
+            let snapshot = fork_of
                 .get(&trajectory)
-                .and_then(|fork| self.prepared.get(fork))
+                .and_then(|fork| prepared.get(fork))
                 .map(|prepared| &prepared.snapshot);
             let base = match snapshot {
                 Some(snapshot) => Some(snapshot.base()),
-                None => self
-                    .opening
+                None => opening
                     .as_ref()
                     .filter(|(root, _)| *root == trajectory)
                     .map(|(_, starting)| starting),
             };
-            let rebuilt = rebuilt_local_label(
-                base,
-                snapshot,
-                self.resumed.get(&trajectory),
-                &self.values,
-                self.local.get(&trajectory),
-            );
-            self.local_label.insert(trajectory, rebuilt);
+            let rebuilt = rebuilt_local_label(base, snapshot, resumed.get(&trajectory), values, local.get(&trajectory));
+            local_label.insert(trajectory, rebuilt);
         }
     }
 
@@ -501,7 +648,7 @@ impl Projection {
             dispatch_calls,
             receiving_bounds,
             sent_labels,
-            release_terms,
+            pinned_releases,
             dispatch_evidence,
             subject_dispatches,
             observations,
@@ -717,7 +864,14 @@ impl Projection {
                 terms,
                 proposed_label: _,
             } => {
-                release_terms.insert(dispatch.clone(), (terms.clone(), proposed_effects.clone()));
+                pinned_releases.insert(
+                    dispatch.clone(),
+                    PinnedRelease {
+                        terms: terms.clone(),
+                        emits: proposed_effects.clone(),
+                        held: held.as_ref().map(|held| held.label.clone()),
+                    },
+                );
                 dispatch_calls.insert(dispatch.clone(), opened_call(tool, arguments, annotation, held));
                 receiving_bounds.insert(dispatch.clone(), receiving.clone());
                 dispatch_evidence.insert(dispatch.clone(), evidence.clone());
@@ -1624,10 +1778,9 @@ impl Views<'_> {
         self.projection.bound_sanitizers.get(dispatch)
     }
 
-    /// The terms this dispatch's release pinned and the effects it reserved; `None` for a
-    /// dispatch the family never opened.
-    pub(crate) fn release_terms(&self, dispatch: &DispatchId) -> Option<&(crate::fact::ReleaseTerms, EffectSet)> {
-        self.projection.release_terms.get(dispatch)
+    /// What this dispatch's release pinned; `None` for a dispatch the family never opened.
+    pub(crate) fn pinned_release(&self, dispatch: &DispatchId) -> Option<&PinnedRelease> {
+        self.projection.pinned_releases.get(dispatch)
     }
 
     /// Does this dispatch's result stay out of its trajectory? A plan withheld it at release, or
@@ -1840,6 +1993,151 @@ mod tests {
             None,
             "a decided call with no open offer and no unspent approval is history, not a standing act"
         );
+    }
+
+    /// `lookup` under the answer `classifier` gave it: results at the trust rank `rank`.
+    fn answered_at(rank: u8, call: &ResolvedCall) -> ResolvedCall {
+        call.clone()
+            .with_annotation(Some(crate::contract::PinnedAnnotation::new(
+                crate::names::AnnotatorName::new("classifier"),
+                call.digest(),
+                crate::contract::ProducedAnnotation {
+                    evidence: None,
+                    delta: crate::contract::Delta {
+                        trust: Some(Trust::new(rank)),
+                        audience: None,
+                    },
+                    forwards: crate::contract::Delta::NONE,
+                    emits: EffectSet::default(),
+                    requires: crate::contract::Requires::default(),
+                },
+            )))
+    }
+
+    /// The view of `log` after a revision added a rank below `low`.
+    fn with_a_rank_added_below_low(log: &[Fact]) -> Projection {
+        let chain =
+            |ranks: &[&str]| crate::registry::TrustChain::new(ranks.iter().map(|rank| rank.to_string()).collect());
+        let mut projection = build(log);
+        projection.cross(
+            &chain(&["untrusted", "low", "high"])
+                .crossing_to(&chain(&["untrusted", "added", "low", "high"]))
+                .expect("the chains differ"),
+        );
+        projection
+    }
+
+    /// A staged call stands for the call its Annotator answered. After a revision renumbers the
+    /// answered rank, a proposal carrying the same answer still takes the derivation.
+    #[test]
+    fn a_staged_call_is_taken_by_the_same_answer_after_its_rank_is_renumbered() {
+        let lookup = |id: u8| {
+            ResolvedCall::new(
+                ToolName::new("lookup"),
+                crate::params::test_arguments(&json!({ "id": id })),
+            )
+        };
+        let batch = crate::transition::ProposalBatchId::new("b1");
+        let subject = SubjectKey::Call {
+            trajectory: traj("a"),
+            batch: batch.clone(),
+            position: 0,
+        };
+        let rewritten = lookup(8);
+        let log = vec![
+            opened("a"),
+            Fact::ProposalBatchDecided {
+                trajectory: traj("a"),
+                batch: batch.clone(),
+                proposals: vec![answered_at(1, &lookup(7))],
+                spawn: None,
+                released: vec![],
+                evidence: crate::audience::AudienceEvidence::default(),
+            },
+            Fact::CandidateDerived {
+                trajectory: traj("a"),
+                subject: subject.clone(),
+                sanitizer: crate::names::SanitizerName::new("redact"),
+                derived: DerivedCandidate::Call {
+                    source: crate::value::RawResultDigest::of(b"7"),
+                    from: crate::value::OfferId::of_plan(
+                        &crate::value::BlockId::of_proposal(
+                            &crate::value::OfferNonce::new([7u8; 32]),
+                            &traj("a"),
+                            &batch,
+                            0,
+                            &lookup(7).digest(),
+                        ),
+                        0,
+                        b"plan",
+                    ),
+                    call: answered_at(1, &rewritten),
+                    label: Label::new(Trust::new(1), Audience::public()),
+                },
+                lineage: Default::default(),
+                evidence: crate::audience::AudienceEvidence::default(),
+            },
+        ];
+        let projection = with_a_rank_added_below_low(&log);
+        let family = traj("a");
+        let views = projection.view(&family);
+        let taken = |call: &ResolvedCall| -> Vec<SubjectKey> {
+            views
+                .call_candidates_for(call)
+                .map(|(subject, _)| subject.clone())
+                .collect()
+        };
+        assert_eq!(taken(&answered_at(2, &rewritten)), vec![subject]);
+        assert_eq!(taken(&answered_at(1, &rewritten)), vec![], "`added` is another answer");
+    }
+
+    /// A repeat names a decided batch, and the call it released, by the bytes the log recorded.
+    /// A crossing rewrites neither, so the same bytes still name them.
+    #[test]
+    fn a_decided_batch_keeps_its_recorded_identity_after_a_rank_is_renumbered() {
+        let lookup = ResolvedCall::new(
+            ToolName::new("lookup"),
+            crate::params::test_arguments(&json!({ "id": 7 })),
+        );
+        let batch = crate::transition::ProposalBatchId::new("b1");
+        let released = DispatchId::new(traj("a"), lookup.digest(), 0);
+        let opening = Fact::DispatchOpened {
+            terms: crate::fact::ReleaseTerms::none(),
+            trajectory: traj("a"),
+            dispatch: released.clone(),
+            tool: lookup.tool().clone(),
+            arguments: lookup.canonical_arguments().clone(),
+            proposed_label: Label::top(),
+            receiving: Label::top(),
+            proposed_effects: EffectSet::default(),
+            annotation: answered_at(1, &lookup).annotation().cloned(),
+            held: None,
+            subject: SubjectKey::Call {
+                trajectory: traj("a"),
+                batch: batch.clone(),
+                position: 0,
+            },
+            evidence: crate::audience::AudienceEvidence::default(),
+        };
+        let log = vec![
+            opened("a"),
+            Fact::ProposalBatchDecided {
+                trajectory: traj("a"),
+                batch: batch.clone(),
+                proposals: vec![answered_at(1, &lookup)],
+                spawn: None,
+                released: vec![released.clone()],
+                evidence: crate::audience::AudienceEvidence::default(),
+            },
+            opening,
+        ];
+        let projection = with_a_rank_added_below_low(&log);
+        let family = traj("a");
+        let views = projection.view(&family);
+        let repeated = answered_at(1, &lookup);
+        let decided = views.decided_batch(&batch).expect("the batch was decided");
+        assert_eq!(decided.payload, CanonicalDigest::of_batch([&repeated], None));
+        assert_eq!(views.dispatch_call(&released), Some(&repeated));
     }
 
     #[test]

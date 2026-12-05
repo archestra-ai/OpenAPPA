@@ -133,9 +133,9 @@ impl Session {
                     .held()
                     .cloned()
             });
-            Ok(held.map(|held| (held, context.engine().trust_chain().clone())))
+            Ok(held)
         })?;
-        let Some((held, chain)) = held else {
+        let Some(held) = held else {
             return Ok(());
         };
         let Ok(id) = crate::api::embedded::EmbeddedPeerId::parse(&held.id) else {
@@ -149,9 +149,11 @@ impl Session {
         else {
             return Ok(());
         };
+        // The row is the held message by its id and digest. Its label is not compared: a
+        // label names a rank in the chain of one revision.
         if row.recipient != self.trajectory.as_str()
             || row.status != appa_eventlog::embedded::EmbeddedStatus::Read
-            || crate::api::embedded::held_message(&row, &chain) != held
+            || row.digest != held.digest
         {
             return Ok(());
         }

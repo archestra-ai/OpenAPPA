@@ -62,7 +62,7 @@ name = "loopback_proxy"
 
 [dependencies]
 tower = { version = "0.5", features = ["util"], optional = true }
-rusqlite = { version = "0.41", default-features = false, features = ["bundled"] }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 appa-adapter-amp = { path = "../appa-adapter-amp" }
 appa-adapter-opencode = { path = "../appa-adapter-opencode" }
 appa-adapter-claude-code = { path = "../appa-adapter-claude-code" }
@@ -117,11 +117,12 @@ url = "2"
 # The report id: a v4 UUID the receiver stores one object under. A consult record's id is
 # a v7, so a host's dataset sorts by time.
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
+# Keep the Rig crates on the same minor: they exchange core and HTTP types.
 # Not rig-core's `rustls` feature: it pins reqwest to aws-lc-rs, which would put a
 # second crypto provider beside the workspace's ring. TLS still comes from reqwest.
-rig-core = { version = "0.46", default-features = false, features = ["reqwest"] }
-rig-agent = { version = "0.46", default-features = false }
-rig-reqwest = { version = "0.46", default-features = false }
+rig-core = { version = "0.47", default-features = false, features = ["reqwest"] }
+rig-agent = { version = "0.47", default-features = false }
+rig-reqwest = { version = "0.47", default-features = false }
 # Depended on only to name the crypto provider; see the workspace manifest.
 rustls = { workspace = true }
 regex = "1.13.1"
@@ -146,7 +147,7 @@ appa-eventlog = { workspace = true, features = ["fault-injection"] }
 # `start_paused`: a test that must exhaust a retry table should not spend the
 # table's backoff in real seconds.
 tokio = { workspace = true, features = ["test-util"] }
-jsonschema = { version = "0.61.1", default-features = false }
+jsonschema = { version = "0.63.1", default-features = false }
 # The elicitation round trip is only real with a real client on the
 # other end: these features exist for `tests/hitl_elicitation.rs` and
 # never ship in the binary.
