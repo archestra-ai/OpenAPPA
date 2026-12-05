@@ -5119,7 +5119,7 @@ fn return_instruction(
                 include_display_plan,
             );
             format!(
-                "  - Sanitize return via {} and declare floor (lower {lowerable} only on dimensions it does not raise):\n    {call}",
+                "  - Have sanitizer {} rewrite return and declare floor (lower {lowerable} only on dimensions it does not raise):\n    {call}",
                 terminal_safe(name.as_str()),
             )
         }
