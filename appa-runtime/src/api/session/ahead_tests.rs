@@ -509,10 +509,28 @@ async fn a_no_return_declaration_ahead_applies_to_the_next_spawn_and_rejects_a_l
         }
         other => panic!("expected void declaration to succeed, got {other:?}"),
     }
-    assert!(released(&spawn(a, Some("toolu-void")).await));
+    let Ok(ToolCallDecision::Allow { spawn: Some(fork), .. }) = spawn(a, Some("toolu-void")).await else {
+        panic!("expected void-declared spawn to release with a fork binding");
+    };
     assert_eq!(
         ahead(a).settlement(&root(), &host("r-void")),
         Some(AheadOutcome::Applied)
+    );
+    let child_session = a
+        .session(&root(), &root())
+        .expect("the root session opens")
+        .on_child_start(TrajectoryId("cc:root:void-child".to_string()), SpawnRef::Binding(fork))
+        .expect("the child binds to the void fork");
+    assert!(
+        matches!(
+            child_session.on_child_end(Some("not empty".to_string())).await,
+            Ok(ChildReturnDecision::Blocked { ref feedback, .. }) if feedback.contains("takes no return")
+        ),
+        "non-empty final return must be blocked on a void-declared child"
+    );
+    assert!(
+        matches!(child_session.on_child_end(None).await, Ok(ChildReturnDecision::NoValue)),
+        "empty final return closes the void-declared child cleanly"
     );
 }
 

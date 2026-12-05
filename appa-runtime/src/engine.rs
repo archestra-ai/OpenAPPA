@@ -2453,12 +2453,9 @@ impl RuntimeEngine {
         let append = decision.append.map(ValidatedFactBatch::into_unsealed);
         let then = match decision.follow_up {
             FollowUp::Offer(OfferFollowUp::Approved { call }) => Next::Approved {
+                rewritten: !views.offer_matches_original_proposal(&engine_offer, &call),
                 tool: call.tool().as_str().to_string(),
                 bytes: call.canonical_arguments().canonical_bytes().to_vec(),
-                rewritten: self
-                    .engine
-                    .offer_plan(view, trajectory, &engine_offer)
-                    .is_some_and(|plan| plan.hop().is_some()),
             },
             FollowUp::Offer(OfferFollowUp::Admitted { value }) => Next::PresentToModel(Presentation::Value {
                 value: self.body_text(&value)?.to_string(),
@@ -5528,7 +5525,6 @@ fn block_feedback_with_prior(
         reasons.extend(narrowing_feedback(narrowing, chain));
     }
     if !remedies.is_empty()
-        && !prior.seen_narrowing
         && let Some(impact) = &planned.narrowing_impact
     {
         // A policy can restrict dozens of tools at once; the first few say what kind of work stops.
@@ -5566,8 +5562,8 @@ fn block_feedback_with_prior(
     if has_return_decl {
         let mut reason = "Subagent return not yet declared; declare it first, then retry this call.".to_string();
         // Steer toward declaring ahead, so the next spawn meets no block for it. A fan-out spawn
-        // declares at its block. Omit after the first return-declaration block in this trajectory.
-        if !prior.seen_return_decl && spawn == Some(appa_engine::transition::SpawnKind::Single) {
+        // declares at its block.
+        if spawn == Some(appa_engine::transition::SpawnKind::Single) {
             let control = control_spelling(naming, presentation);
             reason.push_str(&format!(
                 " Next time, declare right before the subagent call: {control}(label: {}) for this session's label, \
@@ -5726,8 +5722,8 @@ fn fork_advice_text(advice: ForkAdvice, remedies_required: bool, sanitizer_offer
              floor + return sanitizer covering the narrowed dimensions."
         ),
         (FloorStanding::Unbound, false) => format!(
-            "Delegate {delegated} to a child/subagent with no return (unbounded; nothing crosses back), or declare a \
-             return floor covering the narrowing."
+            "Delegate {delegated} to a child/subagent with no return (unbounded; nothing crosses back — a raw return \
+             under a floor applies the narrowing here too)."
         ),
         (FloorStanding::Within, true) => format!(
             "This subagent's floor allows this change: accept it here, or delegate {delegated} to a further subagent \

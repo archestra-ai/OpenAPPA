@@ -3433,6 +3433,12 @@ impl Runtime {
         let Some(offer_id) = args.offer_id.clone() else {
             return self.declare(args, caller);
         };
+        if args.no_return {
+            return EventError::RemedyArguments {
+                detail: "`no_return` is only for declaring ahead without an `offer_id`; omit it when executing a quoted offer".to_string(),
+            }
+            .into();
+        }
         let (elicitation, expected_actor, presentation, strict_freshness) = match caller {
             RemedyCaller::Embedded {
                 actor, presentation, ..

@@ -1046,6 +1046,14 @@ impl TryFrom<DeclaredReturnRecord> for DeclaredReturn {
             DeclaredReturnRecord {
                 label,
                 return_schema,
+                no_return: true,
+                deferred: false,
+            } if label.is_some() || return_schema.is_some() => {
+                Err("a no-return declaration takes no `label` and no `return_schema`")
+            }
+            DeclaredReturnRecord {
+                label,
+                return_schema,
                 no_return,
                 deferred: false,
             } => Ok(DeclaredReturn::Arguments(DeclaredArguments {

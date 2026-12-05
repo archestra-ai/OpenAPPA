@@ -200,8 +200,9 @@ impl RuntimeTools {
                        the return right before a subagent call, with no tool call between: \
                        execute_remedy_plan(no_return: true) takes no return, or \
                        execute_remedy_plan(label: {}) keeps this session's label as the floor. \
-                       After execution succeeds, propose the call again with \
-                       exactly the arguments the reply gives, or receive the admitted output.")]
+                       After execution succeeds, re-propose the call with the same arguments \
+                       (or the rewritten arguments if the reply supplies them), or receive \
+                       the admitted output.")]
     pub async fn execute_remedy_plan(
         &self,
         Parameters(args): Parameters<ExecuteRemedyPlanArgs>,
@@ -328,8 +329,9 @@ impl RuntimeToolService {
                        the return right before a subagent call, with no tool call between: \
                        execute_remedy_plan(no_return: true) takes no return, or \
                        execute_remedy_plan(label: {}) keeps this session's label as the floor. \
-                       After execution succeeds, propose the call again with \
-                       exactly the arguments the reply gives, or receive the admitted output.")]
+                       After execution succeeds, re-propose the call with the same arguments \
+                       (or the rewritten arguments if the reply supplies them), or receive \
+                       the admitted output.")]
     pub async fn execute_remedy_plan(
         &self,
         Parameters(args): Parameters<ExecuteRemedyPlanArgs>,
