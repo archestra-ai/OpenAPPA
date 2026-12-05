@@ -5,8 +5,10 @@
 # `zona provision`. Safe to run again.
 #
 # Not .agents/setup: that one wires cloud credentials into the login profile,
-# and the VM holds none. gcloud and claude from mise.toml are left out for the
-# same reason: no cloud or Claude login in the VM. Rust comes from rustup's
+# and the VM holds none. gcloud from mise.toml is left out for the same
+# reason: no cloud login in the VM. claude is installed but never logged in:
+# the runtime's Claude checks get only an inference-only token from the
+# person's .env (see zona/env-override). Rust comes from rustup's
 # stable channel, as CI installs it: the locked dependencies need a newer rustc
 # than mise.toml pins.
 set -euo pipefail

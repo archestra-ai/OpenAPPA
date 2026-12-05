@@ -9,9 +9,9 @@
   },
   "commands": {
     "runtime": {
-      "run": "cargo build --locked --bin appa && PATH=$PWD/target/debug:$PATH target/debug/appa runtime --config appa.toml --db appa.db --listen 127.0.0.1:$ZONA_PORT_8788",
+      "run": "set -a && . ./.env && set +a && cargo build --locked --bin appa && PATH=$PWD/target/debug:$PATH target/debug/appa runtime --config appa.toml --db appa.db --listen 127.0.0.1:$ZONA_PORT_8788",
       "background": true,
-      "description": "This worktree's appa runtime, with the Claude Code plugin's default policy (log in once with: zona run claude)"
+      "description": "This worktree's appa runtime, with the Claude Code plugin's default policy (its Claude checks need CLAUDE_CODE_OAUTH_TOKEN in .env, from claude setup-token on the Mac)"
     },
     "setup": {
       "run": "mise run setup",

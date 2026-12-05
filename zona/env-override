@@ -10,3 +10,10 @@ APPA_RUNTIME_URL=http://127.0.0.1:$ZONA_PORT_8788
 # rustc than mise.toml pins), and gcloud needs a cloud login the VM
 # shouldn't hold.
 MISE_DISABLE_TOOLS=rust,gcloud
+
+# The runtime's Claude checks run `claude -p` in the VM with an inference-only
+# token (CLAUDE_CODE_OAUTH_TOKEN in your own .env, made on the Mac with
+# `claude setup-token`). Never a full Claude login: the VM holds no
+# credentials. This keeps Claude from trying to load the account's claude.ai
+# connections (Gmail, Slack, Drive), which that token can't open anyway.
+ENABLE_CLAUDEAI_MCP_SERVERS=false
