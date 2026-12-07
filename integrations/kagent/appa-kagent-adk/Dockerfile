@@ -76,8 +76,9 @@ RUN apk del --no-cache openssl \
 USER python
 # Newer releases of packages kagent locked in its venv. The base sets
 # UV_OFFLINE, so this one install goes online; the check keeps every
-# package's requirements satisfied.
-RUN UV_OFFLINE=0 uv pip install --python /.kagent/.venv/bin/python \
+# package's requirements satisfied. --no-cache keeps the downloaded wheels out
+# of the image: the base's uv cache sits in /.kagent/cache.
+RUN UV_OFFLINE=0 uv pip install --no-cache --python /.kagent/.venv/bin/python \
       aiohttp==3.14.4 anyio==4.14.2 certifi==2026.10.18 cryptography==50.0.0 \
       filelock==4.2.1 httplib2==0.32.0 joserfc==1.7.5 mcp==1.30.0 pyarrow==23.0.1 \
       pyasn1==0.6.5 pyjwt==2.14.0 pyopenssl==26.4.0 sqlparse==0.6.0 urllib3==2.8.0 \
