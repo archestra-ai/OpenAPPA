@@ -35,15 +35,23 @@ external authorities and sanitizers, never in the engine.
 as implemented, and is the reference for what a term means. Everything
 else, including the website docs, follows it.
 
-## No history, no compatibility
+## Current docs, compatible upgrades
 
-APPA owes nothing to its own past. Docs describe the current model only
-— no retired rules, no "formerly", no migration notes. Config and wire
-surfaces may break without shims or deprecation paths. Stored event logs
-are the exception: within the store's supported upgrade path, a later
-build must still decode the records an earlier build wrote, so an
-in-flight trajectory survives an upgrade. Families below an explicit
-cutoff (such as `LegacyFamily`) are refused, not shimmed.
+Docs describe the current model only — no retired rules, no "formerly",
+no migration notes in the docs themselves.
+
+APPA runs in production deployments, so an upgrade must not break them:
+
+- A policy that loads today keeps loading and keeps its decisions after an
+  upgrade. A new check on such a policy warns; it refuses only when
+  loading the policy would be unsafe.
+- A config or wire form is removed only after a release that accepts it
+  and warns about it. The breaking release says so in its commit, so the
+  CHANGELOG names the migration.
+- Stored event logs: within the store's supported upgrade path, a later
+  build must still decode the records an earlier build wrote, so an
+  in-flight trajectory survives an upgrade. Families below an explicit
+  cutoff (such as `LegacyFamily`) are refused, not shimmed.
 
 ## Policy & Algebra: IFC Monoids First
 
