@@ -71,8 +71,19 @@ pub async fn answer(runtime: &Runtime, adapter: &Adapter, principal: PrincipalSo
         Err(error) => return unfiled(&event, error),
     };
     let root = hook_root(&event).clone();
-    // The dispatcher refuses a call with an empty id; nothing that call carries lands first.
-    let refused_at_dispatch = matches!(&event, HookEvent::ToolCall { call_id: Some(id), .. } if id.is_empty());
+    // The dispatcher refuses a call with an empty id, and a named spawn with none; nothing
+    // either carries lands first.
+    let refused_at_dispatch = matches!(
+        &event,
+        HookEvent::ToolCall { call_id: Some(id), .. } if id.is_empty()
+    ) || matches!(
+        &event,
+        HookEvent::ToolCall {
+            call_id: None,
+            spawn: Some(SpawnKind::Single(SpawnNaming::Named)),
+            ..
+        }
+    );
     if let Some(inventory) = inventory
         && !refused_at_dispatch
         && let Err(answered) = observed(runtime, adapter, &event, &root, &inventory)
@@ -2241,6 +2252,37 @@ mod tests {
         }
     }
 
+    /// A served named spawn without a call id is refused before the inventory it carries lands,
+    /// as an empty call id is.
+    #[tokio::test]
+    async fn a_served_named_spawn_without_a_call_id_is_refused_before_its_inventory_is_observed() {
+        let dir = tempfile::tempdir().expect("a temp dir is creatable");
+        let runtime = open_runtime(&dir);
+        let adapter = appa_adapter_claude_code::adapter();
+        let opening = br#"{"protocol":1,"adapter":"claude-code","event":"session_start","root_id":"open","inventory":{"tools":[{"name":"Bash","tool":"Bash"}],"sources":[{"server":"builtin","status":"complete","dynamic":false}]}}"#;
+        let (status, reply) = answer(&runtime, &adapter, PrincipalSource::None, opening).await;
+        assert_eq!(status, 200, "the session opens: {reply}");
+        let open = TrajectoryId("cc:open".to_string());
+        let basis = runtime.log_basis(&open);
+
+        for (root_id, root) in [
+            ("open", open.clone()),
+            ("absent", TrajectoryId("cc:absent".to_string())),
+        ] {
+            let proposal = format!(
+                r#"{{"protocol":1,"adapter":"claude-code","event":"tool_call","root_id":"{root_id}","tool":"Task","spawn":true,"spawn_naming":"named","arguments":{{"prompt":"look it up"}},"inventory":{{"tools":[{{"name":"Task","tool":"Task"}}],"sources":[{{"server":"builtin","status":"complete","dynamic":false}}]}}}}"#
+            );
+            let (_, reply) = answer(&runtime, &adapter, PrincipalSource::None, proposal.as_bytes()).await;
+            assert_eq!(reply["decision"], "refuse", "{root_id}: {reply}");
+            assert_eq!(
+                runtime.log_basis(&open),
+                basis,
+                "{root_id}: the refusal appended nothing"
+            );
+            assert_eq!(runtime.status(&root).is_some(), root == open, "{root_id}: {reply}");
+        }
+    }
+
     /// A malformed proposal is an integrity refusal even when it also names a child's
     /// transcript: the guard reads only a call the dispatcher would judge.
     #[tokio::test]
@@ -4094,6 +4136,63 @@ mod tests {
             "{second:?}"
         );
         assert!(matches!(third, HookDecision::AllowCall { spawn: Some(_) }), "{third:?}");
+    }
+
+    /// An unnamed spawn held between two named ones waits for the first named one's child; the
+    /// second named one, which would release, is not kept waiting behind it.
+    #[tokio::test]
+    async fn a_held_unnamed_spawn_does_not_keep_a_later_named_one_waiting() {
+        let dir = tempfile::tempdir().expect("a temp dir is creatable");
+        let runtime = open_runtime(&dir);
+        let root = TrajectoryId("cc:s1".to_string());
+        for prompt in ["first", "second", "third", "fourth"] {
+            declared(&runtime, &root, prompt).await;
+        }
+        let HookDecision::AllowCall { spawn: Some(_) } = handle(&runtime, parallel_spawn(&root, "first", "a")).await
+        else {
+            panic!("the unnamed spawn releases");
+        };
+
+        let mut second = std::pin::pin!(handle(
+            &runtime,
+            parallel_spawn_as(&root, "second", "b", SpawnNaming::Named)
+        ));
+        let mut third = std::pin::pin!(handle(
+            &runtime,
+            parallel_spawn_as(&root, "third", "c", SpawnNaming::Unnamed)
+        ));
+        let mut fourth = std::pin::pin!(handle(
+            &runtime,
+            parallel_spawn_as(&root, "fourth", "d", SpawnNaming::Named)
+        ));
+        tokio::select! {
+            biased;
+            decided = &mut second => panic!("the named spawn is held behind the unnamed one, got {decided:?}"),
+            decided = &mut third => panic!("the unnamed spawn is held behind the unnamed one, got {decided:?}"),
+            decided = &mut fourth => panic!("the named spawn is held behind the unnamed one, got {decided:?}"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(handle(&runtime, started(&root, "cc:s1:a1")).await, HookDecision::Ack);
+        // Polled in arrival order, as the hooks' own tasks are woken.
+        let (mut second_decided, mut fourth_decided) = (None, None);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while second_decided.is_none() || fourth_decided.is_none() {
+                tokio::select! {
+                    biased;
+                    decided = &mut second, if second_decided.is_none() => second_decided = Some(decided),
+                    decided = &mut third => panic!("the unnamed spawn waits for the named child, got {decided:?}"),
+                    decided = &mut fourth, if fourth_decided.is_none() => fourth_decided = Some(decided),
+                }
+            }
+        })
+        .await
+        .expect("the later named spawn is not kept behind the held unnamed one");
+        for decided in [second_decided, fourth_decided] {
+            assert!(
+                matches!(decided, Some(HookDecision::AllowCall { spawn: Some(_) })),
+                "{decided:?}"
+            );
+        }
     }
 
     #[tokio::test]

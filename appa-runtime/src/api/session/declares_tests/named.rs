@@ -235,6 +235,20 @@ async fn a_return_declared_ahead_covers_one_named_spawn_and_the_next_is_decided_
         .on_tool_call_identified(call("fetch", 1), Some("toolu-1".to_string()), named(), None)
         .await;
     binding(first);
+    let log = runtime.inner.log(&root()).expect("the log reads");
+    let approved: Vec<_> = log
+        .facts()
+        .iter()
+        .filter_map(|fact| match fact {
+            Fact::CallApproved { occurrence, .. } => Some(occurrence.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        approved,
+        vec![Some(appa_engine::value::CallOccurrence::new("toolu-1"))],
+        "the declaration ahead is kept for the call that took it"
+    );
     let second = session(&runtime)
         .on_tool_call_identified(call("fetch", 2), Some("toolu-2".to_string()), named(), None)
         .await

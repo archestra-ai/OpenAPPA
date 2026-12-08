@@ -94,19 +94,21 @@ pub(in crate::api) fn single_spawn_waits(
     log: &appa_eventlog::Log,
     naming: SpawnNaming,
 ) -> bool {
-    let mut in_flight = engine.forks_in_flight(view).into_iter();
+    let in_flight = engine.forks_in_flight(view);
     match naming {
-        SpawnNaming::Unnamed => in_flight.next().is_some(),
-        SpawnNaming::Named => in_flight.any(|fork| fork_naming(log, &fork) == SpawnNaming::Unnamed),
+        SpawnNaming::Unnamed => !in_flight.is_empty(),
+        SpawnNaming::Named if in_flight.is_empty() => false,
+        SpawnNaming::Named => {
+            // One pass over the host records, however many forks wait: a spawn the host gave
+            // no call id has no binding, and its child names it no more than an unnamed one's.
+            let named: std::collections::HashSet<&appa_engine::value::DispatchId> = log
+                .call_bindings()
+                .filter(|binding| binding.naming == SpawnNaming::Named)
+                .map(|binding| binding.dispatch)
+                .collect();
+            in_flight.iter().any(|fork| !named.contains(fork.dispatch()))
+        }
     }
-}
-
-/// How the child of the spawn that prepared `fork` names it, as the spawn's own record says:
-/// unnamed for a spawn the host gave no call id.
-fn fork_naming(log: &appa_eventlog::Log, fork: &appa_engine::value::ForkId) -> SpawnNaming {
-    log.call_bindings()
-        .find(|binding| binding.dispatch == fork.dispatch())
-        .map_or(SpawnNaming::Unnamed, |binding| binding.naming)
 }
 
 pub(super) const REPLAY_LIMIT: u32 = 8;

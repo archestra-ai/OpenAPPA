@@ -38,7 +38,8 @@ struct FamilyHolds {
     /// Every engine append to the family wakes its held spawns: only an append moves a fork
     /// out of flight.
     appended: Notify,
-    /// One turn at a time, taken in arrival order, so held spawns release first come first.
+    /// One check at a time, taken in arrival order, so held spawns that can release do so first
+    /// come first.
     turn: Semaphore,
 }
 
@@ -112,17 +113,21 @@ impl Runtime {
         Run: Future<Output = Result<T, EventError>>,
     {
         let hold = self.inner.shared.spawn_holds.hold(root);
-        let Ok(Ok(_turn)) = tokio::time::timeout_at(until, hold.family.turn.acquire()).await else {
-            return Err(EventError::SpawnOutstanding);
-        };
         loop {
             // Registered before the check, so an append between the check and the wait wakes it.
             let mut appended = std::pin::pin!(hold.family.appended.notified());
             appended.as_mut().enable();
-            if !self.spawn_waits(root, naming)? {
-                match propose().await {
-                    Err(EventError::SpawnOutstanding) => {}
-                    decided => return decided,
+            {
+                // The turn covers one check and its proposal, never the wait: a spawn that still
+                // waits must not keep one that would release from being checked.
+                let Ok(Ok(_turn)) = tokio::time::timeout_at(until, hold.family.turn.acquire()).await else {
+                    return Err(EventError::SpawnOutstanding);
+                };
+                if !self.spawn_waits(root, naming)? {
+                    match propose().await {
+                        Err(EventError::SpawnOutstanding) => {}
+                        decided => return decided,
+                    }
                 }
             }
             if Instant::now() >= until {
