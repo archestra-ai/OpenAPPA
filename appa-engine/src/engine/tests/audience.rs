@@ -138,7 +138,13 @@ fn a_chain_only_output_sanitizer_is_offered_and_admitted_without_membership() {
 
 #[test]
 fn a_group_from_output_sanitizer_still_asks_for_exactly_the_members_its_derivation_needs() {
-    let e = open_engine_at(masking_config(group_audience("team"), &["team"]), internal_session());
+    let mut config = masking_config(group_audience("team"), &["team"]);
+    // `self` has a source, so its members are an ask the operation can answer.
+    config.audience.self_from = vec![crate::audience::SelectorSpec {
+        provider: "slack".to_string(),
+        selector: "user-group/me".to_string(),
+    }];
+    let e = open_engine_at(config, internal_session());
     let call = call("read", json!({}));
     let log = vec![opened(&e)];
     assert_eq!(
@@ -161,6 +167,39 @@ fn a_group_from_output_sanitizer_still_asks_for_exactly_the_members_its_derivati
             needed: vec![crate::label::SymbolicAtom::Chain(crate::label::ChainAudience::Self_)]
         }),
         "with the group answered, the exact comparison needs `self`'s members next — one ask at a time"
+    );
+}
+
+#[test]
+fn a_sanitizer_whose_from_no_source_can_settle_drops_out_and_leaves_the_rest_of_the_menu() {
+    // No source and no principal answers `self`: `self ⊇ @team` can never be decided, so
+    // the sanitizer does not apply, and the acceptance plan beside it is still offered.
+    let e = open_engine_at(masking_config(group_audience("team"), &["team"]), internal_session());
+    let call = call("read", json!({}));
+    let log = vec![opened(&e)];
+    let decided = e
+        .handle(
+            &viewing(&e, &log),
+            evidenced_batch(
+                "b1",
+                vec![raw(&call)],
+                source_evidence(vec![user_group("team", vec![])]),
+            ),
+        )
+        .expect("an unanswerable `from` is no ask");
+    let FollowUp::Proposals { blocked, .. } = decided.follow_up else {
+        panic!("the narrowing read blocks");
+    };
+    let plans: Vec<_> = blocked[0]
+        .block
+        .plans
+        .iter()
+        .filter_map(|plan| plan.executable())
+        .collect();
+    assert!(!plans.is_empty(), "the acceptance plan survives");
+    assert!(
+        plans.iter().all(|plan| plan.sanitizer().is_none()),
+        "the unsettled sanitizer is offered nowhere: {plans:?}"
     );
 }
 
