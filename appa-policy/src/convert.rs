@@ -256,6 +256,16 @@ impl RawDelta {
             Some(a) => Some(parse_delta_audience(&a, &format!("{ctx} delta audience"))?),
             None => None,
         };
+        // `public` is the audience fold identity, so this delta narrows nothing yet reads like a
+        // decision: an author who meant to mark a source confidential gets no protection. Warn
+        // rather than refuse, so a deployed policy keeps loading. The chain's highest named rank
+        // is not the trust analogue: it narrows a value below the fold identity, which matters
+        // when the value crosses into a chain that lacks that rank.
+        if matches!(audience, Some(DeltaAudience::Static(DeclaredAudience::Public))) {
+            tracing::warn!(
+                "{ctx}: `delta` audience `public` narrows nothing; omit it, or name the readers this source's data may reach"
+            );
+        }
         Ok(Delta { trust, audience })
     }
 
