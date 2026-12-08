@@ -49,7 +49,7 @@ pub(crate) enum Stop<T> {
 }
 #[cfg(feature = "daemon")]
 pub(super) use consult::gather_context;
-pub(super) use drive::RESOLUTION_ROUNDS;
+pub(super) use drive::{RESOLUTION_ROUNDS, single_spawn_waits};
 #[cfg(feature = "daemon")]
 pub(super) use remedy::reviews;
 

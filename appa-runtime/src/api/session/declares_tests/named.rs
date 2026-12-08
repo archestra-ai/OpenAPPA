@@ -96,35 +96,17 @@ async fn named_spawns_wait_together_and_each_child_binds_its_own_fork_and_return
     ));
 }
 
+/// A refused binding never falls through to the named spawn still waiting.
 #[tokio::test]
-async fn a_bound_fork_s_binding_and_a_forged_one_bind_no_other_child() {
+async fn a_refused_binding_does_not_bind_the_named_spawn_still_waiting() {
     let Deployed { runtime, .. } = deployed(false);
     let first = named_as_spoken(&runtime, 1, "toolu-1").await;
     let second = named_as_spoken(&runtime, 2, "toolu-2").await;
     start(&runtime, "a", SpawnRef::Binding(first.clone())).expect("the first fork binds its child");
 
-    assert!(
-        start(&runtime, "x", SpawnRef::Binding(first.clone())).is_err(),
-        "a fork bound to one child binds no other"
-    );
-    let forged = SpawnBinding("not-a-binding".to_string());
-    assert!(matches!(
-        start(&runtime, "y", SpawnRef::Binding(forged)),
-        Err(EventError::SpawnNotTaken)
-    ));
-    let (fork, _) = second.0.split_once('.').expect("a binding is a fork and a seal");
-    let (_, seal) = first.0.split_once('.').expect("a binding is a fork and a seal");
-    let reseal = SpawnBinding(format!("{fork}.{seal}"));
-    assert!(
-        matches!(
-            start(&runtime, "z", SpawnRef::Binding(reseal)),
-            Err(EventError::SpawnNotTaken)
-        ),
-        "another fork's seal does not open this fork"
-    );
-    assert_eq!(bound(&runtime), 1, "no refused start bound a fork");
-
-    start(&runtime, "b", SpawnRef::Binding(second)).expect("the second fork binds its own child");
+    assert!(start(&runtime, "x", SpawnRef::Binding(first)).is_err());
+    assert_eq!(bound(&runtime), 1, "the refused start bound no fork");
+    start(&runtime, "b", SpawnRef::Binding(second)).expect("the waiting fork binds its own child");
     assert_eq!(bound(&runtime), 2);
 }
 

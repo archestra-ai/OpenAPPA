@@ -945,9 +945,13 @@ impl Dispatcher<'_> {
         prompt: Option<PromptKey>,
         ruling: Option<Ruling>,
     ) -> HookDecision {
-        // No host call id is empty; refused before the settle below closes anything.
+        // No host call id is empty, and a named spawn carries one; both refused before the
+        // settle below closes anything or the actor's root opens.
         if call_id.as_deref() == Some("") {
             return fold(EventError::CallIdReused, Refusal::Deny);
+        }
+        if call_id.is_none() && proposing.spawn() == Some(SpawnKind::Single(SpawnNaming::Named)) {
+            return fold(EventError::NamedSpawnUnkeyed, Refusal::Deny);
         }
         let hold_until = tokio::time::Instant::now() + SPAWN_HOLD;
         let missing_start = MissingStart::OpenLate {
@@ -1008,9 +1012,8 @@ impl Dispatcher<'_> {
             })
         };
         let decided = match (proposing.spawn(), propose().await) {
-            // Refused only behind a spawn whose child may name none, so held until that binds.
-            (Some(SpawnKind::Single(_)), Err(EventError::SpawnOutstanding)) => {
-                self.runtime.hold_spawn(&actor.root, hold_until, propose).await
+            (Some(SpawnKind::Single(naming)), Err(EventError::SpawnOutstanding)) => {
+                self.runtime.hold_spawn(&actor.root, naming, hold_until, propose).await
             }
             (_, decided) => decided,
         };
@@ -4051,6 +4054,82 @@ mod tests {
             panic!("the held spawn releases once the unnamed one's child is bound");
         };
         assert_eq!(forks(&runtime, &root), 1);
+    }
+
+    #[tokio::test]
+    async fn named_spawns_held_behind_an_unnamed_one_are_all_released_once_it_binds() {
+        let dir = tempfile::tempdir().expect("a temp dir is creatable");
+        let runtime = open_runtime(&dir);
+        let root = TrajectoryId("cc:s1".to_string());
+        for prompt in ["first", "second", "third"] {
+            declared(&runtime, &root, prompt).await;
+        }
+        let HookDecision::AllowCall { spawn: Some(_) } = handle(&runtime, parallel_spawn(&root, "first", "a")).await
+        else {
+            panic!("the unnamed spawn releases");
+        };
+
+        let mut second = std::pin::pin!(handle(
+            &runtime,
+            parallel_spawn_as(&root, "second", "b", SpawnNaming::Named)
+        ));
+        let mut third = std::pin::pin!(handle(
+            &runtime,
+            parallel_spawn_as(&root, "third", "c", SpawnNaming::Named)
+        ));
+        tokio::select! {
+            biased;
+            decided = &mut second => panic!("the named spawn is held behind the unnamed one, got {decided:?}"),
+            decided = &mut third => panic!("the named spawn is held behind the unnamed one, got {decided:?}"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(handle(&runtime, started(&root, "cc:s1:a1")).await, HookDecision::Ack);
+        let (second, third) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(second, third)
+        })
+        .await
+        .expect("neither named spawn waits behind the other");
+        assert!(
+            matches!(second, HookDecision::AllowCall { spawn: Some(_) }),
+            "{second:?}"
+        );
+        assert!(matches!(third, HookDecision::AllowCall { spawn: Some(_) }), "{third:?}");
+    }
+
+    #[tokio::test]
+    async fn a_named_spawn_without_a_call_id_is_refused_before_its_root_opens() {
+        let dir = tempfile::tempdir().expect("a temp dir is creatable");
+        let runtime = open_runtime(&dir);
+        let root = TrajectoryId("cc:s1".to_string());
+        let HookEvent::ToolCall {
+            actor,
+            call,
+            spawn,
+            prompt,
+            ruling,
+            declares,
+            ..
+        } = parallel_spawn_as(&root, "first", "a", SpawnNaming::Named)
+        else {
+            unreachable!("a spawn is a tool call");
+        };
+        let unkeyed = HookEvent::ToolCall {
+            actor,
+            call,
+            call_id: None,
+            spawn,
+            prompt,
+            ruling,
+            declares,
+        };
+        assert!(matches!(
+            handle(&runtime, unkeyed).await,
+            HookDecision::Refuse {
+                class: appa_runtime_api::RefusalClass::Spawn,
+                ..
+            }
+        ));
+        assert!(runtime.status(&root).is_none(), "the refused call opened no root");
     }
 
     #[tokio::test]

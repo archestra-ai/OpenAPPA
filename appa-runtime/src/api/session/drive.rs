@@ -85,6 +85,30 @@ pub(super) fn child_runs_on<'a>(
         )
 }
 
+/// Whether a single spawn whose child names it as `naming` waits behind the family's single
+/// spawns in flight: behind any of them when its child may name none, and behind one whose
+/// child may name none otherwise. The one rule a release and a held spawn's recheck both read.
+pub(in crate::api) fn single_spawn_waits(
+    engine: &crate::engine::RuntimeEngine,
+    view: &EngineView,
+    log: &appa_eventlog::Log,
+    naming: SpawnNaming,
+) -> bool {
+    let mut in_flight = engine.forks_in_flight(view).into_iter();
+    match naming {
+        SpawnNaming::Unnamed => in_flight.next().is_some(),
+        SpawnNaming::Named => in_flight.any(|fork| fork_naming(log, &fork) == SpawnNaming::Unnamed),
+    }
+}
+
+/// How the child of the spawn that prepared `fork` names it, as the spawn's own record says:
+/// unnamed for a spawn the host gave no call id.
+fn fork_naming(log: &appa_eventlog::Log, fork: &appa_engine::value::ForkId) -> SpawnNaming {
+    log.call_bindings()
+        .find(|binding| binding.dispatch == fork.dispatch())
+        .map_or(SpawnNaming::Unnamed, |binding| binding.naming)
+}
+
 pub(super) const REPLAY_LIMIT: u32 = 8;
 
 /// What an append binds beside its facts: a proposal's host call id, the prompt a fan-out
@@ -285,24 +309,8 @@ impl Decided<'_> {
         }
     }
 
-    /// Whether a single spawn whose child names it as `naming` waits behind the family's
-    /// single spawns in flight: behind any of them when its child may name none, and behind
-    /// one whose child may name none otherwise.
     fn single_spawn_waits(&self, naming: SpawnNaming) -> bool {
-        let mut in_flight = self.engine().forks_in_flight(self.view).into_iter();
-        match naming {
-            SpawnNaming::Unnamed => in_flight.next().is_some(),
-            SpawnNaming::Named => in_flight.any(|fork| self.fork_naming(&fork) == SpawnNaming::Unnamed),
-        }
-    }
-
-    /// How the child of the spawn that prepared `fork` names it, as the spawn's own record
-    /// says: unnamed for a spawn the host gave no call id.
-    fn fork_naming(&self, fork: &appa_engine::value::ForkId) -> SpawnNaming {
-        self.log
-            .call_bindings()
-            .find(|binding| binding.dispatch == fork.dispatch())
-            .map_or(SpawnNaming::Unnamed, |binding| binding.naming)
+        single_spawn_waits(self.engine(), self.view, self.log, naming)
     }
 
     /// The host's record of this decision: the call id the dispatch it opens is bound to, or
