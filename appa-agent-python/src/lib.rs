@@ -11,7 +11,7 @@ use appa_runtime::config::{Config, HostDefaults};
 use appa_runtime::hooks;
 use appa_runtime_api::{
     ADVERTISED_CONTROL_TOOL, Actor, HookDecision, HookEvent, OfferedReturn, OpenCalls, Outcome, OutcomeBody, Outcomes,
-    ProposedCall, RefusalClass, RetryHint, SpawnBinding, SpawnKind, SpawnRef, ToolOutcome, TrajectoryId,
+    ProposedCall, RefusalClass, RetryHint, SpawnBinding, SpawnKind, SpawnNaming, SpawnRef, ToolOutcome, TrajectoryId,
     canonical_tool_name, is_reserved_tool_name,
 };
 use pyo3::create_exception;
@@ -462,7 +462,7 @@ impl SessionInner {
             actor: self.actor(child),
             call: call.clone(),
             call_id: call_id.map(str::to_string),
-            spawn: spawn.then_some(SpawnKind::Single),
+            spawn: spawn.then_some(SpawnKind::Single(SpawnNaming::Unnamed)),
             prompt: None,
             ruling: None,
             declares: None,

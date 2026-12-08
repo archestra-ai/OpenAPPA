@@ -5,8 +5,8 @@ use appa_engine::label::ReaderId;
 use appa_engine::value::DispatchId as EngineDispatchId;
 use appa_runtime_api::{
     Accepted, Actor, Adapter, HookDecision, HookEvent, OpenCalls, Outcomes, ParseRefusal, PeerAddress, PeerFrame,
-    PrincipalSource, PromptKey, ProposedCall, RetryHint, Ruling, SessionSettings, SessionTitle, SpawnKind, SpawnRef,
-    StartKind, ToolOutcome, TrajectoryId, WireDecision, WireEvent,
+    PrincipalSource, PromptKey, ProposedCall, RetryHint, Ruling, SessionSettings, SessionTitle, SpawnKind, SpawnNaming,
+    SpawnRef, StartKind, ToolOutcome, TrajectoryId, WireDecision, WireEvent,
 };
 
 use crate::api::peer::{PeerSend, Received, SEND_MESSAGE};
@@ -27,8 +27,9 @@ fn wire(decision: &HookDecision) -> serde_json::Value {
 /// closed.
 type Answered = (u16, serde_json::Value);
 
-/// How long after its hook arrived a single spawn proposed while another waits for its child
-/// is still decided again rather than refused as outstanding. Half the hook's authorization
+/// How long after its hook arrived a single spawn refused as outstanding — an unnamed one
+/// proposed while another waits for its child, or a named one while an unnamed one waits —
+/// is still decided again rather than refused. Half the hook's authorization
 /// budget, so the decision that releases it still fits in the other half.
 const SPAWN_HOLD: std::time::Duration = std::time::Duration::from_secs(60);
 #[cfg(feature = "daemon")]
@@ -70,8 +71,19 @@ pub async fn answer(runtime: &Runtime, adapter: &Adapter, principal: PrincipalSo
         Err(error) => return unfiled(&event, error),
     };
     let root = hook_root(&event).clone();
-    // The dispatcher refuses a call with an empty id; nothing that call carries lands first.
-    let refused_at_dispatch = matches!(&event, HookEvent::ToolCall { call_id: Some(id), .. } if id.is_empty());
+    // The dispatcher refuses a call with an empty id, and a named spawn with none; nothing
+    // either carries lands first.
+    let refused_at_dispatch = matches!(
+        &event,
+        HookEvent::ToolCall { call_id: Some(id), .. } if id.is_empty()
+    ) || matches!(
+        &event,
+        HookEvent::ToolCall {
+            call_id: None,
+            spawn: Some(SpawnKind::Single(SpawnNaming::Named)),
+            ..
+        }
+    );
     if let Some(inventory) = inventory
         && !refused_at_dispatch
         && let Err(answered) = observed(runtime, adapter, &event, &root, &inventory)
@@ -725,8 +737,8 @@ async fn dispatch_event(
             // control call included, is refused here, before the call writes anything.
             let proposing = match (spawn, declares) {
                 (spawn, None) => Proposing::Plain(spawn),
-                (Some(SpawnKind::Single), Some(declares)) if !is_control_tool(&call.tool) => {
-                    Proposing::Declaring(declares)
+                (Some(SpawnKind::Single(naming)), Some(declares)) if !is_control_tool(&call.tool) => {
+                    Proposing::Declaring(naming, declares)
                 }
                 (_, Some(_)) => return refuse(EventError::DeclaresOffSpawn),
             };
@@ -770,18 +782,18 @@ async fn dispatch_event(
 }
 
 /// What a proposed call starts as the host identified it, and the return a single spawn
-/// declares with it.
+/// declares with it, beside how its child names it.
 #[derive(Debug, Clone)]
 enum Proposing {
     Plain(Option<SpawnKind>),
-    Declaring(appa_runtime_api::DeclaredReturn),
+    Declaring(SpawnNaming, appa_runtime_api::DeclaredReturn),
 }
 
 impl Proposing {
     fn spawn(&self) -> Option<SpawnKind> {
         match self {
             Proposing::Plain(spawn) => *spawn,
-            Proposing::Declaring(_) => Some(SpawnKind::Single),
+            Proposing::Declaring(naming, _) => Some(SpawnKind::Single(*naming)),
         }
     }
 }
@@ -944,9 +956,13 @@ impl Dispatcher<'_> {
         prompt: Option<PromptKey>,
         ruling: Option<Ruling>,
     ) -> HookDecision {
-        // No host call id is empty; refused before the settle below closes anything.
+        // No host call id is empty, and a named spawn carries one; both refused before the
+        // settle below closes anything or the actor's root opens.
         if call_id.as_deref() == Some("") {
             return fold(EventError::CallIdReused, Refusal::Deny);
+        }
+        if call_id.is_none() && proposing.spawn() == Some(SpawnKind::Single(SpawnNaming::Named)) {
+            return fold(EventError::NamedSpawnUnkeyed, Refusal::Deny);
         }
         let hold_until = tokio::time::Instant::now() + SPAWN_HOLD;
         let missing_start = MissingStart::OpenLate {
@@ -997,16 +1013,18 @@ impl Dispatcher<'_> {
                 async move {
                     match proposing {
                         Proposing::Plain(spawn) => session.on_tool_call_identified(call, call_id, spawn, prompt).await,
-                        Proposing::Declaring(declares) => {
-                            session.on_spawn_declaring(call, call_id, prompt, declares).await
+                        Proposing::Declaring(naming, declares) => {
+                            session
+                                .on_spawn_declaring(call, call_id, naming, prompt, declares)
+                                .await
                         }
                     }
                 }
             })
         };
         let decided = match (proposing.spawn(), propose().await) {
-            (Some(SpawnKind::Single), Err(EventError::SpawnOutstanding)) => {
-                self.runtime.hold_spawn(&actor.root, hold_until, propose).await
+            (Some(SpawnKind::Single(naming)), Err(EventError::SpawnOutstanding)) => {
+                self.runtime.hold_spawn(&actor.root, naming, hold_until, propose).await
             }
             (_, decided) => decided,
         };
@@ -1917,7 +1935,9 @@ mod tests {
             },
             call: spawn_call(),
             call_id: None,
-            spawn: Some(appa_runtime_api::SpawnKind::Single),
+            spawn: Some(appa_runtime_api::SpawnKind::Single(
+                appa_runtime_api::SpawnNaming::Unnamed,
+            )),
             prompt: None,
             ruling: None,
             declares: None,
@@ -2232,6 +2252,37 @@ mod tests {
         }
     }
 
+    /// A served named spawn without a call id is refused before the inventory it carries lands,
+    /// as an empty call id is.
+    #[tokio::test]
+    async fn a_served_named_spawn_without_a_call_id_is_refused_before_its_inventory_is_observed() {
+        let dir = tempfile::tempdir().expect("a temp dir is creatable");
+        let runtime = open_runtime(&dir);
+        let adapter = appa_adapter_claude_code::adapter();
+        let opening = br#"{"protocol":1,"adapter":"claude-code","event":"session_start","root_id":"open","inventory":{"tools":[{"name":"Bash","tool":"Bash"}],"sources":[{"server":"builtin","status":"complete","dynamic":false}]}}"#;
+        let (status, reply) = answer(&runtime, &adapter, PrincipalSource::None, opening).await;
+        assert_eq!(status, 200, "the session opens: {reply}");
+        let open = TrajectoryId("cc:open".to_string());
+        let basis = runtime.log_basis(&open);
+
+        for (root_id, root) in [
+            ("open", open.clone()),
+            ("absent", TrajectoryId("cc:absent".to_string())),
+        ] {
+            let proposal = format!(
+                r#"{{"protocol":1,"adapter":"claude-code","event":"tool_call","root_id":"{root_id}","tool":"Task","spawn":true,"spawn_naming":"named","arguments":{{"prompt":"look it up"}},"inventory":{{"tools":[{{"name":"Task","tool":"Task"}}],"sources":[{{"server":"builtin","status":"complete","dynamic":false}}]}}}}"#
+            );
+            let (_, reply) = answer(&runtime, &adapter, PrincipalSource::None, proposal.as_bytes()).await;
+            assert_eq!(reply["decision"], "refuse", "{root_id}: {reply}");
+            assert_eq!(
+                runtime.log_basis(&open),
+                basis,
+                "{root_id}: the refusal appended nothing"
+            );
+            assert_eq!(runtime.status(&root).is_some(), root == open, "{root_id}: {reply}");
+        }
+    }
+
     /// A malformed proposal is an integrity refusal even when it also names a child's
     /// transcript: the guard reads only a call the dispatcher would judge.
     #[tokio::test]
@@ -2247,7 +2298,9 @@ mod tests {
             },
             call: spawn_call(),
             call_id: Some("toolu-spawn".to_string()),
-            spawn: Some(appa_runtime_api::SpawnKind::Single),
+            spawn: Some(appa_runtime_api::SpawnKind::Single(
+                appa_runtime_api::SpawnNaming::Unnamed,
+            )),
             prompt: None,
             ruling: None,
             declares: None,
@@ -2301,7 +2354,9 @@ mod tests {
             actor: actor.clone(),
             call: spawn_call(),
             call_id: Some("toolu-spawn".to_string()),
-            spawn: Some(appa_runtime_api::SpawnKind::Single),
+            spawn: Some(appa_runtime_api::SpawnKind::Single(
+                appa_runtime_api::SpawnNaming::Unnamed,
+            )),
             prompt: None,
             ruling: None,
             declares: None,
@@ -2520,7 +2575,9 @@ mod tests {
             actor: actor.clone(),
             call: spawn_call(),
             call_id: Some("toolu-spawn".to_string()),
-            spawn: Some(appa_runtime_api::SpawnKind::Single),
+            spawn: Some(appa_runtime_api::SpawnKind::Single(
+                appa_runtime_api::SpawnNaming::Unnamed,
+            )),
             prompt: None,
             ruling: None,
             declares: None,
@@ -3907,6 +3964,10 @@ mod tests {
 
     /// One of a turn's parallel single spawns, as Claude Code proposes it: its own host call id.
     fn parallel_spawn(root: &TrajectoryId, prompt: &str, call_id: &str) -> HookEvent {
+        parallel_spawn_as(root, prompt, call_id, SpawnNaming::Unnamed)
+    }
+
+    fn parallel_spawn_as(root: &TrajectoryId, prompt: &str, call_id: &str, naming: SpawnNaming) -> HookEvent {
         HookEvent::ToolCall {
             actor: Actor {
                 root: root.clone(),
@@ -3918,7 +3979,7 @@ mod tests {
                 cwd: None,
             },
             call_id: Some(call_id.to_string()),
-            spawn: Some(SpawnKind::Single),
+            spawn: Some(SpawnKind::Single(naming)),
             prompt: None,
             ruling: None,
             declares: None,
@@ -3980,6 +4041,194 @@ mod tests {
             "the second child binds the one spawn in flight"
         );
         assert_eq!(forks(&runtime, &root), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn named_parallel_spawns_are_released_without_a_hold_and_bind_by_their_bindings() {
+        let dir = tempfile::tempdir().expect("a temp dir is creatable");
+        let runtime = open_runtime(&dir);
+        let root = TrajectoryId("cc:s1".to_string());
+        declared(&runtime, &root, "first").await;
+        declared(&runtime, &root, "second").await;
+        let named = |prompt, call_id| parallel_spawn_as(&root, prompt, call_id, SpawnNaming::Named);
+        let since = tokio::time::Instant::now();
+        let HookDecision::AllowCall { spawn: Some(first) } = handle(&runtime, named("first", "a")).await else {
+            panic!("the first spawn releases");
+        };
+        let HookDecision::AllowCall { spawn: Some(second) } = handle(&runtime, named("second", "b")).await else {
+            panic!("the second named spawn releases while the first waits");
+        };
+        assert_eq!(since.elapsed(), std::time::Duration::ZERO, "nothing was held");
+
+        let start = |child: &str, binding| HookEvent::ChildStart {
+            root: root.clone(),
+            child: TrajectoryId(child.to_string()),
+            spawn: SpawnRef::Binding(binding),
+        };
+        assert_eq!(handle(&runtime, start("cc:s1:a2", second)).await, HookDecision::Ack);
+        assert_eq!(handle(&runtime, start("cc:s1:a1", first)).await, HookDecision::Ack);
+        assert_eq!(forks(&runtime, &root), 2);
+    }
+
+    #[tokio::test]
+    async fn a_named_spawn_is_held_until_an_earlier_unnamed_one_binds_its_child() {
+        let dir = tempfile::tempdir().expect("a temp dir is creatable");
+        let runtime = open_runtime(&dir);
+        let root = TrajectoryId("cc:s1".to_string());
+        declared(&runtime, &root, "first").await;
+        declared(&runtime, &root, "second").await;
+        let HookDecision::AllowCall { spawn: Some(_) } = handle(&runtime, parallel_spawn(&root, "first", "a")).await
+        else {
+            panic!("the first spawn releases");
+        };
+
+        let mut second = std::pin::pin!(handle(
+            &runtime,
+            parallel_spawn_as(&root, "second", "b", SpawnNaming::Named)
+        ));
+        tokio::select! {
+            biased;
+            decided = &mut second => panic!("the named spawn is held behind the unnamed one, got {decided:?}"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(handle(&runtime, started(&root, "cc:s1:a1")).await, HookDecision::Ack);
+        let HookDecision::AllowCall { spawn: Some(_) } = second.await else {
+            panic!("the held spawn releases once the unnamed one's child is bound");
+        };
+        assert_eq!(forks(&runtime, &root), 1);
+    }
+
+    #[tokio::test]
+    async fn named_spawns_held_behind_an_unnamed_one_are_all_released_once_it_binds() {
+        let dir = tempfile::tempdir().expect("a temp dir is creatable");
+        let runtime = open_runtime(&dir);
+        let root = TrajectoryId("cc:s1".to_string());
+        for prompt in ["first", "second", "third"] {
+            declared(&runtime, &root, prompt).await;
+        }
+        let HookDecision::AllowCall { spawn: Some(_) } = handle(&runtime, parallel_spawn(&root, "first", "a")).await
+        else {
+            panic!("the unnamed spawn releases");
+        };
+
+        let mut second = std::pin::pin!(handle(
+            &runtime,
+            parallel_spawn_as(&root, "second", "b", SpawnNaming::Named)
+        ));
+        let mut third = std::pin::pin!(handle(
+            &runtime,
+            parallel_spawn_as(&root, "third", "c", SpawnNaming::Named)
+        ));
+        tokio::select! {
+            biased;
+            decided = &mut second => panic!("the named spawn is held behind the unnamed one, got {decided:?}"),
+            decided = &mut third => panic!("the named spawn is held behind the unnamed one, got {decided:?}"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(handle(&runtime, started(&root, "cc:s1:a1")).await, HookDecision::Ack);
+        let (second, third) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(second, third)
+        })
+        .await
+        .expect("neither named spawn waits behind the other");
+        assert!(
+            matches!(second, HookDecision::AllowCall { spawn: Some(_) }),
+            "{second:?}"
+        );
+        assert!(matches!(third, HookDecision::AllowCall { spawn: Some(_) }), "{third:?}");
+    }
+
+    /// An unnamed spawn held between two named ones waits for the first named one's child; the
+    /// second named one, which would release, is not kept waiting behind it.
+    #[tokio::test]
+    async fn a_held_unnamed_spawn_does_not_keep_a_later_named_one_waiting() {
+        let dir = tempfile::tempdir().expect("a temp dir is creatable");
+        let runtime = open_runtime(&dir);
+        let root = TrajectoryId("cc:s1".to_string());
+        for prompt in ["first", "second", "third", "fourth"] {
+            declared(&runtime, &root, prompt).await;
+        }
+        let HookDecision::AllowCall { spawn: Some(_) } = handle(&runtime, parallel_spawn(&root, "first", "a")).await
+        else {
+            panic!("the unnamed spawn releases");
+        };
+
+        let mut second = std::pin::pin!(handle(
+            &runtime,
+            parallel_spawn_as(&root, "second", "b", SpawnNaming::Named)
+        ));
+        let mut third = std::pin::pin!(handle(
+            &runtime,
+            parallel_spawn_as(&root, "third", "c", SpawnNaming::Unnamed)
+        ));
+        let mut fourth = std::pin::pin!(handle(
+            &runtime,
+            parallel_spawn_as(&root, "fourth", "d", SpawnNaming::Named)
+        ));
+        tokio::select! {
+            biased;
+            decided = &mut second => panic!("the named spawn is held behind the unnamed one, got {decided:?}"),
+            decided = &mut third => panic!("the unnamed spawn is held behind the unnamed one, got {decided:?}"),
+            decided = &mut fourth => panic!("the named spawn is held behind the unnamed one, got {decided:?}"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(handle(&runtime, started(&root, "cc:s1:a1")).await, HookDecision::Ack);
+        // Polled in arrival order, as the hooks' own tasks are woken.
+        let (mut second_decided, mut fourth_decided) = (None, None);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while second_decided.is_none() || fourth_decided.is_none() {
+                tokio::select! {
+                    biased;
+                    decided = &mut second, if second_decided.is_none() => second_decided = Some(decided),
+                    decided = &mut third => panic!("the unnamed spawn waits for the named child, got {decided:?}"),
+                    decided = &mut fourth, if fourth_decided.is_none() => fourth_decided = Some(decided),
+                }
+            }
+        })
+        .await
+        .expect("the later named spawn is not kept behind the held unnamed one");
+        for decided in [second_decided, fourth_decided] {
+            assert!(
+                matches!(decided, Some(HookDecision::AllowCall { spawn: Some(_) })),
+                "{decided:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_named_spawn_without_a_call_id_is_refused_before_its_root_opens() {
+        let dir = tempfile::tempdir().expect("a temp dir is creatable");
+        let runtime = open_runtime(&dir);
+        let root = TrajectoryId("cc:s1".to_string());
+        let HookEvent::ToolCall {
+            actor,
+            call,
+            spawn,
+            prompt,
+            ruling,
+            declares,
+            ..
+        } = parallel_spawn_as(&root, "first", "a", SpawnNaming::Named)
+        else {
+            unreachable!("a spawn is a tool call");
+        };
+        let unkeyed = HookEvent::ToolCall {
+            actor,
+            call,
+            call_id: None,
+            spawn,
+            prompt,
+            ruling,
+            declares,
+        };
+        assert!(matches!(
+            handle(&runtime, unkeyed).await,
+            HookDecision::Refuse {
+                class: appa_runtime_api::RefusalClass::Spawn,
+                ..
+            }
+        ));
+        assert!(runtime.status(&root).is_none(), "the refused call opened no root");
     }
 
     #[tokio::test]

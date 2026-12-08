@@ -523,7 +523,7 @@ async fn a_spawn_call_replays_its_fork_binding() {
         .on_tool_call_identified(
             call.clone().proposed(),
             Some("spawn-1".to_string()),
-            Some(SpawnKind::Single),
+            Some(SpawnKind::Single(SpawnNaming::Unnamed)),
             None,
         )
         .await
@@ -536,7 +536,7 @@ async fn a_spawn_call_replays_its_fork_binding() {
         .on_tool_call_identified(
             call.proposed(),
             Some("spawn-1".to_string()),
-            Some(SpawnKind::Single),
+            Some(SpawnKind::Single(SpawnNaming::Unnamed)),
             None,
         )
         .await

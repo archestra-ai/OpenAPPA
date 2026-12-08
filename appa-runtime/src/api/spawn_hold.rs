@@ -1,10 +1,12 @@
 //! Single spawns held behind the family's spawn in flight.
 //!
-//! A single spawn binds whichever child starts next, so the engine releases one only while no
-//! other waits for its child. A harness that proposes several spawns in one turn starts each
-//! child as soon as its own spawn is released, so a refused sibling would only have to be
-//! proposed again a moment later. The hook holds it instead, until the spawn in flight binds
-//! its child or stops waiting, and then decides it again.
+//! An unnamed single spawn binds whichever child starts next naming no spawn, so the runtime
+//! releases one only while no other single spawn waits for its child, and releases no named
+//! one beside it either. Named spawns, whose children present their bindings, wait together:
+//! one is held only while an unnamed spawn waits. A harness that proposes several spawns in
+//! one turn starts each child as soon as its own spawn is released, so a refused sibling would
+//! only have to be proposed again a moment later. The hook holds it instead, until the spawns
+//! it waits behind bind their children or stop waiting, and then decides it again.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -13,7 +15,7 @@ use std::time::Duration;
 use tokio::sync::{Notify, Semaphore};
 use tokio::time::Instant;
 
-use super::{EventError, Runtime, TrajectoryId};
+use super::{EventError, Runtime, SpawnNaming, TrajectoryId};
 
 /// How often a held spawn reads the log without being woken: another runtime sharing the
 /// store binds children without waking this one.
@@ -36,7 +38,8 @@ struct FamilyHolds {
     /// Every engine append to the family wakes its held spawns: only an append moves a fork
     /// out of flight.
     appended: Notify,
-    /// One turn at a time, taken in arrival order, so held spawns release first come first.
+    /// One check at a time, taken in arrival order, so held spawns that can release do so first
+    /// come first.
     turn: Semaphore,
 }
 
@@ -95,12 +98,14 @@ impl Drop for Hold<'_> {
 }
 
 impl Runtime {
-    /// Decide a single spawn the engine refused as outstanding again, each time no single
-    /// spawn of the family waits for its child, until it is not refused as outstanding. The
-    /// last check runs at `until`; a spawn still waiting then is refused as before.
+    /// Decide a single spawn the engine refused as outstanding again, each time none of the
+    /// family's spawns it waits behind waits for its child, until it is not refused as
+    /// outstanding. The last check runs at `until`; a spawn still waiting then is refused as
+    /// before.
     pub(crate) async fn hold_spawn<T, Run>(
         &self,
         root: &TrajectoryId,
+        naming: SpawnNaming,
         until: Instant,
         propose: impl Fn() -> Run,
     ) -> Result<T, EventError>
@@ -108,17 +113,21 @@ impl Runtime {
         Run: Future<Output = Result<T, EventError>>,
     {
         let hold = self.inner.shared.spawn_holds.hold(root);
-        let Ok(Ok(_turn)) = tokio::time::timeout_at(until, hold.family.turn.acquire()).await else {
-            return Err(EventError::SpawnOutstanding);
-        };
         loop {
             // Registered before the check, so an append between the check and the wait wakes it.
             let mut appended = std::pin::pin!(hold.family.appended.notified());
             appended.as_mut().enable();
-            if !self.spawn_in_flight(root)? {
-                match propose().await {
-                    Err(EventError::SpawnOutstanding) => {}
-                    decided => return decided,
+            {
+                // The turn covers one check and its proposal, never the wait: a spawn that still
+                // waits must not keep one that would release from being checked.
+                let Ok(Ok(_turn)) = tokio::time::timeout_at(until, hold.family.turn.acquire()).await else {
+                    return Err(EventError::SpawnOutstanding);
+                };
+                if !self.spawn_waits(root, naming)? {
+                    match propose().await {
+                        Err(EventError::SpawnOutstanding) => {}
+                        decided => return decided,
+                    }
                 }
             }
             if Instant::now() >= until {
@@ -129,12 +138,12 @@ impl Runtime {
         }
     }
 
-    fn spawn_in_flight(&self, root: &TrajectoryId) -> Result<bool, EventError> {
+    fn spawn_waits(&self, root: &TrajectoryId, naming: SpawnNaming) -> Result<bool, EventError> {
         let log = self.inner.log(root)?;
         let deployment = self.inner.deployment();
         let policy = self.inner.resolve_policy(&deployment, &log)?;
         let view = policy.rebuild_view(&log)?;
-        Ok(!policy.engine().forks_in_flight(&view).is_empty())
+        Ok(super::session::single_spawn_waits(policy.engine(), &view, &log, naming))
     }
 }
 

@@ -11,6 +11,7 @@ fn a_release_replays_only_as_the_records_its_decision_obliged() {
         .handle(
             &view,
             EngineEvent::Proposals(ProposalBatch {
+                occurrence: None,
                 id: crate::transition::ProposalBatchId::new("b1"),
                 trajectory: traj(),
                 provider_results: Vec::new(),
@@ -180,6 +181,7 @@ fn an_ended_branch_releases_nothing_more() {
         e.handle(
             &view,
             EngineEvent::Proposals(ProposalBatch {
+                occurrence: None,
                 id: crate::transition::ProposalBatchId::new("b1"),
                 trajectory: child.clone(),
                 provider_results: Vec::new(),

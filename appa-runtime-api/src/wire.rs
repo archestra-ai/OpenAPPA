@@ -52,8 +52,8 @@ use crate::{
     Actor, AdapterName, AutoApply, CanonicalTool, DeclaredReturn, HookDecision, HookEvent, LaunchStart, LaunchToken,
     LineVariant, OfferedInputSanitizer, OfferedRemedy, OfferedReturn, OpenCalls, Outcome, OutcomeBody, Outcomes,
     ParseRefusal, PeerAddress, PeerFrame, PromptKey, ProposedCall, RefusalClass, Remediable, Remedy, RetryHint, Review,
-    ReviewChannel, ReviewScopeItem, Ruling, SessionSettings, SessionTitle, SpawnBinding, SpawnKind, SpawnRef,
-    StartKind, ToolOutcome, TrajectoryId,
+    ReviewChannel, ReviewScopeItem, Ruling, SessionSettings, SessionTitle, SpawnBinding, SpawnKind, SpawnNaming,
+    SpawnRef, StartKind, ToolOutcome, TrajectoryId,
 };
 
 /// The protocol this crate speaks. A wire event or decision carrying
@@ -167,12 +167,13 @@ enum Field {
     Principal,
     AnsweredCallIds,
     Declares,
+    SpawnNaming,
     AutoApply,
     LineVariant,
 }
 
 impl Field {
-    const ALL: [Field; 25] = [
+    const ALL: [Field; 26] = [
         Field::RootId,
         Field::ChildId,
         Field::Text,
@@ -196,6 +197,7 @@ impl Field {
         Field::Principal,
         Field::AnsweredCallIds,
         Field::Declares,
+        Field::SpawnNaming,
         Field::AutoApply,
         Field::LineVariant,
     ];
@@ -225,6 +227,7 @@ impl Field {
             Field::Principal => "principal",
             Field::AnsweredCallIds => "answered_call_ids",
             Field::Declares => "declares",
+            Field::SpawnNaming => "spawn_naming",
             Field::AutoApply => "auto_apply",
             Field::LineVariant => "line_variant",
         }
@@ -274,6 +277,7 @@ fn fields_read(name: EventName) -> &'static [Field] {
             Field::Cwd,
             Field::PromptId,
             Field::Declares,
+            Field::SpawnNaming,
         ],
         EventName::SpawnResume => &[
             Field::RootId,
@@ -594,6 +598,10 @@ pub struct WireEvent {
     /// On a single spawn's tool call: the return it declares for its subagent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declares: Option<DeclaredReturn>,
+    /// On a single spawn's tool call: how its child names it when it starts. `named` says
+    /// the child presents the spawn's `spawn_binding`. Absent is `unnamed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn_naming: Option<SpawnNaming>,
     /// On a session start: what the runtime applies at a block on its own, if the start
     /// opens the family. Absent is [`AutoApply::RulingsOnly`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -687,6 +695,7 @@ impl WireEvent {
             principal: None,
             answered_call_ids: None,
             declares: None,
+            spawn_naming: None,
             auto_apply: None,
             line_variant: None,
         }
@@ -719,6 +728,7 @@ impl WireEvent {
             Field::Principal => self.principal.is_some(),
             Field::AnsweredCallIds => self.answered_call_ids.is_some(),
             Field::Declares => self.declares.is_some(),
+            Field::SpawnNaming => self.spawn_naming.is_some(),
             Field::AutoApply => self.auto_apply.is_some(),
             Field::LineVariant => self.line_variant.is_some(),
         }
@@ -812,10 +822,10 @@ impl WireEvent {
                 actor,
                 call,
                 call_id,
+                spawn,
                 prompt,
                 ruling,
                 declares,
-                ..
             } => {
                 let (root_id, child_id) = ids(actor)?;
                 Self {
@@ -828,6 +838,10 @@ impl WireEvent {
                     cwd: call.cwd.clone(),
                     prompt_id: prompt.as_ref().map(|prompt| prompt.0.clone()),
                     declares: declares.clone(),
+                    spawn_naming: match spawn {
+                        Some(SpawnKind::Single(SpawnNaming::Named)) => Some(SpawnNaming::Named),
+                        Some(SpawnKind::Single(SpawnNaming::Unnamed) | SpawnKind::FanOut) | None => None,
+                    },
                     ..Self::bare(adapter, EventName::ToolCall)
                 }
             }
@@ -1028,6 +1042,7 @@ impl WireEvent {
             forked_from,
             answered_call_ids,
             declares,
+            spawn_naming,
             auto_apply,
             line_variant,
             ..
@@ -1114,7 +1129,7 @@ impl WireEvent {
             EventName::SpawnResume => {
                 let actor = actor()?;
                 let (raw, identified) = identified_call(tool, arguments)?;
-                if identified.spawn != Some(SpawnKind::Single) {
+                if !matches!(identified.spawn, Some(SpawnKind::Single(_))) {
                     return Err(malformed("spawn_resume requires an agent tool"));
                 }
                 let id = spawned_id
@@ -1152,7 +1167,7 @@ impl WireEvent {
                 };
                 // Only a single spawn declares its return. Refused here, before the server
                 // takes in an inventory or opens a root for the call.
-                if declares.is_some() && identified.spawn != Some(SpawnKind::Single) {
+                if declares.is_some() && !matches!(identified.spawn, Some(SpawnKind::Single(_))) {
                     return Err(malformed(format!(
                         "a return declaration on {}, which this adapter does not identify as a single spawn",
                         identified.canonical
@@ -1166,8 +1181,18 @@ impl WireEvent {
                         identified.canonical
                     )));
                 }
+                // Only a single spawn's child names it. Refused here, as a declaration is.
+                let spawn = match (identified.spawn, spawn_naming) {
+                    (spawn, None) => spawn,
+                    (Some(SpawnKind::Single(_)), Some(naming)) => Some(SpawnKind::Single(naming)),
+                    (Some(SpawnKind::FanOut) | None, Some(_)) => {
+                        return Err(malformed(format!(
+                            "a spawn naming on {}, which this adapter does not identify as a single spawn",
+                            identified.canonical
+                        )));
+                    }
+                };
                 let names_children = (served.names_children)(&actor, &raw);
-                let spawn = identified.spawn;
                 Ok(Some(Accepted {
                     inventory,
                     event: HookEvent::ToolCall {
@@ -1214,7 +1239,7 @@ impl WireEvent {
                 // start and return on their own, so its call closes as an
                 // ordinary one.
                 match spawn {
-                    Some(SpawnKind::Single) => accepted(HookEvent::SpawnResult {
+                    Some(SpawnKind::Single(_)) => accepted(HookEvent::SpawnResult {
                         actor,
                         call,
                         call_id,
@@ -1985,7 +2010,7 @@ mod tests {
         Ok(IdentifiedTool {
             canonical,
             spawn: match raw {
-                "spawn" | "Agent" => Some(SpawnKind::Single),
+                "spawn" | "Agent" => Some(SpawnKind::Single(SpawnNaming::Unnamed)),
                 "Workflow" => Some(SpawnKind::FanOut),
                 _ => None,
             },
@@ -2160,7 +2185,7 @@ mod tests {
                 assert_eq!(call.arguments.get(), r#"{"a":1,"a":2}"#, "arguments cross unparsed");
                 assert_eq!(
                     spawn,
-                    Some(SpawnKind::Single),
+                    Some(SpawnKind::Single(SpawnNaming::Unnamed)),
                     "spawn is identified, never read from the wire"
                 );
                 assert_eq!(ruling, None);
@@ -2208,7 +2233,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(crossed, Some(declares));
-                assert_eq!(spawn, Some(SpawnKind::Single));
+                assert_eq!(spawn, Some(SpawnKind::Single(SpawnNaming::Unnamed)));
             }
             other => panic!("{other:?}"),
         }
@@ -2230,6 +2255,46 @@ mod tests {
         assert!(read(floor).is_ok());
         let deferred = br#"{"protocol":1,"adapter":"kagent","event":"tool_call","root_id":"r1","tool":"spawn","arguments":{"a":1},"declares":{"deferred":true}}"#;
         assert!(matches!(read(deferred), Err(ParseRefusal::Malformed { .. })));
+    }
+
+    #[test]
+    fn a_single_spawn_carries_how_its_child_names_it_and_no_other_call_does() {
+        let call = HookEvent::ToolCall {
+            actor: Actor {
+                root: TrajectoryId("kagent:r1".to_string()),
+                child: None,
+            },
+            call: ProposedCall {
+                tool: "spawn".to_string(),
+                arguments: raw(r#"{"a":1}"#),
+                cwd: None,
+            },
+            call_id: Some("call-1".to_string()),
+            spawn: Some(SpawnKind::Single(SpawnNaming::Named)),
+            prompt: None,
+            ruling: None,
+            declares: None,
+        };
+        let wire = WireEvent::from_event(AdapterName::Kagent, &call).expect("translates");
+        let bytes = serde_json::to_vec(&wire).expect("serializes");
+        let accepted = WireEvent::read(&bytes)
+            .expect("reads")
+            .into_event(&SERVED, PrincipalSource::None)
+            .expect("parses")
+            .expect("is an event");
+        match accepted.event {
+            HookEvent::ToolCall { spawn, .. } => assert_eq!(spawn, Some(SpawnKind::Single(SpawnNaming::Named))),
+            other => panic!("{other:?}"),
+        }
+
+        let read =
+            |body: &[u8]| WireEvent::read(body).and_then(|event| event.into_event(&SERVED, PrincipalSource::None));
+        let off_spawn = br#"{"protocol":1,"adapter":"kagent","event":"tool_call","root_id":"r1","tool":"read","arguments":{},"call_id":"c1","spawn_naming":"named"}"#;
+        assert!(matches!(read(off_spawn), Err(ParseRefusal::Malformed { .. })));
+        let fan_out = br#"{"protocol":1,"adapter":"kagent","event":"tool_call","root_id":"r1","tool":"Workflow","arguments":{},"call_id":"c1","spawn_naming":"named"}"#;
+        assert!(matches!(read(fan_out), Err(ParseRefusal::Malformed { .. })));
+        let on_result = br#"{"protocol":1,"adapter":"kagent","event":"spawn_result","root_id":"r1","tool":"spawn","arguments":{},"outcome":{"status":"indeterminate"},"spawn_naming":"named"}"#;
+        assert!(matches!(read(on_result), Err(ParseRefusal::Malformed { .. })));
     }
 
     #[test]
