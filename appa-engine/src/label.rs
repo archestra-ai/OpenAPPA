@@ -665,16 +665,20 @@ pub struct MembershipNeeded {
 /// Every ask — answered or not — lands in the reads log, so after a decision runs the log
 /// names exactly the atoms the operation deterministically requested. The log is
 /// bookkeeping, never an answer: it takes no part in equality.
+///
+/// `unmapped` names the chain levels no source and no principal can ever answer under this
+/// policy. It is a classification of the policy, not an answer, so reading it logs nothing.
 #[derive(Clone, Debug, Default)]
 pub struct Expansions {
     members: BTreeMap<SymbolicAtom, BTreeSet<ReaderId>>,
     principals: BTreeMap<ReaderId, ReaderId>,
+    unmapped: BTreeSet<ChainAudience>,
     reads: std::cell::RefCell<BTreeSet<SymbolicAtom>>,
 }
 
 impl PartialEq for Expansions {
     fn eq(&self, other: &Expansions) -> bool {
-        self.members == other.members && self.principals == other.principals
+        self.members == other.members && self.principals == other.principals && self.unmapped == other.unmapped
     }
 }
 
@@ -688,8 +692,22 @@ impl Expansions {
         Expansions {
             members: members.into_iter().collect(),
             principals: principals.into_iter().collect(),
+            unmapped: BTreeSet::new(),
             reads: std::cell::RefCell::default(),
         }
+    }
+
+    pub(crate) fn with_unmapped(mut self, levels: impl IntoIterator<Item = ChainAudience>) -> Expansions {
+        self.unmapped = levels.into_iter().collect();
+        self
+    }
+
+    /// Does `needed` name an atom no operation can ever answer under this policy?
+    pub(crate) fn unanswerable(&self, needed: &MembershipNeeded) -> bool {
+        needed.needed.iter().any(|atom| match atom {
+            SymbolicAtom::Chain(level) => self.unmapped.contains(level),
+            SymbolicAtom::Group(_) | SymbolicAtom::Reader(_) => false,
+        })
     }
 
     /// The reader set a group or chain atom denotes, where the operation answered it.
