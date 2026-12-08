@@ -68,6 +68,7 @@ impl Session {
         &self,
         call: ProposedCall,
         call_id: Option<String>,
+        naming: SpawnNaming,
         prompt: Option<PromptKey>,
         declares: DeclaredReturn,
     ) -> Result<ToolCallDecision, EventError> {
@@ -77,7 +78,7 @@ impl Session {
         self.on_proposal(Proposal {
             call,
             call_id,
-            spawn: Some(SpawnKind::Single),
+            spawn: Some(SpawnKind::Single(naming)),
             prompt,
             declares: Some(declares),
             held_message: None,
@@ -96,6 +97,11 @@ impl Session {
         appa.policy.narrowing = tracing::field::Empty,
     ))]
     async fn on_proposal(&self, proposal: Proposal) -> Result<ToolCallDecision, EventError> {
+        // A named spawn is told apart from its siblings in flight by the call id its record
+        // binds, so one without an id is refused before anything is written.
+        if proposal.spawn == Some(SpawnKind::Single(SpawnNaming::Named)) && proposal.call_id.is_none() {
+            return Err(EventError::NamedSpawnUnkeyed);
+        }
         let started = std::time::Instant::now();
         let tool = proposal.call.tool.clone();
         let result = self.check_tool_call(proposal).await;
@@ -406,8 +412,8 @@ impl Session {
         } = proposal;
         let spawn = *spawn;
         let mark = spawn.map(|kind| match (kind, declares) {
-            (SpawnKind::Single, Some(DeclaredReturn::Deferred)) => SpawnMark::deferred(0),
-            (SpawnKind::Single, _) => SpawnMark::at(0),
+            (SpawnKind::Single(_), Some(DeclaredReturn::Deferred)) => SpawnMark::deferred(0),
+            (SpawnKind::Single(_), _) => SpawnMark::at(0),
             (SpawnKind::FanOut, _) => SpawnMark::fan_out(0),
         });
         self.inner.note_working_directory(&self.root, call.cwd.as_deref());

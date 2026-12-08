@@ -24,8 +24,8 @@ use super::host::AheadState;
 use super::{
     ChildReturnDecision, ConsultContext, ConsultRecord, Deployment, EmbeddedPresentationOptions, EventError, ExactCall,
     Inner, OfferId, OutcomeBody, PromptKey, ProposedCall, RemedyDecision, RemedyPresentation, ReturnReference,
-    SettlementDecision, SpawnKind, SpawnRef, SpawnResultDecision, ToolCallDecision, ToolOutcome, ToolResultDecision,
-    TrajectoryId,
+    SettlementDecision, SpawnKind, SpawnNaming, SpawnRef, SpawnResultDecision, ToolCallDecision, ToolOutcome,
+    ToolResultDecision, TrajectoryId,
 };
 
 mod call;

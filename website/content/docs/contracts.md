@@ -1397,6 +1397,16 @@ Because no output crosses the boundary into the parent context, the child's `tai
 
 Use void returns for child agents that perform autonomous mutations through their own tools without returning data. Void contracts govern return communication only; all tool calls issued by the child remain subject to their own policy contracts.
 
+### Parallel single spawns
+
+A child binds to the spawn that released it in one of two ways. A child that presents the `spawn_binding` of the spawn's release binds to that spawn's fork. A child that presents no binding, such as a Claude Code `SubagentStart`, binds to the one single spawn in the family that waits for its child. When two or more spawns wait, OpenAPPA refuses that child.
+
+A host states on each single spawn's `tool_call` which way its child binds, in the `spawn_naming` field (`SpawnNaming` for an embedded host). `named` says the child presents the binding. The default, `unnamed`, says it may not. A `named` spawn carries the host's `call_id`; OpenAPPA refuses one without it.
+
+OpenAPPA releases a single spawn while other single spawns of the family wait for their children only if the new spawn and every waiting spawn are `named`. An `unnamed` spawn is released only while no single spawn of the family waits, and no single spawn is released while an `unnamed` one waits. A refused spawn spends nothing. The hook holds it for up to 60 seconds and checks it again when no single spawn waits; after that it refuses the call, and the model can propose it again.
+
+Each released spawn keeps its own declared return. A declaration made ahead covers only the first spawn proposed after it; every later spawn is checked on its own `declares` or at its own block.
+
 ### Fan-out spawns
 
 A `fan-out spawn` launches multiple concurrent or sequential subagents under a single parent return contract (for example, Claude Code's `Workflow` tool):

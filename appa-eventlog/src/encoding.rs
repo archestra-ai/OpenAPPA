@@ -410,7 +410,7 @@ mod tests {
     use std::time::SystemTime;
 
     use appa_engine::value::DispatchId;
-    use appa_runtime_api::Ruling;
+    use appa_runtime_api::{Ruling, SpawnNaming};
 
     use appa_engine::label::{Audience, Label, Trust};
     use appa_engine::registry::TrustChain;
@@ -440,6 +440,7 @@ mod tests {
                 ),
                 prompt: Some("prompt-1".to_string()),
                 ahead: None,
+                naming: SpawnNaming::Unnamed,
             },
             HostObservation::CallSettled {
                 trajectory: root(),
@@ -591,12 +592,29 @@ mod tests {
                 HostObservation::CallBound {
                     trajectory: root(),
                     call_id: "toolu_1".to_string(),
-                    dispatch,
+                    dispatch: dispatch.clone(),
                     prompt: None,
                     ahead: Some(AheadAttempt::McpCall("toolu_0".to_string())),
+                    naming: SpawnNaming::Unnamed,
                 },
                 format!(
                     r#"{{"kind":"call_bound","trajectory":"cc:root","call_id":"toolu_1","dispatch":{{"trajectory":"cc:root","digest":"{}","occurrence":7}},"ahead":{{"mcp_call":"toolu_0"}}}}"#,
+                    "ab".repeat(32)
+                ),
+            ),
+            // A named spawn's record spells its naming; an unnamed one's, written before the
+            // field existed or after, spells none and decodes as unnamed.
+            (
+                HostObservation::CallBound {
+                    trajectory: root(),
+                    call_id: "toolu_2".to_string(),
+                    dispatch: dispatch.clone(),
+                    prompt: None,
+                    ahead: None,
+                    naming: SpawnNaming::Named,
+                },
+                format!(
+                    r#"{{"kind":"call_bound","trajectory":"cc:root","call_id":"toolu_2","dispatch":{{"trajectory":"cc:root","digest":"{}","occurrence":7}},"naming":"named"}}"#,
                     "ab".repeat(32)
                 ),
             ),

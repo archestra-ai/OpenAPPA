@@ -10,7 +10,8 @@ use appa_runtime::api::{
 use appa_runtime::config::Config;
 use appa_runtime::hooks;
 use appa_runtime_api::{
-    Actor, HookDecision, HookEvent, OutcomeBody, PeerDigest, ProposedCall, SpawnKind, SpawnRef, ToolOutcome,
+    Actor, HookDecision, HookEvent, OutcomeBody, PeerDigest, ProposedCall, SpawnKind, SpawnNaming, SpawnRef,
+    ToolOutcome,
 };
 use serde_json::{json, value::RawValue};
 
@@ -143,7 +144,7 @@ async fn release_spawn(runtime: &Runtime) -> appa_runtime_api::SpawnBinding {
             actor: actor(None),
             call: call("spawn", json!({})),
             call_id: Some("spawn-1".to_string()),
-            spawn: Some(SpawnKind::Single),
+            spawn: Some(SpawnKind::Single(SpawnNaming::Unnamed)),
             prompt: None,
             ruling: None,
             declares: None,
@@ -178,7 +179,7 @@ async fn release_spawn(runtime: &Runtime) -> appa_runtime_api::SpawnBinding {
             actor: actor(None),
             call: authorized,
             call_id: Some("spawn-1".to_string()),
-            spawn: Some(SpawnKind::Single),
+            spawn: Some(SpawnKind::Single(SpawnNaming::Unnamed)),
             prompt: None,
             ruling: None,
             declares: None,

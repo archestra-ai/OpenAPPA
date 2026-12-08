@@ -105,6 +105,15 @@ pub(super) struct Opening<'a> {
 pub(super) type Took = std::sync::Mutex<Option<appa_eventlog::AheadAttempt>>;
 
 impl Opening<'_> {
+    /// How the child of the single spawn this proposal is names it; unnamed for every other
+    /// proposal and occasion.
+    fn naming(&self) -> SpawnNaming {
+        match self.spawn {
+            Some(SpawnKind::Single(naming)) => naming,
+            Some(SpawnKind::FanOut) | None => SpawnNaming::Unnamed,
+        }
+    }
+
     /// What this proposal's call already took, or its invocation reserved.
     fn recorded(&self, ahead: &AheadState, trajectory: &TrajectoryId) -> Option<appa_eventlog::AheadAttempt> {
         match (self.call_id, self.invocation) {
@@ -247,9 +256,12 @@ impl Session {
 }
 
 impl Decided<'_> {
-    /// A single spawn binds whichever child starts next, so one waits at a time. A fan-out
-    /// spawn's children bind by the prompt it was released under, so it waits only on another
-    /// fan-out of the same prompt. Answers the prompt a released fan-out binds.
+    /// An unnamed single spawn binds whichever child starts naming no spawn, so it is released
+    /// only while no single spawn of the family waits for its child. A named one's child
+    /// presents its binding, so it waits beside other named spawns, but not beside an unnamed
+    /// one: that one's child would no longer be the only candidate. A fan-out spawn's children
+    /// bind by the prompt it was released under, so it waits only on another fan-out of the
+    /// same prompt. Answers the prompt a released fan-out binds.
     fn fan_out_gate(
         &self,
         facts: &[appa_engine::fact::Fact],
@@ -261,9 +273,7 @@ impl Decided<'_> {
             _ => None,
         });
         match (opens_dispatch, released) {
-            (true, Some(appa_engine::transition::SpawnKind::Single))
-                if !self.engine().forks_in_flight(self.view).is_empty() =>
-            {
+            (true, Some(appa_engine::transition::SpawnKind::Single)) if self.single_spawn_waits(opening.naming()) => {
                 Err(EventError::SpawnOutstanding)
             }
             (true, Some(appa_engine::transition::SpawnKind::FanOut)) => match (opening.call_id, opening.prompt) {
@@ -273,6 +283,26 @@ impl Decided<'_> {
             },
             _ => Ok(None),
         }
+    }
+
+    /// Whether a single spawn whose child names it as `naming` waits behind the family's
+    /// single spawns in flight: behind any of them when its child may name none, and behind
+    /// one whose child may name none otherwise.
+    fn single_spawn_waits(&self, naming: SpawnNaming) -> bool {
+        let mut in_flight = self.engine().forks_in_flight(self.view).into_iter();
+        match naming {
+            SpawnNaming::Unnamed => in_flight.next().is_some(),
+            SpawnNaming::Named => in_flight.any(|fork| self.fork_naming(&fork) == SpawnNaming::Unnamed),
+        }
+    }
+
+    /// How the child of the spawn that prepared `fork` names it, as the spawn's own record
+    /// says: unnamed for a spawn the host gave no call id.
+    fn fork_naming(&self, fork: &appa_engine::value::ForkId) -> SpawnNaming {
+        self.log
+            .call_bindings()
+            .find(|binding| binding.dispatch == fork.dispatch())
+            .map_or(SpawnNaming::Unnamed, |binding| binding.naming)
     }
 
     /// The host's record of this decision: the call id the dispatch it opens is bound to, or
@@ -348,6 +378,7 @@ impl Decided<'_> {
                     dispatch,
                     prompt: fan_out_prompt,
                     ahead: takes(call_id),
+                    naming: opening.naming(),
                 })
             }
             // A decided proposal batch that opens nothing denied the call: bind the host

@@ -166,7 +166,7 @@ async fn spawn(runtime: &Runtime, call_id: Option<&str>) -> Result<ToolCallDecis
         .on_tool_call_identified(
             call("fetch"),
             call_id.map(str::to_string),
-            Some(SpawnKind::Single),
+            Some(SpawnKind::Single(SpawnNaming::Unnamed)),
             None,
         )
         .await
@@ -254,7 +254,12 @@ async fn two_spawns_on_two_replicas_take_one_declaration() {
             tokio::spawn(async move {
                 barrier.wait().await;
                 session
-                    .on_tool_call_identified(call("fetch"), Some(call_id.to_string()), Some(SpawnKind::Single), None)
+                    .on_tool_call_identified(
+                        call("fetch"),
+                        Some(call_id.to_string()),
+                        Some(SpawnKind::Single(SpawnNaming::Unnamed)),
+                        None,
+                    )
                     .await
             })
         })

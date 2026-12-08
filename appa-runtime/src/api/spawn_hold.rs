@@ -1,10 +1,12 @@
 //! Single spawns held behind the family's spawn in flight.
 //!
-//! A single spawn binds whichever child starts next, so the engine releases one only while no
-//! other waits for its child. A harness that proposes several spawns in one turn starts each
-//! child as soon as its own spawn is released, so a refused sibling would only have to be
-//! proposed again a moment later. The hook holds it instead, until the spawn in flight binds
-//! its child or stops waiting, and then decides it again.
+//! An unnamed single spawn binds whichever child starts next naming no spawn, so the runtime
+//! releases one only while no other single spawn waits for its child, and releases no named
+//! one beside it either. Named spawns, whose children present their bindings, wait together
+//! and are never held. A harness that proposes several spawns in one turn starts each child
+//! as soon as its own spawn is released, so a refused sibling would only have to be proposed
+//! again a moment later. The hook holds it instead, until no single spawn waits, and then
+//! decides it again.
 
 use std::collections::HashMap;
 use std::sync::Arc;
