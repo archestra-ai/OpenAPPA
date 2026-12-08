@@ -340,8 +340,12 @@ impl Session {
             let Some(offer) = self.auto_applied_offer(offers, auto_apply)? else {
                 break;
             };
-            match self.auto_apply(offer).await {
+            // A single spawn's own gaps applied in its hook are its own: the approval is kept
+            // for it, and is not applied while the spawn would wait.
+            let owner = matches!(proposal.spawn, Some(SpawnKind::Single(_))).then(|| applying(proposal));
+            match self.auto_apply(offer, owner).await {
                 Ok(RemedyDecision::Authorized { .. }) => {}
+                Err(error @ EventError::SpawnOutstanding) => return Err(error),
                 Err(error) if error.is_operational() => return Err(error),
                 applied => {
                     tracing::debug!(trajectory = %self.trajectory.0, ?applied, "an auto-applied plan was not applied");
@@ -390,6 +394,26 @@ impl Session {
                 })
                 .min_by_key(|(asks, _)| std::cmp::Reverse(*asks))
                 .map(|(_, offer)| offer))
+        })
+    }
+
+    /// Give back the declaration ahead a call took, once the call is refused for good without
+    /// releasing: the host proposes the spawn again under a fresh call id, which takes it.
+    /// A declaration already settled stays with the call that settled it.
+    pub(crate) fn release_ahead(&self, call_id: &str) -> Result<(), EventError> {
+        self.append_host_judged(|context| {
+            let ahead = AheadState::fold(context.log.host_records());
+            let released = match ahead.assignment(&self.trajectory, call_id) {
+                Some(Some(attempt)) if ahead.settlement(&self.trajectory, attempt).is_none() => {
+                    Some(appa_eventlog::HostObservation::AheadReleased {
+                        trajectory: self.trajectory.clone(),
+                        call_id: call_id.to_string(),
+                        attempt: attempt.clone(),
+                    })
+                }
+                _ => None,
+            };
+            Ok::<_, EventError>((released, ()))
         })
     }
 

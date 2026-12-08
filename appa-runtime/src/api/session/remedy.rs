@@ -159,7 +159,11 @@ impl Session {
     /// Execute an offer the runtime takes itself under the family's
     /// [`appa_runtime_api::AutoApply`], through the execution an agent's takes, recorded as
     /// the runtime's.
-    pub(super) async fn auto_apply(&self, offer: OfferId) -> Result<RemedyDecision, EventError> {
+    pub(super) async fn auto_apply(
+        &self,
+        offer: OfferId,
+        applying: Option<Applying>,
+    ) -> Result<RemedyDecision, EventError> {
         self.on_remedy_at(
             &offer,
             Initiator::AutoApply,
@@ -167,7 +171,7 @@ impl Session {
             None,
             None,
             Occasion::Remedy { offer: &offer },
-            None,
+            applying,
         )
         .await
     }

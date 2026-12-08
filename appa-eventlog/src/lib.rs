@@ -363,6 +363,14 @@ pub enum HostObservation {
         attempt: AheadAttempt,
         outcome: AheadOutcome,
     },
+    /// The call `call_id` took this trajectory's declaration under `attempt` and was refused
+    /// for good without releasing: the declaration is the next spawn's again, and the call
+    /// takes none.
+    AheadReleased {
+        trajectory: TrajectoryId,
+        call_id: String,
+        attempt: AheadAttempt,
+    },
 }
 
 impl HostObservation {
@@ -388,7 +396,8 @@ impl HostObservation {
             | Self::PeerAdmitted { .. }
             | Self::LaunchMoved { .. }
             | Self::AheadReserved { .. }
-            | Self::AheadSettled { .. } => None,
+            | Self::AheadSettled { .. }
+            | Self::AheadReleased { .. } => None,
         }
     }
 }

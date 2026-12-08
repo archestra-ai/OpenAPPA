@@ -1312,7 +1312,7 @@ Parents can also declare return bounds prospectively before issuing the spawn by
 { "label": {} }
 ```
 
-Prospective declarations apply strictly to the parent's next immediate child spawn within the same turn. The declaration remains valid only while the parent's label remains unchanged. If intervening tool calls alter the parent's label, the declaration lapses. Prospective declarations must immediately precede the subagent call with no intervening tool invocations. Fan-out spawns ignore prospective declarations and must configure return contracts at the spawn block.
+Prospective declarations apply strictly to the parent's next immediate child spawn within the same turn. A spawn that takes a prospective declaration and is then refused as outstanding after its hold gives the declaration back, so the spawn proposed again under a new `call_id` takes it. The declaration remains valid only while the parent's label remains unchanged. If intervening tool calls alter the parent's label, the declaration lapses. Prospective declarations must immediately precede the subagent call with no intervening tool invocations. Fan-out spawns ignore prospective declarations and must configure return contracts at the spawn block.
 
 A host can also declare the return on the spawn's own `tool_call` event, in the `declares` field. The field takes the same `label` and optional `return_schema`:
 
@@ -1324,7 +1324,7 @@ A host can also declare the return on the spawn's own `tool_call` event, in the 
 
 If the spawn is blocked, OpenAPPA applies the declaration through the block's declaration plan and checks the call again in the same hook. The call is then released, or blocked only by its other preconditions. If no declaration plan of the block fits `declares`, the block states that the declaration was not applied.
 
-A declaration that already stands for the same call is kept: `declares` does not replace it. A declaration applied from `declares`, or from a prospective declaration, belongs to the call whose `call_id` it came with, and only that call spends it. Two calls with the same tool and arguments under different `call_id`s each declare and spend their own. A declaration the agent applies itself, by executing an offer, belongs to no `call_id`, and the next call with the same tool and arguments spends it. A prospective declaration also takes precedence over `declares`.
+A declaration that already stands for the same call is kept: `declares` does not replace it. A declaration applied from `declares`, or from a prospective declaration, belongs to the call whose `call_id` it came with, and only that call spends it. Two calls with the same tool and arguments under different `call_id`s each declare and spend their own. A plan OpenAPPA applies itself while it checks the call, such as an automatically accepted narrowing, belongs to that call too. A plan the agent executes from a call's block belongs to no `call_id`: the next call with the same tool and arguments spends it, and takes on the declaration it carries from the blocked call. A call that owns a declaration is released only under that declaration's return. A prospective declaration also takes precedence over `declares`.
 
 A spawn that would wait behind another is refused before its declaration is applied, so the refusal leaves no declaration standing.
 

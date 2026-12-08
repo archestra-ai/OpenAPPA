@@ -620,6 +620,10 @@ impl Engine {
         // plans the agent selected separately, and only one of them is the choice it made;
         // the approval that stands is released by proposing its call. A marked spawn's
         // declaration stands beside it.
+        // An approval is owned only by the call whose block offered its plan.
+        if execution.occurrence.is_some() && execution.occurrence.as_ref() != views.call_occurrence(&recorded.subject) {
+            return Err(TransitionError::ForeignOccurrence);
+        }
         let role = views.call_role(&recorded.subject);
         if views.approval_pending(call, declares_only, role.deferral(), execution.occurrence.as_ref()) {
             return Err(TransitionError::ApprovalPending);
@@ -630,14 +634,17 @@ impl Engine {
         let declared = match role {
             crate::check::CallRole::MarkedSpawn(class) => views
                 .declaration(call, class.deferral, views.call_occurrence(&recorded.subject))
-                .and_then(|(_, declaration)| declaration.return_policy.clone()),
+                .and_then(|(declared, declaration)| Some((declared, declaration.return_policy.clone()?))),
             crate::check::CallRole::Ordinary => None,
         };
-        let return_policy = match (recorded.plan.return_step(), &execution.return_policy) {
-            (None, None) => declared,
+        let (return_policy, carries) = match (recorded.plan.return_step(), &execution.return_policy) {
+            (None, None) => match declared {
+                Some((declared, policy)) => (Some(policy), Some(declared)),
+                None => (None, None),
+            },
             (Some(step), Some(policy)) => {
                 plan::declared_return_policy(&self.registry, views, step, policy, role)?;
-                Some(policy.clone())
+                (Some(policy.clone()), None)
             }
             _ => return Err(TransitionError::PlanOutcomeMismatch),
         };
@@ -668,6 +675,7 @@ impl Engine {
             basis: views.basis_after(&advance, &subject),
             evidence: act.pinned().clone(),
             occurrence: execution.occurrence.clone(),
+            carries,
         });
         let batch = self.declaring(
             view.family(),

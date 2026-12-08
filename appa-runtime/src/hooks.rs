@@ -1024,7 +1024,18 @@ impl Dispatcher<'_> {
         };
         let decided = match (proposing.spawn(), propose().await) {
             (Some(SpawnKind::Single(naming)), Err(EventError::SpawnOutstanding)) => {
-                self.runtime.hold_spawn(&actor.root, naming, hold_until, propose).await
+                let held = self.runtime.hold_spawn(&actor.root, naming, hold_until, propose).await;
+                // Refused for good: the host proposes the spawn again under a fresh call id,
+                // which takes the declaration ahead this one held while it waited.
+                if let (Err(EventError::SpawnOutstanding), Some(call_id)) = (&held, &call_id)
+                    && let Err(error) = on_actor(self.runtime, &actor, missing_start, self.options, |session| {
+                        std::future::ready(session.release_ahead(call_id))
+                    })
+                    .await
+                {
+                    tracing::warn!(root = %actor.root.0, %error, "the refused spawn keeps its declaration ahead");
+                }
+                held
             }
             (_, decided) => decided,
         };
@@ -4318,6 +4329,50 @@ mod tests {
             "{contended:?}"
         );
         assert_eq!(handle(&runtime, reported()).await, HookDecision::Ack);
+    }
+
+    /// A spawn refused for good after its hold gives back the declaration ahead it took: the
+    /// host's fresh call id for the same spawn takes it and releases.
+    #[tokio::test(start_paused = true)]
+    async fn a_spawn_refused_after_its_hold_leaves_its_declaration_ahead_to_the_retry() {
+        let dir = tempfile::tempdir().expect("a temp dir is creatable");
+        let runtime = open_runtime(&dir);
+        let root = TrajectoryId("cc:s1".to_string());
+        declared(&runtime, &root, "first").await;
+        let HookDecision::AllowCall { spawn: Some(_) } = handle(&runtime, parallel_spawn(&root, "first", "a")).await
+        else {
+            panic!("the first spawn releases");
+        };
+        let actor = Actor {
+            root: root.clone(),
+            child: None,
+        };
+        let declared_ahead = runtime
+            .declare_return_ahead(
+                &actor,
+                crate::api::RemedyArguments {
+                    label: Some(crate::engine::LabelSpelling::default()),
+                    return_schema: None,
+                    no_return: false,
+                },
+                crate::api::RemedyAttempt("r1".to_string()),
+            )
+            .await;
+        assert!(
+            matches!(declared_ahead, crate::api::RemedyOutcome::Returned { .. }),
+            "{declared_ahead:?}"
+        );
+
+        assert_eq!(
+            handle(&runtime, parallel_spawn(&root, "second", "b")).await,
+            deny(EventError::SpawnOutstanding.to_string())
+        );
+        assert_eq!(handle(&runtime, started(&root, "cc:s1:a1")).await, HookDecision::Ack);
+        let retried = handle(&runtime, parallel_spawn(&root, "second", "b2")).await;
+        assert!(
+            matches!(retried, HookDecision::AllowCall { spawn: Some(_) }),
+            "the retry takes the declaration ahead: {retried:?}"
+        );
     }
 
     #[tokio::test(start_paused = true)]

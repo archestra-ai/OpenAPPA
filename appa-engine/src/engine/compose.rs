@@ -183,6 +183,21 @@ pub(crate) fn compose_batch<'a>(
                     })
                 })
                 .collect();
+            // A proposal that owns a declaration releases under that declaration's return alone:
+            // an approval another call's declaration carries is not its own.
+            let owned = spendable.iter().find_map(|offer| {
+                views
+                    .approval(offer)
+                    .filter(|prepared| prepared.declares_only() && prepared.occurrence.is_some())
+                    .map(|prepared| prepared.return_policy.clone())
+            });
+            if let Some(own) = owned {
+                spendable.retain(|offer| {
+                    views
+                        .approval(offer)
+                        .is_some_and(|prepared| prepared.return_policy == own)
+                });
+            }
             // An approval bound to this proposal's own occurrence is the one made for it.
             spendable.sort_by_key(|offer| {
                 views

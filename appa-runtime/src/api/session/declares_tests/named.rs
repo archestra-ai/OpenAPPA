@@ -424,3 +424,176 @@ async fn a_declaration_the_agent_applies_is_spent_by_the_call_proposed_again() {
     released_named(&runtime, "toolu-2").await;
     assert_eq!((declarations(&runtime), spent(&runtime).len()), (1, 1));
 }
+
+/// Accept the narrowing `blocked` offers first, as the agent does on a block it was shown.
+async fn accept_narrowing(runtime: &Runtime, blocked: &ToolCallDecision) {
+    let ToolCallDecision::Deny { offers, .. } = blocked else {
+        panic!("the spawn is blocked: {blocked:?}");
+    };
+    let log = runtime.inner.log(&root()).expect("the log reads");
+    let narrowing = crate::engine::resolve_rendered(&log, &OfferId(offers[0].id.clone())).expect("the offer resolves");
+    let accepted = session(runtime)
+        .on_remedy(narrowing, RemedyArguments::default(), None, None)
+        .await;
+    assert!(
+        matches!(accepted, Ok(RemedyDecision::Authorized { .. })),
+        "the narrowing is accepted: {accepted:?}"
+    );
+}
+
+async fn proposed_named(runtime: &Runtime, tool: &str, call_id: &str) -> Result<ToolCallDecision, EventError> {
+    session(runtime)
+        .on_tool_call_identified(call(tool, 1), Some(call_id.to_string()), named(), None)
+        .await
+}
+
+/// A named spawn that declares its own return while the agent accepts an identical call's
+/// narrowing is not released under the return that narrowing carries; each call releases
+/// under its own.
+#[tokio::test]
+async fn a_spawn_owning_its_declaration_is_not_released_under_another_calls_narrowing() {
+    let Deployed { runtime, .. } = deployed(true);
+    let second = proposed_named(&runtime, "taint", "toolu-b")
+        .await
+        .expect("the second spawn is judged");
+    let first = declaring_named(
+        &runtime,
+        call("taint", 1),
+        "toolu-a",
+        DeclaredReturn::Arguments(as_spoken()),
+    )
+    .await
+    .expect("the first spawn is judged");
+    accept_narrowing(&runtime, &first).await;
+    applied_for(&runtime, &second, "toolu-b", attested()).await;
+
+    let second = proposed_named(&runtime, "taint", "toolu-b")
+        .await
+        .expect("the second spawn is judged");
+    assert!(
+        matches!(second, ToolCallDecision::Deny { .. }),
+        "the narrowing carries the first call's return, not the second's: {second:?}"
+    );
+    let spoken = binding(proposed_named(&runtime, "taint", "toolu-a").await);
+    accept_narrowing(&runtime, &second).await;
+    let attesting = binding(proposed_named(&runtime, "taint", "toolu-b").await);
+    let (_, spoken_contract) = start(&runtime, "a", SpawnRef::Binding(spoken)).expect("the first fork binds");
+    let (_, attested_contract) = start(&runtime, "b", SpawnRef::Binding(attesting)).expect("the second fork binds");
+    assert_eq!(spoken_contract, None, "the as-spoken call's child is told nothing");
+    assert!(
+        attested_contract.is_some(),
+        "the attesting call's child is told its schema"
+    );
+}
+
+/// A narrowing the runtime accepts in a spawn's own hook is that call's: an identical call
+/// under another id does not release on it, and the call it was made for does.
+#[tokio::test]
+async fn a_narrowing_applied_in_a_spawns_own_hook_is_kept_for_that_call() {
+    let Deployed { runtime, .. } = deployed(false);
+    let first = declaring_named(
+        &runtime,
+        call("taint", 1),
+        "toolu-a",
+        DeclaredReturn::Arguments(as_spoken()),
+    )
+    .await
+    .expect("the spawn is judged");
+    let ToolCallDecision::Deny { offers, .. } = &first else {
+        panic!("the narrowing still blocks the spawn: {first:?}");
+    };
+    let log = runtime.inner.log(&root()).expect("the log reads");
+    let narrowing = crate::engine::resolve_rendered(&log, &OfferId(offers[0].id.clone())).expect("the offer resolves");
+    let applying = Applying {
+        occurrence: Some(appa_engine::value::CallOccurrence::new("toolu-a")),
+        naming: SpawnNaming::Named,
+    };
+    assert!(matches!(
+        session(&runtime).auto_apply(narrowing, Some(applying)).await,
+        Ok(RemedyDecision::Authorized { .. })
+    ));
+
+    let other = proposed_named(&runtime, "taint", "toolu-c")
+        .await
+        .expect("the other spawn is judged");
+    assert!(
+        matches!(other, ToolCallDecision::Deny { .. }),
+        "the other call does not release on the first call's narrowing: {other:?}"
+    );
+    binding(proposed_named(&runtime, "taint", "toolu-a").await);
+}
+
+/// The approvals whose subjects the log's decisions advanced.
+fn advanced(runtime: &Runtime) -> Vec<appa_engine::value::OfferId> {
+    let log = runtime.inner.log(&root()).expect("the log reads");
+    log.facts()
+        .iter()
+        .filter_map(|fact| match fact {
+            Fact::BasisAdvanced { advance, .. } => Some(advance.subjects.iter()),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|subject| match subject {
+            appa_engine::basis::SubjectKey::Approval(offer) => Some(*offer),
+            _ => None,
+        })
+        .collect()
+}
+
+fn declared_offers(runtime: &Runtime) -> Vec<appa_engine::value::OfferId> {
+    let log = runtime.inner.log(&root()).expect("the log reads");
+    log.facts()
+        .iter()
+        .filter_map(|fact| match fact {
+            Fact::CallApproved {
+                offer,
+                acceptance: None,
+                output: None,
+                return_policy: Some(_),
+                ..
+            } => Some(*offer),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The narrowing the agent accepts on a call's answered block carries that call's
+/// declaration on: the call proposed again under a fresh id releases on it, and the
+/// declaration it carried stops standing.
+#[tokio::test]
+async fn a_carried_declaration_is_retired_by_the_release_that_spends_its_carrier() {
+    let Deployed { runtime, .. } = deployed(false);
+    let blocked = declaring_named(
+        &runtime,
+        call("taint", 1),
+        "toolu-1",
+        DeclaredReturn::Arguments(as_spoken()),
+    )
+    .await
+    .expect("the spawn is judged");
+    let [declared] = <[_; 1]>::try_from(declared_offers(&runtime)).expect("one declaration");
+    accept_narrowing(&runtime, &blocked).await;
+    binding(proposed_named(&runtime, "taint", "toolu-2").await);
+    assert!(
+        advanced(&runtime).contains(&declared),
+        "the release retired the declaration its narrowing carried"
+    );
+}
+
+/// An execution that names another call than the one whose block offered the plan is refused,
+/// and records nothing.
+#[tokio::test]
+async fn a_declaration_applied_for_another_call_is_refused() {
+    let Deployed { runtime, .. } = deployed(false);
+    let blocked = blocked_named(&runtime, "toolu-a").await;
+    let offer = declaration_offer(&runtime, &blocked, &as_spoken());
+    let applying = Applying {
+        occurrence: Some(appa_engine::value::CallOccurrence::new("toolu-b")),
+        naming: SpawnNaming::Named,
+    };
+    let applied = session(&runtime)
+        .apply_declared_return(&offer, DeclaredReturn::Arguments(as_spoken()), applying)
+        .await;
+    assert!(applied.is_err(), "{applied:?}");
+    assert_eq!(declarations(&runtime), 0);
+}

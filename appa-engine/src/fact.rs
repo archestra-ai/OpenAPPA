@@ -633,6 +633,11 @@ pub enum Fact {
         /// exact call spends.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         occurrence: Option<crate::value::CallOccurrence>,
+        /// The declaration whose return this approval of a spawn's other gaps carries: spending
+        /// it retires that declaration. `None` for a declaration itself, for an approval that
+        /// carries no return, and for every approval recorded before it was named.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        carries: Option<crate::value::OfferId>,
     },
     CallApprovalConsumed {
         trajectory: TrajectoryId,

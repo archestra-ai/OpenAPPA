@@ -605,6 +605,9 @@ pub enum TransitionError {
     /// between two plans the agent selected separately.
     #[error("this exact call already carries a current approval: propose it to release it")]
     ApprovalPending,
+    /// The execution names a call occurrence other than the one whose block offered the plan.
+    #[error("the offer was made to another call of this trajectory")]
+    ForeignOccurrence,
     /// The batch identity is already bound to other policy content, or to another trajectory.
     /// Two different acts under one identity would make the log's decision boundaries
     /// unreadable, so neither is decided.
@@ -1383,6 +1386,7 @@ impl<'a> Sequence<'a> {
                 basis,
                 evidence,
                 occurrence,
+                carries,
             } => {
                 self.call_approved(
                     trajectory,
@@ -1396,6 +1400,7 @@ impl<'a> Sequence<'a> {
                     basis,
                     evidence,
                     occurrence.as_ref(),
+                    carries.as_ref(),
                 )?;
                 // An approval stands only as what its accepted offer owes.
                 if !discharges_approval {
@@ -2161,11 +2166,16 @@ impl<'a> Sequence<'a> {
         basis: &crate::basis::PolicyBasis,
         evidence: &AudienceEvidence,
         occurrence: Option<&crate::value::CallOccurrence>,
+        carries: Option<&crate::value::OfferId>,
     ) -> Result<(), TransitionRefusal> {
         let views = self.projection.view(trajectory);
         let recorded = views.offer(offer).ok_or(TransitionRefusal::UnknownOffer)?;
         if recorded.trajectory != *trajectory {
             return Err(TransitionRefusal::ForeignOffer);
+        }
+        // An approval is owned only by the call whose block offered its plan.
+        if occurrence.is_some() && occurrence != views.call_occurrence(&recorded.subject) {
+            return Err(TransitionRefusal::UnbackedApproval);
         }
         if recorded.end != Some(crate::projection::OfferEnd::Accepted) {
             return Err(TransitionRefusal::OfferEnded);
@@ -2197,14 +2207,18 @@ impl<'a> Sequence<'a> {
         }
         let marked = matches!(role, crate::check::CallRole::MarkedSpawn(_));
         match (offered.return_step(), return_policy) {
-            (None, None) if !marked => {}
-            // The plan of a declared spawn's other gaps carries the declaration that stands.
+            (None, None) if !marked && carries.is_none() => {}
+            // The plan of a declared spawn's other gaps carries the declaration that stands,
+            // named where the record names it.
             (None, Some(policy))
                 if marked
                     && views
                         .declaration(call, role.deferral(), views.call_occurrence(&recorded.subject))
-                        .is_some_and(|(_, declaration)| declaration.return_policy.as_ref() == Some(policy)) => {}
-            (Some(step), Some(policy)) => {
+                        .is_some_and(|(declared, declaration)| {
+                            declaration.return_policy.as_ref() == Some(policy)
+                                && carries.is_none_or(|carried| *carried == declared)
+                        }) => {}
+            (Some(step), Some(policy)) if carries.is_none() => {
                 crate::plan::declared_return_policy(self.engine.registry(), &views, step, policy, role)
                     .map_err(|_| TransitionRefusal::UnbackedReturnPolicy)?;
             }
@@ -2358,8 +2372,23 @@ impl<'a> Sequence<'a> {
         else {
             return Vec::new();
         };
+        // The declaration the spent approval carries, where it names one, whoever owns it: an
+        // approval the agent made on a call's answered block hands that call's declaration on.
+        // A record that names none retires the unowned declarations it matches.
+        let carried = spent.carries.and_then(|carried| {
+            let declaration = views.approval(&carried)?;
+            views
+                .approvals_for(&spent.call, declaration.occurrence.as_ref())
+                .find(|(standing, _)| *standing == carried)
+        });
+        let owner = match &carried {
+            Some((_, declaration)) => declaration.occurrence.as_ref(),
+            None if spent.carries.is_some() => return Vec::new(),
+            None => spent.occurrence.as_ref(),
+        };
         views
-            .approvals_for(&spent.call, spent.occurrence.as_ref())
+            .approvals_for(&spent.call, owner)
+            .filter(|(declared, _)| spent.carries.is_none_or(|carried| *declared == carried))
             .filter(|(declared, approval)| {
                 declared != offer
                     && approval.declares_only()

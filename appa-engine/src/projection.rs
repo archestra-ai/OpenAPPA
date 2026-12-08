@@ -154,6 +154,8 @@ pub(crate) struct PreparedApproval {
     pub(crate) evidence: AudienceEvidence,
     /// The call occurrence the approval is bound to, if any: only its proposals spend it.
     pub(crate) occurrence: Option<crate::value::CallOccurrence>,
+    /// The declaration this approval of a spawn's other gaps carries, where it names one.
+    pub(crate) carries: Option<crate::value::OfferId>,
 }
 
 impl PreparedApproval {
@@ -788,6 +790,7 @@ impl Projection {
                 basis,
                 evidence,
                 occurrence,
+                carries,
             } => {
                 unspent.insert(*offer);
                 let deferral = offers.get(offer).is_some_and(|recorded| match &recorded.subject {
@@ -810,6 +813,7 @@ impl Projection {
                         basis: *basis,
                         evidence: evidence.clone(),
                         occurrence: occurrence.clone(),
+                        carries: *carries,
                     },
                 );
             }
