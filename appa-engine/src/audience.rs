@@ -685,23 +685,28 @@ impl AudienceRegistry {
     /// Every selector whose answer the extensional closure of `level` reads: its own `from`
     /// and — for `internal` — the groups asserted within it and the whole of `self`. A session
     /// principal is the whole of `self`, so no `self` source is read under one. `None` when
-    /// the level has neither selectors nor a principal to answer it.
+    /// nothing can answer the level: `self` with neither sources nor a principal, `internal`
+    /// with no source of its own — a principal stands for `self`, never the organization.
     fn chain_selectors(&self, level: ChainAudience, principal: Option<&ReaderId>) -> Option<BTreeSet<SelectorSpec>> {
         let self_from = self.self_from.iter().filter(|_| principal.is_none()).cloned();
-        let selectors: BTreeSet<SelectorSpec> = match level {
-            ChainAudience::Self_ => self_from.collect(),
-            ChainAudience::Internal => self
-                .internal_from
-                .iter()
-                .cloned()
-                .chain(
-                    self.groups_within_internal()
-                        .flat_map(|group| group.from.iter().cloned()),
-                )
-                .chain(self_from)
-                .collect(),
-        };
-        (!selectors.is_empty() || principal.is_some()).then_some(selectors)
+        match level {
+            ChainAudience::Self_ => {
+                let selectors: BTreeSet<SelectorSpec> = self_from.collect();
+                (!selectors.is_empty() || principal.is_some()).then_some(selectors)
+            }
+            ChainAudience::Internal => {
+                let own: BTreeSet<SelectorSpec> = self
+                    .internal_from
+                    .iter()
+                    .cloned()
+                    .chain(
+                        self.groups_within_internal()
+                            .flat_map(|group| group.from.iter().cloned()),
+                    )
+                    .collect();
+                (!own.is_empty()).then(|| own.into_iter().chain(self_from).collect())
+            }
+        }
     }
 
     /// Translate the atoms an evaluation still needs into the primitive requests that answer
@@ -891,16 +896,20 @@ impl AudienceRegistry {
         }
 
         // Chain levels: the symmetric closure over the same selector answers.
+        let mut unmapped = Vec::new();
         for level in [ChainAudience::Self_, ChainAudience::Internal] {
-            if let Some(specs) = self.chain_selectors(level, principal)
-                && let Some(mut members) = union_of(&specs)
-            {
-                members.extend(principal.cloned());
-                answers.push((SymbolicAtom::Chain(level), members));
+            match self.chain_selectors(level, principal) {
+                None => unmapped.push(level),
+                Some(specs) => {
+                    if let Some(mut members) = union_of(&specs) {
+                        members.extend(principal.cloned());
+                        answers.push((SymbolicAtom::Chain(level), members));
+                    }
+                }
             }
         }
 
-        Ok(Expansions::new(answers, principals))
+        Ok(Expansions::new(answers, principals).with_unmapped(unmapped))
     }
 
     /// The lookups a redirected provider's pinned answers owe: every qualified member it
@@ -1425,6 +1434,22 @@ mod tests {
             registry.needed_primitives(&[self_], Some(&reader("alice@corp.com"))),
             Ok(NeededPrimitives::default())
         );
+    }
+
+    /// A principal stands for `self`, never the organization: an unsourced `internal` stays
+    /// unmapped under one, so it is never answered as the principal alone.
+    #[test]
+    fn an_unsourced_internal_stays_unmapped_under_a_principal() {
+        let registry = registry(AudienceConfig::default());
+        let alice = reader("alice@corp.com");
+        let internal = SymbolicAtom::Chain(ChainAudience::Internal);
+        assert_eq!(
+            registry.needed_primitives(std::slice::from_ref(&internal), Some(&alice)),
+            Err(Unroutable::UnmappedChain(ChainAudience::Internal))
+        );
+        let expansions = registry.expansions(&AudienceEvidence::default(), Some(&alice)).unwrap();
+        assert_eq!(expansions.members(&internal), None);
+        assert!(expansions.unanswerable(&crate::label::MembershipNeeded { needed: vec![internal] }));
     }
 
     #[test]
