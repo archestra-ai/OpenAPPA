@@ -87,6 +87,8 @@ pub(crate) struct DecidedBatch {
     pub(crate) spawn: Option<crate::transition::SpawnMark>,
     pub(crate) released: Vec<DispatchId>,
     pub(crate) evidence: AudienceEvidence,
+    /// The host's call occurrence the batch proposed: which bound approvals it could spend.
+    pub(crate) occurrence: Option<crate::value::CallOccurrence>,
 }
 
 /// One offer the log has opened. Whether it is still *pending* is not stored: that is
@@ -150,6 +152,19 @@ pub(crate) struct PreparedApproval {
     /// The pinned audience evidence the approval was prepared under: its consumption
     /// releases under it.
     pub(crate) evidence: AudienceEvidence,
+    /// The call occurrence the approval is bound to, if any: only its proposals spend it.
+    pub(crate) occurrence: Option<crate::value::CallOccurrence>,
+}
+
+impl PreparedApproval {
+    /// Whether a proposal of `occurrence` may spend this approval: an unbound one by any
+    /// proposal of its exact call, a bound one by its own occurrence alone.
+    pub(crate) fn spendable_by(&self, occurrence: Option<&crate::value::CallOccurrence>) -> bool {
+        match &self.occurrence {
+            None => true,
+            Some(bound) => occurrence == Some(bound),
+        }
+    }
 }
 
 impl PreparedApproval {
@@ -772,6 +787,7 @@ impl Projection {
                 return_policy,
                 basis,
                 evidence,
+                occurrence,
             } => {
                 unspent.insert(*offer);
                 let deferral = offers.get(offer).is_some_and(|recorded| match &recorded.subject {
@@ -793,6 +809,7 @@ impl Projection {
                         deferral,
                         basis: *basis,
                         evidence: evidence.clone(),
+                        occurrence: occurrence.clone(),
                     },
                 );
             }
@@ -803,6 +820,7 @@ impl Projection {
                 spawn,
                 released,
                 evidence,
+                occurrence,
             } => {
                 decided.insert(
                     batch.clone(),
@@ -813,6 +831,7 @@ impl Projection {
                         spawn: *spawn,
                         released: released.clone(),
                         evidence: evidence.clone(),
+                        occurrence: occurrence.clone(),
                     },
                 );
             }
@@ -1509,10 +1528,23 @@ impl Views<'_> {
         })
     }
 
-    /// Every unspent approval prepared for this exact call in this trajectory, whatever their
-    /// freshness. The caller decides what current means: a live decision compares against the
-    /// basis it stands at, and the validator against the basis its decision began from.
+    /// Every unspent approval prepared for this exact call in this trajectory that a proposal
+    /// of `occurrence` may spend, whatever their freshness. The caller decides what current
+    /// means: a live decision compares against the basis it stands at, and the validator
+    /// against the basis its decision began from.
     pub(crate) fn approvals_for(
+        &self,
+        call: &ResolvedCall,
+        occurrence: Option<&crate::value::CallOccurrence>,
+    ) -> impl Iterator<Item = (crate::value::OfferId, &PreparedApproval)> {
+        self.unspent_approvals().filter(move |(_, approval)| {
+            &approval.trajectory == self.trajectory && &approval.call == call && approval.spendable_by(occurrence)
+        })
+    }
+
+    /// Every unspent approval prepared for this exact call in this trajectory, whichever
+    /// occurrence it is bound to.
+    fn approvals_of_call(
         &self,
         call: &ResolvedCall,
     ) -> impl Iterator<Item = (crate::value::OfferId, &PreparedApproval)> {
@@ -1543,16 +1575,30 @@ impl Views<'_> {
         &self,
         call: &ResolvedCall,
         deferral: bool,
+        occurrence: Option<&crate::value::CallOccurrence>,
     ) -> Option<(crate::value::OfferId, &PreparedApproval)> {
+        // The declaration made for this occurrence itself is the one it stands on.
         self.current_approvals_for(call, deferral)
-            .find(|(_, approval)| approval.declares_only())
+            .filter(|(_, approval)| approval.spendable_by(occurrence) && approval.declares_only())
+            .min_by_key(|(_, approval)| approval.occurrence.is_none())
     }
 
     /// Would a new approval of this call stand beside the current ones? A call holds one current
     /// approval, and a marked spawn may hold its declaration beside it.
-    pub(crate) fn approval_pending(&self, call: &ResolvedCall, declares_only: bool, deferral: bool) -> bool {
-        self.current_approvals_for(call, deferral)
-            .any(|(_, standing)| standing.declares_only() == declares_only)
+    ///
+    /// Only approvals bound alike conflict: an approval bound to an occurrence stands beside one
+    /// bound to another, which no proposal can spend both of, and beside an unbound one, which
+    /// that occurrence's proposal spends only after its own.
+    pub(crate) fn approval_pending(
+        &self,
+        call: &ResolvedCall,
+        declares_only: bool,
+        deferral: bool,
+        occurrence: Option<&crate::value::CallOccurrence>,
+    ) -> bool {
+        self.current_approvals_for(call, deferral).any(|(_, standing)| {
+            standing.declares_only() == declares_only && standing.occurrence.as_ref() == occurrence
+        })
     }
 
     /// The approvals this exact call may consume right now. Spending one advances its own
@@ -1562,7 +1608,7 @@ impl Views<'_> {
         call: &ResolvedCall,
         deferral: bool,
     ) -> impl Iterator<Item = (crate::value::OfferId, &PreparedApproval)> {
-        self.approvals_for(call).filter(move |(offer, approval)| {
+        self.approvals_of_call(call).filter(move |(offer, approval)| {
             approval.deferral == deferral
                 && approval.basis == self.basis_for(&crate::basis::SubjectKey::Approval(*offer))
         })
@@ -1852,6 +1898,14 @@ impl Views<'_> {
         }
     }
 
+    /// The host's call occurrence this subject's proposal was, where its batch recorded one.
+    pub(crate) fn call_occurrence(&self, subject: &SubjectKey) -> Option<&crate::value::CallOccurrence> {
+        match subject {
+            SubjectKey::Call { batch, .. } => self.decided_batch(batch)?.occurrence.as_ref(),
+            SubjectKey::Approval(_) | SubjectKey::ConfinedResult(_) | SubjectKey::Return(_) => None,
+        }
+    }
+
     /// The substituted call standing for this subject, where an input hop derived one.
     /// Every later stage plans and checks against it rather than against the original proposal.
     pub(crate) fn call_candidate(&self, subject: &SubjectKey) -> Option<&ResolvedCall> {
@@ -2007,6 +2061,7 @@ mod tests {
         let log = vec![
             opened("a"),
             Fact::ProposalBatchDecided {
+                occurrence: None,
                 trajectory: traj("a"),
                 batch: crate::transition::ProposalBatchId::new("b1"),
                 proposals: vec![call.clone().with_annotation(Some(pin))],
@@ -2074,6 +2129,7 @@ mod tests {
         let log = vec![
             opened("a"),
             Fact::ProposalBatchDecided {
+                occurrence: None,
                 trajectory: traj("a"),
                 batch: batch.clone(),
                 proposals: vec![answered_at(1, &lookup(7))],
@@ -2149,6 +2205,7 @@ mod tests {
         let log = vec![
             opened("a"),
             Fact::ProposalBatchDecided {
+                occurrence: None,
                 trajectory: traj("a"),
                 batch: batch.clone(),
                 proposals: vec![answered_at(1, &lookup)],
@@ -2179,6 +2236,7 @@ mod tests {
         let mut log = vec![opened("a")];
         log.extend(fork_pair("a", "b", ForkSnapshot::freeze(base(), [])));
         log.push(Fact::ProposalBatchDecided {
+            occurrence: None,
             trajectory: traj("a"),
             batch: batch.clone(),
             proposals: vec![proposal("first"), proposal("second")],

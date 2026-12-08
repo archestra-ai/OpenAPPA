@@ -114,6 +114,7 @@ fn a_return_declaration_is_held_to_its_plan_and_to_the_parents_label() {
         e.handle(
             &viewing(&e, &log),
             EngineEvent::ExecuteOffer(OfferExecution {
+                occurrence: None,
                 initiator: appa_runtime_api::Initiator::Agent,
                 trajectory: traj(),
                 offer,
@@ -221,6 +222,7 @@ fn an_approval_declaring_a_return_policy_spends_only_at_the_marked_spawn() {
         .handle(
             &viewing(&e, &log),
             EngineEvent::ExecuteOffer(OfferExecution {
+                occurrence: None,
                 initiator: appa_runtime_api::Initiator::Agent,
                 trajectory: traj(),
                 offer,
@@ -457,6 +459,7 @@ fn a_void_declaration_answers_only_the_void_plan() {
         e.handle(
             &viewing(&e, &log),
             EngineEvent::ExecuteOffer(OfferExecution {
+                occurrence: None,
                 initiator: appa_runtime_api::Initiator::Agent,
                 trajectory: traj(),
                 offer,
@@ -800,6 +803,7 @@ fn the_reserved_route_is_declared_only_with_its_shape() {
         e.handle(
             &viewing(&e, &log),
             EngineEvent::ExecuteOffer(OfferExecution {
+                occurrence: None,
                 initiator: appa_runtime_api::Initiator::Agent,
                 trajectory: traj(),
                 offer,
@@ -1186,6 +1190,7 @@ fn executed_by(
     e.handle(
         &viewing(e, log),
         EngineEvent::ExecuteOffer(OfferExecution {
+            occurrence: None,
             initiator: appa_runtime_api::Initiator::Agent,
             trajectory: trajectory.clone(),
             offer,
@@ -1240,6 +1245,7 @@ fn a_child_stop_carries_its_parents_declared_floor_to_a_grandchild() {
     );
     // The child spawning its own child may declare no floor below the one it stands under.
     let batch = EngineEvent::Proposals(ProposalBatch {
+        occurrence: None,
         id: crate::transition::ProposalBatchId::new("grandchild"),
         trajectory: child.clone(),
         provider_results: Vec::new(),
@@ -1260,6 +1266,7 @@ fn a_child_stop_carries_its_parents_declared_floor_to_a_grandchild() {
         e.handle(
             &viewing(&e, &log),
             EngineEvent::ExecuteOffer(OfferExecution {
+                occurrence: None,
                 initiator: appa_runtime_api::Initiator::Agent,
                 trajectory: child.clone(),
                 offer,
@@ -1321,6 +1328,7 @@ pub(super) fn gapped_spawn_engine() -> Engine {
 
 fn marked(id: &str, tool: &str) -> EngineEvent {
     EngineEvent::Proposals(ProposalBatch {
+        occurrence: None,
         id: crate::transition::ProposalBatchId::new(id),
         trajectory: traj(),
         provider_results: Vec::new(),
@@ -1364,6 +1372,7 @@ pub(super) fn execute_offer_declaring(
     e.handle(
         &viewing(e, log),
         EngineEvent::ExecuteOffer(OfferExecution {
+            occurrence: None,
             initiator: appa_runtime_api::Initiator::Agent,
             trajectory: traj(),
             offer,

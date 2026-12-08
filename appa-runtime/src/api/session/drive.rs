@@ -309,7 +309,7 @@ impl Decided<'_> {
         }
     }
 
-    fn single_spawn_waits(&self, naming: SpawnNaming) -> bool {
+    pub(super) fn single_spawn_waits(&self, naming: SpawnNaming) -> bool {
         single_spawn_waits(self.engine(), self.view, self.log, naming)
     }
 

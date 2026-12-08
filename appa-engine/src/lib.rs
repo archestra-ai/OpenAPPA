@@ -60,6 +60,12 @@
 //! but those naming an authority that denied it is offered no declaration. Like any approval, a
 //! declaration stops being current when the parent's label moves.
 //!
+//! An approval the host applies for its own proposal of the call is kept for the same call:
+//! it records that proposal's [`value::CallOccurrence`], and only a proposal of that occurrence
+//! spends it or stands on it. Two identical spawns under different host call ids so declare
+//! and spend apart. An approval the agent makes by executing an offer records none, and any
+//! proposal of its exact call spends it, after an approval kept for that proposal itself.
+//!
 //! A declaration may **defer** the return ([`fact::ReturnPolicy::Deferred`]). The child then
 //! stands under its parent's own floor rather than one the declaration sets, and the return is
 //! decided at the child's stop. A value that leaves the parent's label where it is crosses as

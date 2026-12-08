@@ -47,6 +47,7 @@ impl Engine {
                         raw: &raw,
                         stage: &stage,
                         role,
+                        occurrence: views.call_occurrence(&recorded.subject),
                     },
                     &self.context(act),
                 )?
@@ -387,6 +388,7 @@ impl Engine {
                         raw: &raw,
                         stage: &next,
                         role,
+                        occurrence: views.call_occurrence(&recorded.subject),
                     },
                     under,
                 )?;
@@ -619,14 +621,15 @@ impl Engine {
         // the approval that stands is released by proposing its call. A marked spawn's
         // declaration stands beside it.
         let role = views.call_role(&recorded.subject);
-        if views.approval_pending(call, declares_only, role.deferral()) {
+        if views.approval_pending(call, declares_only, role.deferral(), execution.occurrence.as_ref()) {
             return Err(TransitionError::ApprovalPending);
         }
         // A marked spawn's plan declares the child's return policy the parent now supplies; a
-        // plan for a declared spawn's other gaps carries the declaration that stands.
+        // plan for a declared spawn's other gaps carries the declaration that stands for the
+        // proposal whose block offered it.
         let declared = match role {
             crate::check::CallRole::MarkedSpawn(class) => views
-                .declaration(call, class.deferral)
+                .declaration(call, class.deferral, views.call_occurrence(&recorded.subject))
                 .and_then(|(_, declaration)| declaration.return_policy.clone()),
             crate::check::CallRole::Ordinary => None,
         };
@@ -664,6 +667,7 @@ impl Engine {
             return_policy,
             basis: views.basis_after(&advance, &subject),
             evidence: act.pinned().clone(),
+            occurrence: execution.occurrence.clone(),
         });
         let batch = self.declaring(
             view.family(),
@@ -733,6 +737,7 @@ impl Engine {
                 raw,
                 stage,
                 role,
+                occurrence: after.call_occurrence(&recorded.subject),
             },
             act,
         )?;

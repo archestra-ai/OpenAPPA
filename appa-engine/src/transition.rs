@@ -69,6 +69,9 @@ pub struct ProposalBatch {
     /// and released like any other. The engine refuses the mark where the deployment declares no
     /// context control.
     pub spawn: Option<SpawnMark>,
+    /// The host's identity for the call this batch proposes, where it names one: an approval
+    /// bound to another occurrence is not spent here.
+    pub occurrence: Option<crate::value::CallOccurrence>,
     /// One fresh 256-bit random value for this act. The engine mixes it into every block
     /// and offer identity it derives here and keeps none of it: entropy is input data, never engine
     /// state. Runtime supplies it per act and allocates no offer identity of its own.
@@ -244,6 +247,9 @@ pub struct OfferExecution {
     /// The child's return policy the parent declares for a marked spawn's plan: the floor it
     /// chose, and the schema where the plan attests. `None` for every other plan.
     pub return_policy: Option<ReturnPolicy>,
+    /// The call occurrence whose own declaration this execution applies: the approval it
+    /// records is spent by that occurrence alone. `None` for an offer the agent executes.
+    pub occurrence: Option<crate::value::CallOccurrence>,
     /// Fresh entropy for the offers this act may surface: a denial re-plans the blocked
     /// call in the same decision, and those plans need identities of their own.
     pub offer_nonce: crate::value::OfferNonce,
@@ -1376,6 +1382,7 @@ impl<'a> Sequence<'a> {
                 return_policy,
                 basis,
                 evidence,
+                occurrence,
             } => {
                 self.call_approved(
                     trajectory,
@@ -1388,6 +1395,7 @@ impl<'a> Sequence<'a> {
                     return_policy,
                     basis,
                     evidence,
+                    occurrence.as_ref(),
                 )?;
                 // An approval stands only as what its accepted offer owes.
                 if !discharges_approval {
@@ -1401,7 +1409,16 @@ impl<'a> Sequence<'a> {
                 spawn,
                 released,
                 evidence,
-            } => self.decided(trajectory, batch, proposals, *spawn, released, evidence)?,
+                occurrence,
+            } => self.decided(
+                trajectory,
+                batch,
+                proposals,
+                *spawn,
+                released,
+                evidence,
+                occurrence.as_ref(),
+            )?,
             Fact::DispatchOpened {
                 trajectory,
                 dispatch,
@@ -2000,6 +2017,7 @@ impl<'a> Sequence<'a> {
                     raw: &block,
                     stage: &stage,
                     role,
+                    occurrence: views.call_occurrence(subject),
                 };
                 // A recorded act whose pinned evidence leaves an enumeration read undecided
                 // reconstructed a menu the evidence cannot back.
@@ -2015,7 +2033,8 @@ impl<'a> Sequence<'a> {
                 // No such log carries a deferral mark.
                 if !menu.contains(plan)
                     && !matches!(role, crate::check::CallRole::MarkedSpawn(class) if class.deferral)
-                    && crate::plan::Declaring::of(role, views, candidate) != crate::plan::Declaring::No
+                    && crate::plan::Declaring::of(role, views, candidate, views.call_occurrence(subject))
+                        != crate::plan::Declaring::No
                 {
                     let bundled = crate::plan::bundled_spawn_menu(self.engine.registry(), views, blocked(), &context)
                         .map_err(TransitionRefusal::from)?;
@@ -2141,6 +2160,7 @@ impl<'a> Sequence<'a> {
         return_policy: &Option<ReturnPolicy>,
         basis: &crate::basis::PolicyBasis,
         evidence: &AudienceEvidence,
+        occurrence: Option<&crate::value::CallOccurrence>,
     ) -> Result<(), TransitionRefusal> {
         let views = self.projection.view(trajectory);
         let recorded = views.offer(offer).ok_or(TransitionRefusal::UnknownOffer)?;
@@ -2156,7 +2176,9 @@ impl<'a> Sequence<'a> {
         // A marked spawn's declaration stands beside the approval of its other gaps.
         let offered = &recorded.plan;
         let role = views.call_role(&recorded.subject);
-        if views.approval(offer).is_some() || views.approval_pending(call, offered.declares_only(), role.deferral()) {
+        if views.approval(offer).is_some()
+            || views.approval_pending(call, offered.declares_only(), role.deferral(), occurrence)
+        {
             return Err(TransitionRefusal::ApprovalRepeated);
         }
         if views.standing_call(&recorded.subject) != Some(call)
@@ -2180,7 +2202,7 @@ impl<'a> Sequence<'a> {
             (None, Some(policy))
                 if marked
                     && views
-                        .declaration(call, role.deferral())
+                        .declaration(call, role.deferral(), views.call_occurrence(&recorded.subject))
                         .is_some_and(|(_, declaration)| declaration.return_policy.as_ref() == Some(policy)) => {}
             (Some(step), Some(policy)) => {
                 crate::plan::declared_return_policy(self.engine.registry(), &views, step, policy, role)
@@ -2337,7 +2359,7 @@ impl<'a> Sequence<'a> {
             return Vec::new();
         };
         views
-            .approvals_for(&spent.call)
+            .approvals_for(&spent.call, spent.occurrence.as_ref())
             .filter(|(declared, approval)| {
                 declared != offer
                     && approval.declares_only()
@@ -2695,6 +2717,7 @@ impl<'a> Sequence<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn decided(
         &mut self,
         trajectory: &TrajectoryId,
@@ -2703,6 +2726,7 @@ impl<'a> Sequence<'a> {
         spawn: Option<SpawnMark>,
         released: &[DispatchId],
         evidence: &AudienceEvidence,
+        occurrence: Option<&crate::value::CallOccurrence>,
     ) -> Result<(), TransitionRefusal> {
         // A mark this deployment cannot make, or one naming no proposal.
         if let Some(mark) = spawn {
@@ -2760,7 +2784,7 @@ impl<'a> Sequence<'a> {
             spawn,
             &|views, call| {
                 views
-                    .approvals_for(call)
+                    .approvals_for(call, occurrence)
                     .map(|(offer, approval)| (offer, approval.basis))
                     .filter(|(offer, basis)| {
                         self.may_spend(trajectory, &crate::basis::SubjectKey::Approval(*offer), basis)
@@ -4022,6 +4046,7 @@ mod tests {
             .handle(
                 view,
                 EngineEvent::Proposals(ProposalBatch {
+                    occurrence: None,
                     id: ProposalBatchId::new(id),
                     trajectory: view.family().clone(),
                     provider_results: Vec::new(),
@@ -4056,6 +4081,7 @@ mod tests {
             .handle(
                 &held,
                 EngineEvent::Proposals(ProposalBatch {
+                    occurrence: None,
                     id: ProposalBatchId::new("b1"),
                     trajectory: traj(),
                     provider_results: Vec::new(),
@@ -4128,6 +4154,7 @@ mod tests {
             label: Label::new(Trust::new(0), Audience::restricted([ReaderId::new("insider")])),
         };
         let event = EngineEvent::Proposals(ProposalBatch {
+            occurrence: None,
             id: ProposalBatchId::new("file-read"),
             trajectory: traj(),
             provider_results: Vec::new(),

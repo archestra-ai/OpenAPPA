@@ -23,6 +23,9 @@ const TRAJECTORY: Rule = Rule::Token(Class::Trajectory);
 /// output bytes this export promises not to carry, and a recipient who guesses them can
 /// confirm the guess. The correlation is what a reader needs; the oracle is not.
 const DIGEST: Rule = Rule::Token(Class::Digest);
+/// The harness's id for one tool call: tokenized, so a reader still pairs an approval with
+/// the proposal that spent it.
+const CALL_OCCURRENCE: Rule = Rule::Token(Class::CallOccurrence);
 /// A counter, a rank, a version, a boolean: engine arithmetic with no name in it.
 const NUMBER: Rule = Rule::Keep;
 
@@ -732,6 +735,7 @@ static PROPOSAL_BATCH_DECIDED: Table = Table {
         ("spawn", Rule::Table(&SPAWN_MARK)),
         ("released", Rule::Each(&Rule::Table(&DISPATCH_ID))),
         ("evidence", Rule::Table(&EVIDENCE)),
+        ("occurrence", CALL_OCCURRENCE),
     ],
 };
 
@@ -781,6 +785,7 @@ static CALL_APPROVED: Table = Table {
         ("return_policy", Rule::Table(&RETURN_POLICY)),
         ("basis", Rule::Table(&POLICY_BASIS)),
         ("evidence", Rule::Table(&EVIDENCE)),
+        ("occurrence", CALL_OCCURRENCE),
     ],
 };
 

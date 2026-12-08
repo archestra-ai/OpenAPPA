@@ -151,6 +151,7 @@ impl Session {
             elicitation,
             ruling,
             Occasion::Remedy { offer: &offer },
+            None,
         )
         .await
     }
@@ -166,6 +167,7 @@ impl Session {
             None,
             None,
             Occasion::Remedy { offer: &offer },
+            None,
         )
         .await
     }
@@ -175,6 +177,7 @@ impl Session {
         &self,
         offer: &OfferId,
         declared: DeclaredReturn,
+        applying: Applying,
     ) -> Result<RemedyDecision, EventError> {
         self.on_remedy_at(
             offer,
@@ -183,6 +186,7 @@ impl Session {
             None,
             None,
             Occasion::Remedy { offer },
+            Some(applying),
         )
         .await
     }
@@ -195,6 +199,7 @@ impl Session {
         offer: &OfferId,
         claim: &AheadClaim<'_>,
         arguments: RemedyArguments,
+        applying: Applying,
     ) -> Result<RemedyDecision, EventError> {
         self.on_remedy_at(
             offer,
@@ -203,10 +208,12 @@ impl Session {
             None,
             None,
             Occasion::AheadApply { offer, claim },
+            Some(applying),
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn on_remedy_at(
         &self,
         offer: &OfferId,
@@ -215,6 +222,7 @@ impl Session {
         elicitation: Option<&Elicitation>,
         ruling: Option<appa_runtime_api::Ruling>,
         occasion: Occasion<'_>,
+        applying: Option<Applying>,
     ) -> Result<RemedyDecision, EventError> {
         let trajectory = self.trajectory.clone();
         let decision = self
@@ -234,6 +242,13 @@ impl Session {
                             return Err(EventError::AheadMoved);
                         }
                     }
+                    // A declaration applied for a spawn that would wait is not applied: its
+                    // approval would stand for a release that does not happen.
+                    if let Some(applying) = &applying
+                        && context.single_spawn_waits(applying.naming)
+                    {
+                        return Err(EventError::SpawnOutstanding);
+                    }
                     Ok(EngineEvent::ExecuteOffer {
                         trajectory: trajectory.clone(),
                         offer: offer.clone(),
@@ -242,6 +257,7 @@ impl Session {
                         evidence,
                         entropy: fresh_entropy(),
                         cwd: self.inner.working_directory(&self.root),
+                        occurrence: applying.as_ref().and_then(|applying| applying.occurrence.clone()),
                     })
                 },
                 elicitation,

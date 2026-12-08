@@ -594,6 +594,7 @@ fn an_approval_no_accepted_offer_owes_is_refused_on_replay() {
         .view(&traj())
         .basis_for(&crate::basis::SubjectKey::Approval(hop));
     let forged = Fact::CallApproved {
+        occurrence: None,
         trajectory: traj(),
         offer: hop,
         call: proposal,

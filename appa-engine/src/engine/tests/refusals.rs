@@ -201,6 +201,7 @@ fn a_failed_close_after_a_success_checkpoint_is_refused() {
 fn a_spawn_mark_past_the_batchs_proposals_is_refused() {
     let e = releasing_engine();
     let decided = Fact::ProposalBatchDecided {
+        occurrence: None,
         trajectory: traj(),
         batch: crate::transition::ProposalBatchId::new("marked"),
         proposals: vec![ticket()],

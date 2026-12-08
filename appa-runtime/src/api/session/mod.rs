@@ -92,6 +92,14 @@ enum Occasion<'a> {
     Other,
 }
 
+/// The single spawn a declaration is applied for: the call occurrence its approval is bound
+/// to, and how its child names it, which says whether it would wait.
+#[derive(Debug, Clone)]
+pub(super) struct Applying {
+    occurrence: Option<appa_engine::value::CallOccurrence>,
+    naming: SpawnNaming,
+}
+
 /// The declaration ahead a blocked spawn took, and what its judgment reads: whether the spawn
 /// starts several subagents, and the offers its block made.
 #[derive(Debug)]

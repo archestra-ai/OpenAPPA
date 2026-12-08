@@ -32,6 +32,29 @@ const DECLARATION_ROUNDS: u32 = 3;
 /// moved; each round proposes again and reads the block that stands then.
 const AUTO_APPLY_ROUNDS: usize = 3;
 
+/// The host call occurrence a single spawn's proposal is: the approvals its own declaration
+/// makes are spent by it alone. Every other proposal is bound to none.
+pub(super) fn occurrence_of(
+    spawn: Option<SpawnKind>,
+    call_id: Option<&str>,
+) -> Option<appa_engine::value::CallOccurrence> {
+    match (spawn, call_id) {
+        (Some(SpawnKind::Single(_)), Some(call_id)) => Some(appa_engine::value::CallOccurrence::new(call_id)),
+        _ => None,
+    }
+}
+
+/// The single spawn a declaration is applied for.
+fn applying(proposal: &Proposal) -> Applying {
+    Applying {
+        occurrence: occurrence_of(proposal.spawn, proposal.call_id.as_deref()),
+        naming: match proposal.spawn {
+            Some(SpawnKind::Single(naming)) => naming,
+            Some(SpawnKind::FanOut) | None => SpawnNaming::Unnamed,
+        },
+    }
+}
+
 /// One proposed tool call and what came with it: the host's call id, the spawn it starts, the
 /// prompt a fan-out spawn is keyed by, the return a single spawn declares, and the held peer
 /// message a held read delivers.
@@ -199,11 +222,13 @@ impl Session {
                     continue;
                 }
             };
-            match self.apply_ahead(&offer, &claim, arguments).await {
+            match self.apply_ahead(&offer, &claim, arguments, applying(&proposal)).await {
                 Ok(RemedyDecision::Authorized { .. }) => {
                     return Ok(self.propose_resolving(&proposal, Some(invocation)).await?.0);
                 }
                 Ok(_) => {}
+                // A spawn that would wait applies nothing; the host holds it and proposes again.
+                Err(error @ EventError::SpawnOutstanding) => return Err(error),
                 Err(error) if error.is_operational() => return Err(error),
                 // The next round's commit decides what an application the engine refused means.
                 Err(error) => {
@@ -271,8 +296,12 @@ impl Session {
                 });
             }
             if let Some(offer) = live {
-                match self.apply_declared_return(&offer, declares.clone()).await {
+                match self
+                    .apply_declared_return(&offer, declares.clone(), applying(proposal))
+                    .await
+                {
                     Ok(_) => {}
+                    Err(error @ EventError::SpawnOutstanding) => return Err(error),
                     Err(error) if error.is_operational() => return Err(error),
                     // The next proposal reads what the family holds after the refusal.
                     Err(error) => {
@@ -442,6 +471,7 @@ impl Session {
                         entropy: fresh_entropy(),
                         spawn: mark,
                         replay: context.replay_batch(call, call_id.as_deref())?,
+                        occurrence: occurrence_of(spawn, call_id.as_deref()),
                     })
                 },
                 None,

@@ -354,6 +354,8 @@ pub(crate) struct BlockedCall<'a> {
     pub(crate) raw: &'a RawBlock,
     pub(crate) stage: &'a CallStage,
     pub(crate) role: CallRole,
+    /// The host's call occurrence the blocked proposal was: which declarations stand for it.
+    pub(crate) occurrence: Option<&'a crate::value::CallOccurrence>,
 }
 
 /// Plan the remedies for a raw block. Emits the executable plans when the block clears in one
@@ -405,6 +407,7 @@ fn planned(
         raw,
         stage,
         role,
+        occurrence,
     } = blocked;
     let current = views.current_label();
     let no_denials = BTreeSet::new();
@@ -422,7 +425,7 @@ fn planned(
         call,
         stage,
         role,
-        Declaring::of(role, views, call),
+        Declaring::of(role, views, call, occurrence),
         denied,
         floor.as_ref(),
         context,
@@ -620,9 +623,16 @@ pub(crate) enum Declaring {
 }
 
 impl Declaring {
-    pub(crate) fn of(role: CallRole, views: &Views, call: &ResolvedCall) -> Declaring {
+    /// A declaration bound to another occurrence of the same call is that call's own: it does
+    /// not stand for this one.
+    pub(crate) fn of(
+        role: CallRole,
+        views: &Views,
+        call: &ResolvedCall,
+        occurrence: Option<&crate::value::CallOccurrence>,
+    ) -> Declaring {
         match role {
-            CallRole::MarkedSpawn(class) if views.declaration(call, class.deferral).is_none() => {
+            CallRole::MarkedSpawn(class) if views.declaration(call, class.deferral, occurrence).is_none() => {
                 Declaring::Separately(class.kind)
             }
             CallRole::MarkedSpawn(_) | CallRole::Ordinary => Declaring::No,
@@ -1852,6 +1862,7 @@ mod tests {
             registry,
             &views,
             BlockedCall {
+                occurrence: None,
                 call,
                 contract: &contract,
                 raw: &raw,
@@ -2897,6 +2908,7 @@ mod tests {
         };
         let stage = CallStage::default();
         let blocked = || BlockedCall {
+            occurrence: None,
             call: &proposal,
             contract: &contract,
             raw: &raw,
@@ -4399,6 +4411,7 @@ mod tests {
             registry,
             &views,
             BlockedCall {
+                occurrence: None,
                 call: &call,
                 contract,
                 raw: &raw,

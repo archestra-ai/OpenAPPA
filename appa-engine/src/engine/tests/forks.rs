@@ -276,6 +276,7 @@ fn a_marked_spawn_prepares_its_fork_and_the_child_binds_to_it() {
     let view = e.view(&traj(), records.clone(), records.len() as u64).unwrap();
     let batch = |spawn: Option<crate::transition::SpawnMark>| {
         EngineEvent::Proposals(ProposalBatch {
+            occurrence: None,
             id: crate::transition::ProposalBatchId::new("b1"),
             trajectory: traj(),
             provider_results: Vec::new(),
@@ -519,6 +520,7 @@ fn a_spawn_mark_takes_declared_context_control() {
         e.handle(
             &view,
             EngineEvent::Proposals(ProposalBatch {
+                occurrence: None,
                 id: crate::transition::ProposalBatchId::new("b1"),
                 trajectory: traj(),
                 provider_results: Vec::new(),

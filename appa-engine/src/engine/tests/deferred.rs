@@ -396,6 +396,7 @@ fn a_deferred_return_is_declared_only_for_the_proposal_that_carries_the_deferral
         let declared = e.handle(
             &viewing(&e, &log),
             EngineEvent::ExecuteOffer(OfferExecution {
+                occurrence: None,
                 initiator: appa_runtime_api::Initiator::Agent,
                 trajectory: traj(),
                 offer,
@@ -451,6 +452,7 @@ fn a_return_declared_for_one_class_of_proposal_covers_no_proposal_of_the_other()
         .handle(
             &viewing(&e, &log),
             EngineEvent::ExecuteOffer(OfferExecution {
+                occurrence: None,
                 initiator: appa_runtime_api::Initiator::Agent,
                 trajectory: traj(),
                 offer,
@@ -504,6 +506,7 @@ fn a_return_declared_for_one_class_of_proposal_covers_no_proposal_of_the_other()
 
 fn gapped(id: &str, mark: SpawnMark) -> EngineEvent {
     EngineEvent::Proposals(ProposalBatch {
+        occurrence: None,
         id: crate::transition::ProposalBatchId::new(id),
         trajectory: traj(),
         provider_results: Vec::new(),

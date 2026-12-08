@@ -303,3 +303,110 @@ async fn named_spawns_are_decided_from_their_records_after_a_restart() {
     );
     assert_eq!(forks(&restarted), 3);
 }
+
+/// A named spawn of `fetch(1)` proposed with no declaration: it stands at its own block.
+async fn blocked_named(runtime: &Runtime, call_id: &str) -> ToolCallDecision {
+    let decision = session(runtime)
+        .on_tool_call_identified(call("fetch", 1), Some(call_id.to_string()), named(), None)
+        .await
+        .expect("the spawn is judged");
+    assert!(
+        declares_offered(&decision),
+        "the spawn stands at its own block: {decision:?}"
+    );
+    decision
+}
+
+/// The declaration plan of `blocked` that takes `arguments`.
+fn declaration_offer(runtime: &Runtime, blocked: &ToolCallDecision, arguments: &RemedyArguments) -> OfferId {
+    let ToolCallDecision::Deny { offers, .. } = blocked else {
+        panic!("the spawn is blocked: {blocked:?}");
+    };
+    match session(runtime).with_view(|context| Ok(context.fitting_offer(offers, arguments))) {
+        Ok(Fit::Live(offer)) => offer,
+        other => panic!("the block's declaration plan stands: {other:?}"),
+    }
+}
+
+/// Apply a named spawn's own declaration through its block, as its proposal does before the
+/// release.
+async fn applied_for(runtime: &Runtime, blocked: &ToolCallDecision, call_id: &str, arguments: RemedyArguments) {
+    let offer = declaration_offer(runtime, blocked, &arguments);
+    let applying = Applying {
+        occurrence: Some(appa_engine::value::CallOccurrence::new(call_id)),
+        naming: SpawnNaming::Named,
+    };
+    let applied = session(runtime)
+        .apply_declared_return(&offer, DeclaredReturn::Arguments(arguments), applying)
+        .await;
+    assert!(
+        matches!(applied, Ok(RemedyDecision::Authorized { .. })),
+        "the declaration is applied: {applied:?}"
+    );
+}
+
+async fn released_named(runtime: &Runtime, call_id: &str) -> SpawnBinding {
+    binding(
+        session(runtime)
+            .on_tool_call_identified(call("fetch", 1), Some(call_id.to_string()), named(), None)
+            .await,
+    )
+}
+
+/// Two identical named spawns declare different returns, and the later declaration's call is
+/// released first: each release spends the declaration made for its own call.
+#[tokio::test]
+async fn identical_named_spawns_declaring_apart_each_release_their_own_return() {
+    let Deployed { runtime, .. } = deployed(true);
+    let first = blocked_named(&runtime, "toolu-a").await;
+    let second = blocked_named(&runtime, "toolu-b").await;
+    applied_for(&runtime, &first, "toolu-a", as_spoken()).await;
+    applied_for(&runtime, &second, "toolu-b", attested()).await;
+    assert_eq!(declarations(&runtime), 2, "each call's declaration stands");
+
+    let attesting = released_named(&runtime, "toolu-b").await;
+    let spoken = released_named(&runtime, "toolu-a").await;
+    assert_eq!(spent(&runtime).len(), 2);
+    let (_, spoken_contract) = start(&runtime, "a", SpawnRef::Binding(spoken)).expect("the first fork binds");
+    let (_, attested_contract) = start(&runtime, "b", SpawnRef::Binding(attesting)).expect("the second fork binds");
+    assert_eq!(spoken_contract, None, "the as-spoken call's child is told nothing");
+    assert!(
+        attested_contract.is_some(),
+        "the attesting call's child is told its schema"
+    );
+}
+
+/// A named spawn that would wait is refused before its declaration is applied, so nothing it
+/// declared stands for an identical call to spend.
+#[tokio::test]
+async fn a_named_spawn_refused_as_outstanding_leaves_no_approval_behind() {
+    let Deployed { runtime, .. } = deployed(false);
+    binding(declaring(&runtime, call("fetch", 2), "toolu-1", as_spoken()).await);
+    let before = approvals(&runtime);
+    assert!(matches!(
+        declaring_named(
+            &runtime,
+            call("fetch", 1),
+            "toolu-2",
+            DeclaredReturn::Arguments(as_spoken())
+        )
+        .await,
+        Err(EventError::SpawnOutstanding)
+    ));
+    assert_eq!(approvals(&runtime), before, "the refused spawn approved nothing");
+}
+
+/// A declaration the agent applies by executing an offer is bound to no call: the call
+/// proposed again under a new id spends it by its bytes.
+#[tokio::test]
+async fn a_declaration_the_agent_applies_is_spent_by_the_call_proposed_again() {
+    let Deployed { runtime, .. } = deployed(false);
+    let blocked = blocked_named(&runtime, "toolu-1").await;
+    let offer = declaration_offer(&runtime, &blocked, &as_spoken());
+    assert!(matches!(
+        session(&runtime).on_remedy(offer, as_spoken(), None, None).await,
+        Ok(RemedyDecision::Authorized { .. })
+    ));
+    released_named(&runtime, "toolu-2").await;
+    assert_eq!((declarations(&runtime), spent(&runtime).len()), (1, 1));
+}

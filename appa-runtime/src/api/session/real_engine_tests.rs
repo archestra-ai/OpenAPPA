@@ -1466,6 +1466,7 @@ async fn a_subject_a_concurrent_event_moved_reads_as_lifecycle_not_a_fault() {
     let error = refuse(
         &child,
         crate::engine::EngineEvent::ModelResponse {
+            occurrence: None,
             call: fetch(serde_json::json!({"a": 2})),
             evidence: Vec::new(),
             entropy: fresh_entropy(),

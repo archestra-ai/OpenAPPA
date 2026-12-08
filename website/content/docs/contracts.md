@@ -1324,7 +1324,9 @@ A host can also declare the return on the spawn's own `tool_call` event, in the 
 
 If the spawn is blocked, OpenAPPA applies the declaration through the block's declaration plan and checks the call again in the same hook. The call is then released, or blocked only by its other preconditions. If no declaration plan of the block fits `declares`, the block states that the declaration was not applied.
 
-A declaration that already stands for the call, with the same tool and arguments, is kept: `declares` does not replace it. A prospective declaration also takes precedence over `declares`.
+A declaration that already stands for the same call is kept: `declares` does not replace it. A declaration applied from `declares`, or from a prospective declaration, belongs to the call whose `call_id` it came with, and only that call spends it. Two calls with the same tool and arguments under different `call_id`s each declare and spend their own. A declaration the agent applies itself, by executing an offer, belongs to no `call_id`, and the next call with the same tool and arguments spends it. A prospective declaration also takes precedence over `declares`.
+
+A spawn that would wait behind another is refused before its declaration is applied, so the refusal leaves no declaration standing.
 
 OpenAPPA refuses a `tool_call` that carries `declares` but does not start exactly one subagent. Under a deployment without `context_control` a spawn is released without a prepared child, so OpenAPPA applies no declaration there.
 
