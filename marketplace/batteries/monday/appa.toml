@@ -276,7 +276,7 @@ requires = { audience = { contains = ["internal"] } }
 
 [[policy.tool]]
 name = "mcp/monday/get_monday_knowledge"
-delta = { trust = "suspicious", audience = ["public"] }
+delta = { trust = "suspicious" }
 requires = { audience = { contains = ["public"] } }
 tags = ["monday"]
 
