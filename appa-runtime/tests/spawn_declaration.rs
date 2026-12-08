@@ -12,8 +12,8 @@ use appa_runtime::api::{
 use appa_runtime::config::Config;
 use appa_runtime::hooks;
 use appa_runtime_api::{
-    Actor, AdapterName, HookDecision, HookEvent, OfferedReturn, PrincipalSource, RefusalClass, SpawnKind, WireDecision,
-    WireEvent,
+    Actor, AdapterName, HookDecision, HookEvent, OfferedReturn, PrincipalSource, RefusalClass, SpawnKind, SpawnNaming,
+    WireDecision, WireEvent,
 };
 
 /// `claude -p` on Claude Code 2.1.257 starting one subagent with `Agent`.
@@ -662,7 +662,7 @@ async fn a_return_declared_on_a_call_that_starts_no_single_subagent_is_refused()
     let HookEvent::ToolCall { spawn, .. } = &mut control else {
         panic!("the event is a tool call");
     };
-    *spawn = Some(SpawnKind::Single);
+    *spawn = Some(SpawnKind::Single(SpawnNaming::Unnamed));
     let events = [
         declaring(&read, this_floor()),
         declaring(&workflow, this_floor()),

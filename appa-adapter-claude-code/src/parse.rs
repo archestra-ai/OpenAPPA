@@ -318,7 +318,7 @@ pub(crate) fn parse(body: &[u8]) -> Result<Option<HookEvent>, ParseRefusal> {
             Ok(None)
         }
         "PostToolUse" => match event.call() {
-            Some(call) if spawn_kind(&call.tool) == Some(SpawnKind::Single) => {
+            Some(call) if matches!(spawn_kind(&call.tool), Some(SpawnKind::Single(_))) => {
                 let (child, value) = event.spawn_return();
                 Ok(Some(HookEvent::SpawnResult {
                     actor: event.actor(),
@@ -706,7 +706,11 @@ mod tests {
             });
             match parse_value(&event) {
                 Ok(Some(HookEvent::ToolCall { spawn, call, .. })) => {
-                    assert_eq!(spawn, Some(SpawnKind::Single), "{tool} is the spawn");
+                    assert_eq!(
+                        spawn,
+                        Some(SpawnKind::Single(appa_runtime_api::SpawnNaming::Unnamed)),
+                        "{tool} is the spawn"
+                    );
                     assert_eq!(call.tool, tool);
                 }
                 other => panic!("expected a ToolCall event, got {other:?}"),
@@ -1073,7 +1077,7 @@ mod tests {
             serde_json::Value::Null,
         ];
         for tool in ["Agent", "Task", "Workflow", "Bash"] {
-            let spawn = identified(tool).expect("identifies").spawn == Some(SpawnKind::Single);
+            let spawn = matches!(identified(tool).expect("identifies").spawn, Some(SpawnKind::Single(_)));
             for response in &responses {
                 let mut event = agent_post_tool_use(response.clone());
                 event["tool_name"] = serde_json::Value::String(tool.to_string());

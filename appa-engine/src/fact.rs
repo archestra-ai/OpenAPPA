@@ -563,6 +563,10 @@ pub enum Fact {
         released: Vec<DispatchId>,
         #[serde(default, skip_serializing_if = "crate::audience::AudienceEvidence::is_empty")]
         evidence: crate::audience::AudienceEvidence,
+        /// The host's call occurrence the batch proposed, where the host named one: which
+        /// occurrence-bound approvals its proposals could spend.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        occurrence: Option<crate::value::CallOccurrence>,
     },
     /// One executable plan of one surfaced block, bound to the identity the model will name to
     /// execute it.
@@ -623,6 +627,17 @@ pub enum Fact {
         basis: crate::basis::PolicyBasis,
         #[serde(default, skip_serializing_if = "crate::audience::AudienceEvidence::is_empty")]
         evidence: crate::audience::AudienceEvidence,
+        /// The call occurrence this approval was made for, where the host applied the
+        /// occurrence's own declaration: only a proposal of that occurrence spends it. `None`
+        /// for every approval the agent made by executing an offer, which any proposal of the
+        /// exact call spends.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        occurrence: Option<crate::value::CallOccurrence>,
+        /// The declaration whose return this approval of a spawn's other gaps carries: spending
+        /// it retires that declaration. `None` for a declaration itself, for an approval that
+        /// carries no return, and for every approval recorded before it was named.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        carries: Option<crate::value::OfferId>,
     },
     CallApprovalConsumed {
         trajectory: TrajectoryId,
@@ -907,6 +922,39 @@ mod tests {
         };
         let wire = serde_json::to_string(&fact).expect("a fact serializes");
         assert_eq!(serde_json::from_str::<Fact>(&wire).expect("a fact deserializes"), fact);
+    }
+
+    /// A decision recorded before proposals carried their host's call occurrence decodes as
+    /// naming none and encodes back to the same bytes; one that names it says so.
+    #[test]
+    fn a_batch_decision_names_its_call_occurrence_only_when_it_has_one() {
+        let call = ResolvedCall::new(ToolName::new("wire"), crate::params::test_arguments(&json!({})));
+        let decided = |occurrence: Option<crate::value::CallOccurrence>| Fact::ProposalBatchDecided {
+            trajectory: TrajectoryId::new("t"),
+            batch: crate::transition::ProposalBatchId::new("b1"),
+            proposals: vec![call.clone()],
+            spawn: None,
+            released: Vec::new(),
+            evidence: crate::audience::AudienceEvidence::default(),
+            occurrence,
+        };
+        let legacy = r#"{"ProposalBatchDecided":{"trajectory":"t","batch":"b1","proposals":[{"tool":"wire","arguments":"{}","annotation":null}],"spawn":null,"released":[]}}"#;
+        let decoded = serde_json::from_str::<Fact>(legacy).expect("a legacy decision decodes");
+        assert_eq!(decoded, decided(None));
+        assert_eq!(serde_json::to_string(&decoded).expect("a fact serializes"), legacy);
+
+        let named = decided(Some(crate::value::CallOccurrence::new("toolu-1")));
+        let wire = serde_json::to_value(&named).expect("a fact serializes");
+        assert_eq!(
+            wire.as_object()
+                .and_then(|fact| fact.values().next())
+                .and_then(|fields| fields.get("occurrence")),
+            Some(&json!("toolu-1"))
+        );
+        assert_eq!(
+            serde_json::from_value::<Fact>(wire).expect("a fact deserializes"),
+            named
+        );
     }
 
     #[test]

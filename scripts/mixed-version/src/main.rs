@@ -214,6 +214,7 @@ mod new {
                     offer_nonce: OfferNonce::new([2; 32]),
                     evidence: Vec::new(),
                     audience: Default::default(),
+                    occurrence: None,
                 }),
             )
             .map_err(|e| format!("new decide: {e}"))?;

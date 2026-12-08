@@ -69,6 +69,9 @@ pub struct ProposalBatch {
     /// and released like any other. The engine refuses the mark where the deployment declares no
     /// context control.
     pub spawn: Option<SpawnMark>,
+    /// The host's identity for the call this batch proposes, where it names one: an approval
+    /// bound to another occurrence is not spent here.
+    pub occurrence: Option<crate::value::CallOccurrence>,
     /// One fresh 256-bit random value for this act. The engine mixes it into every block
     /// and offer identity it derives here and keeps none of it: entropy is input data, never engine
     /// state. Runtime supplies it per act and allocates no offer identity of its own.
@@ -244,6 +247,9 @@ pub struct OfferExecution {
     /// The child's return policy the parent declares for a marked spawn's plan: the floor it
     /// chose, and the schema where the plan attests. `None` for every other plan.
     pub return_policy: Option<ReturnPolicy>,
+    /// The call occurrence whose own declaration this execution applies: the approval it
+    /// records is spent by that occurrence alone. `None` for an offer the agent executes.
+    pub occurrence: Option<crate::value::CallOccurrence>,
     /// Fresh entropy for the offers this act may surface: a denial re-plans the blocked
     /// call in the same decision, and those plans need identities of their own.
     pub offer_nonce: crate::value::OfferNonce,
@@ -599,6 +605,9 @@ pub enum TransitionError {
     /// between two plans the agent selected separately.
     #[error("this exact call already carries a current approval: propose it to release it")]
     ApprovalPending,
+    /// The execution names a call occurrence other than the one whose block offered the plan.
+    #[error("the offer was made to another call of this trajectory")]
+    ForeignOccurrence,
     /// The batch identity is already bound to other policy content, or to another trajectory.
     /// Two different acts under one identity would make the log's decision boundaries
     /// unreadable, so neither is decided.
@@ -1376,6 +1385,8 @@ impl<'a> Sequence<'a> {
                 return_policy,
                 basis,
                 evidence,
+                occurrence,
+                carries,
             } => {
                 self.call_approved(
                     trajectory,
@@ -1388,6 +1399,8 @@ impl<'a> Sequence<'a> {
                     return_policy,
                     basis,
                     evidence,
+                    occurrence.as_ref(),
+                    carries.as_ref(),
                 )?;
                 // An approval stands only as what its accepted offer owes.
                 if !discharges_approval {
@@ -1401,7 +1414,16 @@ impl<'a> Sequence<'a> {
                 spawn,
                 released,
                 evidence,
-            } => self.decided(trajectory, batch, proposals, *spawn, released, evidence)?,
+                occurrence,
+            } => self.decided(
+                trajectory,
+                batch,
+                proposals,
+                *spawn,
+                released,
+                evidence,
+                occurrence.as_ref(),
+            )?,
             Fact::DispatchOpened {
                 trajectory,
                 dispatch,
@@ -2000,6 +2022,7 @@ impl<'a> Sequence<'a> {
                     raw: &block,
                     stage: &stage,
                     role,
+                    occurrence: views.call_occurrence(subject),
                 };
                 // A recorded act whose pinned evidence leaves an enumeration read undecided
                 // reconstructed a menu the evidence cannot back.
@@ -2015,7 +2038,8 @@ impl<'a> Sequence<'a> {
                 // No such log carries a deferral mark.
                 if !menu.contains(plan)
                     && !matches!(role, crate::check::CallRole::MarkedSpawn(class) if class.deferral)
-                    && crate::plan::Declaring::of(role, views, candidate) != crate::plan::Declaring::No
+                    && crate::plan::Declaring::of(role, views, candidate, views.call_occurrence(subject))
+                        != crate::plan::Declaring::No
                 {
                     let bundled = crate::plan::bundled_spawn_menu(self.engine.registry(), views, blocked(), &context)
                         .map_err(TransitionRefusal::from)?;
@@ -2141,11 +2165,17 @@ impl<'a> Sequence<'a> {
         return_policy: &Option<ReturnPolicy>,
         basis: &crate::basis::PolicyBasis,
         evidence: &AudienceEvidence,
+        occurrence: Option<&crate::value::CallOccurrence>,
+        carries: Option<&crate::value::OfferId>,
     ) -> Result<(), TransitionRefusal> {
         let views = self.projection.view(trajectory);
         let recorded = views.offer(offer).ok_or(TransitionRefusal::UnknownOffer)?;
         if recorded.trajectory != *trajectory {
             return Err(TransitionRefusal::ForeignOffer);
+        }
+        // An approval is owned only by the call whose block offered its plan.
+        if occurrence.is_some() && occurrence != views.call_occurrence(&recorded.subject) {
+            return Err(TransitionRefusal::UnbackedApproval);
         }
         if recorded.end != Some(crate::projection::OfferEnd::Accepted) {
             return Err(TransitionRefusal::OfferEnded);
@@ -2156,7 +2186,9 @@ impl<'a> Sequence<'a> {
         // A marked spawn's declaration stands beside the approval of its other gaps.
         let offered = &recorded.plan;
         let role = views.call_role(&recorded.subject);
-        if views.approval(offer).is_some() || views.approval_pending(call, offered.declares_only(), role.deferral()) {
+        if views.approval(offer).is_some()
+            || views.approval_pending(call, offered.declares_only(), role.deferral(), occurrence)
+        {
             return Err(TransitionRefusal::ApprovalRepeated);
         }
         if views.standing_call(&recorded.subject) != Some(call)
@@ -2175,14 +2207,18 @@ impl<'a> Sequence<'a> {
         }
         let marked = matches!(role, crate::check::CallRole::MarkedSpawn(_));
         match (offered.return_step(), return_policy) {
-            (None, None) if !marked => {}
-            // The plan of a declared spawn's other gaps carries the declaration that stands.
+            (None, None) if !marked && carries.is_none() => {}
+            // The plan of a declared spawn's other gaps carries the declaration that stands,
+            // named where the record names it.
             (None, Some(policy))
                 if marked
                     && views
-                        .declaration(call, role.deferral())
-                        .is_some_and(|(_, declaration)| declaration.return_policy.as_ref() == Some(policy)) => {}
-            (Some(step), Some(policy)) => {
+                        .declaration(call, role.deferral(), views.call_occurrence(&recorded.subject))
+                        .is_some_and(|(declared, declaration)| {
+                            declaration.return_policy.as_ref() == Some(policy)
+                                && carries.is_none_or(|carried| *carried == declared)
+                        }) => {}
+            (Some(step), Some(policy)) if carries.is_none() => {
                 crate::plan::declared_return_policy(self.engine.registry(), &views, step, policy, role)
                     .map_err(|_| TransitionRefusal::UnbackedReturnPolicy)?;
             }
@@ -2336,10 +2372,23 @@ impl<'a> Sequence<'a> {
         else {
             return Vec::new();
         };
-        views
-            .approvals_for(&spent.call)
+        // The declaration the spent approval carries, where it names one, whoever owns it: an
+        // approval the agent made on a call's answered block hands that call's declaration on.
+        // A record that names none retires the unowned declarations it matches.
+        let beside: Vec<(crate::value::OfferId, &crate::projection::PreparedApproval)> = match spent.carries {
+            Some(carried) => views
+                .unspent_approval(&carried)
+                .map(|declaration| (carried, declaration))
+                .into_iter()
+                .collect(),
+            None => views.approvals_for(&spent.call, spent.occurrence.as_ref()).collect(),
+        };
+        beside
+            .into_iter()
             .filter(|(declared, approval)| {
                 declared != offer
+                    && &approval.trajectory == trajectory
+                    && approval.call == spent.call
                     && approval.declares_only()
                     && approval.deferral == spent.deferral
                     && approval.return_policy == spent.return_policy
@@ -2556,9 +2605,16 @@ impl<'a> Sequence<'a> {
                 front.next = front.after_take.clone();
                 Ok(Obligation::Decided)
             }
-            (ReleasePart::Consumption(owed), Fact::CallApprovalConsumed { offer, dispatch, .. })
-                if offer == &owed && dispatch == &next.dispatch =>
-            {
+            // Recorded in the dispatch's own trajectory: that is where its spend retires what
+            // it carries.
+            (
+                ReleasePart::Consumption(owed),
+                Fact::CallApprovalConsumed {
+                    trajectory,
+                    offer,
+                    dispatch,
+                },
+            ) if offer == &owed && dispatch == &next.dispatch && trajectory == dispatch.trajectory() => {
                 // A marked spawn spends an approval that declares its child's return policy;
                 // an ordinary call spends one that declares none.
                 let declared = self
@@ -2695,6 +2751,7 @@ impl<'a> Sequence<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn decided(
         &mut self,
         trajectory: &TrajectoryId,
@@ -2703,6 +2760,7 @@ impl<'a> Sequence<'a> {
         spawn: Option<SpawnMark>,
         released: &[DispatchId],
         evidence: &AudienceEvidence,
+        occurrence: Option<&crate::value::CallOccurrence>,
     ) -> Result<(), TransitionRefusal> {
         // A mark this deployment cannot make, or one naming no proposal.
         if let Some(mark) = spawn {
@@ -2760,7 +2818,7 @@ impl<'a> Sequence<'a> {
             spawn,
             &|views, call| {
                 views
-                    .approvals_for(call)
+                    .approvals_for(call, occurrence)
                     .map(|(offer, approval)| (offer, approval.basis))
                     .filter(|(offer, basis)| {
                         self.may_spend(trajectory, &crate::basis::SubjectKey::Approval(*offer), basis)
@@ -2768,6 +2826,12 @@ impl<'a> Sequence<'a> {
                     })
                     .map(|(offer, _)| offer)
                     .collect()
+            },
+            // Whatever the record claims to spend: the declaration that stood for the proposal.
+            &|views, call| {
+                views.owned_declaration(call, occurrence, |offer, approval| {
+                    self.stood(trajectory, &crate::basis::SubjectKey::Approval(*offer), &approval.basis)
+                })
             },
             &|views, call, taken| {
                 views
@@ -4022,6 +4086,7 @@ mod tests {
             .handle(
                 view,
                 EngineEvent::Proposals(ProposalBatch {
+                    occurrence: None,
                     id: ProposalBatchId::new(id),
                     trajectory: view.family().clone(),
                     provider_results: Vec::new(),
@@ -4056,6 +4121,7 @@ mod tests {
             .handle(
                 &held,
                 EngineEvent::Proposals(ProposalBatch {
+                    occurrence: None,
                     id: ProposalBatchId::new("b1"),
                     trajectory: traj(),
                     provider_results: Vec::new(),
@@ -4128,6 +4194,7 @@ mod tests {
             label: Label::new(Trust::new(0), Audience::restricted([ReaderId::new("insider")])),
         };
         let event = EngineEvent::Proposals(ProposalBatch {
+            occurrence: None,
             id: ProposalBatchId::new("file-read"),
             trajectory: traj(),
             provider_results: Vec::new(),

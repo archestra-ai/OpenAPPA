@@ -25,8 +25,8 @@ pub use crate::events::{ExternalOutcome, ExternalRole, NoAnswerClass};
 pub use crate::external::Diagnostics;
 pub use crate::transcriber::{ConsultBackend, ConsultContext, ConsultRecord, ConsultTranscriber};
 pub use appa_runtime_api::{
-    Actor, OfferedRemedy, OutcomeBody, PromptKey, ProposedCall, Review, SpawnBinding, SpawnKind, SpawnRef, ToolOutcome,
-    TrajectoryId,
+    Actor, OfferedRemedy, OutcomeBody, PromptKey, ProposedCall, Review, SpawnBinding, SpawnKind, SpawnNaming, SpawnRef,
+    ToolOutcome, TrajectoryId,
 };
 pub use embedded::{EmbeddedPeerArrival, EmbeddedPeerError, EmbeddedPeerId, EmbeddedPeerNotice};
 pub(crate) use launch::{Deciding, LaunchedStart};
@@ -756,6 +756,10 @@ pub(crate) enum EventError {
     /// the answer it decides on by that id.
     #[error("a spawn that declares a deferred return carries the host's call id; this one carries none")]
     DeferralUnkeyed,
+    /// The host proposed a spawn whose child names it by its binding without a call id: the
+    /// spawn's record binds its naming to that id.
+    #[error("a spawn whose subagent names it by its binding carries the host's call id; this one carries none")]
+    NamedSpawnUnkeyed,
     #[error("the host reused a call id")]
     CallIdReused,
     #[error("the trajectory has ended")]
@@ -798,7 +802,9 @@ pub(crate) enum EventError {
     NotAChild,
     #[error("the spawn did not take: no prepared fork to open this child")]
     SpawnNotTaken,
-    #[error("the family has more than one spawn in flight; the child cannot be tied to one")]
+    #[error(
+        "the family has more than one spawn waiting for its subagent and this child names none of them; it cannot be tied to one"
+    )]
     SpawnAmbiguous,
     #[error("the fork and the child are already bound elsewhere")]
     BindingMismatch,
@@ -936,7 +942,8 @@ impl EventError {
             | EventError::SpawnStopped
             | EventError::SpawnNeverStarted
             | EventError::DeclaresOffSpawn
-            | EventError::DeferralUnkeyed => RefusalClass::Spawn,
+            | EventError::DeferralUnkeyed
+            | EventError::NamedSpawnUnkeyed => RefusalClass::Spawn,
         }
     }
 
@@ -966,6 +973,7 @@ impl EventError {
             | EventError::LaunchedLineVariant
             | EventError::DeclaresOffSpawn
             | EventError::DeferralUnkeyed
+            | EventError::NamedSpawnUnkeyed
             | EventError::UnexpectedDecision => true,
             EventError::CallOutstanding
             | EventError::SpawnOutstanding
@@ -7971,7 +7979,7 @@ url = "{url}"
                     cwd: None,
                 },
                 call_id: None,
-                spawn: spawn.then_some(SpawnKind::Single),
+                spawn: spawn.then_some(SpawnKind::Single(SpawnNaming::Unnamed)),
                 prompt: None,
                 ruling: None,
                 declares: None,

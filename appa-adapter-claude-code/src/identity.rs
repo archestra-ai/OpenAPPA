@@ -21,7 +21,7 @@
 //! Where the runtime would name that tool it says the canonical id, never
 //! a spelling that dispatches the control tool instead.
 
-use appa_runtime_api::{CanonicalTool, IdentifiedTool, ParseRefusal, SpawnKind};
+use appa_runtime_api::{CanonicalTool, IdentifiedTool, ParseRefusal, SpawnKind, SpawnNaming};
 
 /// The registered spelling of the runtime's own control tool: `execute_remedy_plan`
 /// on the `appa` MCP server the install registers. Only this spelling is the control
@@ -86,7 +86,7 @@ pub(crate) fn identify_tool(raw: &str) -> Result<IdentifiedTool, ParseRefusal> {
 /// any number of them under the one return declaration its call makes.
 pub(crate) fn spawn_kind(tool: &str) -> Option<SpawnKind> {
     match tool {
-        "Agent" | "Task" => Some(SpawnKind::Single),
+        "Agent" | "Task" => Some(SpawnKind::Single(SpawnNaming::Unnamed)),
         "Workflow" => Some(SpawnKind::FanOut),
         _ => None,
     }
@@ -180,8 +180,8 @@ mod tests {
     #[test]
     fn identification_carries_the_canonical_identity_and_spawn() {
         for (tool, kind) in [
-            ("Agent", SpawnKind::Single),
-            ("Task", SpawnKind::Single),
+            ("Agent", SpawnKind::Single(SpawnNaming::Unnamed)),
+            ("Task", SpawnKind::Single(SpawnNaming::Unnamed)),
             ("Workflow", SpawnKind::FanOut),
         ] {
             let identified = identified(tool).expect("identifies");

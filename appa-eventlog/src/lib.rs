@@ -83,7 +83,7 @@ use appa_engine::profile::{PolicyFileKey, PolicyRevision};
 use appa_engine::value::DispatchId;
 pub use appa_engine::value::TrajectoryId;
 use appa_runtime_api::{
-    AdapterName, LaunchToken, PeerAddress, PeerDigest, Ruling, SessionTitle, inventory::ToolInventory,
+    AdapterName, LaunchToken, PeerAddress, PeerDigest, Ruling, SessionTitle, SpawnNaming, inventory::ToolInventory,
 };
 
 mod ahead;
@@ -272,6 +272,11 @@ pub enum HostObservation {
         /// The declaration ahead this spawn took, on the call's first record only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ahead: Option<AheadAttempt>,
+        /// How a single spawn's child names it: a named spawn's child presents its binding,
+        /// so it may wait for that child beside other named spawns. Absent for every other
+        /// call and for an unnamed spawn.
+        #[serde(default, skip_serializing_if = "SpawnNaming::is_unnamed")]
+        naming: SpawnNaming,
     },
     /// The host reported this bound call finished. A fan-out spawn's fork binds no new child
     /// after it.
@@ -437,6 +442,7 @@ pub struct CallBinding<'a> {
     pub call_id: &'a str,
     pub dispatch: &'a DispatchId,
     pub prompt: Option<&'a str>,
+    pub naming: SpawnNaming,
 }
 
 impl Log {
@@ -541,12 +547,14 @@ impl Log {
                 call_id,
                 dispatch,
                 prompt,
+                naming,
                 ..
             } => Some(CallBinding {
                 trajectory,
                 call_id,
                 dispatch,
                 prompt: prompt.as_deref(),
+                naming: *naming,
             }),
             _ => None,
         })
@@ -2617,6 +2625,7 @@ mod tests {
             dispatch: dispatch.clone(),
             prompt: None,
             ahead: None,
+            naming: SpawnNaming::Unnamed,
         };
         store.append(&log, &decided(&punctuation()), Some(&bound)).unwrap();
 
@@ -3450,6 +3459,7 @@ mod tests {
             ),
             prompt: None,
             ahead: None,
+            naming: SpawnNaming::Unnamed,
         };
         let bindings = |log: &Log| {
             log.call_bindings()

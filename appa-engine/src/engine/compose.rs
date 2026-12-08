@@ -147,6 +147,7 @@ pub(crate) fn compose_batch<'a>(
     proposals: &[ResolvedCall],
     spawn: Option<SpawnMark>,
     approval: &impl Fn(&Views, &ResolvedCall) -> Vec<crate::value::OfferId>,
+    owned: &impl Fn(&Views, &ResolvedCall) -> Option<crate::value::OfferId>,
     staged: &impl Fn(
         &Views,
         &ResolvedCall,
@@ -175,7 +176,7 @@ pub(crate) fn compose_batch<'a>(
             //
             // A marked spawn may hold its return declaration beside the approval that covers its
             // other gaps, which carries the same declaration; the covering one is spent.
-            let spendable: Vec<crate::value::OfferId> = if singleton { approval(&views, call) } else { Vec::new() }
+            let mut spendable: Vec<crate::value::OfferId> = if singleton { approval(&views, call) } else { Vec::new() }
                 .into_iter()
                 .filter(|offer| {
                     views.approval(offer).is_some_and(|prepared| {
@@ -183,6 +184,28 @@ pub(crate) fn compose_batch<'a>(
                     })
                 })
                 .collect();
+            // A proposal that owns a declaration standing where the act began releases on that
+            // declaration or on an approval that carries it, never on another call's.
+            let own = owned(&views, call).filter(|own| {
+                marked
+                    && views
+                        .approval(own)
+                        .is_some_and(|prepared| prepared.deferral == proposing.deferral())
+            });
+            if let Some(own) = own {
+                spendable.retain(|offer| {
+                    *offer == own
+                        || views
+                            .approval(offer)
+                            .is_some_and(|prepared| prepared.carries == Some(own))
+                });
+            }
+            // An approval bound to this proposal's own occurrence is the one made for it.
+            spendable.sort_by_key(|offer| {
+                views
+                    .approval(offer)
+                    .is_none_or(|prepared| prepared.occurrence.is_none())
+            });
             let spends = spendable
                 .iter()
                 .find(|offer| views.approval(offer).is_some_and(|prepared| !prepared.declares_only()))

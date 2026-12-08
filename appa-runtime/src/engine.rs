@@ -359,6 +359,8 @@ pub enum EngineEvent {
         /// when the host's call id names a recorded decision, and the response is answered
         /// from that record rather than decided again.
         replay: Option<ProposalBatchId>,
+        /// The host's call id of a single spawn: an approval bound to another one is not spent.
+        occurrence: Option<appa_engine::value::CallOccurrence>,
     },
     ToolOutcome {
         dispatch: EngineDispatchId,
@@ -376,6 +378,9 @@ pub enum EngineEvent {
         /// The directory the harness last proposed a call from: what a rewritten call is
         /// annotated in.
         cwd: Option<String>,
+        /// The single spawn whose own declaration this execution applies: its approval is
+        /// spent by that call alone. `None` for an offer the agent executes.
+        occurrence: Option<appa_engine::value::CallOccurrence>,
     },
     BindFork {
         fork: ForkId,
@@ -1709,6 +1714,7 @@ impl RuntimeEngine {
                 entropy,
                 spawn,
                 replay,
+                occurrence,
             } => self.model_response(
                 view,
                 trajectory,
@@ -1717,6 +1723,7 @@ impl RuntimeEngine {
                 &entropy,
                 spawn,
                 replay,
+                occurrence,
                 presentation,
             ),
             EngineEvent::ToolOutcome {
@@ -1733,6 +1740,7 @@ impl RuntimeEngine {
                 evidence,
                 entropy,
                 cwd,
+                occurrence,
             } => self.execute_offer(
                 view,
                 &owner,
@@ -1742,6 +1750,7 @@ impl RuntimeEngine {
                 &evidence,
                 &entropy,
                 cwd.as_deref(),
+                occurrence,
                 presentation,
             ),
             EngineEvent::BindFork { fork, child } => self.bind_fork(view, &fork, &child),
@@ -1766,6 +1775,7 @@ impl RuntimeEngine {
         entropy: &OfferNonce,
         spawn: Option<SpawnMark>,
         replay: Option<ProposalBatchId>,
+        occurrence: Option<appa_engine::value::CallOccurrence>,
         presentation: &EmbeddedPresentationOptions,
     ) -> Result<EngineDecision, EngineRefusal> {
         if let Some(batch) = replay {
@@ -1820,6 +1830,7 @@ impl RuntimeEngine {
             |audience| {
                 let decide = |spawn: Option<SpawnMark>| {
                     let batch = ProposalBatch {
+                        occurrence: occurrence.clone(),
                         id: batch_id(entropy),
                         trajectory: trajectory.clone(),
                         provider_results: Vec::new(),
@@ -1910,6 +1921,7 @@ impl RuntimeEngine {
             detail: "replaying a proposal for a trajectory the log has not opened".to_string(),
         })?;
         let repeated = ProposalBatch {
+            occurrence: None,
             id: batch.clone(),
             trajectory: trajectory.clone(),
             provider_results: Vec::new(),
@@ -2305,6 +2317,7 @@ impl RuntimeEngine {
         evidence: &[ExternalEvidence],
         entropy: &OfferNonce,
         cwd: Option<&str>,
+        occurrence: Option<appa_engine::value::CallOccurrence>,
         presentation: &EmbeddedPresentationOptions,
     ) -> Result<EngineDecision, EngineRefusal> {
         let Some(engine_offer) = parse_offer(offer) else {
@@ -2412,6 +2425,7 @@ impl RuntimeEngine {
             UnresolvedAudience::OfferStands,
             |audience| {
                 let execution = OfferExecution {
+                    occurrence: occurrence.clone(),
                     trajectory: trajectory.clone(),
                     offer: engine_offer,
                     initiator,
@@ -6149,6 +6163,7 @@ mod tests {
             .handle(
                 &view,
                 super::CoreEvent::Proposals(super::ProposalBatch {
+                    occurrence: None,
                     id: id.clone(),
                     trajectory: trajectory.clone(),
                     provider_results: vec![],
@@ -6267,6 +6282,7 @@ mod tests {
                     view,
                     &trajectory,
                     EngineEvent::ModelResponse {
+                        occurrence: None,
                         call: call.clone(),
                         evidence,
                         entropy: OfferNonce([7u8; 32]),

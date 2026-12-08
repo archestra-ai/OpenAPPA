@@ -963,6 +963,7 @@ impl Engine {
             &self.registry,
             views,
             BlockedCall {
+                occurrence: None,
                 call,
                 contract: &contract,
                 raw,
@@ -1022,6 +1023,7 @@ impl Engine {
                 raw: &raw,
                 stage: &stage,
                 role,
+                occurrence: views.call_occurrence(subject),
             },
             &self.context(act),
         )?;

@@ -74,6 +74,8 @@ pub(crate) enum Class {
     Field,
     /// A `const` or `enum` literal in that same agent-authored schema.
     Literal,
+    /// The harness's id for one tool call: its own spelling, never the deployment's.
+    CallOccurrence,
 }
 
 impl Class {
@@ -90,6 +92,7 @@ impl Class {
             | Class::Digest
             | Class::Field
             | Class::Literal
+            | Class::CallOccurrence
             | Class::Selector => true,
             Class::Authority
             | Class::Tool
@@ -107,7 +110,7 @@ impl Class {
     }
 
     /// Every class, so that one can be checked against all of them.
-    const ALL: [Class; 19] = [
+    const ALL: [Class; 20] = [
         Class::Trajectory,
         Class::Reader,
         Class::Argument,
@@ -127,6 +130,7 @@ impl Class {
         Class::Trust,
         Class::Field,
         Class::Literal,
+        Class::CallOccurrence,
     ];
 
     /// Whether a name is spelled the way this report spells its own tokens.
@@ -167,6 +171,7 @@ impl Class {
             Class::Trust => "trust",
             Class::Field => "field",
             Class::Literal => "literal",
+            Class::CallOccurrence => "call",
         }
     }
 }

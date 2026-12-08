@@ -131,6 +131,7 @@ async fn declaring(
         .on_spawn_declaring(
             spawn,
             Some(call_id.to_string()),
+            SpawnNaming::Unnamed,
             None,
             DeclaredReturn::Arguments(declares),
         )
@@ -413,7 +414,12 @@ fn accepted(runtime: &Runtime) -> Vec<String> {
 
 async fn undeclared(runtime: &Runtime, spawn: ProposedCall, call_id: &str) -> ToolCallDecision {
     session(runtime)
-        .on_tool_call_identified(spawn, Some(call_id.to_string()), Some(SpawnKind::Single), None)
+        .on_tool_call_identified(
+            spawn,
+            Some(call_id.to_string()),
+            Some(SpawnKind::Single(SpawnNaming::Unnamed)),
+            None,
+        )
         .await
         .expect("the spawn is judged")
 }
@@ -497,6 +503,7 @@ async fn two_deliveries_of_one_declaring_spawn_release_it_once() {
                         .on_spawn_declaring(
                             call("fetch", 1),
                             Some("toolu-x".to_string()),
+                            SpawnNaming::Unnamed,
                             None,
                             DeclaredReturn::Arguments(as_spoken()),
                         )
@@ -624,7 +631,13 @@ async fn a_deployment_without_context_control_releases_a_declaring_spawn_unmarke
 
 async fn deferring(runtime: &Runtime, spawn: ProposedCall, call_id: &str) -> Result<ToolCallDecision, EventError> {
     session(runtime)
-        .on_spawn_declaring(spawn, Some(call_id.to_string()), None, DeclaredReturn::Deferred)
+        .on_spawn_declaring(
+            spawn,
+            Some(call_id.to_string()),
+            SpawnNaming::Unnamed,
+            None,
+            DeclaredReturn::Deferred,
+        )
         .await
 }
 
@@ -632,7 +645,13 @@ async fn deferring(runtime: &Runtime, spawn: ProposedCall, call_id: &str) -> Res
 async fn a_deferred_return_declared_on_a_spawn_without_a_call_id_is_refused_and_writes_nothing() {
     let Deployed { runtime, .. } = deployed(false);
     let refused = session(&runtime)
-        .on_spawn_declaring(call("fetch", 1), None, None, DeclaredReturn::Deferred)
+        .on_spawn_declaring(
+            call("fetch", 1),
+            None,
+            SpawnNaming::Unnamed,
+            None,
+            DeclaredReturn::Deferred,
+        )
         .await;
     assert!(matches!(refused, Err(EventError::DeferralUnkeyed)), "{refused:?}");
     assert_eq!(dispatches(&runtime), 0);
@@ -1053,3 +1072,5 @@ async fn a_deferred_spawns_reported_failure_closes_its_dispatch_as_failed() {
         .expect("the same failure reported again does not contradict the close");
     assert_eq!(admitted(&runtime), before);
 }
+
+mod named;
