@@ -247,8 +247,14 @@ impl Session {
                         }
                     }
                     // A declaration applied for a spawn that would wait is not applied: its
-                    // approval would stand for a release that does not happen.
+                    // approval would stand for a release that does not happen. An offer no
+                    // longer live records nothing, and the engine refuses it as before, so a
+                    // delivery that lost the race still reads the release the other one made.
                     if let Some(applying) = &applying
+                        && matches!(
+                            context.engine().offer_standing(context.view, &trajectory, offer),
+                            crate::api::OfferStanding::Live(_)
+                        )
                         && context.single_spawn_waits(applying.naming)
                     {
                         return Err(EventError::SpawnOutstanding);

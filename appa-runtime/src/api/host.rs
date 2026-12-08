@@ -74,8 +74,7 @@ impl HostState {
                 | HostObservation::Aliased { .. }
                 | HostObservation::AheadDeclared { spends: None, .. }
                 | HostObservation::AheadReserved { .. }
-                | HostObservation::AheadSettled { .. }
-                | HostObservation::AheadReleased { .. } => {}
+                | HostObservation::AheadSettled { .. } => {}
                 // A daemon declaration consumes the vouch that authorized it, as a release does.
                 HostObservation::AheadDeclared {
                     actor,
@@ -255,11 +254,6 @@ impl AheadState {
                         .entry((trajectory.clone(), attempt.clone()))
                         .or_insert(*outcome);
                 }
-                HostObservation::AheadReleased {
-                    trajectory,
-                    call_id,
-                    attempt,
-                } => state.release(trajectory, call_id, attempt),
                 HostObservation::TurnEnded {
                     actor,
                     end_kind: EndKind::Boundary,
@@ -284,17 +278,6 @@ impl AheadState {
         if let Some(attempt) = ahead {
             self.taken.insert((trajectory.clone(), attempt.clone()));
         }
-    }
-
-    /// A call that took `attempt` gives it up: the next spawn may take it, and the call keeps
-    /// taking none. A record naming a call that holds another attempt changes nothing.
-    fn release(&mut self, trajectory: &TrajectoryId, call_id: &str, attempt: &AheadAttempt) {
-        let call = (trajectory.clone(), call_id.to_string());
-        if self.assigned.get(&call) != Some(&Some(attempt.clone())) {
-            return;
-        }
-        self.assigned.insert(call, None);
-        self.taken.remove(&(trajectory.clone(), attempt.clone()));
     }
 
     /// Whether a turn boundary of `trajectory` landed after this declaration.

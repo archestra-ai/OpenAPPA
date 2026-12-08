@@ -786,6 +786,7 @@ static CALL_APPROVED: Table = Table {
         ("basis", Rule::Table(&POLICY_BASIS)),
         ("evidence", Rule::Table(&EVIDENCE)),
         ("occurrence", CALL_OCCURRENCE),
+        ("carries", DIGEST),
     ],
 };
 

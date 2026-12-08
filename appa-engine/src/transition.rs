@@ -2375,22 +2375,20 @@ impl<'a> Sequence<'a> {
         // The declaration the spent approval carries, where it names one, whoever owns it: an
         // approval the agent made on a call's answered block hands that call's declaration on.
         // A record that names none retires the unowned declarations it matches.
-        let carried = spent.carries.and_then(|carried| {
-            let declaration = views.approval(&carried)?;
-            views
-                .approvals_for(&spent.call, declaration.occurrence.as_ref())
-                .find(|(standing, _)| *standing == carried)
-        });
-        let owner = match &carried {
-            Some((_, declaration)) => declaration.occurrence.as_ref(),
-            None if spent.carries.is_some() => return Vec::new(),
-            None => spent.occurrence.as_ref(),
+        let beside: Vec<(crate::value::OfferId, &crate::projection::PreparedApproval)> = match spent.carries {
+            Some(carried) => views
+                .unspent_approval(&carried)
+                .map(|declaration| (carried, declaration))
+                .into_iter()
+                .collect(),
+            None => views.approvals_for(&spent.call, spent.occurrence.as_ref()).collect(),
         };
-        views
-            .approvals_for(&spent.call, owner)
-            .filter(|(declared, _)| spent.carries.is_none_or(|carried| *declared == carried))
+        beside
+            .into_iter()
             .filter(|(declared, approval)| {
                 declared != offer
+                    && &approval.trajectory == trajectory
+                    && approval.call == spent.call
                     && approval.declares_only()
                     && approval.deferral == spent.deferral
                     && approval.return_policy == spent.return_policy
@@ -2607,9 +2605,16 @@ impl<'a> Sequence<'a> {
                 front.next = front.after_take.clone();
                 Ok(Obligation::Decided)
             }
-            (ReleasePart::Consumption(owed), Fact::CallApprovalConsumed { offer, dispatch, .. })
-                if offer == &owed && dispatch == &next.dispatch =>
-            {
+            // Recorded in the dispatch's own trajectory: that is where its spend retires what
+            // it carries.
+            (
+                ReleasePart::Consumption(owed),
+                Fact::CallApprovalConsumed {
+                    trajectory,
+                    offer,
+                    dispatch,
+                },
+            ) if offer == &owed && dispatch == &next.dispatch && trajectory == dispatch.trajectory() => {
                 // A marked spawn spends an approval that declares its child's return policy;
                 // an ordinary call spends one that declares none.
                 let declared = self
@@ -2821,6 +2826,12 @@ impl<'a> Sequence<'a> {
                     })
                     .map(|(offer, _)| offer)
                     .collect()
+            },
+            // Whatever the record claims to spend: the declaration that stood for the proposal.
+            &|views, call| {
+                views.owned_declaration(call, occurrence, |offer, approval| {
+                    self.stood(trajectory, &crate::basis::SubjectKey::Approval(*offer), &approval.basis)
+                })
             },
             &|views, call, taken| {
                 views

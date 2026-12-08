@@ -63,7 +63,8 @@
 //! An approval the host applies for its own proposal of the call is kept for the same call:
 //! it records that proposal's [`value::CallOccurrence`], and only a proposal of that occurrence
 //! spends it or stands on it. Two identical spawns under different host call ids so declare
-//! and spend apart, and a proposal that owns a declaration releases under its return alone. An
+//! and spend apart, and a proposal that owns a declaration releases on it or on an approval that
+//! carries it, and on nothing else. An
 //! approval the agent makes by executing an offer records none, and any proposal of its exact
 //! call spends it. An approval of a spawn's other gaps names the declaration it carries
 //! ([`fact::Fact::CallApproved`]'s `carries`), and spending it retires exactly that one: the

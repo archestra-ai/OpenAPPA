@@ -1521,6 +1521,15 @@ impl Views<'_> {
             .collect()
     }
 
+    /// This approval, while it is unspent.
+    pub(crate) fn unspent_approval(&self, offer: &crate::value::OfferId) -> Option<&PreparedApproval> {
+        self.projection
+            .unspent
+            .contains(offer)
+            .then(|| self.projection.approvals.get(offer))
+            .flatten()
+    }
+
     fn unspent_approvals(&self) -> impl Iterator<Item = (crate::value::OfferId, &PreparedApproval)> {
         self.projection.unspent.iter().map(|offer| {
             let approval = self
@@ -1544,6 +1553,22 @@ impl Views<'_> {
         self.unspent_approvals().filter(move |(_, approval)| {
             &approval.trajectory == self.trajectory && &approval.call == call && approval.spendable_by(occurrence)
         })
+    }
+
+    /// The unspent declaration `occurrence` owns for this exact call that `stood` admits: the
+    /// one its proposal releases on, itself or through an approval that carries it.
+    pub(crate) fn owned_declaration(
+        &self,
+        call: &ResolvedCall,
+        occurrence: Option<&crate::value::CallOccurrence>,
+        stood: impl Fn(&crate::value::OfferId, &PreparedApproval) -> bool,
+    ) -> Option<crate::value::OfferId> {
+        let occurrence = occurrence?;
+        self.approvals_for(call, Some(occurrence))
+            .find(|(offer, approval)| {
+                approval.declares_only() && approval.occurrence.as_ref() == Some(occurrence) && stood(offer, approval)
+            })
+            .map(|(offer, _)| offer)
     }
 
     /// Every unspent approval prepared for this exact call in this trajectory, whichever

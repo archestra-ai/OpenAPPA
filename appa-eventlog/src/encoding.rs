@@ -503,11 +503,6 @@ mod tests {
                 attempt: AheadAttempt::Host("remedy:op".to_string()),
                 outcome: AheadOutcome::Applied,
             },
-            HostObservation::AheadReleased {
-                trajectory: root(),
-                call_id: "toolu_4".to_string(),
-                attempt: AheadAttempt::Host("remedy:op".to_string()),
-            },
         ]
     }
 
@@ -537,7 +532,6 @@ mod tests {
             r#"{"kind":"ahead_declared","actor":{"root":"cc:root","child":"cc:child"},"attempt":{"mcp_call":"toolu_3"},"arguments":{"label":{"trust":"trusted","audience":null},"return_schema":{"type":"string"}},"label":LABEL,"spends":{"key":"call:one"}}"#,
             r#"{"kind":"ahead_reserved","trajectory":"cc:root","attempt":{"vouch":4},"invocation":"00000000000000000000000000000abc"}"#,
             r#"{"kind":"ahead_settled","trajectory":"cc:root","attempt":{"host":"remedy:op"},"outcome":"applied"}"#,
-            r#"{"kind":"ahead_released","trajectory":"cc:root","call_id":"toolu_4","attempt":{"host":"remedy:op"}}"#,
         ];
         let observations = golden_observations();
         assert_eq!(observations.len(), hosts.len());

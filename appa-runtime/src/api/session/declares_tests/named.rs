@@ -597,3 +597,62 @@ async fn a_declaration_applied_for_another_call_is_refused() {
     assert!(applied.is_err(), "{applied:?}");
     assert_eq!(declarations(&runtime), 0);
 }
+
+/// An approval that carries a call's declaration is classified for export, the link included.
+#[cfg(feature = "daemon")]
+#[tokio::test]
+async fn a_carrying_approval_is_classified_for_export() {
+    let Deployed { runtime, .. } = deployed(false);
+    let blocked = declaring_named(
+        &runtime,
+        call("taint", 1),
+        "toolu-1",
+        DeclaredReturn::Arguments(as_spoken()),
+    )
+    .await
+    .expect("the spawn is judged");
+    accept_narrowing(&runtime, &blocked).await;
+    let projection = runtime.projection(
+        crate::yell::Selection::Vouched(root()),
+        crate::yell::Mode::Pseudonymized,
+        crate::yell::diagnostic::Budget::default(),
+    );
+    assert!(
+        projection.unclassified.is_empty(),
+        "the inventory does not cover {:?}",
+        projection.unclassified
+    );
+}
+
+/// A call owning a declaration with the same return as another call's is still released only
+/// on its own: the narrowing accepted for the other call stays that call's, and neither has to
+/// declare again.
+#[tokio::test]
+async fn a_spawn_owning_an_equal_declaration_does_not_take_another_calls_narrowing() {
+    let Deployed { runtime, .. } = deployed(false);
+    let second = proposed_named(&runtime, "taint", "toolu-b")
+        .await
+        .expect("the second spawn is judged");
+    let first = declaring_named(
+        &runtime,
+        call("taint", 1),
+        "toolu-a",
+        DeclaredReturn::Arguments(as_spoken()),
+    )
+    .await
+    .expect("the first spawn is judged");
+    accept_narrowing(&runtime, &first).await;
+    applied_for(&runtime, &second, "toolu-b", as_spoken()).await;
+
+    let second = proposed_named(&runtime, "taint", "toolu-b")
+        .await
+        .expect("the second spawn is judged");
+    assert!(
+        matches!(second, ToolCallDecision::Deny { .. }),
+        "the narrowing stays the first call's: {second:?}"
+    );
+    binding(proposed_named(&runtime, "taint", "toolu-a").await);
+    accept_narrowing(&runtime, &second).await;
+    binding(proposed_named(&runtime, "taint", "toolu-b").await);
+    assert_eq!(declarations(&runtime), 2, "neither call declared again");
+}

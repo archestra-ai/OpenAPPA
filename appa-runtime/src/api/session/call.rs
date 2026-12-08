@@ -397,26 +397,6 @@ impl Session {
         })
     }
 
-    /// Give back the declaration ahead a call took, once the call is refused for good without
-    /// releasing: the host proposes the spawn again under a fresh call id, which takes it.
-    /// A declaration already settled stays with the call that settled it.
-    pub(crate) fn release_ahead(&self, call_id: &str) -> Result<(), EventError> {
-        self.append_host_judged(|context| {
-            let ahead = AheadState::fold(context.log.host_records());
-            let released = match ahead.assignment(&self.trajectory, call_id) {
-                Some(Some(attempt)) if ahead.settlement(&self.trajectory, attempt).is_none() => {
-                    Some(appa_eventlog::HostObservation::AheadReleased {
-                        trajectory: self.trajectory.clone(),
-                        call_id: call_id.to_string(),
-                        attempt: attempt.clone(),
-                    })
-                }
-                _ => None,
-            };
-            Ok::<_, EventError>((released, ()))
-        })
-    }
-
     /// Settle the declaration a blocked spawn took where its judgment is terminal, in one
     /// judged write: the settlement already recorded, else this judgment at the position and
     /// revision it commits at. A judgment that applies writes nothing here.

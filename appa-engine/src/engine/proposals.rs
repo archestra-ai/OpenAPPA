@@ -176,6 +176,11 @@ impl Engine {
                     .map(|(offer, _)| offer)
                     .collect()
             },
+            &|views, call| {
+                views.owned_declaration(call, batch.occurrence.as_ref(), |offer, approval| {
+                    approval.basis == views.basis_after(&admissions, &crate::basis::SubjectKey::Approval(*offer))
+                })
+            },
             &|views, call, taken| {
                 views
                     .call_candidates_for(call)
