@@ -383,6 +383,41 @@ async fn a_replayed_attempt_does_not_rearm_its_spent_declaration() {
 }
 
 #[tokio::test]
+async fn clearing_an_unspent_declaration_ahead_lapses_it_so_the_next_spawn_defers() {
+    let replicas = replicas();
+    let Replicas { a, b, .. } = &replicas;
+    declare(a, "r1", bare()).await;
+    assert_eq!(ahead(a).live(&root()), Some(&host("r1")));
+    let actor = Actor {
+        root: root(),
+        child: None,
+    };
+    b.clear_return_ahead(&actor).expect("the ahead declaration clears");
+    let state = ahead(a);
+    assert_eq!(state.live(&root()), None);
+    assert_eq!(state.settlement(&root(), &host("r1")), Some(AheadOutcome::Ended));
+    // Re-clearing with no live declaration is a no-op.
+    a.clear_return_ahead(&actor).expect("a clean ahead state clears");
+
+    let session = b.session(&root(), &root()).expect("the session reattaches");
+    let decided = session
+        .on_spawn_declaring(
+            call("fetch"),
+            Some("toolu-def".to_string()),
+            appa_runtime_api::SpawnNaming::Named,
+            None,
+            appa_runtime_api::DeclaredReturn::Deferred,
+        )
+        .await;
+    assert!(released(&decided), "{decided:?}");
+    assert!(
+        a.defers_return(&actor, "toolu-def")
+            .expect("the deferred policy is readable"),
+        "the cleared ahead declaration does not override the next deferred spawn"
+    );
+}
+
+#[tokio::test]
 async fn an_unidentified_spawn_reserves_and_applies_its_declaration() {
     let replicas = replicas();
     let Replicas { a, b, .. } = &replicas;

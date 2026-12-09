@@ -1093,6 +1093,18 @@ async fn a_fan_out_spawn_with_deferred_return_crosses_clean_children_and_freezes
         "fan-out spawn with deferred return releases: {released:?}"
     );
     assert_eq!(fork_returns(&runtime), vec![ReturnPolicy::Deferred]);
+    assert!(runtime.defers_return(&parent(), "wf-1").expect("defers_return reads"));
+    assert!(
+        !runtime
+            .takes_no_return(&parent(), "wf-1")
+            .expect("takes_no_return reads")
+    );
+    assert_eq!(
+        runtime
+            .open_fan_out_call_id(&parent(), &prompt)
+            .expect("open fan-out call reads"),
+        Some("wf-1".to_string())
+    );
 
     let clean_child = session(&runtime)
         .on_child_start(
@@ -1100,9 +1112,18 @@ async fn a_fan_out_spawn_with_deferred_return_crosses_clean_children_and_freezes
             SpawnRef::FanOut(prompt.clone()),
         )
         .expect("clean fan-out child opens");
-    let narrowing_child = session(&runtime)
-        .on_child_start(TrajectoryId("cc:root:wf-narrow".to_string()), SpawnRef::FanOut(prompt))
-        .expect("narrowing fan-out child opens");
+    let first_narrowing = session(&runtime)
+        .on_child_start(
+            TrajectoryId("cc:root:wf-narrow-1".to_string()),
+            SpawnRef::FanOut(prompt.clone()),
+        )
+        .expect("first narrowing fan-out child opens");
+    let second_narrowing = session(&runtime)
+        .on_child_start(
+            TrajectoryId("cc:root:wf-narrow-2".to_string()),
+            SpawnRef::FanOut(prompt.clone()),
+        )
+        .expect("second narrowing fan-out child opens");
 
     assert_eq!(
         clean_child
@@ -1113,31 +1134,116 @@ async fn a_fan_out_spawn_with_deferred_return_crosses_clean_children_and_freezes
             value: "clean output".to_string(),
         }
     );
-    tainted(&runtime, &narrowing_child).await;
+    assert_eq!(crossings(&runtime), 1);
+
+    tainted(&runtime, &first_narrowing).await;
     assert_eq!(
-        narrowing_child
-            .on_child_end(Some("tainted output".to_string()))
+        first_narrowing
+            .on_child_end(Some("first tainted output".to_string()))
             .await
-            .expect("narrowing fan-out child finishes"),
+            .expect("first narrowing fan-out child finishes"),
+        ChildReturnDecision::Deferred
+    );
+    tainted(&runtime, &second_narrowing).await;
+    assert_eq!(
+        second_narrowing
+            .on_child_end(Some("second tainted output".to_string()))
+            .await
+            .expect("second narrowing fan-out child finishes"),
         ChildReturnDecision::Deferred
     );
 
     let owned = runtime
         .deferred_returns(&parent(), &EmbeddedPresentationOptions::default())
         .expect("parent deferred returns read");
-    assert_eq!(owned.len(), 1);
+    assert_eq!(owned.len(), 2);
     assert_eq!(owned[0].call_id.as_deref(), Some("wf-1"));
-    assert_eq!(owned[0].child.0, "cc:root:wf-narrow");
+    assert_eq!(owned[0].child.0, "cc:root:wf-narrow-1");
+    assert_eq!(owned[1].call_id.as_deref(), Some("wf-1"));
+    assert_eq!(owned[1].child.0, "cc:root:wf-narrow-2");
+    assert_ne!(owned[0].accept, owned[1].accept);
+    assert_ne!(owned[0].discard, owned[1].discard);
 
     let by_call = runtime
         .deferred_return(&parent(), "wf-1", &EmbeddedPresentationOptions::default())
         .expect("fan-out deferred return reads")
-        .expect("fan-out has one deferred child");
-    assert_eq!(by_call.feedback, owned[0].feedback);
+        .expect("fan-out has deferred children");
+    assert!(by_call.feedback.contains(&owned[0].feedback));
+    assert!(by_call.feedback.contains(&owned[1].feedback));
 
-    let accepted = settling(&runtime, &parent(), &owned[0].accept).await;
+    let discarded = settling(&runtime, &parent(), &owned[0].discard).await;
     assert!(
-        matches!(accepted, RemedyOutcome::Returned { ref value } if value == "tainted output"),
-        "accepting the fan-out child's deferred return delivers its value: {accepted:?}"
+        matches!(discarded, RemedyOutcome::Returned { ref value } if !value.contains("first tainted output")),
+        "discarding the first fan-out child's return leaves its value out: {discarded:?}"
+    );
+    assert_eq!(crossings(&runtime), 1, "only the clean child has crossed");
+
+    let accepted = settling(&runtime, &parent(), &owned[1].accept).await;
+    assert!(
+        matches!(accepted, RemedyOutcome::Returned { ref value } if value == "second tainted output"),
+        "accepting the second fan-out child's deferred return delivers its value: {accepted:?}"
+    );
+    assert_eq!(crossings(&runtime), 2);
+
+    runtime
+        .settle_call(&parent(), "wf-1".to_string())
+        .expect("fan-out call settles cleanly");
+    assert_eq!(
+        runtime
+            .open_fan_out_call_id(&parent(), &prompt)
+            .expect("open fan-out call reads after settlement"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn clearing_ahead_lets_the_next_spawn_defer_and_void_spawns_report_takes_no_return() {
+    let Deployed { runtime, .. } = deployed(false);
+    let ahead = runtime
+        .declare_return_ahead(&parent(), as_spoken(), RemedyAttempt("r-ahead".to_string()))
+        .await;
+    assert!(matches!(ahead, RemedyOutcome::Returned { .. }), "{ahead:?}");
+
+    runtime.clear_return_ahead(&parent()).expect("ahead declaration clears");
+
+    let deferred_release = session(&runtime)
+        .on_spawn_declaring(
+            call("fetch", 1),
+            Some("toolu-deferred".to_string()),
+            SpawnNaming::Named,
+            None,
+            DeclaredReturn::Deferred,
+        )
+        .await;
+    assert!(matches!(deferred_release, Ok(ToolCallDecision::Allow { .. })));
+    assert!(
+        runtime
+            .defers_return(&parent(), "toolu-deferred")
+            .expect("defers_return reads")
+    );
+    assert!(
+        !runtime
+            .takes_no_return(&parent(), "toolu-deferred")
+            .expect("takes_no_return reads")
+    );
+
+    let void_release = session(&runtime)
+        .on_spawn_declaring(
+            call("fetch", 2),
+            Some("toolu-void".to_string()),
+            SpawnNaming::Named,
+            None,
+            DeclaredReturn::Arguments(RemedyArguments {
+                label: None,
+                return_schema: None,
+                no_return: true,
+            }),
+        )
+        .await;
+    assert!(matches!(void_release, Ok(ToolCallDecision::Allow { .. })));
+    assert!(
+        runtime
+            .takes_no_return(&parent(), "toolu-void")
+            .expect("takes_no_return reads")
     );
 }

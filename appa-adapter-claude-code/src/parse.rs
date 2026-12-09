@@ -1404,6 +1404,46 @@ mod tests {
             }))
         );
 
+        let schema_body = serde_json::to_vec(&serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "s1",
+            "tool_name": "Agent",
+            "tool_use_id": "toolu_schema",
+            "tool_input": {
+                "prompt": "check status",
+                "return_schema": {
+                    "type": "object",
+                    "properties": { "ok": { "type": "boolean" } },
+                    "required": ["ok"],
+                },
+            },
+        }))
+        .unwrap();
+        let Some(HookEvent::ToolCall {
+            call: schema_call,
+            declares: schema_declares,
+            ..
+        }) = parse(&schema_body).unwrap()
+        else {
+            panic!("expected ToolCall for inline return_schema");
+        };
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(schema_call.arguments.get()).unwrap(),
+            serde_json::json!({ "prompt": "check status" })
+        );
+        assert_eq!(
+            schema_declares,
+            Some(DeclaredReturn::Arguments(DeclaredArguments {
+                label: None,
+                return_schema: Some(serde_json::json!({
+                    "type": "object",
+                    "properties": { "ok": { "type": "boolean" } },
+                    "required": ["ok"],
+                })),
+                no_return: false,
+            }))
+        );
+
         let fan_out_schema = serde_json::to_vec(&serde_json::json!({
             "hook_event_name": "PreToolUse",
             "session_id": "s1",
