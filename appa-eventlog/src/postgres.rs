@@ -1204,23 +1204,15 @@ impl PostgresStore {
         &self,
         root: &str,
         id: &str,
-        sender: &str,
         recipient: &str,
-        digest: &str,
     ) -> Result<DirectTake, EmbeddedError> {
-        let (root, id, sender, recipient, digest) = (
-            root.to_owned(),
-            id.to_owned(),
-            sender.to_owned(),
-            recipient.to_owned(),
-            digest.to_owned(),
-        );
+        let (root, id, recipient) = (root.to_owned(), id.to_owned(), recipient.to_owned());
         self.transaction(move |client| {
             lock_root(client, &root)?;
             let Some(row) = load_embedded_pg(client, &root, &id)? else {
                 return Ok(DirectTake::Missing);
             };
-            if row.sender != sender || row.recipient != recipient || row.digest != digest {
+            if row.recipient != recipient {
                 return Ok(DirectTake::Missing);
             }
             match row.status {

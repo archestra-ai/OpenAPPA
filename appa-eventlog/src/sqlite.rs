@@ -1053,16 +1053,14 @@ impl Sqlite {
         &self,
         root: &str,
         id: &str,
-        sender: &str,
         recipient: &str,
-        digest: &str,
     ) -> Result<DirectTake, EmbeddedError> {
         self.ensure_embedded_schema()?;
         immediate(&mut self.connection(), |transaction| {
             let Some(row) = load_embedded_in(transaction, root, id)? else {
                 return Ok(DirectTake::Missing);
             };
-            if row.sender != sender || row.recipient != recipient || row.digest != digest {
+            if row.recipient != recipient {
                 return Ok(DirectTake::Missing);
             }
             match row.status {
