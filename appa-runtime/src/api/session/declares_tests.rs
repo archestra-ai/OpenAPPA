@@ -1164,12 +1164,21 @@ async fn a_fan_out_spawn_with_deferred_return_crosses_clean_children_and_freezes
     assert_ne!(owned[0].accept, owned[1].accept);
     assert_ne!(owned[0].discard, owned[1].discard);
 
-    let by_call = runtime
-        .deferred_return(&parent(), "wf-1", &EmbeddedPresentationOptions::default())
-        .expect("fan-out deferred return reads")
-        .expect("fan-out has deferred children");
-    assert!(by_call.feedback.contains(&owned[0].feedback));
-    assert!(by_call.feedback.contains(&owned[1].feedback));
+    let by_call = runtime.deferred_return(&parent(), "wf-1", &EmbeddedPresentationOptions::default());
+    assert!(
+        matches!(
+            by_call,
+            Err(crate::api::EmbeddedPeerError::Refused(ref message))
+                if message.contains("Runtime::deferred_returns")
+        ),
+        "single-spawn deferred_return refuses a fan-out call_id: {by_call:?}"
+    );
+
+    let launch_receipt = session(&runtime)
+        .on_tool_result_identified(call("fetch", 1), Some("wf-1".to_string()), spoken("launched"))
+        .await
+        .expect("fan-out launch receipt reports cleanly");
+    assert_eq!(launch_receipt, ToolResultDecision::Keep);
 
     let discarded = settling(&runtime, &parent(), &owned[0].discard).await;
     assert!(

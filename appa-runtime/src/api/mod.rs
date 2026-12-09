@@ -762,9 +762,13 @@ pub(crate) enum EventError {
     FanOutOutstanding,
     #[error("a fan-out spawn needs the host's call id and prompt id: its subagents bind to it by prompt")]
     FanOutUnkeyed,
-    /// The host carried a return declaration on a call that starts no single subagent.
-    #[error("only a call that starts a single subagent declares its return; this call starts none")]
+    /// The host carried a return declaration on a call that starts no subagent.
+    #[error("only a call that starts a subagent declares its return; this call starts none")]
     DeclaresOffSpawn,
+    /// A fan-out spawn may freeze more than one member child, so the single-spawn lookup cannot
+    /// represent its references.
+    #[error("a fan-out spawn may own multiple deferred returns; read them with Runtime::deferred_returns")]
+    FanOutDeferredReturn,
     /// The host declared a deferred return on a spawn it gave no call id: the parent finds
     /// the answer it decides on by that id.
     #[error("a spawn that declares a deferred return carries the host's call id; this one carries none")]
@@ -955,6 +959,7 @@ impl EventError {
             | EventError::SpawnStopped
             | EventError::SpawnNeverStarted
             | EventError::DeclaresOffSpawn
+            | EventError::FanOutDeferredReturn
             | EventError::DeferralUnkeyed
             | EventError::NamedSpawnUnkeyed => RefusalClass::Spawn,
         }
@@ -992,6 +997,7 @@ impl EventError {
             | EventError::SpawnOutstanding
             | EventError::FanOutOutstanding
             | EventError::FanOutUnkeyed
+            | EventError::FanOutDeferredReturn
             | EventError::CallIdReused
             | EventError::TrajectoryEnded
             | EventError::ChildDispatchOpen
@@ -4087,8 +4093,9 @@ impl Runtime {
             .unwrap_or(false)
     }
 
-    /// What the spawn `call_id` of `acting` is told when its subagent's answer was deferred,
-    /// before and after `acting` decides; `None` for a spawn with no deferred return.
+    /// What the single-spawn `call_id` of `acting` is told when its subagent's answer was deferred,
+    /// before and after `acting` decides; `None` for a single spawn with no deferred return.
+    /// Refuses a fan-out spawn `call_id`; read fan-out deferrals with [`Runtime::deferred_returns`].
     pub fn deferred_return(
         &self,
         acting: &Actor,

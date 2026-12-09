@@ -80,21 +80,23 @@ impl Session {
             let Some(dispatch) = context.spawn_dispatch(call_id) else {
                 return Ok(None);
             };
-            let deferred = context
+            if context
                 .engine()
-                .deferred_returns_of(context.view, &self.trajectory, &dispatch);
-            let Some(first) = deferred.first() else {
+                .prepared_spawn_kind(context.view, &self.trajectory, &dispatch)
+                == Some(appa_engine::transition::SpawnKind::FanOut)
+            {
+                return Err(EventError::FanOutDeferredReturn);
+            }
+            let Some(deferred) = context
+                .engine()
+                .deferred_return_of(context.view, &self.trajectory, &dispatch)
+            else {
                 return Ok(None);
             };
-            let feedback = deferred
-                .iter()
-                .map(|entry| context.engine().deferral_notice(entry, &self.presentation))
-                .collect::<Vec<_>>()
-                .join("\n\n");
             Ok(Some(crate::api::DeferredReturnNotice {
-                feedback,
-                accept: ReturnReference::of(&first.id, ReturnDecision::Accept),
-                discard: ReturnReference::of(&first.id, ReturnDecision::Discard),
+                feedback: context.engine().deferral_notice(&deferred, &self.presentation),
+                accept: ReturnReference::of(&deferred.id, ReturnDecision::Accept),
+                discard: ReturnReference::of(&deferred.id, ReturnDecision::Discard),
             }))
         })
     }

@@ -595,7 +595,7 @@ pub struct WireEvent {
     /// [`OpenCalls::Hold`]; absent means [`OpenCalls::Abandon`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered_call_ids: Option<Vec<String>>,
-    /// On a single spawn's tool call: the return it declares for its subagent.
+    /// On a spawn's tool call: the return it declares for its subagents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declares: Option<DeclaredReturn>,
     /// On a single spawn's tool call: how its child names it when it starts. `named` says

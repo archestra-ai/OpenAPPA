@@ -767,6 +767,20 @@ impl Engine {
             .map(|prepared| prepared.return_policy.clone())
     }
 
+    /// The spawn kind (`Single` or `FanOut`) of the fork `parent` prepared, before or after
+    /// children bind to it.
+    pub fn prepared_spawn_kind(
+        &self,
+        view: &EngineView,
+        parent: &TrajectoryId,
+        fork: &crate::value::ForkId,
+    ) -> Option<crate::transition::SpawnKind> {
+        view.crossed_to(self)
+            .views(parent)?
+            .prepared_fork(fork)
+            .map(|prepared| prepared.kind)
+    }
+
     /// The deferred returns `parent` owns, pending and settled: those of its direct children.
     pub fn deferred_returns(&self, view: &EngineView, parent: &TrajectoryId) -> Vec<DeferredReturn> {
         let views = view.projection().view(parent);

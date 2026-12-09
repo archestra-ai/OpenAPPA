@@ -3010,28 +3010,30 @@ impl RuntimeEngine {
         self.engine.child_spawn_dispatch(view, parent, child)
     }
 
-    /// The deferred returns of the child(ren) `parent`'s spawn `dispatch` opened, if any froze.
-    pub(crate) fn deferred_returns_of(
+    /// The spawn kind (`Single` or `FanOut`) of `parent`'s spawn `dispatch`.
+    pub(crate) fn prepared_spawn_kind(
         &self,
         view: &EngineView,
         parent: &TrajectoryId,
         dispatch: &EngineDispatchId,
-    ) -> Vec<DeferredReturn> {
-        self.deferred_returns(view, parent)
-            .into_iter()
-            .filter(|deferred| self.child_spawn_dispatch(view, parent, deferred.id.child()).as_ref() == Some(dispatch))
-            .collect()
+    ) -> Option<appa_engine::transition::SpawnKind> {
+        self.engine.prepared_spawn_kind(view, parent, &ForkId::of(dispatch))
     }
 
-    /// The first deferred return of the child `parent`'s spawn `dispatch` opened, if any froze.
-    #[allow(dead_code)]
+    /// The deferred return of the single child `parent`'s spawn `dispatch` opened, if it froze.
+    /// Returns `None` for fan-out dispatches, which may freeze multiple member children.
     pub(crate) fn deferred_return_of(
         &self,
         view: &EngineView,
         parent: &TrajectoryId,
         dispatch: &EngineDispatchId,
     ) -> Option<DeferredReturn> {
-        self.deferred_returns_of(view, parent, dispatch).into_iter().next()
+        if self.prepared_spawn_kind(view, parent, dispatch) != Some(appa_engine::transition::SpawnKind::Single) {
+            return None;
+        }
+        self.deferred_returns(view, parent)
+            .into_iter()
+            .find(|deferred| self.child_spawn_dispatch(view, parent, deferred.id.child()).as_ref() == Some(dispatch))
     }
 
     /// Was `parent`'s spawn `dispatch` released under a deferred return?

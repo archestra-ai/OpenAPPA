@@ -695,22 +695,13 @@ impl Decided<'_> {
             .fork_return_contract(self.view, &self.session.trajectory, fork)
     }
 
-    /// What this trajectory's spawn `dispatch` answers its result with once its child's answer
-    /// was deferred; `None` for every other dispatch.
+    /// What this trajectory's single-spawn `dispatch` answers its result with once its child's
+    /// answer was deferred; `None` for fan-out spawns (whose own result is a launch receipt) and
+    /// every other dispatch.
     pub(super) fn deferral_notice(&self, dispatch: &appa_engine::value::DispatchId) -> Option<String> {
-        let deferred = self
-            .engine()
-            .deferred_returns_of(self.view, &self.session.trajectory, dispatch);
-        if deferred.is_empty() {
-            return None;
-        }
-        Some(
-            deferred
-                .iter()
-                .map(|entry| self.engine().deferral_notice(entry, &self.session.presentation))
-                .collect::<Vec<_>>()
-                .join("\n\n"),
-        )
+        self.engine()
+            .deferred_return_of(self.view, &self.session.trajectory, dispatch)
+            .map(|deferred| self.engine().deferral_notice(&deferred, &self.session.presentation))
     }
 
     /// The dispatch this trajectory's call `call_id` was released as.
