@@ -495,6 +495,15 @@ impl Session {
         let decision = self
             .drive_with_evidence(
                 |context, mut evidence| {
+                    if spawn == Some(SpawnKind::FanOut) && declares.is_some() {
+                        match (call_id.as_deref(), prompt.as_ref()) {
+                            (Some(_), Some(prompt)) if context.open_fan_out(prompt).is_some() => {
+                                return Err(EventError::FanOutOutstanding);
+                            }
+                            (Some(_), Some(_)) => {}
+                            _ => return Err(EventError::FanOutUnkeyed),
+                        }
+                    }
                     auto_apply = crate::api::pinned_settings(context.log).auto_apply;
                     if let Some(message) = held_message {
                         evidence.push(ExternalEvidence::Held {

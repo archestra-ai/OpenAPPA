@@ -1270,9 +1270,11 @@ async fn fan_out_declarations_bind_to_their_call_id_and_refused_launches_leave_n
         ..as_spoken()
     };
 
-    // 1. Keep workflow A open under prompt_p, then propose workflow B under prompt_p with
-    // different bytes and a suspicious floor. B fails with FanOutOutstanding and records no
-    // approval that a later same-byte workflow C under prompt_q could spend.
+    // 1. Keep workflow A open under prompt_p with call("fetch", 1), then propose workflow B under
+    // prompt_p with the exact same bytes call("fetch", 1), a different call_id, and a suspicious
+    // floor. B fails with FanOutOutstanding before recording any block or declaration approval.
+    // After A settles, workflow C with the same bytes call("fetch", 1) under prompt_q and
+    // declares.label = {} releases under its own trusted floor, never B's suspicious floor.
     let wf_a = session(&runtime)
         .on_spawn_declaring_as(
             call("fetch", 1),
@@ -1283,11 +1285,12 @@ async fn fan_out_declarations_bind_to_their_call_id_and_refused_launches_leave_n
         )
         .await;
     assert!(matches!(wf_a, Ok(ToolCallDecision::Allow { .. })));
+    let facts_before = runtime.inner.log(&root()).expect("log reads").facts().len();
     let approvals_before = approvals(&runtime);
 
     let wf_b = session(&runtime)
         .on_spawn_declaring_as(
-            call("fetch", 9),
+            call("fetch", 1),
             Some("wf-b".to_string()),
             SpawnKind::FanOut,
             Some(prompt_p.clone()),
@@ -1303,10 +1306,19 @@ async fn fan_out_declarations_bind_to_their_call_id_and_refused_launches_leave_n
         approvals_before,
         "refused fan-out launch leaves no declaration approval behind"
     );
+    assert_eq!(
+        runtime.inner.log(&root()).expect("log reads").facts().len(),
+        facts_before,
+        "refused fan-out launch appends no facts to the log"
+    );
+
+    runtime
+        .settle_call(&parent(), "wf-a".to_string())
+        .expect("wf-a settles");
 
     let wf_c = session(&runtime)
         .on_spawn_declaring_as(
-            call("fetch", 9),
+            call("fetch", 1),
             Some("wf-c".to_string()),
             SpawnKind::FanOut,
             Some(prompt_q.clone()),
@@ -1427,6 +1439,108 @@ async fn fan_out_declarations_bind_to_their_call_id_and_refused_launches_leave_n
     };
     assert!(y_offers.is_empty(), "wf-y kept its trusted floor");
 
+    // 3. Exercise the pre-ExecuteOffer race gate directly: wf-race-2 obtains a live block under
+    // prompt_r before wf-race-1 opens prompt_r, and applying wf-race-2's declaration once
+    // prompt_r is open fails with FanOutOutstanding without committing CallApproved.
+    let prompt_r = PromptKey("wf-prompt-r".to_string());
+    let suspicious_race = RemedyArguments {
+        label: Some(LabelSpelling {
+            trust: Some("suspicious".to_string()),
+            audience: None,
+        }),
+        ..as_spoken()
+    };
+    let blocked_race = session(&runtime)
+        .on_tool_call_identified(
+            call("fetch", 88),
+            Some("wf-race-2".to_string()),
+            Some(SpawnKind::FanOut),
+            Some(prompt_r.clone()),
+        )
+        .await
+        .expect("wf-race-2 block");
+    let ToolCallDecision::Deny {
+        offers: race_offers, ..
+    } = &blocked_race
+    else {
+        panic!("expected wf-race-2 block: {blocked_race:?}");
+    };
+    let race_offer = match session(&runtime).with_view(|ctx| Ok(ctx.fitting_offer(race_offers, &suspicious_race))) {
+        Ok(Fit::Live(offer)) => offer,
+        other => panic!("expected live race offer: {other:?}"),
+    };
+    let wf_race_1 = session(&runtime)
+        .on_spawn_declaring_as(
+            call("fetch", 88),
+            Some("wf-race-1".to_string()),
+            SpawnKind::FanOut,
+            Some(prompt_r.clone()),
+            DeclaredReturn::Arguments(as_spoken()),
+        )
+        .await;
+    assert!(matches!(wf_race_1, Ok(ToolCallDecision::Allow { .. })));
+    let approvals_after_race_1 = approvals(&runtime);
+    let raced_apply = session(&runtime)
+        .apply_declared_return(
+            &race_offer,
+            DeclaredReturn::Arguments(suspicious_race.clone()),
+            Applying {
+                occurrence: Some(appa_engine::value::CallOccurrence::new("wf-race-2")),
+                spawn: SpawnKind::FanOut,
+                prompt: Some(prompt_r.clone()),
+            },
+        )
+        .await;
+    assert!(
+        matches!(raced_apply, Err(EventError::FanOutOutstanding)),
+        "pre-ExecuteOffer gate refuses FanOutOutstanding: {raced_apply:?}"
+    );
+    assert_eq!(
+        approvals(&runtime),
+        approvals_after_race_1,
+        "pre-ExecuteOffer refusal appends no CallApproved"
+    );
+
+    // 4. Exercise concurrent automatic on_spawn_declaring_as calls with identical bytes and
+    // distinct call IDs / prompts / return floors while root is still trusted.
+    let prompt_m = PromptKey("wf-prompt-m".to_string());
+    let prompt_n = PromptKey("wf-prompt-n".to_string());
+    let session_m = session(&runtime);
+    let session_n = session(&runtime);
+    let (auto_suspicious, auto_trusted) = tokio::join!(
+        session_m.on_spawn_declaring_as(
+            call("fetch", 77),
+            Some("wf-auto-m".to_string()),
+            SpawnKind::FanOut,
+            Some(prompt_m.clone()),
+            DeclaredReturn::Arguments(suspicious_race),
+        ),
+        session_n.on_spawn_declaring_as(
+            call("fetch", 77),
+            Some("wf-auto-n".to_string()),
+            SpawnKind::FanOut,
+            Some(prompt_n.clone()),
+            DeclaredReturn::Arguments(as_spoken()),
+        ),
+    );
+    assert!(matches!(auto_suspicious, Ok(ToolCallDecision::Allow { .. })));
+    assert!(matches!(auto_trusted, Ok(ToolCallDecision::Allow { .. })));
+    let child_n = session(&runtime)
+        .on_child_start(
+            TrajectoryId("cc:root:wf-auto-n-child".to_string()),
+            SpawnRef::FanOut(prompt_n),
+        )
+        .expect("wf-auto-n child opens");
+    let ToolCallDecision::Deny { offers: n_offers, .. } = child_n
+        .on_tool_call_identified(call("taint", 1), Some("n-taint".to_string()), None, None)
+        .await
+        .expect("wf-auto-n taint judged")
+    else {
+        panic!("wf-auto-n taint should deny");
+    };
+    assert!(n_offers.is_empty(), "wf-auto-n kept its trusted floor");
+
+    // Finally, verify wf-x's child can taint and return suspicious output under wf-x's floor.
     let child_x = session(&runtime)
         .on_child_start(
             TrajectoryId("cc:root:wf-x-child".to_string()),
