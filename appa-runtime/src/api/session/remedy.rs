@@ -326,9 +326,20 @@ impl Session {
                             context.engine().offer_standing(context.view, &trajectory, offer),
                             crate::api::OfferStanding::Live(_)
                         )
-                        && context.single_spawn_waits(applying.naming)
                     {
-                        return Err(EventError::SpawnOutstanding);
+                        match applying.spawn {
+                            SpawnKind::Single(naming) if context.single_spawn_waits(naming) => {
+                                return Err(EventError::SpawnOutstanding);
+                            }
+                            SpawnKind::FanOut => match (&applying.occurrence, &applying.prompt) {
+                                (Some(_), Some(prompt)) if context.open_fan_out(prompt).is_some() => {
+                                    return Err(EventError::FanOutOutstanding);
+                                }
+                                (Some(_), Some(_)) => {}
+                                _ => return Err(EventError::FanOutUnkeyed),
+                            },
+                            SpawnKind::Single(_) => {}
+                        }
                     }
                     Ok(EngineEvent::ExecuteOffer {
                         trajectory: trajectory.clone(),
