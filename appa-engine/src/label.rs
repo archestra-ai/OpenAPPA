@@ -1024,9 +1024,10 @@ impl Label {
     }
 
     /// The maximally restrictive label: the lowest rank and no readers at all. The fail-closed
-    /// reading of a basis source whose record the log does not hold — folding it narrows the
-    /// trajectory to the floor, and can never widen anything.
-    pub(crate) fn bottom() -> Self {
+    /// reading of a basis source whose record the log does not hold, and of imported context
+    /// whose source label is unreadable — folding it narrows the trajectory to the floor, and
+    /// can never widen anything.
+    pub fn bottom() -> Self {
         Label {
             trust: Trust::new(0),
             audience: Audience::nobody(),

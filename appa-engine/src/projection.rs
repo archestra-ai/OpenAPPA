@@ -40,10 +40,17 @@ impl AdmittedValue {
         let AdmittedValue {
             trajectory: _,
             label,
-            provenance: _,
+            provenance,
             body: _,
         } = self;
-        label.cross_value(crossing);
+        match provenance {
+            // The floor is the bottom of whatever chain reads it, not the rank that was lowest
+            // when it was recorded.
+            Provenance::Imported {
+                source: crate::value::ImportSource::Floor,
+            } => *label = Label::bottom(),
+            _ => label.cross_value(crossing),
+        }
     }
 }
 
@@ -865,7 +872,7 @@ impl Projection {
                     provenance: provenance.clone(),
                     body: match provenance {
                         Provenance::ToolResult { .. } | Provenance::ProviderRun { .. } => Some(value.body.clone()),
-                        Provenance::ChildReturn { .. } => None,
+                        Provenance::ChildReturn { .. } | Provenance::Imported { .. } => None,
                     },
                 });
                 if let Provenance::ToolResult { dispatch } = provenance {
@@ -1083,6 +1090,28 @@ impl Projection {
 
     fn value(&self, id: ValueId) -> Option<&AdmittedValue> {
         usize::try_from(id.index()).ok().and_then(|i| self.values.get(i))
+    }
+
+    /// Has `trajectory` imported `source` at `label` already?
+    pub(crate) fn has_imported(
+        &self,
+        trajectory: &TrajectoryId,
+        source: &crate::value::ImportSource,
+        label: &Label,
+    ) -> bool {
+        self.local
+            .get(trajectory)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| {
+                usize::try_from(id.index())
+                    .ok()
+                    .and_then(|index| self.values.get(index))
+            })
+            .any(|value| {
+                value.label == *label
+                    && matches!(&value.provenance, Provenance::Imported { source: recorded } if recorded == source)
+            })
     }
 
     pub(crate) fn value_label(&self, id: ValueId) -> Option<&Label> {
@@ -2611,6 +2640,26 @@ mod tests {
             ),
             crate::label::Evaluation::Fails,
         );
+    }
+
+    /// A floor import stays at the bottom of whatever chain reads it, while any other value
+    /// keeps its rank by name: a chain that adds a rank below the lowest one moves a value at
+    /// the old lowest rank up, and leaves the floor below it.
+    #[test]
+    fn a_floor_import_stays_at_the_bottom_across_a_chain() {
+        let floor = Fact::ValueAdmitted {
+            trajectory: traj("a"),
+            value: LabeledValue::new(ValueBody::new(""), Label::bottom()),
+            provenance: Provenance::Imported {
+                source: crate::value::ImportSource::Floor,
+            },
+        };
+        let mut p = build(&[admit("a", labeled(0, Audience::public())), floor]);
+        let crossing = crate::label::TrustCrossing::between(["low", "high"], &["lowest", "low", "high"])
+            .expect("the chains differ");
+        p.cross(&crossing);
+        assert_eq!(p.value_label(ValueId::new(0)).unwrap().trust, Trust::new(1));
+        assert_eq!(p.value_label(ValueId::new(1)), Some(&Label::bottom()));
     }
 
     #[test]
