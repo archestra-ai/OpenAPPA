@@ -72,7 +72,8 @@ pub async fn send(runtime: &Arc<Runtime>, request: Request) -> Result<String, St
         } else {
             Selection::RulesOnly
         },
-        subject,
+        // The caller's own family is already the report's trajectory.
+        subject: subject.filter(|root| !(args.with_trajectory && *root == acting.root)),
         harness: Harness::Embedded(request.harness),
         hostname: request.hostname,
     };
@@ -307,8 +308,9 @@ mod tests {
         release(&runtime, &named).await;
         let mut other = request();
         other.subject = subject("someone-else", "someone-else-session");
-        assert!(send(&runtime, other).await.is_err());
-        assert!(send(&runtime, request()).await.is_err());
+        let unreleased = "No unambiguous released yell call exists for this request";
+        assert_eq!(send(&runtime, other).await.unwrap_err(), unreleased);
+        assert_eq!(send(&runtime, request()).await.unwrap_err(), unreleased);
     }
 
     #[tokio::test]
