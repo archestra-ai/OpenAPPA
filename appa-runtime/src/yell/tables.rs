@@ -130,6 +130,7 @@ static DECIDED_ACT: Table = Table {
         ("ChildReturn", Rule::Table(&CHILD_RETURN_ID)),
         ("Binding", Rule::Table(&FORK_ID)),
         ("Offer", DIGEST),
+        ("Import", TRAJECTORY),
     ],
 };
 
@@ -391,12 +392,28 @@ static PROVENANCE_PROVIDER_RUN: Table = Table {
     ],
 };
 
+static IMPORT_SESSION: Table = Table {
+    name: "ImportSource::Session",
+    entries: &[("root", TRAJECTORY), ("trajectory", TRAJECTORY)],
+};
+
+static IMPORT_SOURCE: Table = Table {
+    name: "ImportSource",
+    entries: &[("Session", Rule::Table(&IMPORT_SESSION)), ("Floor", Rule::Keep)],
+};
+
+static PROVENANCE_IMPORTED: Table = Table {
+    name: "Provenance::Imported",
+    entries: &[("source", Rule::Table(&IMPORT_SOURCE))],
+};
+
 static PROVENANCE: Table = Table {
     name: "Provenance",
     entries: &[
         ("ToolResult", Rule::Table(&PROVENANCE_TOOL_RESULT)),
         ("ChildReturn", Rule::Table(&PROVENANCE_CHILD_RETURN)),
         ("ProviderRun", Rule::Table(&PROVENANCE_PROVIDER_RUN)),
+        ("Imported", Rule::Table(&PROVENANCE_IMPORTED)),
     ],
 };
 

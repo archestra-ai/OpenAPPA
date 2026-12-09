@@ -397,6 +397,10 @@ pub enum EngineEvent {
         id: ChildReturnId,
         decision: ReturnDecision,
     },
+    /// Context of other trajectories, imported into the acting one at the labels read for it.
+    ImportContext {
+        sources: Vec<(appa_engine::value::ImportSource, Label)>,
+    },
 }
 
 /// What `execute_remedy_plan` carries beside the offer id: the floor the child's return may
@@ -517,6 +521,8 @@ impl From<&TransitionRefusal> for ReplayRefusalClass {
             TransitionRefusal::UndeclaredAdmission => ReplayRefusalClass("undeclared_admission"),
             TransitionRefusal::SplitAdmission => ReplayRefusalClass("split_admission"),
             TransitionRefusal::ForgedLabel => ReplayRefusalClass("forged_label"),
+            TransitionRefusal::UndeclaredImport => ReplayRefusalClass("undeclared_import"),
+            TransitionRefusal::ImportedBody => ReplayRefusalClass("imported_body"),
             TransitionRefusal::ForgedEvidence => ReplayRefusalClass("forged_evidence"),
             TransitionRefusal::ForeignEvidence(evidence) => evidence.into(),
             TransitionRefusal::UnansweredDecision { .. } => ReplayRefusalClass("unanswered_decision"),
@@ -1762,6 +1768,17 @@ impl RuntimeEngine {
                 id,
                 decision,
             } => self.settle_return(view, parent, id, decision),
+            EngineEvent::ImportContext { sources } => {
+                let batch = self.engine.import_context(view, trajectory, sources).map_err(|error| {
+                    EngineRefusal::Invariant {
+                        detail: format!("importing context: {error}"),
+                    }
+                })?;
+                Ok(EngineDecision {
+                    append: batch.map(ValidatedFactBatch::into_unsealed),
+                    then: Next::Done,
+                })
+            }
         }
     }
 

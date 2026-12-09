@@ -865,7 +865,7 @@ impl Projection {
                     provenance: provenance.clone(),
                     body: match provenance {
                         Provenance::ToolResult { .. } | Provenance::ProviderRun { .. } => Some(value.body.clone()),
-                        Provenance::ChildReturn { .. } => None,
+                        Provenance::ChildReturn { .. } | Provenance::Imported { .. } => None,
                     },
                 });
                 if let Provenance::ToolResult { dispatch } = provenance {

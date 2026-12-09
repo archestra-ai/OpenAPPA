@@ -98,6 +98,14 @@
 //! No spawn dispatch or child-return contract is created. The new family belongs to the
 //! source family's deployment.
 //!
+//! An **import** ([`engine::Engine::import_context`]) joins into a trajectory the labels of
+//! context its harness carries from other trajectories. Each source whose label still narrows
+//! the trajectory is admitted as a value with [`value::Provenance::Imported`], at the label the
+//! runtime read for it and with no body, under its own act ([`basis::DecidedAct::Import`]).
+//! Replay trusts a session source's recorded label, as it trusts a root fork's origin, and
+//! checks that a [`value::ImportSource::Floor`] source stands at [`label::Label::bottom`]. An
+//! import only narrows, releases nothing, and leaves the family's opening unchanged.
+//!
 //! ## Recorders: what a call publishes
 //!
 //! The engine knows no file, object, or store. Labels on objects that live outside the

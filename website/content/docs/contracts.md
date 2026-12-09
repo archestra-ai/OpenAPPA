@@ -1287,6 +1287,19 @@ When a tool call is blocked or a result introduces new restrictions, OpenAPPA ge
 
 A withhold plan executes the tool and suppresses its result payload from the agent (including failure messages). Successful calls still record their declared effects in trajectory history, and the withheld result does not alter the trajectory label.
 
+### Imported context
+
+A harness can carry context from other sessions into a session's history, for example when it merges a forked conversation's transcript. That context does not cross a child return. An embedding records it with `Runtime::import_context` before it forwards the history:
+
+| Source | Label the session takes |
+|---|---|
+| `ImportSource::Session { root, trajectory }` of the same deployment and principal | The source trajectory's current label. |
+| `ImportSource::Floor`, or a session source OpenAPPA cannot read | The floor: the lowest trust rank and an empty audience. |
+
+OpenAPPA records the import in the session's event log as one admitted value per source, so a replay gets the same label without reading the source logs. The import only narrows the label. A source that the session's label already covers adds no record. An import releases, offers, and approves nothing, and does not change a root fork's origin.
+
+The floor is the most restrictive label: no reader is in its audience, and every trust floor above the lowest rank blocks it. OpenAPPA uses it when it cannot read the source's label: the source's log is gone or does not replay, or the source acts for another deployment or principal, whose labels mean other things. Any label is at least as permissive as the floor, so the floor never widens what the session can send.
+
 ### Subagent Returns
 
 This section applies to child agents spawned within a parent trajectory family (`subagent forks`). It does not apply to `root forks`, which run independent trajectory families from snapshot state and do not cross return boundaries. See [Subagent forks and root forks](/how-it-works#subagent-forks-and-root-forks).
