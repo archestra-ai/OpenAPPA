@@ -70,6 +70,16 @@ pub enum EmbeddedPeerArrival {
     Held(EmbeddedPeerNotice),
 }
 
+/// Whether an arrival may move an unread message to direct delivery. `Replay` never
+/// consumes: an unread message answers `Held`, and a message already delivered
+/// directly is replayed. A host uses it where it cannot tell its client's delivery
+/// apart from text a tool wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerReceive {
+    Take,
+    Replay,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum EmbeddedPeerError {
     #[error("storage failure: {0}")]
@@ -144,13 +154,15 @@ impl Runtime {
         }
     }
 
+    /// Admits a peer message by its id for the acting `recipient`. The host's copy of the
+    /// sender and of the delivered bytes proves nothing: the stored body is what is returned,
+    /// and the recipient's live label decides whether it may arrive directly.
     pub fn receive_embedded_peer(
         &self,
         family: &TrajectoryId,
         recipient: &TrajectoryId,
         id: &EmbeddedPeerId,
-        sender: &TrajectoryId,
-        digest: &PeerDigest,
+        receive: PeerReceive,
     ) -> Result<EmbeddedPeerArrival, EmbeddedPeerError> {
         self.inner
             .store
@@ -162,37 +174,53 @@ impl Runtime {
             .load_embedded_peer(family, id.as_str())
             .map_err(store_error)?
             .ok_or_else(|| refused("no peer message with this id is held for this family"))?;
-        if row.sender != sender.as_str() || row.recipient != recipient.as_str() || row.digest != digest.to_string() {
-            return Err(refused(
-                "the peer message proof does not match this sender, recipient, and digest",
-            ));
+        if row.recipient != recipient.as_str() {
+            return Err(refused("no peer message with this id is held for this recipient"));
         }
-        if row.status == EmbeddedStatus::Read {
-            return Err(refused("this peer message was already read"));
-        }
-        if row.status == EmbeddedStatus::Direct {
-            self.live(family, recipient).map_err(peer_error)?;
-            let log = self.inner.log(family).map_err(peer_error)?;
-            let current = self.current_label(&log, recipient).map_err(peer_error)?;
-            let label = row.label.under(
-                &self
-                    .inner
-                    .trust_chain(&self.inner.deployment(), &log)
-                    .map_err(peer_error)?,
-            );
-            if current.combine(&label) != current {
-                return Err(refused("the recipient no longer covers this message"));
+        match row.status {
+            EmbeddedStatus::Read => return Err(refused("this peer message was already read")),
+            EmbeddedStatus::Direct => {
+                self.live(family, recipient).map_err(peer_error)?;
+                if !self.covers(family, recipient, &row)? {
+                    return Err(refused("the recipient no longer covers this message"));
+                }
+                return direct_body(&row);
             }
-            return direct_body(&row);
+            EmbeddedStatus::Held => {}
         }
         if !fresh(&row) {
             return Err(refused("this peer message has expired"));
+        }
+        if receive == PeerReceive::Replay {
+            return Ok(EmbeddedPeerArrival::Held(notice(&row)?));
         }
         match self.live(family, recipient) {
             Err(EventError::UnknownTrajectory) => return Ok(EmbeddedPeerArrival::Held(notice(&row)?)),
             Err(error) => return Err(peer_error(error)),
             Ok(()) => {}
         }
+        if !self.covers(family, recipient, &row)? {
+            return Ok(EmbeddedPeerArrival::Held(notice(&row)?));
+        }
+        match self
+            .inner
+            .store
+            .take_embedded_direct(family, id.as_str(), recipient)
+            .map_err(store_error)?
+        {
+            DirectTake::Taken(row) | DirectTake::Already(row) => direct_body(&row),
+            DirectTake::Busy => Err(refused("this peer message was already read")),
+            DirectTake::Missing => Err(refused("no peer message with this id is held for this recipient")),
+        }
+    }
+
+    /// Whether the recipient's live label already covers the message's stored label.
+    fn covers(
+        &self,
+        family: &TrajectoryId,
+        recipient: &TrajectoryId,
+        row: &EmbeddedRow,
+    ) -> Result<bool, EmbeddedPeerError> {
         let log = self.inner.log(family).map_err(peer_error)?;
         let current = self.current_label(&log, recipient).map_err(peer_error)?;
         let label = row.label.under(
@@ -201,21 +229,7 @@ impl Runtime {
                 .trust_chain(&self.inner.deployment(), &log)
                 .map_err(peer_error)?,
         );
-        if current.combine(&label) != current {
-            return Ok(EmbeddedPeerArrival::Held(notice(&row)?));
-        }
-        match self
-            .inner
-            .store
-            .take_embedded_direct(family, id.as_str(), sender, recipient, digest)
-            .map_err(store_error)?
-        {
-            DirectTake::Taken(row) | DirectTake::Already(row) => direct_body(&row),
-            DirectTake::Busy => Err(refused("this peer message was already read")),
-            DirectTake::Missing => Err(refused(
-                "the peer message proof does not match this sender, recipient, and digest",
-            )),
-        }
+        Ok(current.combine(&label) == current)
     }
 
     pub fn list_embedded_peer(
@@ -1249,7 +1263,7 @@ max_body_bytes = 65536
             .send_embedded_peer(&family(), &family(), &family(), None, "send-1", "direct-secret")
             .expect("the direct send records");
         let received = runtime
-            .receive_embedded_peer(&family(), &family(), &direct.id, &family(), &direct.digest)
+            .receive_embedded_peer(&family(), &family(), &direct.id, PeerReceive::Take)
             .expect("the fresh message is received");
         assert_eq!(
             received,
@@ -1283,7 +1297,7 @@ max_body_bytes = 65536
             matches!(direct_body(&unpurged), Err(EmbeddedPeerError::Refused(_))),
             "an expired body the purge has not reached is not returned"
         );
-        let expired = runtime.receive_embedded_peer(&family(), &family(), &direct.id, &family(), &direct.digest);
+        let expired = runtime.receive_embedded_peer(&family(), &family(), &direct.id, PeerReceive::Take);
         assert!(
             expired.is_err(),
             "an expired direct body is not returned, got {expired:?}"
@@ -1337,7 +1351,7 @@ max_body_bytes = 65536
             .store
             .testing_expire_embedded(&family(), held.id.as_str())
             .expect("the held row expires");
-        let expired = runtime.receive_embedded_peer(&family(), &family(), &held.id, &family(), &held.digest);
+        let expired = runtime.receive_embedded_peer(&family(), &family(), &held.id, PeerReceive::Take);
         assert!(
             expired.is_err(),
             "an expired held body is not returned, got {expired:?}"
