@@ -24,8 +24,8 @@ use super::host::AheadState;
 use super::{
     ChildReturnDecision, ConsultContext, ConsultRecord, Deployment, EmbeddedPresentationOptions, EventError, ExactCall,
     Inner, OfferId, OutcomeBody, PromptKey, ProposedCall, RemedyDecision, RemedyPresentation, ReturnReference,
-    SettlementDecision, SpawnKind, SpawnRef, SpawnResultDecision, ToolCallDecision, ToolOutcome, ToolResultDecision,
-    TrajectoryId,
+    SettlementDecision, SpawnKind, SpawnNaming, SpawnRef, SpawnResultDecision, ToolCallDecision, ToolOutcome,
+    ToolResultDecision, TrajectoryId,
 };
 
 mod call;
@@ -49,7 +49,7 @@ pub(crate) enum Stop<T> {
 }
 #[cfg(feature = "daemon")]
 pub(super) use consult::gather_context;
-pub(super) use drive::RESOLUTION_ROUNDS;
+pub(super) use drive::{RESOLUTION_ROUNDS, single_spawn_waits};
 #[cfg(feature = "daemon")]
 pub(super) use remedy::reviews;
 
@@ -90,6 +90,14 @@ enum Occasion<'a> {
         claim: &'a AheadClaim<'a>,
     },
     Other,
+}
+
+/// The single spawn a declaration is applied for: the call occurrence its approval is bound
+/// to, and how its child names it, which says whether it would wait.
+#[derive(Debug, Clone)]
+pub(super) struct Applying {
+    occurrence: Option<appa_engine::value::CallOccurrence>,
+    naming: SpawnNaming,
 }
 
 /// The declaration ahead a blocked spawn took, and what its judgment reads: whether the spawn

@@ -169,12 +169,17 @@ impl Engine {
             batch.spawn,
             &|views, call| {
                 views
-                    .approvals_for(call)
+                    .approvals_for(call, batch.occurrence.as_ref())
                     .filter(|(offer, approval)| {
                         approval.basis == views.basis_after(&admissions, &crate::basis::SubjectKey::Approval(*offer))
                     })
                     .map(|(offer, _)| offer)
                     .collect()
+            },
+            &|views, call| {
+                views.owned_declaration(call, batch.occurrence.as_ref(), |offer, approval| {
+                    approval.basis == views.basis_after(&admissions, &crate::basis::SubjectKey::Approval(*offer))
+                })
             },
             &|views, call, taken| {
                 views
@@ -215,6 +220,7 @@ impl Engine {
             // spends an approval reads under the approval's pins too, but those are the
             // approval record's — replay re-merges them from it.
             evidence: act.pinned().clone(),
+            occurrence: batch.occurrence.clone(),
         });
         facts.extend(composed.iter().flatten().flat_map(|release| release.facts.clone()));
         // What this decision moves, derived before the offers that have to record where it lands.
@@ -268,6 +274,7 @@ impl Engine {
                     raw: &raw,
                     stage: &CallStage::default(),
                     role,
+                    occurrence: batch.occurrence.as_ref(),
                 },
                 act,
             )?;

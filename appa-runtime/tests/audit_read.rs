@@ -169,7 +169,9 @@ async fn open_child(
                 actor: actor(None),
                 call,
                 call_id: None,
-                spawn: Some(appa_runtime_api::SpawnKind::Single),
+                spawn: Some(appa_runtime_api::SpawnKind::Single(
+                    appa_runtime_api::SpawnNaming::Unnamed,
+                )),
                 prompt: None,
                 ruling: None,
                 declares: None,

@@ -266,6 +266,7 @@ fn sibling_blocks_of_one_batch_are_each_held_to_their_own_menu() {
         e.handle(
             &view,
             EngineEvent::Proposals(ProposalBatch {
+                occurrence: None,
                 id: crate::transition::ProposalBatchId::new("b1"),
                 trajectory: traj(),
                 provider_results: Vec::new(),
@@ -966,6 +967,7 @@ fn an_unknown_or_foreign_offer_is_refused() {
         e.handle(
             &view,
             EngineEvent::ExecuteOffer(OfferExecution {
+                occurrence: None,
                 initiator: appa_runtime_api::Initiator::Agent,
                 trajectory: elsewhere,
                 offer,
@@ -1179,6 +1181,7 @@ fn a_repeat_of_an_unapproved_acceptance_answers_a_refusal() {
         e.handle(
             &view,
             EngineEvent::ExecuteOffer(OfferExecution {
+                occurrence: None,
                 initiator: appa_runtime_api::Initiator::Agent,
                 trajectory: traj(),
                 offer,

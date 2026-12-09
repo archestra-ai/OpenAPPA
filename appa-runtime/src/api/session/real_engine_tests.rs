@@ -12,8 +12,13 @@ impl Session {
     }
 
     pub async fn on_tool_call(&self, call: ProposedCall, spawn: bool) -> Result<ToolCallDecision, EventError> {
-        self.on_tool_call_identified(call, None, spawn.then_some(SpawnKind::Single), None)
-            .await
+        self.on_tool_call_identified(
+            call,
+            None,
+            spawn.then_some(SpawnKind::Single(SpawnNaming::Unnamed)),
+            None,
+        )
+        .await
     }
 
     pub async fn on_tool_result(&self, call: ProposedCall, o: ToolOutcome) -> Result<ToolResultDecision, EventError> {
@@ -149,7 +154,14 @@ async fn authorize_spawn(
             sanitizer: sanitizer.to_string(),
         },
     };
-    authorize_spawn_as(session, spawn, SpawnKind::Single, route, Some(label)).await
+    authorize_spawn_as(
+        session,
+        spawn,
+        SpawnKind::Single(SpawnNaming::Unnamed),
+        route,
+        Some(label),
+    )
+    .await
 }
 
 async fn authorize_spawn_as(
@@ -608,7 +620,7 @@ async fn ordinary_calls_overlap_an_unbound_spawn_but_a_second_spawn_does_not() {
             .on_tool_call_identified(
                 first.proposed(),
                 Some("spawn-1".to_string()),
-                Some(SpawnKind::Single),
+                Some(SpawnKind::Single(SpawnNaming::Unnamed)),
                 None
             )
             .await
@@ -632,7 +644,7 @@ async fn ordinary_calls_overlap_an_unbound_spawn_but_a_second_spawn_does_not() {
         .on_tool_call_identified(
             fetch(serde_json::json!({"a": 3})),
             Some("spawn-2".to_string()),
-            Some(SpawnKind::Single),
+            Some(SpawnKind::Single(SpawnNaming::Unnamed)),
             None,
         )
         .await
@@ -663,7 +675,7 @@ async fn ordinary_calls_overlap_an_unbound_spawn_but_a_second_spawn_does_not() {
         .on_tool_call_identified(
             second.proposed(),
             Some("spawn-2".to_string()),
-            Some(SpawnKind::Single),
+            Some(SpawnKind::Single(SpawnNaming::Unnamed)),
             None,
         )
         .await;
@@ -1454,6 +1466,7 @@ async fn a_subject_a_concurrent_event_moved_reads_as_lifecycle_not_a_fault() {
     let error = refuse(
         &child,
         crate::engine::EngineEvent::ModelResponse {
+            occurrence: None,
             call: fetch(serde_json::json!({"a": 2})),
             evidence: Vec::new(),
             entropy: fresh_entropy(),
@@ -1575,7 +1588,7 @@ async fn a_void_child_narrows_freely_and_leaves_the_parent_unchanged() {
     let call = authorize_spawn_as(
         &session,
         spawn.clone(),
-        SpawnKind::Single,
+        SpawnKind::Single(SpawnNaming::Unnamed),
         appa_runtime_api::OfferedReturn::Void,
         None,
     )
@@ -4777,7 +4790,7 @@ async fn a_second_fan_out_under_one_prompt_waits_for_the_first_to_settle() {
                 .on_tool_call_identified(
                     agent.proposed(),
                     Some("agent-1".to_string()),
-                    Some(SpawnKind::Single),
+                    Some(SpawnKind::Single(SpawnNaming::Unnamed)),
                     None
                 )
                 .await,
@@ -5177,7 +5190,7 @@ async fn a_second_unbound_spawn_is_refused_across_the_family() {
         .on_tool_call_identified(
             second.proposed(),
             Some("spawn-2".to_string()),
-            Some(SpawnKind::Single),
+            Some(SpawnKind::Single(SpawnNaming::Unnamed)),
             None,
         )
         .await
@@ -5870,7 +5883,7 @@ async fn release_identified_spawn(session: &Session, spawn: ProposedCall, call_i
             .on_tool_call_identified(
                 call.proposed(),
                 Some(call_id.to_string()),
-                Some(SpawnKind::Single),
+                Some(SpawnKind::Single(SpawnNaming::Unnamed)),
                 None
             )
             .await

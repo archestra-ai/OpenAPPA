@@ -123,6 +123,7 @@ fn decide(engine: &Engine, view: &mut EngineView, event: EngineEvent) -> EngineD
 
 fn proposal(history: History, round: usize, stage: &str) -> EngineEvent {
     EngineEvent::Proposals(ProposalBatch {
+        occurrence: None,
         id: ProposalBatchId::new(format!("r{round}-{stage}")),
         trajectory: trajectory(),
         provider_results: vec![],
@@ -176,6 +177,7 @@ fn round(engine: &Engine, view: &mut EngineView, history: History, round: usize)
         engine,
         view,
         EngineEvent::ExecuteOffer(OfferExecution {
+            occurrence: None,
             initiator: appa_runtime_api::Initiator::Agent,
             trajectory: trajectory(),
             offer,

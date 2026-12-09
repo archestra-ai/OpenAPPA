@@ -31,6 +31,7 @@ fn evidenced_batch(
     audience: crate::audience::AudienceEvidence,
 ) -> EngineEvent {
     EngineEvent::Proposals(ProposalBatch {
+        occurrence: None,
         id: crate::transition::ProposalBatchId::new(id),
         trajectory: traj(),
         provider_results: Vec::new(),
@@ -943,6 +944,7 @@ mod symbolic_audiences {
         audience: crate::audience::AudienceEvidence,
     ) -> EngineEvent {
         EngineEvent::Proposals(ProposalBatch {
+            occurrence: None,
             id: crate::transition::ProposalBatchId::new(id),
             trajectory: traj(),
             provider_results,

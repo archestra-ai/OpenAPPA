@@ -487,8 +487,9 @@ var ReasoningField = Schema11.Union([
   cacheFormat: CacheFormat.pipe(optional),
   supportsThinkingBlockBinding: Schema11.Boolean.pipe(optional),
   supportsEffortUpdates: Schema11.Boolean.pipe(optional),
+  supportsSystemUpdates: Schema11.Boolean.pipe(optional),
   mediaInput: MediaInput.pipe(optional)
-}).annotate({ identifier: "Model.Compatibility" }), ProviderCompatibility = Schema11.Struct(Struct2.omit(Compatibility.fields, ["supportsThinkingBlockBinding", "supportsEffortUpdates"])).annotate({ identifier: "Provider.Compatibility" });
+}).annotate({ identifier: "Model.Compatibility" }), ProviderCompatibility = Schema11.Struct(Struct2.omit(Compatibility.fields, ["supportsThinkingBlockBinding", "supportsEffortUpdates", "supportsSystemUpdates"])).annotate({ identifier: "Provider.Compatibility" });
 
 // integrations/opencode/node_modules/@opencode/schema/dist/provider.js
 var ID5 = Schema12.String.pipe(Schema12.brand("Provider.ID"), Schema12.annotate({ identifier: "Provider.ID" }), statics((schema) => ({
@@ -573,10 +574,10 @@ __export(exports_tool, {
   CallID: () => CallID
 });
 import { Effect as Effect2, JsonSchema, Schema as Schema14 } from "effect";
-var Freeform = Schema14.Union([
-  Schema14.Struct({ type: Schema14.Literal("text") }),
-  Schema14.Struct({ type: Schema14.Literal("regex"), pattern: Schema14.String }),
-  Schema14.Struct({ type: Schema14.Literal("lark"), grammar: Schema14.String })
+var field = Schema14.optionalKey(Schema14.String), Freeform = Schema14.Union([
+  Schema14.Struct({ type: Schema14.Literal("text"), field }),
+  Schema14.Struct({ type: Schema14.Literal("regex"), pattern: Schema14.String, field }),
+  Schema14.Struct({ type: Schema14.Literal("lark"), grammar: Schema14.String, field })
 ]).annotate({ identifier: "Tool.Freeform" }), FreeformFormat = Schema14.Literals(Freeform.members.map((member) => member.fields.type.literal)).annotate({
   identifier: "Tool.FreeformFormat"
 }), CallID = Schema14.String.pipe(Schema14.brand("Tool.CallID"));
@@ -618,7 +619,7 @@ var ID6 = Schema15.String.pipe(Schema15.brand("Model.ID")), Updated4 = ephemeral
   }
 })));
 var Family = Schema15.String.pipe(Schema15.brand("Model.Family")), Type = Schema15.Union([
-  Schema15.Literals(["chat", "decision", "image", "video"]),
+  Schema15.Literals(["chat", "decision", "image", "video", "realtime", "embedding", "transcription"]),
   Schema15.String
 ]).annotate({ identifier: "Model.Type" }), Settings2 = Schema15.StructWithRest(Schema15.Struct(Struct3.pick(exports_provider.Settings.schema.fields, ["compaction", "cache", "encoding"])), [Schema15.Record(Schema15.String, Schema15.Any)]).annotate({ identifier: "Model.Settings" }), VariantSettings = Schema15.StructWithRest(Schema15.Struct(Struct3.omit(Settings2.schema.fields, ["cache"])), Settings2.records).annotate({ identifier: "Model.VariantSettings" }), Overlays2 = {
   settings: Settings2.pipe(optional),
@@ -751,6 +752,7 @@ var Updated5 = ephemeral({ type: "agent.updated", schema: {} }), ID8 = Schema18.
   model: exports_model.Ref.pipe(optional),
   request: exports_provider.Request,
   system: Schema18.String.pipe(optional),
+  instructions: Schema18.Union([Schema18.String, Schema18.Struct({ selected: Schema18.String, unselected: Schema18.String })]).pipe(optional),
   description: Schema18.String.pipe(optional),
   mode: Schema18.Literals(["subagent", "primary", "all"]),
   hidden: Schema18.Boolean,
@@ -766,6 +768,7 @@ var Updated5 = ephemeral({ type: "agent.updated", schema: {} }), ID8 = Schema18.
     hidden: !1,
     permissions: [
       { action: "*", resource: "*", effect: "allow" },
+      { action: "skill", resource: "*@sha256:*", effect: "ask" },
       { action: "read", resource: "*.env", effect: "ask" },
       { action: "read", resource: "*.env.*", effect: "ask" },
       { action: "read", resource: "*.env.example", effect: "allow" }
@@ -891,7 +894,9 @@ var ID10 = Schema20.String.pipe(Schema20.brand("Skill.ID"), Schema20.annotate({ 
   description: Schema20.String.pipe(optional),
   autoinvoke: Schema20.Boolean.pipe(optional),
   path: AbsolutePath,
-  content: Schema20.String
+  content: Schema20.String.annotate({
+    description: "The SKILL.md body. Empty for a skill whose body loads on demand, such as an MCP skill."
+  })
 }).annotate({ identifier: "Skill.Info" }), Updated7 = ephemeral({ type: "skill.updated", schema: {} }), Event9 = { Updated: Updated7, Definitions: inventory(Updated7) }, EmbeddedSource = Schema20.Struct({
   type: Schema20.tag("embedded"),
   skill: Schema20.suspend(() => Info9)
@@ -947,7 +952,10 @@ var PromptMention = Schema21.Struct({
 }), AgentAttachment = Schema21.Struct({
   name: Schema21.String,
   mention: PromptMention.pipe(optional)
-}).annotate({ identifier: "Prompt.AgentAttachment" }), SkillAttachment = Schema21.Struct({
+}).annotate({
+  identifier: "Prompt.AgentAttachment",
+  description: "An agent @-mentioned in the prompt, such as @explore, to suggest the model use it. Only the @name in text reaches the model; this records which agent it names and doesn't change the session's own agent."
+}), SkillAttachment = Schema21.Struct({
   id: exports_skill.ID,
   name: exports_skill.Name,
   text: Schema21.String.pipe(optional),
@@ -1011,8 +1019,10 @@ var IDSchema2 = Schema22.String.check(Schema22.isStartingWith("sh_")).pipe(Schem
   timeout: optional(NonNegativeInt),
   metadata: optional(Metadata2)
 }), OutputInput = Schema22.Struct({
-  cursor: optional(NonNegativeInt),
-  limit: optional(NonNegativeInt)
+  cursor: optional(NonNegativeInt.annotateKey({
+    description: "Byte offset to read from, such as the cursor of the previous page. Defaults to 0."
+  })),
+  limit: optional(NonNegativeInt.annotateKey({ description: "Maximum number of bytes to return. Defaults to 65536." }))
 }), Output = Schema22.Struct({
   output: Schema22.String,
   cursor: NonNegativeInt,
@@ -1316,9 +1326,9 @@ An output file that exists is read as well, so a command may rewrite it, as npm 
 Name only the hosts the command needs: a host other than a package registry's can lower the session's trust. go get through the Go proxy needs proxy.golang.org and sum.golang.org, not github.com; cargo needs index.crates.io and static.crates.io. A call that names a Go, cargo or npm registry keeps what it downloads in that package manager's cache, which every later command reads without declaring it.
 
 The sandbox keeps a repository's config and hooks read-only, even in a declared directory, so git config, git remote add and the upstream that git push -u sets fail: leave those to the person, in their own terminal.`, HOST = /^(\*\.)?[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*(:[1-9][0-9]{0,4})?$/;
-function strings(value, field) {
+function strings(value, field2) {
   if (!Array.isArray(value) || !value.every((item) => typeof item === "string" && item.length > 0))
-    throw Error(`[appencode] appa_safebash requires ${field} as an array of non-empty strings.`);
+    throw Error(`[appencode] appa_safebash requires ${field2} as an array of non-empty strings.`);
   return value;
 }
 var temporary = (path) => /^\$(TMPDIR|\{TMPDIR\})(\/|$)/.test(path);
@@ -1618,10 +1628,10 @@ function lineage(session) {
   let root = session.metadata?.[LINEAGE];
   return session.parentID ?? (root === void 0 ? void 0 : String(root));
 }
-function text(decision, field) {
-  let value = decision[field];
+function text(decision, field2) {
+  let value = decision[field2];
   if (typeof value !== "string")
-    throw Error(`[appencode] Runtime reply is missing ${field}.`);
+    throw Error(`[appencode] Runtime reply is missing ${field2}.`);
   return value;
 }
 function failure(error) {

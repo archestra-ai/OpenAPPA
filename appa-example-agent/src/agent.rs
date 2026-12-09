@@ -8,7 +8,8 @@ use appa_runtime::api::{EmbeddedPresentationOptions, RemedyAttempt, RemedyOutcom
 use appa_runtime::hooks;
 use appa_runtime_api::{
     ADVERTISED_CONTROL_TOOL, Actor, HookDecision, HookEvent, OpenCalls, OutcomeBody, Outcomes, ProposedCall,
-    SpawnBinding, SpawnKind, SpawnRef, ToolOutcome, TrajectoryId, canonical_tool_name, is_reserved_tool_name,
+    SpawnBinding, SpawnKind, SpawnNaming, SpawnRef, ToolOutcome, TrajectoryId, canonical_tool_name,
+    is_reserved_tool_name,
 };
 use serde_json::value::RawValue;
 use thiserror::Error;
@@ -499,7 +500,7 @@ impl Run<'_> {
             .spawn
             .as_ref()
             .filter(|spawn| spawn.name.0 == call.tool)
-            .map(|_| SpawnKind::Single)
+            .map(|_| SpawnKind::Single(SpawnNaming::Unnamed))
     }
 
     async fn refuse_call(&self, frame: &Frame, call: CallId, tool: &str, detail: String) -> Answered {

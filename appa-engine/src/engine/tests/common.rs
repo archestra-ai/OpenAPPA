@@ -214,6 +214,7 @@ pub(super) fn reads(
                 .handle(
                     &viewing(e, log),
                     EngineEvent::ExecuteOffer(OfferExecution {
+                        occurrence: None,
                         initiator: appa_runtime_api::Initiator::Agent,
                         trajectory: trajectory.clone(),
                         offer,
@@ -288,6 +289,7 @@ pub(super) fn spawn_family_marked(
     let spawn = call("spawn", json!({}));
     let batch = |id: &str| {
         EngineEvent::Proposals(ProposalBatch {
+            occurrence: None,
             id: crate::transition::ProposalBatchId::new(format!("{id}-{}", child.as_str())),
             trajectory: parent.clone(),
             provider_results: Vec::new(),
@@ -315,6 +317,7 @@ pub(super) fn spawn_family_marked(
         .handle(
             &viewing(e, &so_far(&facts)),
             EngineEvent::ExecuteOffer(OfferExecution {
+                occurrence: None,
                 initiator: appa_runtime_api::Initiator::Agent,
                 trajectory: parent.clone(),
                 offer,
@@ -366,6 +369,7 @@ pub(super) fn declared_spawn(e: &Engine, log: &[Fact], id: &str) -> Vec<Fact> {
         .handle(
             &viewing(e, &[log, &facts].concat()),
             EngineEvent::ExecuteOffer(OfferExecution {
+                occurrence: None,
                 initiator: appa_runtime_api::Initiator::Agent,
                 trajectory: traj(),
                 offer,
@@ -666,6 +670,7 @@ pub(super) fn decide(e: &Engine, log: &[Fact], id: &str, call: &ResolvedCall) ->
     e.handle(
         &view,
         EngineEvent::Proposals(ProposalBatch {
+            occurrence: None,
             id: crate::transition::ProposalBatchId::new(id),
             trajectory: traj(),
             provider_results: Vec::new(),
@@ -718,6 +723,7 @@ pub(super) fn proposed_with(
     e.handle(
         &view,
         EngineEvent::Proposals(ProposalBatch {
+            occurrence: None,
             id: crate::transition::ProposalBatchId::new(id),
             trajectory: traj(),
             provider_results: Vec::new(),
@@ -836,6 +842,7 @@ pub(super) fn execute_offer_with(
     e.handle(
         &view,
         EngineEvent::ExecuteOffer(OfferExecution {
+            occurrence: None,
             initiator: appa_runtime_api::Initiator::Agent,
             trajectory: traj(),
             offer,
@@ -1003,6 +1010,7 @@ pub(super) fn batch_on(
     spawn: Option<SpawnMark>,
 ) -> EngineEvent {
     EngineEvent::Proposals(ProposalBatch {
+        occurrence: None,
         id: crate::transition::ProposalBatchId::new(id),
         trajectory: trajectory.clone(),
         provider_results,
@@ -1145,6 +1153,7 @@ pub(super) fn fork_in(log: &[Fact], child: &TrajectoryId) -> ForkId {
 
 pub(super) fn spawn_batch(id: &str, spawn: Option<crate::transition::SpawnMark>) -> EngineEvent {
     EngineEvent::Proposals(ProposalBatch {
+        occurrence: None,
         id: crate::transition::ProposalBatchId::new(id),
         trajectory: traj(),
         provider_results: Vec::new(),
@@ -1203,6 +1212,7 @@ pub(super) fn fan_out_family(e: &Engine, floor: Label) -> (Vec<Fact>, crate::val
         .handle(
             &viewing(e, &log),
             EngineEvent::ExecuteOffer(OfferExecution {
+                occurrence: None,
                 initiator: appa_runtime_api::Initiator::Agent,
                 trajectory: traj(),
                 offer,

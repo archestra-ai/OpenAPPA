@@ -210,7 +210,7 @@ impl Session {
         let Some(offer) = self.auto_applied_offer(&presentation.offers, auto_apply)? else {
             return Ok(decided);
         };
-        match self.auto_apply(offer).await {
+        match self.auto_apply(offer, None).await {
             Ok(RemedyDecision::Returned { value }) => Ok(ToolResultDecision::Deliver { value }),
             Err(error) if error.is_operational() => Err(error),
             applied => {

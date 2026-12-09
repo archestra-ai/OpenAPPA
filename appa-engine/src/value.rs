@@ -211,6 +211,19 @@ impl Framed {
     }
 }
 
+/// The host's identity for one call occurrence: the call id a single spawn's proposal carries.
+/// An approval made for that occurrence's own declaration is spent by that occurrence alone, so
+/// two identical calls never trade return contracts.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CallOccurrence(String);
+
+impl CallOccurrence {
+    pub fn new(id: impl Into<String>) -> CallOccurrence {
+        CallOccurrence(id.into())
+    }
+}
+
 /// One act's fresh 256 bits of runtime entropy. The engine mixes it into every
 /// identity it derives for that act and keeps none of it: explicit entropy is input data, never
 /// engine state. Runtime supplies it and persists the result; it never allocates or

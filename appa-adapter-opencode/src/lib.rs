@@ -3,7 +3,7 @@
 //! flattened dispatch names. Namespaced tools cross as `mcp__<namespace>__<name>`.
 //! Only the plugin-owned delegation tool starts checked child trajectories.
 
-use appa_runtime_api::{Adapter, AdapterName, CanonicalTool, IdentifiedTool, ParseRefusal, SpawnKind};
+use appa_runtime_api::{Adapter, AdapterName, CanonicalTool, IdentifiedTool, ParseRefusal, SpawnKind, SpawnNaming};
 
 const CONTROL: &str = "mcp__appa__execute_remedy_plan";
 
@@ -34,7 +34,7 @@ fn identify_tool(raw: &str) -> Result<IdentifiedTool, ParseRefusal> {
     };
     Ok(IdentifiedTool {
         canonical,
-        spawn: (raw == "appa_subagent").then_some(SpawnKind::Single),
+        spawn: (raw == "appa_subagent").then_some(SpawnKind::Single(SpawnNaming::Unnamed)),
     })
 }
 
@@ -75,7 +75,7 @@ mod tests {
         }
         let spawn = identify_tool("appa_subagent").unwrap();
         assert_eq!(spawn.canonical.as_str(), "host/opencode/appa_subagent");
-        assert_eq!(spawn.spawn, Some(SpawnKind::Single));
+        assert_eq!(spawn.spawn, Some(SpawnKind::Single(SpawnNaming::Unnamed)));
         assert_eq!(spell(&spawn.canonical).as_deref(), Some("appa_subagent"));
         assert_eq!(identify_tool("mcp__other__appa_subagent").unwrap().spawn, None);
         for raw in ["", "mcp__", "mcp__server", "mcp____tool", "mcp__x__", "a/b", "a b"] {
