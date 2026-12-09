@@ -1390,12 +1390,24 @@ pub(crate) fn floor_of(registry: &Registry, views: &Views) -> Option<Floor> {
     }
 }
 
-/// The floor this trajectory's parent could declare so `narrowed` holds under it: the current
-/// floor met with `narrowed`. `None` where the parent's own floor would refuse that declaration
-/// as [`ReturnPolicyRefusal::FloorBelowOwn`], as it does under a deferred return.
+/// The floor this trajectory's parent could declare so `narrowed` holds under it: the floor the
+/// parent declared met with `narrowed` on every dimension the fork's sanitizer leaves bound. It
+/// starts from the declaration, not the parent's live label, so the child learns nothing of the
+/// parent after the fork. `None` under a deferred return, or where the parent's own floor would
+/// refuse that declaration as [`ReturnPolicyRefusal::FloorBelowOwn`].
 fn redeclared_floor(registry: &Registry, views: &Views, floor: &Floor, narrowed: &Label) -> Option<Label> {
-    let lowered = floor.label().combine(narrowed);
-    let parent = views.parent_of(views.trajectory())?;
+    let trajectory = views.trajectory();
+    let ReturnPolicy::Crossing(declared) = views.return_policy_of(trajectory)? else {
+        return None;
+    };
+    let declared = &declared.floor;
+    let met = declared.combine(narrowed);
+    let lowered = match floor.raised {
+        Some(crate::authority::Transition::Trust { .. }) => Label::new(declared.trust, met.audience),
+        Some(crate::authority::Transition::Audience { .. }) => Label::new(met.trust, declared.audience.clone()),
+        None => met,
+    };
+    let parent = views.parent_of(trajectory)?;
     floor_of(registry, &views.beside(parent))
         .is_none_or(|own| own.holds(&lowered))
         .then_some(lowered)

@@ -2608,11 +2608,12 @@ impl RuntimeEngine {
         let self_only = Audience::of_clauses([
             Clause::new([ChainAudience::Self_], [], []).expect("a chain atom alone names no reader")
         ]);
-        let lowest_self = Label::new(lowest, self_only);
-        // Offered only where the declaration would pass: below this session's audience, at or
-        // above its own floor.
-        let lowest_self = (label.audience != lowest_self.audience
-            && label.combine(&lowest_self).audience == lowest_self.audience
+        // Met with this session's label, so it never stands above it. Offered only where the
+        // declaration would pass and lowers the audience: `self` lies below this session's
+        // audience, and the floor stands at or above its own.
+        let lowest_self = label.combine(&Label::new(lowest, self_only.clone()));
+        let lowest_self = (label.audience != self_only
+            && lowest_self.audience == self_only
             && self.engine.within_own_floor(views, &lowest_self))
         .then_some(lowest_self);
         ReturnBounds {
@@ -5025,17 +5026,24 @@ fn quoted(text: &str) -> String {
     format!("\"{}\"", terminal_safe(text))
 }
 
-/// The wire spelling of an audience a declaration can name: public or one union. An
-/// intersection of several unions has none.
+/// The wire spelling of an audience a declaration can name: public or one non-empty union whose
+/// entries survive quoting unchanged. An intersection of several unions, nobody, or an entry
+/// that quoting would alter has none.
 fn audience_spelling(audience: &Audience) -> Option<String> {
     let entries = if audience.is_public() {
         vec!["public".to_string()]
     } else {
         match audience.clauses().collect::<Vec<_>>().as_slice() {
-            [clause] => crate::consult::clause_entries(clause),
+            [clause] if !clause.is_empty() => crate::consult::clause_entries(clause),
             _ => return None,
         }
     };
+    if entries
+        .iter()
+        .any(|entry| entry.contains(['"', '\\']) || terminal_safe(entry) != *entry)
+    {
+        return None;
+    }
     Some(format!(
         "[{}]",
         entries.iter().map(|entry| quoted(entry)).collect::<Vec<_>>().join(", ")
@@ -6882,6 +6890,28 @@ mod tests {
 
     fn suspicious_trusted() -> TrustChain {
         TrustChain::new(vec!["suspicious".to_string(), "trusted".to_string()])
+    }
+
+    /// A label is spelled exactly only where its audience parses back as written: nobody, an
+    /// intersection, or an entry quoting would alter has no exact spelling.
+    #[test]
+    fn an_exact_label_spelling_names_only_audiences_that_parse_back() {
+        use appa_engine::label::{Audience, ChainAudience, Label};
+        let chain = suspicious_trusted();
+        let exact = |audience: Audience| super::exact_label_spelling(&chain, &Label::new(Trust::new(0), audience));
+        assert_eq!(
+            exact(audience_of(ChainAudience::Self_)).as_deref(),
+            Some("{trust: \"suspicious\", audience: [\"self\"]}")
+        );
+        assert_eq!(exact(Audience::nobody()), None);
+        let clause = |chain: Option<ChainAudience>, readers: &[&str]| {
+            appa_engine::label::Clause::new(chain, [], readers.iter().map(|reader| ReaderId::new(*reader)))
+                .expect("a literal reader")
+        };
+        let intersection = Audience::of_clauses([clause(Some(ChainAudience::Internal), &[]), clause(None, &["alice"])]);
+        assert_eq!(exact(intersection), None);
+        assert_eq!(exact(restricted(&["al\"ice"])), None);
+        assert_eq!(exact(restricted(&["al\u{1b}ice"])), None);
     }
 
     /// The strict floor is this session's label. The lower-trust floor keeps its audience

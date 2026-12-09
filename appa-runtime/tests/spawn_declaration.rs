@@ -525,6 +525,10 @@ async fn a_subagent_below_its_floor_names_the_floor_that_admits_its_read() {
         reason.contains(SELF_FLOOR),
         "the block names the floor the parent should declare: {reason}"
     );
+    assert!(
+        offers(reason).is_empty(),
+        "the named floor is advice to relay, not an offer: {reason}"
+    );
 
     let (runtime, answer) = private_read_under("suspicious", "self").await;
     let reason = answer["hookSpecificOutput"]["permissionDecisionReason"]
