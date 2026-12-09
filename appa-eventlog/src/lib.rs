@@ -5129,6 +5129,15 @@ mod tests {
                 .finish_embedded_read(&root, &read.id, "call-read", claim.generation, r#"{"kind":"finished"}"#)
                 .expect("the finish answers")
         );
+        let elsewhere = TrajectoryId::new(format!("embedded-root:{}", uuid::Uuid::new_v4()));
+        for (scope, who) in [(&elsewhere, &recipient), (&root, &sender)] {
+            assert!(matches!(
+                store
+                    .take_embedded_direct(scope, &direct.id, who)
+                    .expect("the out-of-scope take answers"),
+                DirectTake::Missing
+            ));
+        }
         assert!(matches!(
             store
                 .take_embedded_direct(&root, &direct.id, &recipient)

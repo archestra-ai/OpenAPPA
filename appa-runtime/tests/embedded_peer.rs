@@ -510,6 +510,10 @@ async fn a_replay_arrival_never_takes_an_unread_message_but_replays_a_direct_one
         .expect("a replay arrival answers");
     assert!(matches!(replay, EmbeddedPeerArrival::Held(_)), "{replay:?}");
     assert_eq!(runtime.list_embedded_peer(&family(), &child()).expect("list").len(), 1);
+    // The sender's own label covers the message, so only the recipient check refuses it.
+    let wrong_recipient =
+        |runtime: &Runtime| runtime.receive_embedded_peer(&family(), &family(), &notice.id, PeerReceive::Replay);
+    assert!(matches!(wrong_recipient(&runtime), Err(EmbeddedPeerError::Refused(_))));
     let direct = EmbeddedPeerArrival::Direct {
         id: notice.id.clone(),
         body: "plain".to_string(),
@@ -526,6 +530,7 @@ async fn a_replay_arrival_never_takes_an_unread_message_but_replays_a_direct_one
             .expect("a direct message replays"),
         direct
     );
+    assert!(matches!(wrong_recipient(&runtime), Err(EmbeddedPeerError::Refused(_))));
 }
 
 #[tokio::test]
