@@ -67,7 +67,9 @@ pub struct ArchestraBackend {
 impl ArchestraBackend {
     pub(crate) fn new(endpoint: Endpoint, max_body_bytes: usize, gates: &ConsultGates) -> ArchestraBackend {
         crate::tls::install_crypto_provider();
-        let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+        let builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .pool_idle_timeout(Duration::from_secs(30));
         let builder = match endpoint.host() {
             EndpointHost::Loopback => builder.no_proxy(),
             EndpointHost::Remote => builder,

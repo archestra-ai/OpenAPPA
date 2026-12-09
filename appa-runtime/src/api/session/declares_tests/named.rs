@@ -348,7 +348,8 @@ async fn applied_for(runtime: &Runtime, blocked: &ToolCallDecision, call_id: &st
     let offer = declaration_offer(runtime, blocked, &arguments);
     let applying = Applying {
         occurrence: Some(appa_engine::value::CallOccurrence::new(call_id)),
-        naming: SpawnNaming::Named,
+        spawn: SpawnKind::Single(SpawnNaming::Named),
+        prompt: None,
     };
     let applied = session(runtime)
         .apply_declared_return(&offer, DeclaredReturn::Arguments(arguments), applying)
@@ -506,7 +507,8 @@ async fn a_narrowing_applied_in_a_spawns_own_hook_is_kept_for_that_call() {
     let narrowing = crate::engine::resolve_rendered(&log, &OfferId(offers[0].id.clone())).expect("the offer resolves");
     let applying = Applying {
         occurrence: Some(appa_engine::value::CallOccurrence::new("toolu-a")),
-        naming: SpawnNaming::Named,
+        spawn: SpawnKind::Single(SpawnNaming::Named),
+        prompt: None,
     };
     assert!(matches!(
         session(&runtime).auto_apply(narrowing, Some(applying)).await,
@@ -589,7 +591,8 @@ async fn a_declaration_applied_for_another_call_is_refused() {
     let offer = declaration_offer(&runtime, &blocked, &as_spoken());
     let applying = Applying {
         occurrence: Some(appa_engine::value::CallOccurrence::new("toolu-b")),
-        naming: SpawnNaming::Named,
+        spawn: SpawnKind::Single(SpawnNaming::Named),
+        prompt: None,
     };
     let applied = session(&runtime)
         .apply_declared_return(&offer, DeclaredReturn::Arguments(as_spoken()), applying)

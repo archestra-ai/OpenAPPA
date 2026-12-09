@@ -2739,12 +2739,19 @@ impl RuntimeEngine {
         if arguments.no_return {
             return Err("this plan returns a value, so omit `no_return`".to_string());
         }
-        let Some(spelling) = &arguments.label else {
-            return Err(
-                "this plan declares the subagent's return: pass `label`, the lowest label this session \
-                        accepts from the return (omit a dimension to keep this session's current value)"
-                    .to_string(),
-            );
+        let default_label = LabelSpelling::default();
+        let spelling = match &arguments.label {
+            Some(spelling) => spelling,
+            None if step.as_ref().is_some_and(|name| name.is_attest_schema()) && arguments.return_schema.is_some() => {
+                &default_label
+            }
+            None => {
+                return Err(
+                    "this plan declares the subagent's return: pass `label`, the lowest label this session \
+                            accepts from the return (omit a dimension to keep this session's current value)"
+                        .to_string(),
+                );
+            }
         };
         let current = views.current_label();
         let delta = appa_policy::parse_delta(
@@ -2993,24 +3000,55 @@ impl RuntimeEngine {
         self.engine.deferred_returns(view, parent)
     }
 
-    /// The deferred return of the child `parent`'s spawn `dispatch` bound, if its answer froze.
+    /// The spawn dispatch on `parent` that opened `child` (single or fan-out member fork).
+    pub(crate) fn child_spawn_dispatch(
+        &self,
+        view: &EngineView,
+        parent: &TrajectoryId,
+        child: &TrajectoryId,
+    ) -> Option<EngineDispatchId> {
+        self.engine.child_spawn_dispatch(view, parent, child)
+    }
+
+    /// The spawn kind (`Single` or `FanOut`) of `parent`'s spawn `dispatch`.
+    pub(crate) fn prepared_spawn_kind(
+        &self,
+        view: &EngineView,
+        parent: &TrajectoryId,
+        dispatch: &EngineDispatchId,
+    ) -> Option<appa_engine::transition::SpawnKind> {
+        self.engine.prepared_spawn_kind(view, parent, &ForkId::of(dispatch))
+    }
+
+    /// The deferred return of the single child `parent`'s spawn `dispatch` opened, if it froze.
+    /// Returns `None` for fan-out dispatches, which may freeze multiple member children.
     pub(crate) fn deferred_return_of(
         &self,
         view: &EngineView,
         parent: &TrajectoryId,
         dispatch: &EngineDispatchId,
     ) -> Option<DeferredReturn> {
-        let ForkStatus::Bound(child) = self.engine.fork_status(view, &ForkId::of(dispatch)) else {
+        if self.prepared_spawn_kind(view, parent, dispatch) != Some(appa_engine::transition::SpawnKind::Single) {
             return None;
-        };
+        }
         self.deferred_returns(view, parent)
             .into_iter()
-            .find(|deferred| *deferred.id.child() == child)
+            .find(|deferred| self.child_spawn_dispatch(view, parent, deferred.id.child()).as_ref() == Some(dispatch))
     }
 
     /// Was `parent`'s spawn `dispatch` released under a deferred return?
     pub(crate) fn defers_return(&self, view: &EngineView, parent: &TrajectoryId, dispatch: &EngineDispatchId) -> bool {
         self.engine.prepared_return_policy(view, parent, &ForkId::of(dispatch)) == Some(ReturnPolicy::Deferred)
+    }
+
+    /// Was `parent`'s spawn `dispatch` released under a void (`no_return`) contract?
+    pub(crate) fn takes_no_return(
+        &self,
+        view: &EngineView,
+        parent: &TrajectoryId,
+        dispatch: &EngineDispatchId,
+    ) -> bool {
+        self.engine.prepared_return_policy(view, parent, &ForkId::of(dispatch)) == Some(ReturnPolicy::Void)
     }
 
     /// What the parent that owns a deferred return is told about it. A function of the frozen

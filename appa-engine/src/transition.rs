@@ -143,14 +143,11 @@ impl TryFrom<MarkRecord> for SpawnMark {
     type Error = &'static str;
 
     fn try_from(record: MarkRecord) -> Result<SpawnMark, Self::Error> {
-        match (record.kind, record.deferral) {
-            (SpawnKind::FanOut, true) => Err("a fan-out spawn declares no deferred return"),
-            (kind, deferral) => Ok(SpawnMark {
-                index: record.index,
-                kind,
-                deferral,
-            }),
-        }
+        Ok(SpawnMark {
+            index: record.index,
+            kind: record.kind,
+            deferral: record.deferral,
+        })
     }
 }
 
@@ -186,6 +183,15 @@ impl SpawnMark {
             index,
             kind: SpawnKind::FanOut,
             deferral: false,
+        }
+    }
+
+    /// A fan-out spawn whose host declared a deferred return on this proposal.
+    pub const fn deferred_fan_out(index: usize) -> SpawnMark {
+        SpawnMark {
+            index,
+            kind: SpawnKind::FanOut,
+            deferral: true,
         }
     }
 

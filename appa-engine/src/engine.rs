@@ -767,6 +767,20 @@ impl Engine {
             .map(|prepared| prepared.return_policy.clone())
     }
 
+    /// The spawn kind (`Single` or `FanOut`) of the fork `parent` prepared, before or after
+    /// children bind to it.
+    pub fn prepared_spawn_kind(
+        &self,
+        view: &EngineView,
+        parent: &TrajectoryId,
+        fork: &crate::value::ForkId,
+    ) -> Option<crate::transition::SpawnKind> {
+        view.crossed_to(self)
+            .views(parent)?
+            .prepared_fork(fork)
+            .map(|prepared| prepared.kind)
+    }
+
     /// The deferred returns `parent` owns, pending and settled: those of its direct children.
     pub fn deferred_returns(&self, view: &EngineView, parent: &TrajectoryId) -> Vec<DeferredReturn> {
         let views = view.projection().view(parent);
@@ -783,6 +797,17 @@ impl Engine {
                 },
             })
             .collect()
+    }
+
+    /// The spawn dispatch on `parent` that opened `child` (whether a single spawn fork or a
+    /// member fork of a fan-out spawn).
+    pub fn child_spawn_dispatch(
+        &self,
+        view: &EngineView,
+        parent: &TrajectoryId,
+        child: &TrajectoryId,
+    ) -> Option<DispatchId> {
+        view.views(parent)?.fork_of(child).map(|fork| fork.dispatch().clone())
     }
 
     /// The value `child` crossed most recently: a stop or a spawn result repeating it replays

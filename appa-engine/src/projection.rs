@@ -1915,13 +1915,15 @@ impl Views<'_> {
     }
 
     /// Does this dispatch's result stay out of its trajectory? A plan withheld it at release, or
-    /// it is a spawn whose return is deferred: what that child says reaches its parent only by
-    /// a crossing at its stop or by the parent's acceptance, never as the spawn's own output.
+    /// it is a single spawn whose return is deferred: what that child says reaches its parent
+    /// only by a crossing at its stop or by the parent's acceptance, never as the spawn's own
+    /// output.
     pub(crate) fn withholds_output(&self, dispatch: &DispatchId) -> bool {
         self.projection.withheld_outputs.contains(dispatch)
-            || self
-                .prepared_fork(&ForkId::of(dispatch))
-                .is_some_and(|prepared| prepared.return_policy == ReturnPolicy::Deferred)
+            || self.prepared_fork(&ForkId::of(dispatch)).is_some_and(|prepared| {
+                prepared.kind == crate::transition::SpawnKind::Single
+                    && prepared.return_policy == ReturnPolicy::Deferred
+            })
     }
 
     /// The live derived candidate of this subject, if a hop has produced one. The next
