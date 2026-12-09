@@ -4,14 +4,13 @@
 //! recipient trajectory.
 
 use appa_runtime::api::{
-    EmbeddedPeerArrival, EmbeddedPeerError, LabelSpelling, OfferId, RemedyArguments, RemedyOutcome, Runtime,
-    TrajectoryId,
+    EmbeddedPeerArrival, EmbeddedPeerError, LabelSpelling, OfferId, PeerReceive, RemedyArguments, RemedyOutcome,
+    Runtime, TrajectoryId,
 };
 use appa_runtime::config::Config;
 use appa_runtime::hooks;
 use appa_runtime_api::{
-    Actor, HookDecision, HookEvent, OutcomeBody, PeerDigest, ProposedCall, SpawnKind, SpawnNaming, SpawnRef,
-    ToolOutcome,
+    Actor, HookDecision, HookEvent, OutcomeBody, ProposedCall, SpawnKind, SpawnNaming, SpawnRef, ToolOutcome,
 };
 use serde_json::{json, value::RawValue};
 
@@ -250,13 +249,7 @@ async fn a_send_does_not_fold_and_an_unstarted_child_stays_held() {
     );
     assert!(matches!(changed, Err(EmbeddedPeerError::Refused(_))));
     let arrival = runtime
-        .receive_embedded_peer(
-            &family(),
-            &child(),
-            &notice.id,
-            &family(),
-            &PeerDigest::of_body("hello"),
-        )
+        .receive_embedded_peer(&family(), &child(), &notice.id, PeerReceive::Take)
         .expect("arrival answers");
     assert!(matches!(arrival, EmbeddedPeerArrival::Held(_)));
     assert_eq!(
@@ -486,13 +479,7 @@ async fn a_sibling_cannot_take_another_childs_message() {
     let notice = runtime
         .send_embedded_peer(&family(), &family(), &child(), None, "send-iso", "private")
         .expect("the send records");
-    let sibling = runtime.receive_embedded_peer(
-        &family(),
-        &family(),
-        &notice.id,
-        &family(),
-        &PeerDigest::of_body("private"),
-    );
+    let sibling = runtime.receive_embedded_peer(&family(), &family(), &notice.id, PeerReceive::Take);
     assert!(matches!(sibling, Err(EmbeddedPeerError::Refused(_))));
     let read = runtime
         .read_embedded_peer(
@@ -504,6 +491,46 @@ async fn a_sibling_cannot_take_another_childs_message() {
         .await;
     assert!(matches!(read, Err(EmbeddedPeerError::Refused(_))));
     assert_eq!(runtime.list_embedded_peer(&family(), &child()).expect("list").len(), 1);
+}
+
+#[tokio::test]
+async fn a_replay_arrival_never_takes_an_unread_message_but_replays_a_direct_one() {
+    let (_dir, runtime) = runtime();
+    start(&runtime).await;
+    open_child(&runtime).await;
+    assert!(matches!(
+        release(&runtime, None, "send", "send-replay").await,
+        HookDecision::AllowCall { .. }
+    ));
+    let notice = runtime
+        .send_embedded_peer(&family(), &family(), &child(), None, "send-replay", "plain")
+        .expect("the send records");
+    let replay = runtime
+        .receive_embedded_peer(&family(), &child(), &notice.id, PeerReceive::Replay)
+        .expect("a replay arrival answers");
+    assert!(matches!(replay, EmbeddedPeerArrival::Held(_)), "{replay:?}");
+    assert_eq!(runtime.list_embedded_peer(&family(), &child()).expect("list").len(), 1);
+    // The sender's own label covers the message, so only the recipient check refuses it.
+    let wrong_recipient =
+        |runtime: &Runtime| runtime.receive_embedded_peer(&family(), &family(), &notice.id, PeerReceive::Replay);
+    assert!(matches!(wrong_recipient(&runtime), Err(EmbeddedPeerError::Refused(_))));
+    let direct = EmbeddedPeerArrival::Direct {
+        id: notice.id.clone(),
+        body: "plain".to_string(),
+    };
+    assert_eq!(
+        runtime
+            .receive_embedded_peer(&family(), &child(), &notice.id, PeerReceive::Take)
+            .expect("the covered arrival is taken"),
+        direct
+    );
+    assert_eq!(
+        runtime
+            .receive_embedded_peer(&family(), &child(), &notice.id, PeerReceive::Replay)
+            .expect("a direct message replays"),
+        direct
+    );
+    assert!(matches!(wrong_recipient(&runtime), Err(EmbeddedPeerError::Refused(_))));
 }
 
 #[tokio::test]
@@ -519,7 +546,7 @@ async fn a_noop_arrival_returns_the_body_and_a_narrowing_read_folds_only_the_chi
         .send_embedded_peer(&family(), &family(), &child(), None, "send-top", "plain")
         .expect("the top send records");
     let direct = runtime
-        .receive_embedded_peer(&family(), &child(), &top.id, &family(), &PeerDigest::of_body("plain"))
+        .receive_embedded_peer(&family(), &child(), &top.id, PeerReceive::Take)
         .expect("arrival rechecks");
     assert!(matches!(direct, EmbeddedPeerArrival::Direct { .. }));
     assert!(
@@ -550,13 +577,7 @@ async fn a_noop_arrival_returns_the_body_and_a_narrowing_read_folds_only_the_chi
         .send_embedded_peer(&family(), &family(), &child(), None, "send-narrow", "secret")
         .expect("the narrowing send records");
     let held = runtime
-        .receive_embedded_peer(
-            &family(),
-            &child(),
-            &narrow.id,
-            &family(),
-            &PeerDigest::of_body("secret"),
-        )
+        .receive_embedded_peer(&family(), &child(), &narrow.id, PeerReceive::Take)
         .expect("arrival holds");
     assert!(matches!(held, EmbeddedPeerArrival::Held(_)));
 
