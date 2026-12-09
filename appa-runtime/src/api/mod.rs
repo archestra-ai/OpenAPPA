@@ -2140,10 +2140,7 @@ impl Inner {
     ) -> Result<Arc<RuntimeEngine>, EventError> {
         let line = self.line();
         let stamp = appa_engine::profile::PolicyRevision::new(revision);
-        let file = self
-            .store
-            .policy_key(line, stamp)
-            .map_err(|error| EventError::PolicyUnavailable(error.to_string()))?;
+        let file = self.store.policy_key(line, stamp).map_err(read_refused)?;
         let key = RevisionKey {
             line: line.to_string(),
             file: file.as_str().to_string(),
@@ -2154,7 +2151,7 @@ impl Inner {
             let bytes = self
                 .store
                 .policy_file(line, appa_engine::profile::PolicyRevision::new(revision))
-                .map_err(|error| EventError::PolicyUnavailable(error.to_string()))?;
+                .map_err(read_refused)?;
             compile_stored_with_inventory(&bytes, inventory, self.shared.naming).map_err(EventError::PolicyUnavailable)
         })
     }

@@ -892,11 +892,13 @@ impl Engine {
         self.opening(trajectory, policy_file_key, Some(forked_from), principal, settings)
     }
 
-    /// Import the context of other trajectories into `trajectory`: one admitted value per source
-    /// whose label still narrows it, at that label and with no body. A source the trajectory's
-    /// label already covers admits nothing, so importing the same labels again decides nothing
-    /// and returns `None`. An import only narrows: it releases, offers and approves nothing, and
-    /// leaves the family's opening, a root fork's origin among it, as it was.
+    /// Import the context of other trajectories into `trajectory`: one admitted value per source,
+    /// at the label read for it and with no body. Each distinct (source, label) pair is recorded
+    /// once, even while the trajectory's label already covers it: a later policy revision may
+    /// reorder the trust chain, and the fold it then rebuilds needs every captured label. A top
+    /// label restricts nothing under any chain and is not recorded. Importing the same pairs
+    /// again decides nothing and returns `None`. An import only narrows: it releases, offers and
+    /// approves nothing, and leaves the family's opening, a root fork's origin among it, as it was.
     pub fn import_context(
         &self,
         view: &EngineView,
@@ -904,27 +906,29 @@ impl Engine {
         sources: Vec<(crate::value::ImportSource, Label)>,
     ) -> Result<Option<ValidatedFactBatch>, TransitionError> {
         let view = &*self.current(view)?;
-        let mut label = view
-            .views(trajectory)
-            .ok_or(TransitionError::UnopenedTrajectory)?
-            .current_label();
-        let facts: Vec<Fact> = sources
-            .into_iter()
-            .filter_map(|(source, imported)| {
-                let narrowed = label.combine(&imported);
-                (narrowed != label).then(|| {
-                    label = narrowed;
-                    Fact::ValueAdmitted {
-                        trajectory: trajectory.clone(),
-                        value: LabeledValue::new(ValueBody::new(""), imported),
-                        provenance: Provenance::Imported { source },
-                    }
-                })
-            })
-            .collect();
-        if facts.is_empty() {
+        if !view.projection().is_opened(trajectory) {
+            return Err(TransitionError::UnopenedTrajectory);
+        }
+        let mut recorded: Vec<(crate::value::ImportSource, Label)> = Vec::new();
+        for (source, label) in sources {
+            if label != Label::top()
+                && !view.projection().has_imported(trajectory, &source, &label)
+                && !recorded.contains(&(source.clone(), label.clone()))
+            {
+                recorded.push((source, label));
+            }
+        }
+        if recorded.is_empty() {
             return Ok(None);
         }
+        let facts = recorded
+            .into_iter()
+            .map(|(source, label)| Fact::ValueAdmitted {
+                trajectory: trajectory.clone(),
+                value: LabeledValue::new(ValueBody::new(""), label),
+                provenance: Provenance::Imported { source },
+            })
+            .collect();
         self.decided(view, crate::basis::DecidedAct::Import(trajectory.clone()), facts)
             .map(Some)
     }

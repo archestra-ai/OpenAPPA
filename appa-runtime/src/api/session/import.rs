@@ -54,7 +54,7 @@ impl crate::api::Runtime {
     /// at its trajectory's current label. It joins at the floor, the bottom label, when its
     /// family is gone or refuses to replay, or decides under another deployment line or
     /// principal, whose labels this family cannot read alike. An import only narrows: a source
-    /// already covered appends nothing, and nothing is released, offered or approved. The
+    /// already imported at the same label appends nothing, and nothing is released, offered or approved. The
     /// acting family's opening, and any root fork origin it records, are unchanged.
     pub async fn import_context(
         &self,
@@ -91,9 +91,16 @@ impl crate::api::Runtime {
             if !crate::api::peer::decide_alike(target, &log) {
                 return Ok(None);
             }
-            let label = self.current_label(&log, trajectory)?;
-            let chain = self.inner.trust_chain(&self.inner.deployment(), &log)?;
-            Ok(Some(StoredLabel::named(&label, &chain)))
+            // One policy snapshot both folds the label and names its rank, so a publish between
+            // the two cannot name a rank under a chain that did not fold it.
+            let deployment = self.inner.deployment();
+            let policy = self.inner.resolve_policy(&deployment, &log)?;
+            let view = policy.rebuild_view(&log).map_err(EventError::from)?;
+            let label = view
+                .views(trajectory)
+                .map(|views| views.current_label())
+                .ok_or(EventError::UnknownTrajectory)?;
+            Ok(Some(StoredLabel::named(&label, policy.engine().trust_chain())))
         });
         match read {
             Ok(Some(label)) => Ok(ReadSource::Session {
@@ -102,9 +109,7 @@ impl crate::api::Runtime {
                 label,
             }),
             // A transient failure decides nothing: the next request reads the source again.
-            Err(error @ (EventError::Storage(_) | EventError::PolicyMoved { .. } | EventError::Contended { .. })) => {
-                Err(error)
-            }
+            Err(error @ (EventError::Storage(_) | EventError::PolicyMoved { .. })) => Err(error),
             Ok(None) | Err(_) => {
                 tracing::debug!(root = %root.0, trajectory = %trajectory.0, "import source unreadable: importing the floor");
                 Ok(ReadSource::Floor)

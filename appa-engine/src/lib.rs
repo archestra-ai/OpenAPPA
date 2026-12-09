@@ -99,12 +99,12 @@
 //! source family's deployment.
 //!
 //! An **import** ([`engine::Engine::import_context`]) joins into a trajectory the labels of
-//! context its harness carries from other trajectories. Each source whose label still narrows
-//! the trajectory is admitted as a value with [`value::Provenance::Imported`], at the label the
+//! context its harness carries from other trajectories. Each source and label pair not already
+//! imported is admitted as a value with [`value::Provenance::Imported`], at the label the
 //! runtime read for it and with no body, under its own act ([`basis::DecidedAct::Import`]).
 //! Replay trusts a session source's recorded label, as it trusts a root fork's origin, and
-//! checks that a [`value::ImportSource::Floor`] source stands at [`label::Label::bottom`]. An
-//! import only narrows, releases nothing, and leaves the family's opening unchanged.
+//! checks that a [`value::ImportSource::Floor`] source stands at [`label::Label::bottom`], which
+//! it stays at across trust chains. An import only narrows, releases nothing, and leaves the family's opening unchanged.
 //!
 //! ## Recorders: what a call publishes
 //!

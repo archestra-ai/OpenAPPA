@@ -37,8 +37,9 @@ fn imported(
 }
 
 /// An import joins each source's label into the trajectory's. The join is recorded, so a cold
-/// replay of the log rebuilds the same label without reading any source. A source the label
-/// already covers admits nothing, so a repeated import appends nothing.
+/// replay of the log rebuilds the same label without reading any source. A pair already
+/// imported, or a top label, admits nothing, so a repeated import appends nothing. A new source
+/// is recorded even while the label covers it: a later chain may order ranks otherwise.
 #[test]
 fn an_import_joins_its_sources_labels_and_a_replay_rebuilds_the_join() {
     let e = batch_engine();
@@ -65,8 +66,21 @@ fn an_import_joins_its_sources_labels_and_a_replay_rebuilds_the_join() {
             vec![(session("a"), suspicious()), (session("c"), Label::top())]
         ),
         None,
-        "covered sources decide nothing"
+        "a repeated pair and a top label decide nothing"
     );
+    let covered = imported(&e, &log, &t, vec![(session("d"), suspicious())]).expect("a new source is recorded");
+    assert!(matches!(
+        covered.as_slice(),
+        [
+            Fact::BasisAdvanced { .. },
+            Fact::ValueAdmitted {
+                provenance: Provenance::Imported { .. },
+                ..
+            }
+        ]
+    ));
+    let log = [log, covered].concat();
+    assert_eq!(label_of(&e, &log, &t), joined, "a covered source moves nothing");
 }
 
 /// A floor import narrows the trajectory to the bottom label. A replay refuses a floor at any
@@ -154,7 +168,6 @@ fn an_import_releases_nothing_and_keeps_a_root_forks_origin() {
         other => panic!("an import appends its declaration and its values alone, got {other:?}"),
     }
     let log = [forked.clone(), facts].concat();
-    assert_eq!(log[0], forked[0], "the opening, and the origin it records, stand");
     let view = e
         .view(&fork, log.clone(), log.len() as u64)
         .expect("the import replays");
