@@ -28,7 +28,7 @@ pub use appa_runtime_api::{
     Actor, OfferedRemedy, OutcomeBody, PromptKey, ProposedCall, Review, SpawnBinding, SpawnKind, SpawnNaming, SpawnRef,
     ToolOutcome, TrajectoryId,
 };
-pub use embedded::{EmbeddedPeerArrival, EmbeddedPeerError, EmbeddedPeerId, EmbeddedPeerNotice};
+pub use embedded::{EmbeddedPeerArrival, EmbeddedPeerError, EmbeddedPeerId, EmbeddedPeerNotice, PeerReceive};
 pub(crate) use launch::{Deciding, LaunchedStart};
 pub(crate) use session::{LateOpen, Session, Stop, is_control_tool};
 

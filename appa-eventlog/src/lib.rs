@@ -1531,26 +1531,12 @@ impl LogStore {
         &self,
         root: &TrajectoryId,
         id: &str,
-        sender: &TrajectoryId,
         recipient: &TrajectoryId,
-        digest: &PeerDigest,
     ) -> Result<DirectTake, EmbeddedError> {
         match &self.store {
-            Store::Sqlite(sqlite) => sqlite.take_embedded_direct(
-                root.as_str(),
-                id,
-                sender.as_str(),
-                recipient.as_str(),
-                &digest.to_string(),
-            ),
+            Store::Sqlite(sqlite) => sqlite.take_embedded_direct(root.as_str(), id, recipient.as_str()),
             #[cfg(feature = "postgres")]
-            Store::Postgres(pg) => pg.take_embedded_direct(
-                root.as_str(),
-                id,
-                sender.as_str(),
-                recipient.as_str(),
-                &digest.to_string(),
-            ),
+            Store::Postgres(pg) => pg.take_embedded_direct(root.as_str(), id, recipient.as_str()),
         }
     }
 
@@ -5143,15 +5129,18 @@ mod tests {
                 .finish_embedded_read(&root, &read.id, "call-read", claim.generation, r#"{"kind":"finished"}"#)
                 .expect("the finish answers")
         );
+        let elsewhere = TrajectoryId::new(format!("embedded-root:{}", uuid::Uuid::new_v4()));
+        for (scope, who) in [(&elsewhere, &recipient), (&root, &sender)] {
+            assert!(matches!(
+                store
+                    .take_embedded_direct(scope, &direct.id, who)
+                    .expect("the out-of-scope take answers"),
+                DirectTake::Missing
+            ));
+        }
         assert!(matches!(
             store
-                .take_embedded_direct(
-                    &root,
-                    &direct.id,
-                    &sender,
-                    &recipient,
-                    &PeerDigest::parse(&direct.digest).expect("the digest parses")
-                )
+                .take_embedded_direct(&root, &direct.id, &recipient)
                 .expect("the direct take answers"),
             DirectTake::Taken(_)
         ));
