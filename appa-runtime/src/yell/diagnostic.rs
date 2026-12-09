@@ -124,10 +124,16 @@ pub(crate) enum OmittedReason {
 pub(crate) struct Projection {
     pub(crate) policy: Option<Policy>,
     pub(crate) trajectory: Diagnostic,
+    /// Another trajectory the report is about, from [`Projection::attach_subject`].
+    pub(crate) subject: Option<Diagnostic>,
     /// Where the classification inventory has drifted from the engine, across everything this
     /// projection carries. A reader learns that an unclassified field exists, which aggregate
     /// it belongs to, and where it sits — and no part of what sat there is carried.
     pub(crate) unclassified: Vec<Drift>,
+    /// Kept so an attached subject continues the numbering: a token means one name across
+    /// the whole report.
+    #[serde(skip)]
+    tokens: Tokens,
 }
 
 impl Projection {
@@ -140,17 +146,38 @@ impl Projection {
                 .as_ref()
                 .map(|(document, digest)| classify_policy(document, digest, &mut tokens, mode, &mut unclassified)),
             trajectory: Diagnostic::Omitted { omitted_reason },
+            subject: None,
             unclassified,
+            tokens,
         }
     }
 
-    /// How many facts and events this projection actually carries. What a caller halves when
-    /// the finished report came out too large.
+    /// Export another trajectory beside this one, numbered from the same token map.
+    pub(crate) fn attach_subject(&mut self, source: Result<Source<'_>, OmittedReason>, mode: Mode, budget: Budget) {
+        self.subject = Some(match source {
+            Ok(source) => Diagnostic::Present(Box::new(export(
+                &source,
+                &mut self.tokens,
+                &mut self.unclassified,
+                mode,
+                budget,
+            ))),
+            Err(omitted_reason) => Diagnostic::Omitted { omitted_reason },
+        });
+    }
+
+    /// The most facts and events any one export here carries. What a caller halves when the
+    /// finished report came out too large: a budget applies to each export, so halving the
+    /// largest is what shrinks the report.
     pub(crate) fn counts(&self) -> (usize, usize) {
-        match &self.trajectory {
-            Diagnostic::Omitted { .. } => (0, 0),
-            Diagnostic::Present(export) => (export.facts.len(), export.runtime_events.len()),
-        }
+        [Some(&self.trajectory), self.subject.as_ref()]
+            .into_iter()
+            .flatten()
+            .map(|diagnostic| match diagnostic {
+                Diagnostic::Omitted { .. } => (0, 0),
+                Diagnostic::Present(export) => (export.facts.len(), export.runtime_events.len()),
+            })
+            .fold((0, 0), |(facts, events), (f, e)| (facts.max(f), events.max(e)))
     }
 }
 
@@ -301,16 +328,33 @@ pub(crate) fn resolve(recent: crate::events::Recent) -> Result<TrajectoryId, Omi
 pub(crate) fn build(source: Source<'_>, mode: Mode, budget: Budget) -> Projection {
     let mut tokens = Tokens::default();
     let mut unclassified: Vec<Drift> = Vec::new();
-    // The newest facts are the ones a yell is about, so a budget cuts from the old end, and
-    // this builder's own byte bound cuts from the same end. Whichever bites harder wins.
-    let from = budget_start(source.facts, mode, &source.vouched).max(budget.first_fact(source.facts.len()));
-
     // The policy is numbered first, so a reader meets a name where it is declared rather than
     // where it happened to be used.
     let policy = source
         .policy
         .as_ref()
         .map(|(document, digest)| classify_policy(document, digest, &mut tokens, mode, &mut unclassified));
+    let export = export(&source, &mut tokens, &mut unclassified, mode, budget);
+    Projection {
+        policy,
+        trajectory: Diagnostic::Present(Box::new(export)),
+        subject: None,
+        unclassified,
+        tokens,
+    }
+}
+
+/// One trajectory's export, numbered from `tokens`.
+fn export(
+    source: &Source<'_>,
+    tokens: &mut Tokens,
+    unclassified: &mut Vec<Drift>,
+    mode: Mode,
+    budget: Budget,
+) -> Export {
+    // The newest facts are the ones a yell is about, so a budget cuts from the old end, and
+    // this builder's own byte bound cuts from the same end. Whichever bites harder wins.
+    let from = budget_start(source.facts, mode, &source.vouched).max(budget.first_fact(source.facts.len()));
 
     let trust_chain = source
         .trust_chain
@@ -331,14 +375,8 @@ pub(crate) fn build(source: Source<'_>, mode: Mode, budget: Budget) -> Projectio
 
     let mut facts = Vec::with_capacity(source.facts.len() - from);
     for (seq, fact) in source.facts.iter().enumerate().skip(from) {
-        let stripped = strip(
-            &serialized_fact(fact),
-            &tables::FACT,
-            &mut tokens,
-            mode,
-            &source.vouched,
-        );
-        record_drift(&mut unclassified, &stripped, "fact");
+        let stripped = strip(&serialized_fact(fact), &tables::FACT, tokens, mode, &source.vouched);
+        record_drift(unclassified, &stripped, "fact");
         facts.push(FactEntry {
             seq,
             fact: stripped.value,
@@ -367,7 +405,7 @@ pub(crate) fn build(source: Source<'_>, mode: Mode, budget: Budget) -> Projectio
     for entry in recorded.into_iter().skip(events_trimmed) {
         let event = serialized(&entry.event);
         let stripped = match tables::event_table(&event) {
-            Some(table) => strip(&event, table, &mut tokens, mode, &source.vouched),
+            Some(table) => strip(&event, table, tokens, mode, &source.vouched),
             // A variant the inventory does not name carries nothing, exactly as an unnamed key
             // does, and says so.
             None => Stripped {
@@ -378,7 +416,7 @@ pub(crate) fn build(source: Source<'_>, mode: Mode, budget: Budget) -> Projectio
                 }],
             },
         };
-        record_drift(&mut unclassified, &stripped, "runtime_event");
+        record_drift(unclassified, &stripped, "runtime_event");
         runtime_events.push(EventEntry {
             seq: entry.seq,
             at: rfc3339(entry.at),
@@ -386,7 +424,7 @@ pub(crate) fn build(source: Source<'_>, mode: Mode, budget: Budget) -> Projectio
         });
     }
 
-    let export = Export {
+    Export {
         branches,
         replay_refused: source.replay_refused,
         trust_chain,
@@ -399,11 +437,6 @@ pub(crate) fn build(source: Source<'_>, mode: Mode, budget: Budget) -> Projectio
         deployment_events_dropped_through_seq: source.events.deployment_dropped_through_seq,
         events_trimmed,
         events_trimmed_through_seq,
-    };
-    Projection {
-        policy,
-        trajectory: Diagnostic::Present(Box::new(export)),
-        unclassified,
     }
 }
 
@@ -1093,6 +1126,7 @@ mod tests {
                 author: crate::yell::Author::Cli,
                 mode: Mode::Pseudonymized,
                 selection: Selection::Vouched(root),
+                subject: None,
                 harness: crate::yell::report::Harness::served(appa_runtime_api::AdapterName::ClaudeCode),
                 hostname: None,
             })

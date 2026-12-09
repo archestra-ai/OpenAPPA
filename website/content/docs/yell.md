@@ -39,7 +39,7 @@ appa yell "Cannot post a summary back to its source channel."
 
 ## What a report contains
 
-Reports include filtered policy configuration. When requested and available, they also include decisions, remedies, and label changes. The diagnostics exclude prompts, tool arguments, tool outputs, and file paths. Report-local tokens replace raw trajectory IDs.
+Reports include filtered policy configuration. When requested and available, they also include decisions, remedies, and label changes. A host that embeds APPA can also attach another session that the caller may read, such as a failed session the agent investigated. That session goes in the `subject` field, beside the caller's own `trajectory`. The diagnostics exclude prompts, tool arguments, tool outputs, and file paths. Report-local tokens replace raw trajectory IDs.
 
 The report message is included as written. Agents and users must not put secrets, customer data, or conversation content in it.
 

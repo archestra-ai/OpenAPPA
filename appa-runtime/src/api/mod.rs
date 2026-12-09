@@ -3239,7 +3239,12 @@ impl Runtime {
         let origin = yell::Origin::new(request.author, request.mode);
         let mut budget = yell::Budget::default();
         loop {
-            let projection = self.projection(request.selection.clone(), request.mode, budget);
+            let mut projection = self.projection(request.selection.clone(), request.mode, budget);
+            if let Some(subject) = &request.subject {
+                self.with_source(subject, None, |source| {
+                    projection.attach_subject(source, request.mode, budget)
+                });
+            }
             let (facts, events) = projection.counts();
             let report = yell::Report::serving(
                 report_id.clone(),
@@ -3294,10 +3299,25 @@ impl Runtime {
                 }
             }
         };
-        let yelling = Some(root.clone());
-        let Ok(log) = self.inner.log(&root) else {
+        self.with_source(&root, Some(root.clone()), |source| match source {
+            Ok(source) => yell::build(source, mode, budget),
+            Err(omitted_reason) => yell::Projection::rules_only(serving(), mode, omitted_reason),
+        })
+    }
+
+    /// What the export builder reads for one trajectory, gathered from the store and handed to
+    /// `build` while the log it borrows is alive.
+    #[cfg(feature = "daemon")]
+    fn with_source<R>(
+        &self,
+        root: &TrajectoryId,
+        yelling: Option<TrajectoryId>,
+        build: impl FnOnce(Result<yell::Source<'_>, yell::OmittedReason>) -> R,
+    ) -> R {
+        let deployment = self.inner.deployment();
+        let Ok(log) = self.inner.log(root) else {
             // The store error is already recorded as a runtime event by `Inner::log`.
-            return yell::Projection::rules_only(serving(), mode, yell::OmittedReason::LogUnavailable);
+            return build(Err(yell::OmittedReason::LogUnavailable));
         };
         // The policy is what names the trust ranks, and the view is what names the parents.
         // Neither is required: without them the facts still export, with the fields a reader
@@ -3329,7 +3349,7 @@ impl Runtime {
             .unwrap_or_default();
         let source = yell::Source {
             facts: log.facts(),
-            events: self.inner.events(&root),
+            events: self.inner.events(root),
             trust_chain,
             policy: policy_section(deployment.config.policy_file().bytes()),
             vouched,
@@ -3337,7 +3357,7 @@ impl Runtime {
             replay_refused,
             yelling,
         };
-        yell::build(source, mode, budget)
+        build(Ok(source))
     }
 
     /// Execute one surfaced remedy offer by its id.
@@ -7222,6 +7242,7 @@ delta = { audience = { resolver = "directory", argument = "customer" } }
         let ticket = crate::yell::YellArgs {
             message: "the hook blocked".to_string(),
             with_trajectory: true,
+            session_id: None,
         }
         .ticket();
         let mut actors = Vec::new();
@@ -7274,6 +7295,7 @@ delta = { audience = { resolver = "directory", argument = "customer" } }
         let ticket = crate::yell::YellArgs {
             message: "the hook blocked".to_string(),
             with_trajectory: true,
+            session_id: None,
         }
         .ticket();
         crate::hooks::handle(
@@ -7325,6 +7347,7 @@ delta = { audience = { resolver = "directory", argument = "customer" } }
         let ticket = crate::yell::YellArgs {
             message: "the hook blocked".to_string(),
             with_trajectory: true,
+            session_id: None,
         }
         .ticket();
         let mut actors = Vec::new();
@@ -7458,6 +7481,7 @@ delta = { audience = { resolver = "directory", argument = "customer" } }
         let ticket = crate::yell::YellArgs {
             message: "the hook blocked".to_string(),
             with_trajectory: true,
+            session_id: None,
         }
         .ticket();
         crate::hooks::handle(
@@ -7496,6 +7520,7 @@ delta = { audience = { resolver = "directory", argument = "customer" } }
         let ticket = crate::yell::YellArgs {
             message: "the hook blocked".to_string(),
             with_trajectory: true,
+            session_id: None,
         }
         .ticket();
         for id in ["cc:first", "cc:second"] {
@@ -7574,6 +7599,7 @@ delta = { audience = { resolver = "directory", argument = "customer" } }
         let ticket = crate::yell::YellArgs {
             message: "the hook blocked".to_string(),
             with_trajectory: true,
+            session_id: None,
         }
         .ticket();
         {
