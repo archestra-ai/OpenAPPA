@@ -2603,9 +2603,22 @@ impl RuntimeEngine {
     }
 
     fn return_bounds(&self, views: &Views) -> ReturnBounds {
+        let label = views.current_label();
+        let lowest = self.engine.lowest_return_trust(views);
+        let self_only = Audience::of_clauses([
+            Clause::new([ChainAudience::Self_], [], []).expect("a chain atom alone names no reader")
+        ]);
+        let lowest_self = Label::new(lowest, self_only);
+        // Offered only where the declaration would pass: below this session's audience, at or
+        // above its own floor.
+        let lowest_self = (label.audience != lowest_self.audience
+            && label.combine(&lowest_self).audience == lowest_self.audience
+            && self.engine.within_own_floor(views, &lowest_self))
+        .then_some(lowest_self);
         ReturnBounds {
-            label: views.current_label(),
-            lowest: self.engine.lowest_return_trust(views),
+            label,
+            lowest,
+            lowest_self,
         }
     }
 
@@ -5008,9 +5021,30 @@ fn shape_feedback(mismatch: &ReturnMismatch, policy: Option<&ReturnPolicy>) -> S
     )
 }
 
-/// Formats a return floor label for `execute_remedy_plan`.
+fn quoted(text: &str) -> String {
+    format!("\"{}\"", terminal_safe(text))
+}
+
+/// The wire spelling of an audience a declaration can name: public or one union. An
+/// intersection of several unions has none.
+fn audience_spelling(audience: &Audience) -> Option<String> {
+    let entries = if audience.is_public() {
+        vec!["public".to_string()]
+    } else {
+        match audience.clauses().collect::<Vec<_>>().as_slice() {
+            [clause] => crate::consult::clause_entries(clause),
+            _ => return None,
+        }
+    };
+    Some(format!(
+        "[{}]",
+        entries.iter().map(|entry| quoted(entry)).collect::<Vec<_>>().join(", ")
+    ))
+}
+
+/// Formats a return floor label for `execute_remedy_plan`. An audience with no spelling is
+/// left out, which keeps the declaring session's own audience.
 fn label_spelling(chain: &TrustChain, label: &Label) -> String {
-    let quoted = |text: &str| format!("\"{}\"", terminal_safe(text));
     let top = Trust::new((chain.len() - 1) as u8);
     let trust = chain
         .name_of(if label.trust == Trust::new(u8::MAX) {
@@ -5020,27 +5054,23 @@ fn label_spelling(chain: &TrustChain, label: &Label) -> String {
         })
         .map(quoted)
         .unwrap_or_else(|| "\"<rank>\"".to_string());
-    let audience = if label.audience.is_public() {
-        Some(vec!["public".to_string()])
-    } else {
-        match label.audience.clauses().collect::<Vec<_>>().as_slice() {
-            [clause] => Some(crate::consult::clause_entries(clause)),
-            _ => None,
-        }
-    };
-    match audience {
-        Some(entries) => format!(
-            "{{trust: {trust}, audience: [{}]}}",
-            entries.iter().map(|entry| quoted(entry)).collect::<Vec<_>>().join(", ")
-        ),
+    match audience_spelling(&label.audience) {
+        Some(audience) => format!("{{trust: {trust}, audience: {audience}}}"),
         None => format!("{{trust: {trust}}}"),
     }
 }
 
-/// Trajectory bounds for a return declaration: current label and lowest allowed trust.
+/// [`label_spelling`] where it names `label` exactly; `None` where it would leave the audience out.
+fn exact_label_spelling(chain: &TrustChain, label: &Label) -> Option<String> {
+    audience_spelling(&label.audience).map(|_| label_spelling(chain, label))
+}
+
+/// Trajectory bounds for a return declaration: current label, lowest allowed trust, and the
+/// lowest-trust floor at audience `self` where that is declarable and lowers the audience.
 struct ReturnBounds {
     label: Label,
     lowest: Trust,
+    lowest_self: Option<Label>,
 }
 
 /// Formats the example return floor label and permitted trust ranks.
@@ -5049,6 +5079,9 @@ struct ReturnSpelling {
     /// The floor at the lowest trust a return may carry, with this session's audience; `None`
     /// when that is this session's own trust.
     lowest_trust_floor: Option<String>,
+    /// The floor at the lowest trust and audience `self`, for a child that reads private data;
+    /// `None` where it is not declarable or lowers no audience.
+    lowest_self_floor: Option<String>,
     /// The trust ranks a return may carry, lowest first; `None` when only this session's own.
     ranks: Option<String>,
 }
@@ -5056,7 +5089,11 @@ struct ReturnSpelling {
 impl ReturnSpelling {
     /// Permitted trust ranks between lowest and current trust.
     fn of(chain: &TrustChain, bounds: &ReturnBounds) -> ReturnSpelling {
-        let ReturnBounds { label, lowest } = bounds;
+        let ReturnBounds {
+            label,
+            lowest,
+            lowest_self,
+        } = bounds;
         let held = if label.trust == Trust::new(u8::MAX) {
             chain.len()
         } else {
@@ -5067,6 +5104,7 @@ impl ReturnSpelling {
         ReturnSpelling {
             floor: label_spelling(chain, label),
             lowest_trust_floor: lowerable.then(|| label_spelling(chain, &Label::new(*lowest, label.audience.clone()))),
+            lowest_self_floor: lowest_self.as_ref().map(|floor| label_spelling(chain, floor)),
             ranks: lowerable.then(|| {
                 chain
                     .names()
@@ -5584,8 +5622,21 @@ fn block_feedback_with_prior(
                  or {control}(no_return: true) for no return",
                 spelling.floor,
             ));
-            if let Some(lowest) = &spelling.lowest_trust_floor {
-                reason.push_str(&format!(" ({control}(label: {lowest}) if it lowers trust)"));
+            let lower = [
+                spelling
+                    .lowest_trust_floor
+                    .as_ref()
+                    .map(|lowest| format!("{control}(label: {lowest}) if it lowers trust")),
+                spelling
+                    .lowest_self_floor
+                    .as_ref()
+                    .map(|lowest| format!("{control}(label: {lowest}) if it reads private or internal data")),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+            if !lower.is_empty() {
+                reason.push_str(&format!(" ({})", lower.join("; ")));
             }
             reason.push('.');
         }
@@ -5638,12 +5689,12 @@ fn block_feedback_with_prior(
     let display = RemedyDisplay { reasons, plans };
     if !no_continuation
         && presentation.supports_delegation
-        && let Some(advice) = planned.fork_advice
+        && let Some(advice) = &planned.fork_advice
     {
         let is_below_floor = matches!(
             advice,
             ForkAdvice::Narrowing {
-                standing: FloorStanding::Below,
+                standing: FloorStanding::Below { .. },
                 ..
             }
         );
@@ -5654,7 +5705,7 @@ fn block_feedback_with_prior(
             lines.push(fork_heading(advice).to_string());
             lines.push(format!(
                 "  {}",
-                fork_advice_text(advice, remedies_required, sanitizer_offered).replace('\n', "\n  ")
+                fork_advice_text(advice, chain, remedies_required, sanitizer_offered).replace('\n', "\n  ")
             ));
         }
     }
@@ -5680,7 +5731,7 @@ fn report_text(yell: &str) -> String {
     )
 }
 
-fn fork_heading(advice: ForkAdvice) -> &'static str {
+fn fork_heading(advice: &ForkAdvice) -> &'static str {
     match advice {
         ForkAdvice::SameLabel => "Alternative:",
         ForkAdvice::Narrowing {
@@ -5692,7 +5743,7 @@ fn fork_heading(advice: ForkAdvice) -> &'static str {
             ..
         } => "Delegation:",
         ForkAdvice::Narrowing {
-            standing: FloorStanding::Below,
+            standing: FloorStanding::Below { .. },
             ..
         } => "Refused by the parent's declaration:",
     }
@@ -5709,7 +5760,12 @@ fn output_sanitizer_offered(planned: &PlannedBlock, offers: &[(OfferId, PlanId)]
 }
 
 /// Guidance text for delegating blocked work to a subagent.
-fn fork_advice_text(advice: ForkAdvice, remedies_required: bool, sanitizer_offered: bool) -> String {
+fn fork_advice_text(
+    advice: &ForkAdvice,
+    chain: &TrustChain,
+    remedies_required: bool,
+    sanitizer_offered: bool,
+) -> String {
     let ForkAdvice::Narrowing {
         standing,
         sanitized_return,
@@ -5748,14 +5804,23 @@ fn fork_advice_text(advice: ForkAdvice, remedies_required: bool, sanitizer_offer
              message if no return is needed."
                 .to_string()
         }
-        (FloorStanding::Below, true) => format!(
-            "{raw_refused} Without an output sanitizer, delegate {delegated} to a subagent with a return sanitizer or \
-             no return."
-        ),
-        (FloorStanding::Below, false) => format!(
-            "{raw_refused} If no answer is needed, delegate to a subagent with no return, or tell the parent it needs \
-             a lower floor or no return."
-        ),
+        (FloorStanding::Below { redeclare }, true) => {
+            let mut text = format!(
+                "{raw_refused} Without an output sanitizer, delegate {delegated} to a subagent with a return \
+                 sanitizer or no return."
+            );
+            if let Some(label) = redeclare.as_ref().and_then(|label| exact_label_spelling(chain, label)) {
+                text.push_str(&format!(" Or tell the parent to re-declare with label {label}."));
+            }
+            text
+        }
+        (FloorStanding::Below { redeclare }, false) => {
+            let ask = match redeclare.as_ref().and_then(|label| exact_label_spelling(chain, label)) {
+                Some(label) => format!("tell the parent to re-declare with label {label}, or no return"),
+                None => "tell the parent it needs a lower floor or no return".to_string(),
+            };
+            format!("{raw_refused} If no answer is needed, delegate to a subagent with no return, or {ask}.")
+        }
     }
 }
 
@@ -5840,7 +5905,7 @@ mod tests {
                 required: vec![],
             })],
             fork_advice: Some(super::ForkAdvice::Narrowing {
-                standing: super::FloorStanding::Below,
+                standing: super::FloorStanding::Below { redeclare: None },
                 sanitized_return: false,
                 preserving_output: false,
             }),
@@ -5856,22 +5921,23 @@ mod tests {
             "an unoffered plan is not under Continue"
         );
         assert!(!super::output_sanitizer_offered(&withheld, &offers));
+        let policy = appa_policy::Config::from_toml_str("version = 2").expect("the policy compiles");
+        let chain = policy.engine().registry().trust_chain();
         for sanitized_return in [false, true] {
             let advice = super::ForkAdvice::Narrowing {
-                standing: super::FloorStanding::Below,
+                standing: super::FloorStanding::Below { redeclare: None },
                 sanitized_return,
                 preserving_output: false,
             };
             assert_ne!(
-                super::fork_advice_text(advice, false, true),
-                super::fork_advice_text(advice, false, false)
+                super::fork_advice_text(&advice, chain, false, true),
+                super::fork_advice_text(&advice, chain, false, false)
             );
         }
 
-        let policy = appa_policy::Config::from_toml_str("version = 2").expect("the policy compiles");
         let advice_in = |block: &PlannedBlock, sanitizer_offered: bool| {
-            let advice = block.fork_advice.expect("the block advises a fork");
-            assert_eq!(super::fork_heading(advice), "Refused by the parent's declaration:");
+            let advice = block.fork_advice.clone().expect("the block advises a fork");
+            assert_eq!(super::fork_heading(&advice), "Refused by the parent's declaration:");
             let text = block_feedback(
                 block,
                 &offers,
@@ -5879,6 +5945,7 @@ mod tests {
                 &ReturnBounds {
                     label: Label::top(),
                     lowest: Trust::new(0),
+                    lowest_self: None,
                 },
                 ToolNaming::AsAuthored,
                 "read",
@@ -5886,7 +5953,7 @@ mod tests {
                 &EmbeddedPresentationOptions::default(),
             )
             .text;
-            let advice = super::fork_advice_text(advice, false, sanitizer_offered);
+            let advice = super::fork_advice_text(&advice, chain, false, sanitizer_offered);
             text.contains(&format!("  {}", advice.replace('\n', "\n  ")))
         };
         for (block, offered) in [(&sanitized, true), (&withheld, false)] {
@@ -5951,7 +6018,7 @@ mod tests {
         };
         let policy = appa_policy::Config::from_toml_str("version = 2").expect("the policy compiles");
         let note = "An output sanitizer above can admit this result without changing this session's label";
-        for (standing, noted) in [(Unbound, true), (Within, true), (Below, false)] {
+        for (standing, noted) in [(Unbound, true), (Within, true), (Below { redeclare: None }, false)] {
             for preserving_output in [false, true] {
                 // The note serves a model that cannot delegate as much as one that can.
                 for supports_delegation in [false, true] {
@@ -5966,7 +6033,7 @@ mod tests {
                             required: vec![],
                         })],
                         fork_advice: Some(super::ForkAdvice::Narrowing {
-                            standing,
+                            standing: standing.clone(),
                             sanitized_return: false,
                             preserving_output,
                         }),
@@ -5979,6 +6046,7 @@ mod tests {
                         &ReturnBounds {
                             label: Label::top(),
                             lowest: Trust::new(0),
+                            lowest_self: None,
                         },
                         ToolNaming::AsAuthored,
                         "read",
@@ -6042,6 +6110,7 @@ mod tests {
         let bounds = ReturnBounds {
             label: Label::top(),
             lowest: Trust::new(0),
+            lowest_self: None,
         };
         let first = block_feedback_with_prior(
             &planned,
@@ -6591,6 +6660,7 @@ mod tests {
         let spelling = super::ReturnSpelling {
             floor: "{}".to_string(),
             lowest_trust_floor: None,
+            lowest_self_floor: None,
             ranks: None,
         };
         assert_eq!(
@@ -6655,6 +6725,7 @@ mod tests {
             &super::ReturnSpelling {
                 floor: "{}".to_string(),
                 lowest_trust_floor: None,
+                lowest_self_floor: None,
                 ranks: None,
             },
             BARE_CONTROL_TOOL,
@@ -6690,6 +6761,7 @@ mod tests {
         let spelling = super::ReturnSpelling {
             floor: "{}".to_string(),
             lowest_trust_floor: None,
+            lowest_self_floor: None,
             ranks: None,
         };
         let lines = |naming| {
@@ -6747,6 +6819,7 @@ mod tests {
         let spelling = super::ReturnSpelling {
             floor: "{}".to_string(),
             lowest_trust_floor: None,
+            lowest_self_floor: None,
             ranks: None,
         };
         let blocked = |naming| {
@@ -6850,7 +6923,14 @@ mod tests {
                 None,
             ),
         ] {
-            let spelling = super::ReturnSpelling::of(&chain, &ReturnBounds { label, lowest });
+            let spelling = super::ReturnSpelling::of(
+                &chain,
+                &ReturnBounds {
+                    label,
+                    lowest,
+                    lowest_self: None,
+                },
+            );
             assert_eq!(spelling.floor, floor);
             assert_eq!(spelling.lowest_trust_floor.as_deref(), lowest_trust_floor);
             assert_eq!(spelling.ranks.as_deref(), ranks);
@@ -6867,6 +6947,7 @@ mod tests {
                     audience_of(appa_engine::label::ChainAudience::Self_),
                 ),
                 lowest: Trust::new(0),
+                lowest_self: None,
             },
         );
         assert_eq!(spelling.ranks, None, "a session at the lowest trust cannot lower it");
@@ -6984,6 +7065,7 @@ mod tests {
                     &ReturnBounds {
                         label: appa_engine::label::Label::top(),
                         lowest: Trust::new(0),
+                        lowest_self: None,
                     },
                     ToolNaming::AsAuthored,
                     "send_mail",
@@ -7068,6 +7150,7 @@ mod tests {
             &ReturnBounds {
                 label: Label::top(),
                 lowest: Trust::new(0),
+                lowest_self: None,
             },
             ToolNaming::AsAuthored,
             "send_mail",
@@ -7215,6 +7298,7 @@ mod tests {
                 &ReturnBounds {
                     label: Label::top(),
                     lowest: Trust::new(0),
+                    lowest_self: None,
                 },
                 ToolNaming::AsAuthored,
                 "send_mail",
@@ -7301,6 +7385,7 @@ mod tests {
             &ReturnBounds {
                 label: appa_engine::label::Label::top(),
                 lowest: Trust::new(0),
+                lowest_self: None,
             },
             ToolNaming::AsAuthored,
             "tool",
@@ -7343,6 +7428,7 @@ mod tests {
                 &ReturnBounds {
                     label: appa_engine::label::Label::top(),
                     lowest: Trust::new(0),
+                    lowest_self: None,
                 },
                 ToolNaming::AsAuthored,
                 "tool",
@@ -7405,6 +7491,7 @@ mod tests {
                 &ReturnBounds {
                     label: appa_engine::label::Label::top(),
                     lowest: Trust::new(0),
+                    lowest_self: None,
                 },
                 ToolNaming::AsAuthored,
                 "tool",
@@ -7443,6 +7530,7 @@ mod tests {
                 &ReturnBounds {
                     label: appa_engine::label::Label::top(),
                     lowest: Trust::new(0),
+                    lowest_self: None,
                 },
                 ToolNaming::AsAuthored,
                 "tool",

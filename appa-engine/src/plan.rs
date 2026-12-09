@@ -305,7 +305,7 @@ pub struct NarrowingImpact {
 
 /// Advice, never a remedy, on delegating a blocked call to a child. The planner decides which
 /// situation the block is in; the harness spells it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ForkAdvice {
     /// Only requirement gaps: a child starts at the same label, so delegation clears nothing.
     SameLabel,
@@ -323,7 +323,7 @@ pub enum ForkAdvice {
 }
 
 /// Where a narrowing stands against the floor a fork set on this trajectory.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FloorStanding {
     /// No floor bounds it — a root, or a child whose parent takes no return — and a child can
     /// take the change in its place.
@@ -332,7 +332,10 @@ pub enum FloorStanding {
     /// under the same floor gains nothing.
     Within,
     /// The floor refuses the change here and in every child whose return crosses under it.
-    Below,
+    /// `redeclare` is the floor the parent could declare instead so the change holds: the
+    /// current floor met with the narrowed label, or `None` where the parent's own floor
+    /// refuses that declaration. Advice to relay, never a remedy: the child cannot lower its floor.
+    Below { redeclare: Option<Label> },
 }
 
 impl PlannedBlock {
@@ -450,7 +453,9 @@ fn planned(
             standing: match &floor {
                 None => FloorStanding::Unbound,
                 Some(floor) if floor.holds(&narrowing.to) => FloorStanding::Within,
-                Some(_) => FloorStanding::Below,
+                Some(floor) => FloorStanding::Below {
+                    redeclare: redeclared_floor(registry, views, floor, &narrowing.to),
+                },
             },
             sanitized_return: preserving_return_exists(registry, &current, narrowing, floor.as_ref(), context),
             preserving_output: preserving_output_offered(
@@ -1383,6 +1388,17 @@ pub(crate) fn floor_of(registry: &Registry, views: &Views) -> Option<Floor> {
             })
         }
     }
+}
+
+/// The floor this trajectory's parent could declare so `narrowed` holds under it: the current
+/// floor met with `narrowed`. `None` where the parent's own floor would refuse that declaration
+/// as [`ReturnPolicyRefusal::FloorBelowOwn`], as it does under a deferred return.
+fn redeclared_floor(registry: &Registry, views: &Views, floor: &Floor, narrowed: &Label) -> Option<Label> {
+    let lowered = floor.label().combine(narrowed);
+    let parent = views.parent_of(views.trajectory())?;
+    floor_of(registry, &views.beside(parent))
+        .is_none_or(|own| own.holds(&lowered))
+        .then_some(lowered)
 }
 
 /// The return routes a marked spawn may declare here: the bare floor, then in registry name order
