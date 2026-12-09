@@ -143,6 +143,17 @@ pub struct DeferredReturnNotice {
     pub discard: ReturnReference,
 }
 
+/// One deferred return owned by a parent trajectory, paired with its child trajectory and the
+/// parent's spawn `call_id` (if bound).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedDeferredReturn {
+    pub call_id: Option<String>,
+    pub child: TrajectoryId,
+    pub feedback: String,
+    pub accept: ReturnReference,
+    pub discard: ReturnReference,
+}
+
 /// Why an externally supplied rendered offer id cannot identify an offer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum OfferIdRefusal {
@@ -4090,11 +4101,55 @@ impl Runtime {
             .map_err(embedded::peer_error)
     }
 
+    /// All deferred returns `acting` owns, pending and settled, paired with each child trajectory
+    /// and its bound spawn `call_id`.
+    pub fn deferred_returns(
+        &self,
+        acting: &Actor,
+        presentation: &EmbeddedPresentationOptions,
+    ) -> Result<Vec<OwnedDeferredReturn>, EmbeddedPeerError> {
+        self.session_with_presentation(&acting.root, acting_trajectory(acting), presentation.clone())
+            .and_then(|session| session.deferred_returns())
+            .map_err(embedded::peer_error)
+    }
+
+    /// Clear any unspent ahead declaration on `acting` so the next spawn runs under its host
+    /// default (`deferred`).
+    pub fn clear_return_ahead(&self, acting: &Actor) -> Result<(), EmbeddedPeerError> {
+        self.session(&acting.root, acting_trajectory(acting))
+            .and_then(|session| session.clear_ahead())
+            .map_err(embedded::peer_error)
+    }
+
     /// Was the spawn `call_id` of `acting` released under a deferred return? A declaration made
     /// ahead of a spawn can release it under another return than the one its host declared.
     pub fn defers_return(&self, acting: &Actor, call_id: &str) -> Result<bool, EmbeddedPeerError> {
         self.session(&acting.root, acting_trajectory(acting))
             .and_then(|session| session.defers_return(call_id))
+            .map_err(embedded::peer_error)
+    }
+
+    /// Was the spawn `call_id` of `acting` released under a void (`no_return`) contract?
+    pub fn takes_no_return(&self, acting: &Actor, call_id: &str) -> Result<bool, EmbeddedPeerError> {
+        self.session(&acting.root, acting_trajectory(acting))
+            .and_then(|session| session.takes_no_return(call_id))
+            .map_err(embedded::peer_error)
+    }
+
+    /// Record that `acting`'s bound `call_id` has finished, closing any fan-out window opened by
+    /// that call. Idempotent when `call_id` was never bound or is already settled.
+    pub fn settle_call(&self, acting: &Actor, call_id: String) -> Result<(), EmbeddedPeerError> {
+        self.record_call_settled(acting, call_id).map_err(embedded::peer_error)
+    }
+
+    /// The bound call id of the open fan-out spawn released under `prompt` on `acting`, if any.
+    pub fn open_fan_out_call_id(
+        &self,
+        acting: &Actor,
+        prompt: &PromptKey,
+    ) -> Result<Option<String>, EmbeddedPeerError> {
+        self.session(&acting.root, acting_trajectory(acting))
+            .and_then(|session| session.open_fan_out_call_id(prompt))
             .map_err(embedded::peer_error)
     }
 

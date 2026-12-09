@@ -1165,11 +1165,11 @@ impl WireEvent {
                         )));
                     }
                 };
-                // Only a single spawn declares its return. Refused here, before the server
-                // takes in an inventory or opens a root for the call.
-                if declares.is_some() && !matches!(identified.spawn, Some(SpawnKind::Single(_))) {
+                // Only a spawn declares its return. Refused here, before the server takes in an
+                // inventory or opens a root for the call.
+                if declares.is_some() && identified.spawn.is_none() {
                     return Err(malformed(format!(
-                        "a return declaration on {}, which this adapter does not identify as a single spawn",
+                        "a return declaration on {}, which this adapter does not identify as a spawn",
                         identified.canonical
                     )));
                 }

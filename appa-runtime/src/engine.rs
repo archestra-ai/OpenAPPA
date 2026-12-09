@@ -2722,12 +2722,19 @@ impl RuntimeEngine {
         if arguments.no_return {
             return Err("this plan returns a value, so omit `no_return`".to_string());
         }
-        let Some(spelling) = &arguments.label else {
-            return Err(
-                "this plan declares the subagent's return: pass `label`, the lowest label this session \
-                        accepts from the return (omit a dimension to keep this session's current value)"
-                    .to_string(),
-            );
+        let default_label = LabelSpelling::default();
+        let spelling = match &arguments.label {
+            Some(spelling) => spelling,
+            None if step.as_ref().is_some_and(|name| name.is_attest_schema()) && arguments.return_schema.is_some() => {
+                &default_label
+            }
+            None => {
+                return Err(
+                    "this plan declares the subagent's return: pass `label`, the lowest label this session \
+                            accepts from the return (omit a dimension to keep this session's current value)"
+                        .to_string(),
+                );
+            }
         };
         let current = views.current_label();
         let delta = appa_policy::parse_delta(
@@ -2976,24 +2983,53 @@ impl RuntimeEngine {
         self.engine.deferred_returns(view, parent)
     }
 
-    /// The deferred return of the child `parent`'s spawn `dispatch` bound, if its answer froze.
+    /// The spawn dispatch on `parent` that opened `child` (single or fan-out member fork).
+    pub(crate) fn child_spawn_dispatch(
+        &self,
+        view: &EngineView,
+        parent: &TrajectoryId,
+        child: &TrajectoryId,
+    ) -> Option<EngineDispatchId> {
+        self.engine.child_spawn_dispatch(view, parent, child)
+    }
+
+    /// The deferred returns of the child(ren) `parent`'s spawn `dispatch` opened, if any froze.
+    pub(crate) fn deferred_returns_of(
+        &self,
+        view: &EngineView,
+        parent: &TrajectoryId,
+        dispatch: &EngineDispatchId,
+    ) -> Vec<DeferredReturn> {
+        self.deferred_returns(view, parent)
+            .into_iter()
+            .filter(|deferred| self.child_spawn_dispatch(view, parent, deferred.id.child()).as_ref() == Some(dispatch))
+            .collect()
+    }
+
+    /// The first deferred return of the child `parent`'s spawn `dispatch` opened, if any froze.
+    #[allow(dead_code)]
     pub(crate) fn deferred_return_of(
         &self,
         view: &EngineView,
         parent: &TrajectoryId,
         dispatch: &EngineDispatchId,
     ) -> Option<DeferredReturn> {
-        let ForkStatus::Bound(child) = self.engine.fork_status(view, &ForkId::of(dispatch)) else {
-            return None;
-        };
-        self.deferred_returns(view, parent)
-            .into_iter()
-            .find(|deferred| *deferred.id.child() == child)
+        self.deferred_returns_of(view, parent, dispatch).into_iter().next()
     }
 
     /// Was `parent`'s spawn `dispatch` released under a deferred return?
     pub(crate) fn defers_return(&self, view: &EngineView, parent: &TrajectoryId, dispatch: &EngineDispatchId) -> bool {
         self.engine.prepared_return_policy(view, parent, &ForkId::of(dispatch)) == Some(ReturnPolicy::Deferred)
+    }
+
+    /// Was `parent`'s spawn `dispatch` released under a void (`no_return`) contract?
+    pub(crate) fn takes_no_return(
+        &self,
+        view: &EngineView,
+        parent: &TrajectoryId,
+        dispatch: &EngineDispatchId,
+    ) -> bool {
+        self.engine.prepared_return_policy(view, parent, &ForkId::of(dispatch)) == Some(ReturnPolicy::Void)
     }
 
     /// What the parent that owns a deferred return is told about it. A function of the frozen

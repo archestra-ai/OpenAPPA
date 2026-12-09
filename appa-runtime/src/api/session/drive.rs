@@ -218,6 +218,10 @@ pub(crate) struct Decided<'a> {
 }
 
 impl Session {
+    pub(in crate::api) fn open_fan_out_call_id(&self, prompt: &PromptKey) -> Result<Option<String>, EventError> {
+        self.with_view(|context| Ok(context.open_fan_out_binding(prompt).map(|(id, _)| id)))
+    }
+
     /// Read the family's log as it stands, without an event: the view under this event's
     /// deployment snapshot.
     pub(super) fn with_view<T>(
@@ -696,8 +700,17 @@ impl Decided<'_> {
     pub(super) fn deferral_notice(&self, dispatch: &appa_engine::value::DispatchId) -> Option<String> {
         let deferred = self
             .engine()
-            .deferred_return_of(self.view, &self.session.trajectory, dispatch)?;
-        Some(self.engine().deferral_notice(&deferred, &self.session.presentation))
+            .deferred_returns_of(self.view, &self.session.trajectory, dispatch);
+        if deferred.is_empty() {
+            return None;
+        }
+        Some(
+            deferred
+                .iter()
+                .map(|entry| self.engine().deferral_notice(entry, &self.session.presentation))
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+        )
     }
 
     /// The dispatch this trajectory's call `call_id` was released as.
@@ -706,6 +719,14 @@ impl Decided<'_> {
             .call_bindings()
             .find(|binding| binding.trajectory == &self.session.trajectory && binding.call_id == call_id)
             .map(|binding| binding.dispatch.clone())
+    }
+
+    /// The `call_id` this trajectory's spawn `dispatch` was released as.
+    pub(super) fn spawn_call_id(&self, dispatch: &appa_engine::value::DispatchId) -> Option<String> {
+        self.log
+            .call_bindings()
+            .find(|binding| binding.trajectory == &self.session.trajectory && binding.dispatch == dispatch)
+            .map(|binding| binding.call_id.to_string())
     }
 
     pub(super) fn child_end(&self, child: &TrajectoryId) -> super::child::ChildEnd {
@@ -729,16 +750,22 @@ impl Decided<'_> {
         self.engine().latest_return(self.view, child)
     }
 
-    /// The fan-out spawn released under this prompt that still binds children: its fork
-    /// prepared, its call not reported finished, its parent live.
-    pub(super) fn open_fan_out(&self, prompt: &PromptKey) -> Option<appa_engine::value::ForkId> {
+    pub(super) fn open_fan_out_binding(&self, prompt: &PromptKey) -> Option<(String, appa_engine::value::ForkId)> {
         let settled = self.log.settled_calls();
         self.log
             .call_bindings()
             .filter(|binding| binding.prompt == Some(prompt.0.as_str()))
             .filter(|binding| !settled.contains(&(binding.trajectory, binding.call_id)))
-            .map(|binding| appa_engine::value::ForkId::of(binding.dispatch))
-            .find(|fork| matches!(self.fork_status(fork), ForkStatus::FanOut))
+            .find_map(|binding| {
+                let fork = appa_engine::value::ForkId::of(binding.dispatch);
+                matches!(self.fork_status(&fork), ForkStatus::FanOut).then(|| (binding.call_id.to_string(), fork))
+            })
+    }
+
+    /// The fan-out spawn released under this prompt that still binds children: its fork
+    /// prepared, its call not reported finished, its parent live.
+    pub(super) fn open_fan_out(&self, prompt: &PromptKey) -> Option<appa_engine::value::ForkId> {
+        self.open_fan_out_binding(prompt).map(|(_, fork)| fork)
     }
 
     /// The fork a fan-out spawn's child binds to: the one it already has, else a new member

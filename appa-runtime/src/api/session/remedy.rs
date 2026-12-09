@@ -77,16 +77,64 @@ impl Session {
         call_id: &str,
     ) -> Result<Option<crate::api::DeferredReturnNotice>, EventError> {
         self.with_view(|context| {
-            let deferred = context.spawn_dispatch(call_id).and_then(|dispatch| {
-                context
-                    .engine()
-                    .deferred_return_of(context.view, &self.trajectory, &dispatch)
-            });
-            Ok(deferred.map(|deferred| crate::api::DeferredReturnNotice {
-                feedback: context.engine().deferral_notice(&deferred, &self.presentation),
-                accept: ReturnReference::of(&deferred.id, ReturnDecision::Accept),
-                discard: ReturnReference::of(&deferred.id, ReturnDecision::Discard),
+            let Some(dispatch) = context.spawn_dispatch(call_id) else {
+                return Ok(None);
+            };
+            let deferred = context
+                .engine()
+                .deferred_returns_of(context.view, &self.trajectory, &dispatch);
+            let Some(first) = deferred.first() else {
+                return Ok(None);
+            };
+            let feedback = deferred
+                .iter()
+                .map(|entry| context.engine().deferral_notice(entry, &self.presentation))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            Ok(Some(crate::api::DeferredReturnNotice {
+                feedback,
+                accept: ReturnReference::of(&first.id, ReturnDecision::Accept),
+                discard: ReturnReference::of(&first.id, ReturnDecision::Discard),
             }))
+        })
+    }
+
+    pub(in crate::api) fn deferred_returns(&self) -> Result<Vec<crate::api::OwnedDeferredReturn>, EventError> {
+        self.with_view(|context| {
+            Ok(context
+                .engine()
+                .deferred_returns(context.view, &self.trajectory)
+                .into_iter()
+                .map(|deferred| {
+                    let call_id = context
+                        .engine()
+                        .child_spawn_dispatch(context.view, &self.trajectory, deferred.id.child())
+                        .and_then(|dispatch| context.spawn_call_id(&dispatch));
+                    crate::api::OwnedDeferredReturn {
+                        call_id,
+                        child: deferred.id.child().clone(),
+                        feedback: context.engine().deferral_notice(&deferred, &self.presentation),
+                        accept: ReturnReference::of(&deferred.id, ReturnDecision::Accept),
+                        discard: ReturnReference::of(&deferred.id, ReturnDecision::Discard),
+                    }
+                })
+                .collect())
+        })
+    }
+
+    pub(in crate::api) fn clear_ahead(&self) -> Result<(), EventError> {
+        self.append_host_judged(|context| {
+            let ahead = AheadState::fold(context.log.host_records());
+            let observation =
+                ahead
+                    .live(&self.trajectory)
+                    .cloned()
+                    .map(|attempt| appa_eventlog::HostObservation::AheadSettled {
+                        trajectory: self.trajectory.clone(),
+                        attempt,
+                        outcome: appa_eventlog::AheadOutcome::Ended,
+                    });
+            Ok((observation, ()))
         })
     }
 
@@ -96,6 +144,16 @@ impl Session {
                 context
                     .engine()
                     .defers_return(context.view, &self.trajectory, &dispatch)
+            }))
+        })
+    }
+
+    pub(in crate::api) fn takes_no_return(&self, call_id: &str) -> Result<bool, EventError> {
+        self.with_view(|context| {
+            Ok(context.spawn_dispatch(call_id).is_some_and(|dispatch| {
+                context
+                    .engine()
+                    .takes_no_return(context.view, &self.trajectory, &dispatch)
             }))
         })
     }
@@ -176,12 +234,23 @@ impl Session {
         .await
     }
 
-    /// Apply the return a blocked spawn's own proposal declares through its block's offer.
+    /// Apply the return a blocked single spawn's own proposal declares through its block's offer.
+    #[cfg(test)]
     pub(super) async fn apply_declared_return(
         &self,
         offer: &OfferId,
         declared: DeclaredReturn,
         applying: Applying,
+    ) -> Result<RemedyDecision, EventError> {
+        self.apply_declared_return_for(offer, declared, Some(applying)).await
+    }
+
+    /// Apply the return a blocked spawn's own proposal declares through its block's offer.
+    pub(super) async fn apply_declared_return_for(
+        &self,
+        offer: &OfferId,
+        declared: DeclaredReturn,
+        applying: Option<Applying>,
     ) -> Result<RemedyDecision, EventError> {
         self.on_remedy_at(
             offer,
@@ -190,7 +259,7 @@ impl Session {
             None,
             None,
             Occasion::Remedy { offer },
-            Some(applying),
+            applying,
         )
         .await
     }

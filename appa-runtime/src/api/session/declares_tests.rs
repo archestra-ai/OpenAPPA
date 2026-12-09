@@ -1074,3 +1074,70 @@ async fn a_deferred_spawns_reported_failure_closes_its_dispatch_as_failed() {
 }
 
 mod named;
+
+#[tokio::test]
+async fn a_fan_out_spawn_with_deferred_return_crosses_clean_children_and_freezes_narrowing_ones() {
+    let Deployed { runtime, .. } = deployed(false);
+    let prompt = PromptKey("wf-prompt-1".to_string());
+    let released = session(&runtime)
+        .on_spawn_declaring_as(
+            call("fetch", 1),
+            Some("wf-1".to_string()),
+            SpawnKind::FanOut,
+            Some(prompt.clone()),
+            DeclaredReturn::Deferred,
+        )
+        .await;
+    assert!(
+        matches!(released, Ok(ToolCallDecision::Allow { .. })),
+        "fan-out spawn with deferred return releases: {released:?}"
+    );
+    assert_eq!(fork_returns(&runtime), vec![ReturnPolicy::Deferred]);
+
+    let clean_child = session(&runtime)
+        .on_child_start(
+            TrajectoryId("cc:root:wf-clean".to_string()),
+            SpawnRef::FanOut(prompt.clone()),
+        )
+        .expect("clean fan-out child opens");
+    let narrowing_child = session(&runtime)
+        .on_child_start(TrajectoryId("cc:root:wf-narrow".to_string()), SpawnRef::FanOut(prompt))
+        .expect("narrowing fan-out child opens");
+
+    assert_eq!(
+        clean_child
+            .on_child_end(Some("clean output".to_string()))
+            .await
+            .expect("clean fan-out child finishes"),
+        ChildReturnDecision::Returned {
+            value: "clean output".to_string(),
+        }
+    );
+    tainted(&runtime, &narrowing_child).await;
+    assert_eq!(
+        narrowing_child
+            .on_child_end(Some("tainted output".to_string()))
+            .await
+            .expect("narrowing fan-out child finishes"),
+        ChildReturnDecision::Deferred
+    );
+
+    let owned = runtime
+        .deferred_returns(&parent(), &EmbeddedPresentationOptions::default())
+        .expect("parent deferred returns read");
+    assert_eq!(owned.len(), 1);
+    assert_eq!(owned[0].call_id.as_deref(), Some("wf-1"));
+    assert_eq!(owned[0].child.0, "cc:root:wf-narrow");
+
+    let by_call = runtime
+        .deferred_return(&parent(), "wf-1", &EmbeddedPresentationOptions::default())
+        .expect("fan-out deferred return reads")
+        .expect("fan-out has one deferred child");
+    assert_eq!(by_call.feedback, owned[0].feedback);
+
+    let accepted = settling(&runtime, &parent(), &owned[0].accept).await;
+    assert!(
+        matches!(accepted, RemedyOutcome::Returned { ref value } if value == "tainted output"),
+        "accepting the fan-out child's deferred return delivers its value: {accepted:?}"
+    );
+}

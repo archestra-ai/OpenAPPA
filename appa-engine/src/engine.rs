@@ -785,6 +785,17 @@ impl Engine {
             .collect()
     }
 
+    /// The spawn dispatch on `parent` that opened `child` (whether a single spawn fork or a
+    /// member fork of a fan-out spawn).
+    pub fn child_spawn_dispatch(
+        &self,
+        view: &EngineView,
+        parent: &TrajectoryId,
+        child: &TrajectoryId,
+    ) -> Option<DispatchId> {
+        view.views(parent)?.fork_of(child).map(|fork| fork.dispatch().clone())
+    }
+
     /// The value `child` crossed most recently: a stop or a spawn result repeating it replays
     /// that crossing and appends nothing.
     pub fn latest_return_of(&self, view: &EngineView, child: &TrajectoryId) -> Option<ValueBody> {

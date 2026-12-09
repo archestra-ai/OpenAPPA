@@ -87,11 +87,24 @@ impl Session {
     }
 
     /// A single spawn proposed with the return it declares for its subagent.
+    #[cfg(test)]
     pub(crate) async fn on_spawn_declaring(
         &self,
         call: ProposedCall,
         call_id: Option<String>,
         naming: SpawnNaming,
+        prompt: Option<PromptKey>,
+        declares: DeclaredReturn,
+    ) -> Result<ToolCallDecision, EventError> {
+        self.on_spawn_declaring_as(call, call_id, SpawnKind::Single(naming), prompt, declares)
+            .await
+    }
+
+    pub(crate) async fn on_spawn_declaring_as(
+        &self,
+        call: ProposedCall,
+        call_id: Option<String>,
+        kind: SpawnKind,
         prompt: Option<PromptKey>,
         declares: DeclaredReturn,
     ) -> Result<ToolCallDecision, EventError> {
@@ -101,7 +114,7 @@ impl Session {
         self.on_proposal(Proposal {
             call,
             call_id,
-            spawn: Some(SpawnKind::Single(naming)),
+            spawn: Some(kind),
             prompt,
             declares: Some(declares),
             held_message: None,
@@ -296,10 +309,8 @@ impl Session {
                 });
             }
             if let Some(offer) = live {
-                match self
-                    .apply_declared_return(&offer, declares.clone(), applying(proposal))
-                    .await
-                {
+                let owner = matches!(proposal.spawn, Some(SpawnKind::Single(_))).then(|| applying(proposal));
+                match self.apply_declared_return_for(&offer, declares.clone(), owner).await {
                     Ok(_) => {}
                     Err(error @ EventError::SpawnOutstanding) => return Err(error),
                     Err(error) if error.is_operational() => return Err(error),
@@ -447,6 +458,7 @@ impl Session {
         let mark = spawn.map(|kind| match (kind, declares) {
             (SpawnKind::Single(_), Some(DeclaredReturn::Deferred)) => SpawnMark::deferred(0),
             (SpawnKind::Single(_), _) => SpawnMark::at(0),
+            (SpawnKind::FanOut, Some(DeclaredReturn::Deferred)) => SpawnMark::deferred_fan_out(0),
             (SpawnKind::FanOut, _) => SpawnMark::fan_out(0),
         });
         self.inner.note_working_directory(&self.root, call.cwd.as_deref());
