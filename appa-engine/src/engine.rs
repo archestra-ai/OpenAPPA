@@ -753,6 +753,12 @@ impl Engine {
         plan::floor_of(&self.registry, views).map_or(crate::label::Trust::new(0), |floor| floor.lowest_trust())
     }
 
+    /// Does a return floor at `floor` stand at or above the floor this branch itself stands
+    /// under? A declaration below it is refused as [`plan::ReturnPolicyRefusal::FloorBelowOwn`].
+    pub fn within_own_floor(&self, views: &Views, floor: &crate::label::Label) -> bool {
+        plan::floor_of(&self.registry, views).is_none_or(|own| own.holds(floor))
+    }
+
     /// The return policy the fork `parent` prepared carries, before a child is bound to it: what
     /// the runtime tells the child at its start, read from the view that binds it.
     pub fn prepared_return_policy(
