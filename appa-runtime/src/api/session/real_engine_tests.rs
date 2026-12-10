@@ -1,6 +1,8 @@
 use super::super::{OpenError, OutcomeBody, Runtime};
 use super::*;
-use crate::api::{Actor, RemedyDecision, SpawnBinding, ToolCallDecision, ToolOutcome, ToolResultDecision};
+use crate::api::{
+    Actor, ImportSource, RemedyDecision, SpawnBinding, ToolCallDecision, ToolOutcome, ToolResultDecision,
+};
 use crate::config::Config;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4199,6 +4201,129 @@ async fn a_root_fork_starts_at_its_parents_label() {
         !sends(&forked).await,
         "the parent's taint blocks the trusted-only sink in the fork"
     );
+}
+
+/// The records `family`'s log holds after its first `from`.
+fn records_after(runtime: &Runtime, family: &TrajectoryId, from: usize) -> Vec<appa_engine::fact::Fact> {
+    runtime.inner.log(family).expect("the family reads").facts()[from..].to_vec()
+}
+
+/// An import into a root fork joins another session's label as one logged import that releases
+/// nothing, keeps the origin the fork opened with, and survives a restart. A repeat appends
+/// nothing.
+#[tokio::test]
+async fn an_import_joins_another_sessions_label_and_keeps_the_fork_origin() {
+    let dir = tempfile::tempdir().expect("a temp dir is creatable");
+    let db = dir.path().join("appa.db");
+    let runtime = Runtime::open(config_with(FETCH_AND_SEND, None), db.clone(), None).expect("the deployment opens");
+    runtime.create_session(root(), None).expect("a fresh id opens");
+    let other = root_fork_id("other");
+    let mut tainted = runtime.create_session(other.clone(), None).expect("a fresh id opens");
+    taint_in(&runtime, &other, &mut tainted).await;
+    let fork = root_fork_id("fork");
+    let forked = open_root_fork_session(&runtime, &root(), &fork);
+    assert!(sends(&forked).await, "the fork starts trusted");
+
+    let acting = Actor {
+        root: fork.clone(),
+        child: None,
+    };
+    let sources = [ImportSource::Session {
+        root: other.clone(),
+        trajectory: other.clone(),
+    }];
+    let before = runtime.inner.log(&fork).expect("the fork reads").facts().len();
+    runtime
+        .import_context(&acting, &sources)
+        .await
+        .expect("the import decides");
+    match records_after(&runtime, &fork, before).as_slice() {
+        [
+            appa_engine::fact::Fact::BasisAdvanced { .. },
+            appa_engine::fact::Fact::ValueAdmitted {
+                provenance: appa_engine::value::Provenance::Imported { source },
+                ..
+            },
+        ] => assert_eq!(source, &sources[0]),
+        other => panic!("an import appends its declaration and its value alone, got {other:?}"),
+    }
+    assert_eq!(runtime.status(&fork).expect("the fork answers").trust, "suspicious");
+    assert!(!sends(&forked).await, "the imported taint blocks the trusted-only sink");
+    assert_eq!(
+        runtime.status(&root()).expect("the origin answers").trust,
+        "trusted",
+        "an import never reaches the origin's family"
+    );
+
+    let after = runtime.inner.log(&fork).expect("the fork reads").facts().len();
+    runtime
+        .import_context(&acting, &sources)
+        .await
+        .expect("a repeat import decides");
+    assert_eq!(
+        records_after(&runtime, &fork, after),
+        Vec::new(),
+        "a repeat appends nothing"
+    );
+
+    runtime
+        .open_root_fork(&root(), &root(), &fork, Default::default())
+        .expect("the fork still names its origin");
+    assert_eq!(
+        runtime.open_root_fork(&other, &other, &fork, Default::default()),
+        Err(crate::api::RootForkRefusal::RootIdConflict),
+        "the imported source is no origin"
+    );
+
+    drop(runtime);
+    let reopened = Runtime::open(config_with(FETCH_AND_SEND, None), db, None).expect("the deployment reopens");
+    assert_eq!(
+        reopened.status(&fork).expect("the fork replays").trust,
+        "suspicious",
+        "a replay rebuilds the import from the log"
+    );
+}
+
+/// A floor source imports the bottom label, and so does a session source whose label this
+/// family cannot read: one the store does not hold, or one acting for another principal.
+#[tokio::test]
+async fn a_floor_or_unreadable_source_imports_the_bottom_label() {
+    let session = |name: &str| ImportSource::Session {
+        root: root_fork_id(name),
+        trajectory: root_fork_id(name),
+    };
+    for source in [ImportSource::Floor, session("gone"), session("elsewhere")] {
+        let dir = tempfile::tempdir().expect("a temp dir is creatable");
+        let runtime = Runtime::open(config_with(FETCH_AND_SEND, None), dir.path().join("appa.db"), None)
+            .expect("the deployment opens");
+        runtime
+            .create_session(root_fork_id("elsewhere"), Some(ReaderId::new("alice@example.com")))
+            .expect("a family for another principal opens");
+        let session = runtime.create_session(root(), None).expect("a fresh id opens");
+        let acting = Actor {
+            root: root(),
+            child: None,
+        };
+        runtime
+            .import_context(&acting, std::slice::from_ref(&source))
+            .await
+            .expect("the import decides");
+        match records_after(&runtime, &root(), 1).as_slice() {
+            [
+                appa_engine::fact::Fact::BasisAdvanced { .. },
+                appa_engine::fact::Fact::ValueAdmitted {
+                    value,
+                    provenance: appa_engine::value::Provenance::Imported { source },
+                    ..
+                },
+            ] => {
+                assert_eq!(source, &ImportSource::Floor);
+                assert_eq!(value.label, appa_engine::label::Label::bottom());
+            }
+            other => panic!("the floor import appends its declaration and its value alone, got {other:?}"),
+        }
+        assert!(!sends(&session).await, "the floor blocks the trusted-only sink");
+    }
 }
 
 #[tokio::test]

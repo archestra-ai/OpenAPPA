@@ -32,6 +32,8 @@ mod call;
 mod child;
 mod consult;
 mod drive;
+mod import;
+pub use import::ImportRefusal;
 mod remedy;
 mod result;
 
@@ -92,12 +94,14 @@ enum Occasion<'a> {
     Other,
 }
 
-/// The single spawn a declaration is applied for: the call occurrence its approval is bound
-/// to, and how its child names it, which says whether it would wait.
+/// The spawn a declaration or auto-applied approval is applied for: the call occurrence its
+/// approval is bound to, and the spawn gate (`Single` naming or `FanOut` prompt) that says
+/// whether releasing that spawn would wait or be refused.
 #[derive(Debug, Clone)]
 pub(super) struct Applying {
     occurrence: Option<appa_engine::value::CallOccurrence>,
-    naming: SpawnNaming,
+    spawn: SpawnKind,
+    prompt: Option<PromptKey>,
 }
 
 /// The declaration ahead a blocked spawn took, and what its judgment reads: whether the spawn

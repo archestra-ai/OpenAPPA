@@ -376,6 +376,7 @@ impl ExternalServices {
         let client = || {
             reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
+                .pool_idle_timeout(Duration::from_secs(30))
                 .timeout(config.timeout)
         };
         let http = client()

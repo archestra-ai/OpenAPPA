@@ -32,27 +32,27 @@ const DECLARATION_ROUNDS: u32 = 3;
 /// moved; each round proposes again and reads the block that stands then.
 const AUTO_APPLY_ROUNDS: usize = 3;
 
-/// The host call occurrence a single spawn's proposal is: the approvals its own declaration
-/// makes are spent by it alone. Every other proposal is bound to none.
+/// The host call occurrence a spawn's proposal is: the approvals its own declaration makes are
+/// spent by it alone. Every non-spawn or unidentified proposal is bound to none.
 pub(super) fn occurrence_of(
     spawn: Option<SpawnKind>,
     call_id: Option<&str>,
 ) -> Option<appa_engine::value::CallOccurrence> {
     match (spawn, call_id) {
-        (Some(SpawnKind::Single(_)), Some(call_id)) => Some(appa_engine::value::CallOccurrence::new(call_id)),
+        (Some(SpawnKind::Single(_) | SpawnKind::FanOut), Some(call_id)) => {
+            Some(appa_engine::value::CallOccurrence::new(call_id))
+        }
         _ => None,
     }
 }
 
-/// The single spawn a declaration is applied for.
-fn applying(proposal: &Proposal) -> Applying {
-    Applying {
+/// The spawn a declaration or auto-applied plan is applied for.
+fn applying(proposal: &Proposal) -> Option<Applying> {
+    Some(Applying {
         occurrence: occurrence_of(proposal.spawn, proposal.call_id.as_deref()),
-        naming: match proposal.spawn {
-            Some(SpawnKind::Single(naming)) => naming,
-            Some(SpawnKind::FanOut) | None => SpawnNaming::Unnamed,
-        },
-    }
+        spawn: proposal.spawn?,
+        prompt: proposal.prompt.clone(),
+    })
 }
 
 /// One proposed tool call and what came with it: the host's call id, the spawn it starts, the
@@ -87,6 +87,7 @@ impl Session {
     }
 
     /// A single spawn proposed with the return it declares for its subagent.
+    #[cfg(test)]
     pub(crate) async fn on_spawn_declaring(
         &self,
         call: ProposedCall,
@@ -95,13 +96,28 @@ impl Session {
         prompt: Option<PromptKey>,
         declares: DeclaredReturn,
     ) -> Result<ToolCallDecision, EventError> {
+        self.on_spawn_declaring_as(call, call_id, SpawnKind::Single(naming), prompt, declares)
+            .await
+    }
+
+    pub(crate) async fn on_spawn_declaring_as(
+        &self,
+        call: ProposedCall,
+        call_id: Option<String>,
+        kind: SpawnKind,
+        prompt: Option<PromptKey>,
+        declares: DeclaredReturn,
+    ) -> Result<ToolCallDecision, EventError> {
+        if kind == SpawnKind::FanOut && (call_id.is_none() || prompt.is_none()) {
+            return Err(EventError::FanOutUnkeyed);
+        }
         if declares == DeclaredReturn::Deferred && call_id.is_none() {
             return Err(EventError::DeferralUnkeyed);
         }
         self.on_proposal(Proposal {
             call,
             call_id,
-            spawn: Some(SpawnKind::Single(naming)),
+            spawn: Some(kind),
             prompt,
             declares: Some(declares),
             held_message: None,
@@ -222,13 +238,23 @@ impl Session {
                     continue;
                 }
             };
-            match self.apply_ahead(&offer, &claim, arguments, applying(&proposal)).await {
+            match self
+                .apply_ahead(
+                    &offer,
+                    &claim,
+                    arguments,
+                    applying(&proposal).expect("took is Some only on a spawn proposal"),
+                )
+                .await
+            {
                 Ok(RemedyDecision::Authorized { .. }) => {
                     return Ok(self.propose_resolving(&proposal, Some(invocation)).await?.0);
                 }
                 Ok(_) => {}
                 // A spawn that would wait applies nothing; the host holds it and proposes again.
-                Err(error @ EventError::SpawnOutstanding) => return Err(error),
+                Err(
+                    error @ (EventError::SpawnOutstanding | EventError::FanOutOutstanding | EventError::FanOutUnkeyed),
+                ) => return Err(error),
                 Err(error) if error.is_operational() => return Err(error),
                 // The next round's commit decides what an application the engine refused means.
                 Err(error) => {
@@ -297,11 +323,15 @@ impl Session {
             }
             if let Some(offer) = live {
                 match self
-                    .apply_declared_return(&offer, declares.clone(), applying(proposal))
+                    .apply_declared_return_for(&offer, declares.clone(), applying(proposal))
                     .await
                 {
                     Ok(_) => {}
-                    Err(error @ EventError::SpawnOutstanding) => return Err(error),
+                    Err(
+                        error @ (EventError::SpawnOutstanding
+                        | EventError::FanOutOutstanding
+                        | EventError::FanOutUnkeyed),
+                    ) => return Err(error),
                     Err(error) if error.is_operational() => return Err(error),
                     // The next proposal reads what the family holds after the refusal.
                     Err(error) => {
@@ -340,12 +370,13 @@ impl Session {
             let Some(offer) = self.auto_applied_offer(offers, auto_apply)? else {
                 break;
             };
-            // A single spawn's own gaps applied in its hook are its own: the approval is kept
-            // for it, and is not applied while the spawn would wait.
-            let owner = matches!(proposal.spawn, Some(SpawnKind::Single(_))).then(|| applying(proposal));
-            match self.auto_apply(offer, owner).await {
+            // A spawn's own gaps applied in its hook are its own: the approval is kept for its
+            // occurrence, and is not applied while the spawn would wait or be refused.
+            match self.auto_apply(offer, applying(proposal)).await {
                 Ok(RemedyDecision::Authorized { .. }) => {}
-                Err(error @ EventError::SpawnOutstanding) => return Err(error),
+                Err(
+                    error @ (EventError::SpawnOutstanding | EventError::FanOutOutstanding | EventError::FanOutUnkeyed),
+                ) => return Err(error),
                 Err(error) if error.is_operational() => return Err(error),
                 applied => {
                     tracing::debug!(trajectory = %self.trajectory.0, ?applied, "an auto-applied plan was not applied");
@@ -447,6 +478,7 @@ impl Session {
         let mark = spawn.map(|kind| match (kind, declares) {
             (SpawnKind::Single(_), Some(DeclaredReturn::Deferred)) => SpawnMark::deferred(0),
             (SpawnKind::Single(_), _) => SpawnMark::at(0),
+            (SpawnKind::FanOut, Some(DeclaredReturn::Deferred)) => SpawnMark::deferred_fan_out(0),
             (SpawnKind::FanOut, _) => SpawnMark::fan_out(0),
         });
         self.inner.note_working_directory(&self.root, call.cwd.as_deref());
@@ -463,6 +495,15 @@ impl Session {
         let decision = self
             .drive_with_evidence(
                 |context, mut evidence| {
+                    if spawn == Some(SpawnKind::FanOut) && declares.is_some() {
+                        match (call_id.as_deref(), prompt.as_ref()) {
+                            (Some(_), Some(prompt)) if context.open_fan_out(prompt).is_some() => {
+                                return Err(EventError::FanOutOutstanding);
+                            }
+                            (Some(_), Some(_)) => {}
+                            _ => return Err(EventError::FanOutUnkeyed),
+                        }
+                    }
                     auto_apply = crate::api::pinned_settings(context.log).auto_apply;
                     if let Some(message) = held_message {
                         evidence.push(ExternalEvidence::Held {

@@ -595,7 +595,7 @@ pub struct WireEvent {
     /// [`OpenCalls::Hold`]; absent means [`OpenCalls::Abandon`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered_call_ids: Option<Vec<String>>,
-    /// On a single spawn's tool call: the return it declares for its subagent.
+    /// On a spawn's tool call: the return it declares for its subagents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub declares: Option<DeclaredReturn>,
     /// On a single spawn's tool call: how its child names it when it starts. `named` says
@@ -1165,11 +1165,11 @@ impl WireEvent {
                         )));
                     }
                 };
-                // Only a single spawn declares its return. Refused here, before the server
-                // takes in an inventory or opens a root for the call.
-                if declares.is_some() && !matches!(identified.spawn, Some(SpawnKind::Single(_))) {
+                // Only a spawn declares its return. Refused here, before the server takes in an
+                // inventory or opens a root for the call.
+                if declares.is_some() && identified.spawn.is_none() {
                     return Err(malformed(format!(
-                        "a return declaration on {}, which this adapter does not identify as a single spawn",
+                        "a return declaration on {}, which this adapter does not identify as a spawn",
                         identified.canonical
                     )));
                 }

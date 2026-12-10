@@ -733,13 +733,11 @@ async fn dispatch_event(
             ruling,
             declares,
         } => {
-            // Only a single spawn declares its return: a declaration on any other call, the
-            // control call included, is refused here, before the call writes anything.
+            // A spawn declares its return: a declaration on any other call, the control call
+            // included, is refused here, before the call writes anything.
             let proposing = match (spawn, declares) {
                 (spawn, None) => Proposing::Plain(spawn),
-                (Some(SpawnKind::Single(naming)), Some(declares)) if !is_control_tool(&call.tool) => {
-                    Proposing::Declaring(naming, declares)
-                }
+                (Some(kind), Some(declares)) if !is_control_tool(&call.tool) => Proposing::Declaring(kind, declares),
                 (_, Some(_)) => return refuse(EventError::DeclaresOffSpawn),
             };
             dispatcher
@@ -786,14 +784,14 @@ async fn dispatch_event(
 #[derive(Debug, Clone)]
 enum Proposing {
     Plain(Option<SpawnKind>),
-    Declaring(SpawnNaming, appa_runtime_api::DeclaredReturn),
+    Declaring(SpawnKind, appa_runtime_api::DeclaredReturn),
 }
 
 impl Proposing {
     fn spawn(&self) -> Option<SpawnKind> {
         match self {
             Proposing::Plain(spawn) => *spawn,
-            Proposing::Declaring(naming, _) => Some(SpawnKind::Single(*naming)),
+            Proposing::Declaring(kind, _) => Some(*kind),
         }
     }
 }
@@ -1013,9 +1011,9 @@ impl Dispatcher<'_> {
                 async move {
                     match proposing {
                         Proposing::Plain(spawn) => session.on_tool_call_identified(call, call_id, spawn, prompt).await,
-                        Proposing::Declaring(naming, declares) => {
+                        Proposing::Declaring(kind, declares) => {
                             session
-                                .on_spawn_declaring(call, call_id, naming, prompt, declares)
+                                .on_spawn_declaring_as(call, call_id, kind, prompt, declares)
                                 .await
                         }
                     }

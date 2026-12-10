@@ -420,7 +420,9 @@ impl ChildReturnId {
 /// How a value entered the trajectory — recorded for audit and branch attribution. The label's
 /// numeric fold does not depend on this; provenance answers *where from*, the label *what it is*.
 /// These are the admitted values, and only these: a user turn or other principal
-/// context is outside engine policy and admits nothing, so it has no provenance here.
+/// context is outside engine policy and admits nothing, so it has no provenance here. Context
+/// that another trajectory's tools and children brought in, carried into this one by its harness,
+/// is admitted as an [`Provenance::Imported`] value at that trajectory's label.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Provenance {
     ToolResult {
@@ -438,6 +440,26 @@ pub enum Provenance {
         #[serde(default, skip_serializing_if = "crate::audience::AudienceEvidence::is_empty")]
         evidence: crate::audience::AudienceEvidence,
     },
+    /// Context of another trajectory that this trajectory's harness carries in its history.
+    /// The value has no body: the bytes are already in the harness's history, and only their
+    /// label enters.
+    Imported {
+        source: ImportSource,
+    },
+}
+
+/// Where imported context came from. The import records the label its source held when it
+/// was read, so a replay never reads the source's log.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ImportSource {
+    /// A trajectory of another family, imported at its label as it stood.
+    Session {
+        root: TrajectoryId,
+        trajectory: TrajectoryId,
+    },
+    /// A source whose label is unreadable: its log is gone, or it decides under another
+    /// deployment or principal. It is imported at [`crate::label::Label::bottom`].
+    Floor,
 }
 
 /// The position of a detached body in its family log: the batch sequence number and the
