@@ -2807,21 +2807,26 @@ impl RuntimeEngine {
             .is_some_and(|plan| plan.declares_only())
     }
 
-    /// What this offer's plan asks at most, by its most demanding step, where `auto_apply`
-    /// lets the runtime apply it with rulings only by authorities `rules` accepts. `None` for a
-    /// plan the agent applies itself.
+    /// Of `offers`, the one the runtime applies itself under `auto_apply` with rulings only by
+    /// authorities `rules` accepts: the one whose most demanding step asks the least, and the
+    /// first of those in order. `None` where every plan is the agent's.
     pub(crate) fn auto_applied(
         &self,
         view: &EngineView,
         trajectory: &TrajectoryId,
-        offer: &OfferId,
+        offers: &[OfferId],
         auto_apply: AutoApply,
         rules: impl Fn(&str) -> bool,
-    ) -> Option<Remedy> {
-        parse_offer(offer)
-            .and_then(|offer| self.engine.offer_plan(view, trajectory, &offer))
-            .filter(|plan| plan.auto_applies(auto_apply, |authority| rules(authority.as_str())))
-            .and_then(|plan| plan.steps.iter().map(step_remedy).min())
+    ) -> Option<OfferId> {
+        let parsed: Vec<EngineOfferId> = offers.iter().filter_map(parse_offer).collect();
+        self.engine
+            .auto_applied_plans(view, trajectory, &parsed, auto_apply, |authority| {
+                rules(authority.as_str())
+            })
+            .into_iter()
+            .filter_map(|(offer, plan)| plan.steps.iter().map(step_remedy).min().map(|asks| (asks, offer)))
+            .min_by_key(|(asks, _)| std::cmp::Reverse(*asks))
+            .and_then(|(_, chosen)| offers.iter().find(|offer| parse_offer(offer) == Some(chosen)).cloned())
     }
 
     fn return_policy_of_route(

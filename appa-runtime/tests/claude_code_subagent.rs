@@ -602,26 +602,26 @@ async fn a_parent_that_declared_a_suspicious_floor_takes_the_narrowing_return_at
     .await;
     replay(&runtime, &events[..=ack]).await;
 
-    let read = hook(&events, "PreToolUse", Some("Bash"), true);
-    let (status, answer) = call(&runtime, &read).await;
-    assert_eq!(status, 200);
-    assert_eq!(answer["hookSpecificOutput"]["permissionDecision"], "deny", "{answer}");
-    let reason = answer["hookSpecificOutput"]["permissionDecisionReason"]
-        .as_str()
-        .expect("the block names its offers");
-    let offer = offers(reason)
-        .pop()
-        .expect("the suspicious read is offered for acceptance");
-    let acting_child = Actor {
-        root: root.clone(),
-        child: Some(child.clone()),
-    };
-    let accepted = runtime.execute_remedy(&acting_child, offer).await;
-    assert!(
-        matches!(accepted, RemedyOutcome::Authorized { .. }),
-        "the subagent accepts the narrowing: {accepted:?} (offered by: {reason})"
-    );
-    replay(&runtime, &[read, hook(&events, "PostToolUse", Some("Bash"), true)]).await;
+    // The declared floor holds the suspicious read, so the runtime accepts it at the block.
+    replay(
+        &runtime,
+        &[
+            hook(&events, "PreToolUse", Some("Bash"), true),
+            hook(&events, "PostToolUse", Some("Bash"), true),
+        ],
+    )
+    .await;
+    let narrowed = runtime
+        .audit(&root)
+        .expect("the root audits")
+        .into_iter()
+        .filter(|entry| entry.trajectory == child.0)
+        .filter_map(|entry| match entry.event {
+            AuditEvent::Narrowed { initiator, .. } => Some(initiator),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(narrowed, [Some(appa_runtime_api::Initiator::AutoApply)]);
 
     let stop = child_stop(&events);
     let (status, answer) = call(&runtime, &stop).await;

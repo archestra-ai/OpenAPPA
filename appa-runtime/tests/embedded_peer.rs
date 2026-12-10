@@ -136,7 +136,24 @@ async fn result(runtime: &Runtime, who: Option<&TrajectoryId>, tool: &str, call_
     .await
 }
 
+/// Release the spawn with its child's return crossing as spoken, floored at this session's label.
 async fn release_spawn(runtime: &Runtime) -> appa_runtime_api::SpawnBinding {
+    release_spawn_declaring(
+        runtime,
+        RemedyArguments {
+            label: Some(LabelSpelling::default()),
+            return_schema: None,
+            no_return: false,
+        },
+    )
+    .await
+}
+
+async fn release_spawn_declaring(runtime: &Runtime, arguments: RemedyArguments) -> appa_runtime_api::SpawnBinding {
+    let route = match arguments.no_return {
+        true => Some(appa_runtime_api::OfferedReturn::Void),
+        false => Some(appa_runtime_api::OfferedReturn::AsSpoken),
+    };
     let first = hooks::handle(
         runtime,
         HookEvent::ToolCall {
@@ -155,19 +172,11 @@ async fn release_spawn(runtime: &Runtime) -> appa_runtime_api::SpawnBinding {
     };
     let offer = offers
         .iter()
-        .find(|offer| matches!(offer.returns, Some(appa_runtime_api::OfferedReturn::AsSpoken) | None))
+        .find(|offer| offer.returns == route || offer.returns.is_none())
         .or_else(|| offers.first())
         .expect("the spawn offers a return");
     let declared = runtime
-        .execute_remedy_with(
-            &actor(None),
-            OfferId(offer.id.clone()),
-            RemedyArguments {
-                label: Some(LabelSpelling::default()),
-                return_schema: None,
-                no_return: false,
-            },
-        )
+        .execute_remedy_with(&actor(None), OfferId(offer.id.clone()), arguments)
         .await;
     let RemedyOutcome::Authorized { call: authorized, .. } = declared else {
         panic!("the declaration releases the spawn, got {declared:?}");
@@ -364,11 +373,34 @@ async fn one_call_id_cannot_read_two_messages_and_changed_arguments_refuse() {
     );
 }
 
+/// A child that returns nothing stands under no floor, so a narrowing read reaches its agent.
+async fn open_child_returning_nothing(runtime: &Runtime) {
+    let binding = release_spawn_declaring(
+        runtime,
+        RemedyArguments {
+            label: None,
+            return_schema: None,
+            no_return: true,
+        },
+    )
+    .await;
+    let started = hooks::handle(
+        runtime,
+        HookEvent::ChildStart {
+            root: family(),
+            child: child(),
+            spawn: SpawnRef::Binding(binding),
+        },
+    )
+    .await;
+    assert!(matches!(started, HookDecision::Context { .. }), "{started:?}");
+}
+
 #[tokio::test]
 async fn a_denied_read_stays_listed_and_a_new_call_can_finish_it() {
     let (_dir, runtime) = runtime();
     start(&runtime).await;
-    open_child(&runtime).await;
+    open_child_returning_nothing(&runtime).await;
     let blocked = release(&runtime, None, "narrow", "narrow-new").await;
     let HookDecision::DenyCall { offers, .. } = &blocked else {
         panic!("narrowing blocks until accepted, got {blocked:?}");
@@ -918,7 +950,7 @@ delta = {}"#,
 async fn an_unscoped_output_sanitizer_leaves_a_peer_read_its_stored_body_and_label() {
     let (_dir, runtime) = scrubbed_runtime("");
     start(&runtime).await;
-    open_child(&runtime).await;
+    open_child_returning_nothing(&runtime).await;
     let blocked = release(&runtime, None, "narrow", "narrow-1").await;
     let HookDecision::DenyCall { offers, .. } = &blocked else {
         panic!("narrowing blocks until accepted, got {blocked:?}");
