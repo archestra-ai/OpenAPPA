@@ -89,7 +89,7 @@ async fn named_spawns_wait_together_and_each_child_binds_its_own_fork_and_return
     assert_eq!(bound(&runtime), 2);
 
     // The first fork's floor admits a suspicious return; the parent's trusted label would not.
-    tainted(&runtime, &suspicious_child).await;
+    tainted(&runtime, &suspicious_child, Accepted::AtBlock).await;
     assert!(matches!(
         suspicious_child.on_child_end(Some("from a".to_string())).await,
         Ok(ChildReturnDecision::Returned { value }) if value == "from a"
@@ -192,7 +192,7 @@ async fn two_named_spawns_defer_their_returns_apart() {
     let (second, _) = start(&runtime, "b", SpawnRef::Binding(second)).expect("the second fork binds its child");
     let (first, _) = start(&runtime, "a", SpawnRef::Binding(first)).expect("the first fork binds its child");
     for (child, said) in [(&first, "from a"), (&second, "from b")] {
-        tainted(&runtime, child).await;
+        tainted(&runtime, child, Accepted::ByAgent).await;
         assert!(matches!(
             child.on_child_end(Some(said.to_string())).await,
             Ok(ChildReturnDecision::Deferred)

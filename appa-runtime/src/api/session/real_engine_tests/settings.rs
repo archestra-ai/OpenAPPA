@@ -286,8 +286,9 @@ async fn rulings_and_accept_leaves_every_other_remedy_to_the_agent() {
     }
 }
 
-/// A child reads the settings its family's opening pinned: under `RulingsAndAccept` the
-/// narrowing its floor allows is accepted at its block, under `RulingsOnly` it reaches it.
+/// A child reads the settings its family's opening pinned: under `RulingsAndAccept` its floor
+/// is observed, so a narrowing below it is accepted at its block; under `RulingsOnly` the
+/// floor is held and the narrowing blocks.
 #[tokio::test]
 async fn a_child_inherits_its_familys_settings() {
     for (settings, accepted) in [(observe(), true), (SessionSettings::default(), false)] {
@@ -301,7 +302,7 @@ async fn a_child_inherits_its_familys_settings() {
             &mut session,
             fetch(serde_json::json!({"a": 9})),
             TrajectoryId("cc:root:child".to_string()),
-            floor_trust("suspicious"),
+            floor_trust("trusted"),
         )
         .await;
         assert_eq!(child.settings().expect("the child reads its family"), settings);
@@ -313,6 +314,59 @@ async fn a_child_inherits_its_familys_settings() {
             matches!(decision, ToolCallDecision::Allow { .. }),
             accepted,
             "{settings:?}: {decision:?}"
+        );
+    }
+}
+
+/// A narrowing within the floor a parent declared on its child's return is accepted at the
+/// child's block under either setting, and recorded as the runtime's with no claim on the
+/// offer: the parent already chose to receive that label. The child's return then crosses at
+/// the label it holds.
+#[tokio::test]
+async fn a_narrowing_within_a_declared_floor_is_accepted_at_the_block_under_either_setting() {
+    for settings in [enforce(), SessionSettings::default(), observe()] {
+        let dir = tempfile::tempdir().expect("a temp dir is creatable");
+        let runtime = Runtime::open(config_with(FETCH_AND_SEND, None), dir.path().join("appa.db"), None)
+            .expect("the deployment opens");
+        let mut session = runtime
+            .create_pinned_session(root(), None, settings.clone())
+            .expect("a fresh id opens");
+        let child = open_child_floored(
+            &mut session,
+            fetch(serde_json::json!({"a": 9})),
+            TrajectoryId("cc:child".to_string()),
+            floor_trust("suspicious"),
+        )
+        .await;
+        let decision = child
+            .on_tool_call(taint(serde_json::json!({"a": 2})), false)
+            .await
+            .expect("the call is judged");
+        assert!(
+            matches!(decision, ToolCallDecision::Allow { spawn: None, .. }),
+            "{settings:?}: {decision:?}"
+        );
+        assert_eq!(
+            acceptances(&runtime, "cc:child"),
+            [Some(Initiator::AutoApply)],
+            "{settings:?}"
+        );
+        assert!(!claimed(&child), "{settings:?}: no agent claimed the execution");
+        succeed(&child, taint(serde_json::json!({"a": 2}))).await;
+        assert_eq!(
+            child
+                .on_child_end(Some("done".to_string()))
+                .await
+                .expect("the return is judged"),
+            crate::api::ChildReturnDecision::Returned {
+                value: "done".to_string()
+            },
+            "{settings:?}"
+        );
+        assert_eq!(
+            runtime.status(&root()).expect("the root answers").trust,
+            "suspicious",
+            "{settings:?}: the parent holds what crossed"
         );
     }
 }
