@@ -427,18 +427,13 @@ async fn a_failed_selector_reads_alike_whatever_it_named() {
     assert_eq!(told[0], told[1]);
 }
 
-/// A narrowed session sends to `@team`. Whether the directory resolves it to bob or to dave,
-/// whose lookups both answer 503, the model reads the same bytes through the adapter: the
-/// source and its failure class reach it, the member never does. Bob and carol, whose lookup
-/// answers 404, is a failure only a repair fixes, and the hint says so.
+/// A narrowed session sends to `@team`. Whether the directory resolves it to bob alone, whose
+/// lookup answers 503, or to bob and carol, whose lookup answers 404, the model reads the
+/// same bytes through the adapter; only the host's typed hint tells the two apart.
 #[tokio::test]
-async fn which_members_failed_never_reaches_the_model() {
+async fn which_members_failed_and_how_never_reaches_the_model() {
     let mut rendered = Vec::new();
-    for team in [
-        vec!["slack:U-bob"],
-        vec!["slack:U-dave"],
-        vec!["slack:U-bob", "slack:U-carol"],
-    ] {
+    for team in [vec!["slack:U-bob"], vec!["slack:U-bob", "slack:U-carol"]] {
         let router = Router::new().route(
             "/audience",
             post(move |body: String| {
@@ -446,9 +441,7 @@ async fn which_members_failed_never_reaches_the_model() {
                 async move {
                     let request: serde_json::Value = serde_json::from_str(&body).expect("the request is JSON");
                     match request["artifact"]["member"].as_str() {
-                        Some("slack:U-bob" | "slack:U-dave") => {
-                            (axum::http::StatusCode::SERVICE_UNAVAILABLE, "busy".to_string())
-                        }
+                        Some("slack:U-bob") => (axum::http::StatusCode::SERVICE_UNAVAILABLE, "busy".to_string()),
                         Some(_) => (axum::http::StatusCode::NOT_FOUND, "missing".to_string()),
                         None => (
                             axum::http::StatusCode::OK,
@@ -482,20 +475,19 @@ async fn which_members_failed_never_reaches_the_model() {
         let rendered_for_model = (appa_adapter_claude_code::codec().render)(b"{}", &event, &decision);
         rendered.push((rendered_for_model, *outcomes));
     }
-    let [(bob, bob_hint), (dave, dave_hint), (_, both_hint)] = &rendered[..] else {
-        panic!("every directory was asked");
+    let [(bob, bob_hint), (both, both_hint)] = &rendered[..] else {
+        panic!("both directories were asked");
     };
     assert_eq!(
-        (bob_hint, dave_hint, both_hint),
+        (bob_hint, both_hint),
         (
-            &Some(Outcomes::MissingFact(RetryHint::Later)),
             &Some(Outcomes::MissingFact(RetryHint::Later)),
             &Some(Outcomes::MissingFact(RetryHint::AfterRepair))
         )
     );
     assert_eq!(
         serde_json::to_vec(bob).expect("serializes"),
-        serde_json::to_vec(dave).expect("serializes")
+        serde_json::to_vec(both).expect("serializes")
     );
 }
 

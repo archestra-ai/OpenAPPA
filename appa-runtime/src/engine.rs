@@ -4182,11 +4182,17 @@ impl ValueKind {
 
 /// What a call denied on a fact not obtained reads: which source failed, how, and the next
 /// step. Without them a model retries what only a repair fixes, or gives up on what a retry
-/// would fix.
+/// would fix. An audience source's class and hint follow which members its lookups met,
+/// directory data the model has not seen, so its text depends on its name alone.
 pub(crate) fn unchecked_call(fact: &Unobtained) -> String {
     let source = match fact {
         Unobtained::Annotator { name, class } => format!("annotator {name} gave no answer ({class})"),
-        Unobtained::AudienceSource { name, class } => format!("audience source {name} gave no answer ({class})"),
+        Unobtained::AudienceSource { name, .. } => {
+            return format!(
+                "[appa] this call was not checked: audience source {name} gave no answer. Make the same call \
+                 again later; if it keeps failing, the deployment needs attention."
+            );
+        }
         Unobtained::Sanitizer {
             name,
             class: Some(class),
