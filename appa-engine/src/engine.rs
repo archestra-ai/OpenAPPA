@@ -831,20 +831,29 @@ impl Engine {
             .map(|recorded| recorded.plan.clone())
     }
 
-    /// The plan of one recorded offer of `trajectory`, where the runtime applies it at its block
-    /// under `auto_apply` with rulings only by authorities `rules` accepts.
-    pub fn auto_applied_plan(
+    /// Of `offers` recorded on `trajectory`, each whose plan the runtime applies at its block
+    /// under `auto_apply` with rulings only by authorities `rules` accepts, in the given order.
+    pub fn auto_applied_plans(
         &self,
         view: &EngineView,
         trajectory: &TrajectoryId,
-        offer: &crate::value::OfferId,
+        offers: &[crate::value::OfferId],
         auto_apply: appa_runtime_api::AutoApply,
         rules: impl Fn(&AuthorityName) -> bool,
-    ) -> Option<plan::ExecutableRemedyPlan> {
-        let views = view.views(trajectory)?;
-        let plan = views.offer(offer)?.plan.clone();
+    ) -> Vec<(crate::value::OfferId, plan::ExecutableRemedyPlan)> {
+        let Some(views) = view.views(trajectory) else {
+            return Vec::new();
+        };
         let declared = plan::declared_floor(&self.registry, &views);
-        plan.auto_applies(auto_apply, declared.as_ref(), rules).then_some(plan)
+        // No operation pins directory answers here: an acceptance that needs one is the agent's.
+        let no_expansions = Expansions::default();
+        let audience = self.registry.audience();
+        let context = MembershipContext::new(audience.within_assertions(), audience.providers(), &no_expansions);
+        offers
+            .iter()
+            .filter_map(|offer| Some((*offer, views.offer(offer)?.plan.clone())))
+            .filter(|(_, plan)| plan.auto_applies(auto_apply, declared.as_ref(), &context, &rules))
+            .collect()
     }
 
     /// Where one fork stands: never prepared, prepared and open for binding,

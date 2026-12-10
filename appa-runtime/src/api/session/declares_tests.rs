@@ -731,17 +731,26 @@ async fn deferred_child(runtime: &Runtime) -> Session {
         .expect("the fork binds and the child opens")
 }
 
-/// Run `taint` in `child`, its narrowing accepted: by the agent where the block reaches it, or
-/// at the block by the runtime where the child's declared floor holds it.
-async fn tainted(runtime: &Runtime, child: &Session) {
+/// Who accepts a narrowing: the agent, executing the offer its block shows, or the runtime at
+/// the block, where a floor declared on the child's return holds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Accepted {
+    ByAgent,
+    AtBlock,
+}
+
+/// Run `taint` in `child`, its narrowing accepted as `accepted` says it is.
+async fn tainted(runtime: &Runtime, child: &Session, accepted: Accepted) {
     let taint = call("taint", 1);
-    let released = match child
-        .on_tool_call_identified(taint.clone(), Some("toolu-c1".to_string()), None, None)
-        .await
-        .expect("the child's call is judged")
-    {
-        ToolCallDecision::Allow { .. } => "toolu-c1",
-        ToolCallDecision::Deny { offers, .. } => {
+    let released = match (
+        accepted,
+        child
+            .on_tool_call_identified(taint.clone(), Some("toolu-c1".to_string()), None, None)
+            .await
+            .expect("the child's call is judged"),
+    ) {
+        (Accepted::AtBlock, ToolCallDecision::Allow { .. }) => "toolu-c1",
+        (Accepted::ByAgent, ToolCallDecision::Deny { offers, .. }) => {
             let log = runtime.inner.log(&root()).expect("the log reads");
             let narrowing =
                 crate::engine::resolve_rendered(&log, &OfferId(offers[0].id.clone())).expect("the offer resolves");
@@ -757,6 +766,7 @@ async fn tainted(runtime: &Runtime, child: &Session) {
             ));
             "toolu-c2"
         }
+        (accepted, decision) => panic!("the narrowing is accepted {accepted:?}, got {decision:?}"),
     };
     child
         .on_tool_result_identified(
@@ -782,7 +792,7 @@ fn crossings(runtime: &Runtime) -> usize {
 async fn a_deferred_child_that_narrowed_is_answered_deferred_at_its_stop_and_nothing_crosses() {
     let Deployed { runtime, .. } = deployed(false);
     let child = deferred_child(&runtime).await;
-    tainted(&runtime, &child).await;
+    tainted(&runtime, &child, Accepted::ByAgent).await;
     assert!(matches!(
         child.on_child_end(Some("the answer".to_string())).await,
         Ok(ChildReturnDecision::Deferred)
@@ -809,6 +819,56 @@ async fn a_deferred_child_that_narrowed_is_answered_deferred_at_its_stop_and_not
     ));
     assert_eq!(deferred_returns(&runtime), 1);
     assert_eq!(crossings(&runtime), 0);
+}
+
+/// An attested return leaves trust unbound by the floor, but the attestation still needs its
+/// `from`. A narrowing that keeps it is accepted at the block; one below it would leave no
+/// return to deliver, so it reaches the agent with its acceptance, and the child's answer still
+/// crosses.
+#[tokio::test]
+async fn a_narrowing_the_declared_return_cannot_deliver_from_reaches_the_agent() {
+    let Deployed { runtime, .. } = deployed_serving(&format!(
+        "[policy]\nversion = 2\ntrust_chain = [\"untrusted\", \"suspicious\", \"trusted\"]\n{}\n\
+         [[policy.tool]]\nname = \"poison\"\nparameters = {{ type = \"object\", properties = {{ a = {{ type = \"integer\" }} }} }}\n\
+         delta = {{ trust = \"untrusted\" }}\n{ATTEST}{DEPLOYMENT}",
+        TOOLS.trim_start_matches("\n[policy]\nversion = 2\n")
+    ));
+    let declared = session(&runtime)
+        .on_spawn_declaring(
+            call("fetch", 1),
+            Some("toolu-1".to_string()),
+            SpawnNaming::Unnamed,
+            None,
+            DeclaredReturn::Arguments(attested()),
+        )
+        .await;
+    let (child, _) = session(&runtime)
+        .start_child(
+            TrajectoryId("cc:root:child".to_string()),
+            SpawnRef::Binding(binding(declared)),
+        )
+        .expect("the attested child opens");
+
+    assert!(matches!(
+        child
+            .on_tool_call_identified(call("taint", 1), Some("toolu-c1".to_string()), None, None)
+            .await,
+        Ok(ToolCallDecision::Allow { spawn: None, .. })
+    ));
+    let poisoned = child
+        .on_tool_call_identified(call("poison", 1), Some("toolu-c2".to_string()), None, None)
+        .await
+        .expect("the child's call is judged");
+    let ToolCallDecision::Deny { offers, outcomes, .. } = &poisoned else {
+        panic!("the undeliverable narrowing reaches the agent: {poisoned:?}");
+    };
+    assert_eq!(offers.len(), 1, "the acceptance stays the agent's: {offers:?}");
+    assert_eq!(outcomes.deciding(), appa_runtime_api::Outcome::Consent);
+
+    assert!(matches!(
+        child.on_child_end(Some(r#"{"days":3}"#.to_string())).await,
+        Ok(ChildReturnDecision::Returned { .. })
+    ));
 }
 
 #[tokio::test]
@@ -896,7 +956,7 @@ fn parent() -> Actor {
 /// A child that narrowed and stopped under a deferred return, and what its parent is told.
 async fn deferred_answer(runtime: &Runtime) -> (Session, crate::api::DeferredReturnNotice) {
     let child = deferred_child(runtime).await;
-    tainted(runtime, &child).await;
+    tainted(runtime, &child, Accepted::ByAgent).await;
     assert!(matches!(
         child.on_child_end(Some("the answer".to_string())).await,
         Ok(ChildReturnDecision::Deferred)
@@ -1204,7 +1264,7 @@ async fn a_fan_out_spawn_with_deferred_return_crosses_clean_children_and_freezes
     );
     assert_eq!(crossings(&runtime), 1);
 
-    tainted(&runtime, &first_narrowing).await;
+    tainted(&runtime, &first_narrowing, Accepted::ByAgent).await;
     assert_eq!(
         first_narrowing
             .on_child_end(Some("first tainted output".to_string()))
@@ -1212,7 +1272,7 @@ async fn a_fan_out_spawn_with_deferred_return_crosses_clean_children_and_freezes
             .expect("first narrowing fan-out child finishes"),
         ChildReturnDecision::Deferred
     );
-    tainted(&runtime, &second_narrowing).await;
+    tainted(&runtime, &second_narrowing, Accepted::ByAgent).await;
     assert_eq!(
         second_narrowing
             .on_child_end(Some("second tainted output".to_string()))
@@ -1615,7 +1675,7 @@ async fn fan_out_declarations_bind_to_their_call_id_and_refused_launches_leave_n
             SpawnRef::FanOut(prompt_x),
         )
         .expect("wf-x child opens");
-    tainted(&runtime, &child_x).await;
+    tainted(&runtime, &child_x, Accepted::AtBlock).await;
     assert_eq!(
         child_x
             .on_child_end(Some("suspicious result".to_string()))

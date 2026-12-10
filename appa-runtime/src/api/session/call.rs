@@ -405,23 +405,30 @@ impl Session {
             .filter(|offer| offer.returns.is_none() && offer.input_sanitizer.is_none())
             .map(|offer| OfferId(offer.id.clone()))
             .collect();
-        if eligible.is_empty() {
+        // With no stock approve, only an acceptance within a floor declared on this trajectory's
+        // return can qualify under `RulingsOnly`; a root has none, so it skips the store read.
+        let floor_only =
+            auto_apply == appa_runtime_api::AutoApply::RulingsOnly && !deployment.externals.has_stock_approve();
+        if eligible.is_empty() || (floor_only && self.trajectory == self.root) {
             return Ok(None);
         }
         self.with_view(|context| {
-            Ok(crate::engine::resolve_rendered_all(context.log, &eligible)
+            let declared = matches!(
+                context.engine().return_policy_of(context.view, &self.trajectory),
+                Some(appa_engine::fact::ReturnPolicy::Crossing(_))
+            );
+            if floor_only && !declared {
+                return Ok(None);
+            }
+            let resolved: Vec<OfferId> = crate::engine::resolve_rendered_all(context.log, &eligible)
                 .into_iter()
                 .flatten()
-                .filter_map(|offer| {
-                    context
-                        .engine()
-                        .auto_applied(context.view, &self.trajectory, &offer, auto_apply, |authority| {
-                            deployment.externals.is_stock_approve(authority)
-                        })
-                        .map(|asks| (asks, offer))
-                })
-                .min_by_key(|(asks, _)| std::cmp::Reverse(*asks))
-                .map(|(_, offer)| offer))
+                .collect();
+            Ok(context
+                .engine()
+                .auto_applied(context.view, &self.trajectory, &resolved, auto_apply, |authority| {
+                    deployment.externals.is_stock_approve(authority)
+                }))
         })
     }
 

@@ -187,23 +187,21 @@ impl Session {
         deferred_or(deferral, decided)
     }
 
-    /// Under `RulingsAndAccept`, as the snapshot that decided the result read it, a staged result whose block offers a plan the family lets the
-    /// runtime apply itself ([`Session::auto_applied_offer`]) is settled through the same
-    /// execution an agent's plan takes, and its admitted value delivered: the agent sees the
-    /// value, never the block. A plan that was not applied lost a race, and its block stands as
-    /// decided. An operational failure to apply it refuses the report.
+    /// A staged result whose block offers a plan the runtime applies itself under `auto_apply`,
+    /// as the snapshot that decided the result read it ([`Session::auto_applied_offer`]), is
+    /// settled through the same execution an agent's plan takes, and its admitted value
+    /// delivered: the agent sees the value, never the block. A plan that was not applied lost a
+    /// race, and its block stands as decided. An operational failure to apply it refuses the
+    /// report.
     async fn accept_staged(
         &self,
         decided: ToolResultDecision,
         auto_apply: AutoApply,
     ) -> Result<ToolResultDecision, EventError> {
-        let (
-            AutoApply::RulingsAndAccept,
-            ToolResultDecision::Replace {
-                presentation: Some(presentation),
-                ..
-            },
-        ) = (auto_apply, &decided)
+        let ToolResultDecision::Replace {
+            presentation: Some(presentation),
+            ..
+        } = &decided
         else {
             return Ok(decided);
         };

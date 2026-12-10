@@ -708,34 +708,55 @@ fn staged_config(url: &str, desk: &str, vet: bool) -> Config {
     ))
 }
 
-/// A child whose return its parent floored at `public` and `trust`: its `leak` blocks until the
-/// agent routes the result through `scrub`, and the result is staged with the trust `scrub`
-/// leaves.
-async fn staged_in_child(runtime: &Runtime, settings: SessionSettings, trust: &str) -> ToolResultDecision {
+/// Where `leak` is staged: in the root, which no floor bounds, or in a child whose return its
+/// parent floored at `public` and `trust`.
+#[derive(Clone, Copy)]
+enum StagedIn<'a> {
+    Root,
+    Child { trust: &'a str },
+}
+
+impl StagedIn<'_> {
+    fn trajectory(self) -> TrajectoryId {
+        match self {
+            StagedIn::Root => root(),
+            StagedIn::Child { .. } => TrajectoryId("cc:child".to_string()),
+        }
+    }
+}
+
+/// `leak` blocks until the agent routes the result through `scrub`, and the result is staged
+/// with the trust `scrub` leaves.
+async fn staged(runtime: &Runtime, settings: SessionSettings, at: StagedIn<'_>) -> ToolResultDecision {
     let auto_apply = settings.auto_apply;
     let mut session = runtime
         .create_pinned_session(root(), None, settings)
         .expect("a fresh id opens");
-    let child_id = TrajectoryId("cc:child".to_string());
-    let child = open_child_floored(
-        &mut session,
-        fetch(serde_json::json!({})),
-        child_id.clone(),
-        crate::engine::LabelSpelling {
-            trust: Some(trust.to_string()),
-            audience: Some(vec!["public".to_string()]),
-        },
-    )
-    .await;
-    let blocked = child.on_tool_call(leak(), false).await.expect("the call is judged");
-    // Each plan stands beside the `desk` ruling. The acceptance, offered only where the floor
-    // is observed, ranks before the sanitizers' settlements, which follow in name order.
+    let stager = match at {
+        StagedIn::Root => session,
+        StagedIn::Child { trust } => {
+            open_child_floored(
+                &mut session,
+                fetch(serde_json::json!({})),
+                at.trajectory(),
+                crate::engine::LabelSpelling {
+                    trust: Some(trust.to_string()),
+                    audience: Some(vec!["public".to_string()]),
+                },
+            )
+            .await
+        }
+    };
+    let blocked = stager.on_tool_call(leak(), false).await.expect("the call is judged");
+    // Each plan stands beside the `desk` ruling. The acceptance, offered where no floor binds or
+    // the floor is observed, ranks before the sanitizers' settlements, which follow in name
+    // order.
     let ToolCallDecision::Deny { offers, .. } = &blocked else {
         panic!("the call blocks: {blocked:?}");
     };
-    let scrub = match auto_apply {
-        AutoApply::RulingsAndAccept => offers.get(1),
-        AutoApply::RulingsOnly => offers.first(),
+    let scrub = match (at, auto_apply) {
+        (StagedIn::Root, _) | (_, AutoApply::RulingsAndAccept) => offers.get(1),
+        (StagedIn::Child { .. }, AutoApply::RulingsOnly) => offers.first(),
     }
     .unwrap_or_else(|| panic!("the scrub route is offered: {offers:?}"));
     let offer = runtime
@@ -743,14 +764,14 @@ async fn staged_in_child(runtime: &Runtime, settings: SessionSettings, trust: &s
         .expect("the quoted id resolves")
         .0;
     assert!(matches!(
-        child.on_remedy(offer, RemedyArguments::default(), None, None).await,
+        stager.on_remedy(offer, RemedyArguments::default(), None, None).await,
         Ok(RemedyDecision::Authorized { .. })
     ));
     assert!(matches!(
-        child.on_tool_call(leak(), false).await,
+        stager.on_tool_call(leak(), false).await,
         Ok(ToolCallDecision::Allow { spawn: None, .. })
     ));
-    child
+    stager
         .on_tool_result(
             leak(),
             ToolOutcome::Success {
@@ -761,27 +782,37 @@ async fn staged_in_child(runtime: &Runtime, settings: SessionSettings, trust: &s
         .expect("the outcome is delivered")
 }
 
-/// Under `RulingsAndAccept` a staged result whose block offers only the acceptance of its
-/// residual narrowing is accepted at the result: the derivation is delivered, and the
-/// acceptance is on the record. Under `RulingsOnly` the same stage reaches the agent.
+/// A staged result whose block offers only the acceptance of its residual narrowing is
+/// accepted at the result where the family accepts any narrowing, or where the floor the
+/// parent declared on the child's return holds it: the derivation is delivered, and the
+/// acceptance is on the record. Under `RulingsOnly`, the same stage in a root, which no floor
+/// bounds, reaches the agent.
 #[tokio::test]
-async fn a_staged_narrowing_is_accepted_at_the_result_only_under_rulings_and_accept() {
+async fn a_staged_narrowing_is_accepted_at_the_result_where_a_declared_floor_or_the_family_allows_it() {
     let url = stub(serde_json::json!({"body": "scrubbed"})).await;
     let desk = stub(serde_json::json!({"ruling": "approve"})).await;
-    for (settings, accepted) in [(observe(), true), (SessionSettings::default(), false)] {
+    let child = StagedIn::Child { trust: "suspicious" };
+    for (settings, at, accepted) in [
+        (observe(), child, true),
+        (SessionSettings::default(), child, true),
+        (observe(), StagedIn::Root, true),
+        (SessionSettings::default(), StagedIn::Root, false),
+    ] {
         let dir = tempfile::tempdir().expect("a temp dir is creatable");
         let runtime = Runtime::open(staged_config(&url, &desk, false), dir.path().join("appa.db"), None)
             .expect("the deployment opens");
-        let decided = staged_in_child(&runtime, settings.clone(), "suspicious").await;
+        let decided = staged(&runtime, settings.clone(), at).await;
+        let stager = at.trajectory();
         match accepted {
             true => {
                 assert_eq!(
                     decided,
                     ToolResultDecision::Deliver {
                         value: "scrubbed".to_string()
-                    }
+                    },
+                    "{settings:?} in {stager:?}"
                 );
-                assert_eq!(acceptances(&runtime, "cc:child"), [Some(Initiator::AutoApply)]);
+                assert_eq!(acceptances(&runtime, &stager.0), [Some(Initiator::AutoApply)]);
             }
             false => {
                 let ToolResultDecision::Replace {
@@ -796,22 +827,18 @@ async fn a_staged_narrowing_is_accepted_at_the_result_only_under_rulings_and_acc
                     presentation.outcomes.map(|outcomes| outcomes.deciding()),
                     Some(Outcome::Consent)
                 );
-                assert_eq!(acceptances(&runtime, "cc:child"), []);
+                assert_eq!(acceptances(&runtime, &stager.0), []);
                 // The agent's own execution of the same plan delivers the same value, recorded
                 // as the agent's.
-                let child = Actor {
-                    root: root(),
-                    child: Some(TrajectoryId("cc:child".to_string())),
-                };
                 assert_eq!(
                     runtime
-                        .execute_remedy(&child, OfferId(presentation.offers[0].id.clone()))
+                        .execute_remedy(&the_root(), OfferId(presentation.offers[0].id.clone()))
                         .await,
                     crate::api::RemedyOutcome::Returned {
                         value: "scrubbed".to_string()
                     }
                 );
-                assert_eq!(acceptances(&runtime, "cc:child"), [Some(Initiator::Agent)]);
+                assert_eq!(acceptances(&runtime, &stager.0), [Some(Initiator::Agent)]);
             }
         }
     }
@@ -828,7 +855,7 @@ async fn a_staged_result_below_its_floor_reaches_the_agent_only_under_rulings_on
         let dir = tempfile::tempdir().expect("a temp dir is creatable");
         let runtime = Runtime::open(staged_config(&url, &desk, true), dir.path().join("appa.db"), None)
             .expect("the deployment opens");
-        let decided = staged_in_child(&runtime, settings.clone(), "trusted").await;
+        let decided = staged(&runtime, settings.clone(), StagedIn::Child { trust: "trusted" }).await;
         match settings.auto_apply {
             AutoApply::RulingsAndAccept => {
                 assert_eq!(

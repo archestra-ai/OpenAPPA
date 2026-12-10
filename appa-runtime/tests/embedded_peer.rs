@@ -373,13 +373,10 @@ async fn one_call_id_cannot_read_two_messages_and_changed_arguments_refuse() {
     );
 }
 
-#[tokio::test]
-async fn a_denied_read_stays_listed_and_a_new_call_can_finish_it() {
-    let (_dir, runtime) = runtime();
-    start(&runtime).await;
-    // A child that returns nothing stands under no floor, so its narrowing read reaches it.
+/// A child that returns nothing stands under no floor, so a narrowing read reaches its agent.
+async fn open_child_returning_nothing(runtime: &Runtime) {
     let binding = release_spawn_declaring(
-        &runtime,
+        runtime,
         RemedyArguments {
             label: None,
             return_schema: None,
@@ -388,7 +385,7 @@ async fn a_denied_read_stays_listed_and_a_new_call_can_finish_it() {
     )
     .await;
     let started = hooks::handle(
-        &runtime,
+        runtime,
         HookEvent::ChildStart {
             root: family(),
             child: child(),
@@ -397,6 +394,13 @@ async fn a_denied_read_stays_listed_and_a_new_call_can_finish_it() {
     )
     .await;
     assert!(matches!(started, HookDecision::Context { .. }), "{started:?}");
+}
+
+#[tokio::test]
+async fn a_denied_read_stays_listed_and_a_new_call_can_finish_it() {
+    let (_dir, runtime) = runtime();
+    start(&runtime).await;
+    open_child_returning_nothing(&runtime).await;
     let blocked = release(&runtime, None, "narrow", "narrow-new").await;
     let HookDecision::DenyCall { offers, .. } = &blocked else {
         panic!("narrowing blocks until accepted, got {blocked:?}");
@@ -946,7 +950,7 @@ delta = {}"#,
 async fn an_unscoped_output_sanitizer_leaves_a_peer_read_its_stored_body_and_label() {
     let (_dir, runtime) = scrubbed_runtime("");
     start(&runtime).await;
-    open_child(&runtime).await;
+    open_child_returning_nothing(&runtime).await;
     let blocked = release(&runtime, None, "narrow", "narrow-1").await;
     let HookDecision::DenyCall { offers, .. } = &blocked else {
         panic!("narrowing blocks until accepted, got {blocked:?}");
@@ -978,8 +982,27 @@ async fn an_unscoped_output_sanitizer_leaves_a_peer_read_its_stored_body_and_lab
         )
         .await
         .expect("the read is admissible under an unscoped output sanitizer");
-    // The child's floor, the parent's own label, holds the narrowing, so the runtime accepts it
-    // and delivers the stored body rather than a sanitized one.
+    let HookDecision::DenyCall { offers, .. } = &read.decision else {
+        panic!("the internal message narrows the public child, got {:?}", read.decision);
+    };
+    assert_eq!(
+        offers.len(),
+        1,
+        "the read offers its acceptance and no sanitized delivery: {offers:?}"
+    );
+    let accepted = runtime
+        .execute_remedy(&actor(Some(&child())), OfferId(offers[0].id.clone()))
+        .await;
+    assert!(matches!(accepted, RemedyOutcome::Authorized { .. }), "{accepted:?}");
+    let read = runtime
+        .read_embedded_peer(
+            &actor(Some(&child())),
+            "read-1",
+            &notice.id,
+            call("read", json!({"message_id": notice.id.as_str()})),
+        )
+        .await
+        .expect("the accepted read admits");
     assert_eq!(
         read.decision,
         HookDecision::DeliverValue {

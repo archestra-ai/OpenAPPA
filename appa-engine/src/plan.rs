@@ -148,13 +148,15 @@ impl ExecutableRemedyPlan {
     /// May the runtime apply this plan at its block, under `auto_apply`, with rulings only by
     /// authorities `rules` accepts? Such a plan treats no result, rewrites no argument and
     /// declares no return. Under [`AutoApply::RulingsOnly`] it accepts a narrowing only within
-    /// `declared`, the floor the parent declared on this trajectory's return: the parent already
+    /// `declared`, the floor the parent declared on this trajectory's return, and only where
+    /// that return can still be delivered from the narrowed label: the parent already
     /// chose to receive that label, so the block would only stall a child, often a background
     /// one, on a choice made for it.
     pub(crate) fn auto_applies(
         &self,
         auto_apply: AutoApply,
         declared: Option<&Floor>,
+        context: &MembershipContext<'_>,
         rules: impl Fn(&AuthorityName) -> bool,
     ) -> bool {
         !self.steps.is_empty()
@@ -162,7 +164,7 @@ impl ExecutableRemedyPlan {
                 RemedyStep::Authorize(authority) => rules(authority),
                 RemedyStep::Accept(narrowing) => match auto_apply {
                     AutoApply::RulingsAndAccept => true,
-                    AutoApply::RulingsOnly => declared.is_some_and(|floor| floor.holds(&narrowing.to)),
+                    AutoApply::RulingsOnly => declared.is_some_and(|floor| floor.delivers(&narrowing.to, context)),
                 },
                 RemedyStep::Withhold | RemedyStep::Sanitize(_) | RemedyStep::Derive(_) | RemedyStep::Return(_) => false,
             })
@@ -1369,6 +1371,18 @@ impl Floor {
         let audience_holds = matches!(self.raised, Some(crate::authority::Transition::Audience { .. }))
             || meet.audience == self.label.audience;
         trust_holds && audience_holds
+    }
+
+    /// Can a return under this floor still be delivered from `label`? It must hold the floor,
+    /// and the fork's sanitizer must still admit it: the floor leaves the raised dimension
+    /// unbound, but the derivation keeps its `from`. Membership the policy facts alone do not
+    /// settle counts as undelivered.
+    pub(crate) fn delivers(&self, label: &Label, context: &MembershipContext<'_>) -> bool {
+        self.holds(label)
+            && self
+                .raised
+                .as_ref()
+                .is_none_or(|raised| raised.admits(label, context) == crate::label::Evaluation::Holds)
     }
 }
 
@@ -4741,6 +4755,7 @@ mod tests {
         let declare = || RemedyStep::Return(ReturnRoute::Raw);
         let within = Floor::new(Label::new(SUSPICIOUS, Audience::public()), None);
         let above = Floor::new(Label::new(TRUSTED, Audience::public()), None);
+        let parts = crate::label::TestContext::default();
         // (steps, under rulings only, under rulings only within a declared floor, under rulings
         // and accept)
         let table = [
@@ -4772,25 +4787,49 @@ mod tests {
             };
             let rules = |authority: &AuthorityName| authority.as_str() == "stock";
             assert_eq!(
-                plan.auto_applies(AutoApply::RulingsOnly, None, rules),
+                plan.auto_applies(AutoApply::RulingsOnly, None, &parts.context(), rules),
                 rulings_only,
                 "{steps:?} under rulings only"
             );
             assert_eq!(
-                plan.auto_applies(AutoApply::RulingsOnly, Some(&above), rules),
+                plan.auto_applies(AutoApply::RulingsOnly, Some(&above), &parts.context(), rules),
                 rulings_only,
                 "{steps:?} under rulings only, below the declared floor"
             );
             assert_eq!(
-                plan.auto_applies(AutoApply::RulingsOnly, Some(&within), rules),
+                plan.auto_applies(AutoApply::RulingsOnly, Some(&within), &parts.context(), rules),
                 rulings_only_within,
                 "{steps:?} under rulings only, within the declared floor"
             );
             assert_eq!(
-                plan.auto_applies(AutoApply::RulingsAndAccept, None, rules),
+                plan.auto_applies(AutoApply::RulingsAndAccept, None, &parts.context(), rules),
                 rulings_and_accept,
                 "{steps:?} under rulings and accept"
             );
         }
+        // A fork's sanitizer leaves trust unbound by the floor, but its `from` still decides
+        // whether the return can be delivered from the narrowed label.
+        let routed = |from_floor| {
+            Floor::new(
+                Label::new(TRUSTED, Audience::public()),
+                Some(crate::authority::Transition::Trust {
+                    from_floor,
+                    to: TRUSTED,
+                }),
+            )
+        };
+        let plan = ExecutableRemedyPlan {
+            id: PlanId::new(0),
+            steps: vec![accept()],
+            required: Vec::new(),
+        };
+        let rules = |_: &AuthorityName| false;
+        assert!(plan.auto_applies(
+            AutoApply::RulingsOnly,
+            Some(&routed(SUSPICIOUS)),
+            &parts.context(),
+            rules
+        ));
+        assert!(!plan.auto_applies(AutoApply::RulingsOnly, Some(&routed(TRUSTED)), &parts.context(), rules));
     }
 }
