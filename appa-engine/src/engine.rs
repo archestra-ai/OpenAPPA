@@ -1400,10 +1400,7 @@ impl ActEvidence {
 /// missing ones come back as the runtime's ask. Planning under partial answers would silently
 /// drop plans; the ask keeps the menu complete and the consultation deterministic.
 fn require_atoms(act: &ActEvidence, atoms: impl IntoIterator<Item = SymbolicAtom>) -> Result<(), TransitionError> {
-    let mut needed: Vec<SymbolicAtom> = atoms
-        .into_iter()
-        .filter(|atom| !act.expansions.answered(atom))
-        .collect();
+    let mut needed: Vec<SymbolicAtom> = atoms.into_iter().filter(|atom| !act.expansions.settled(atom)).collect();
     if needed.is_empty() {
         return Ok(());
     }
