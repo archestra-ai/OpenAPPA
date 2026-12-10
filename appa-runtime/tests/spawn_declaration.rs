@@ -467,6 +467,83 @@ async fn a_lower_trust_floor_declared_ahead_lets_a_subagent_whose_trust_drops_re
     );
 }
 
+/// The floor at the lowest trust and audience `self`, spelled as the spawn block offers it.
+const SELF_FLOOR: &str = "{trust: \"suspicious\", audience: [\"self\"]}";
+
+/// A subagent's private read, declared ahead under `trust` and `audience`: its runtime and the
+/// read's hook answer.
+async fn private_read_under(trust: &str, audience: &str) -> (Runtime, serde_json::Value) {
+    let runtime = deployment("delta = { trust = \"suspicious\", audience = [\"self\"] }");
+    let events = events();
+    let spawn = hook(&events, "PreToolUse", "Agent", false);
+    control_hook(
+        &runtime,
+        &spawn,
+        serde_json::json!({ "trust": trust, "audience": [audience] }),
+    )
+    .await;
+    let declared = declare_ahead(
+        &runtime,
+        &actor_of(&spawn),
+        ahead(LabelArgs {
+            trust: Some(trust.to_string()),
+            audience: Some(vec![audience.to_string()]),
+        }),
+    )
+    .await;
+    assert!(matches!(declared, RemedyOutcome::Returned { .. }), "{declared:?}");
+    assert!(matches!(
+        hooks::handle(&runtime, parsed(&spawn)).await,
+        HookDecision::AllowCall { spawn: Some(_) }
+    ));
+    let (status, answer) = claude_hook(&runtime, &lifecycle(&events, "SubagentStart")).await;
+    assert_eq!(status, 200, "{answer}");
+    let (_, answer) = claude_hook(&runtime, &hook(&events, "PreToolUse", "Bash", true)).await;
+    (runtime, answer)
+}
+
+/// A subagent that reads private data, such as an internal site. The spawn block offers the
+/// floor at audience `self`. A subagent declared under `public` cannot take the read and names
+/// that floor for its parent; declared under it, the subagent takes the read.
+#[tokio::test]
+async fn a_subagent_below_its_floor_names_the_floor_that_admits_its_read() {
+    let runtime = deployment("delta = { trust = \"suspicious\", audience = [\"self\"] }");
+    let spawn = hook(&events(), "PreToolUse", "Agent", false);
+    let HookDecision::DenyCall { feedback, .. } = hooks::handle(&runtime, parsed(&spawn)).await else {
+        panic!("an undeclared spawn is blocked");
+    };
+    assert!(
+        feedback.contains(&format!("execute_remedy_plan(label: {SELF_FLOOR})")),
+        "the block offers the audience-lowered floor as a ready call: {feedback}"
+    );
+
+    let (_, answer) = private_read_under("suspicious", "public").await;
+    let reason = answer["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .expect("the read below the floor is blocked");
+    assert!(
+        reason.contains(SELF_FLOOR),
+        "the block names the floor the parent should declare: {reason}"
+    );
+    assert!(
+        offers(reason).is_empty(),
+        "the named floor is advice to relay, not an offer: {reason}"
+    );
+
+    let (runtime, answer) = private_read_under("suspicious", "self").await;
+    let reason = answer["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .expect("the read is blocked with its offers");
+    let read = hook(&events(), "PreToolUse", "Bash", true);
+    let accepted = runtime
+        .execute_remedy(
+            &actor_of(&read),
+            offers(reason).pop().expect("the named floor admits the narrowing"),
+        )
+        .await;
+    assert!(matches!(accepted, RemedyOutcome::Authorized { .. }), "{accepted:?}");
+}
+
 /// `claude -p` running a `Workflow` script that starts subagents: a fan-out spawn.
 fn workflow_events() -> Vec<serde_json::Value> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hooks-workflow-pipeline.jsonl");
