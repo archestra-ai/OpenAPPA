@@ -910,6 +910,7 @@ static NO_ANSWER_CLASS: Table = Table {
         ("dismissed", Rule::Keep),
         ("non_success", Rule::Table(&NON_SUCCESS)),
         ("timeout", Rule::Keep),
+        ("saturated", Rule::Keep),
         ("transport", Rule::Keep),
         ("malformed", Rule::Keep),
         ("oversized", Rule::Keep),
@@ -982,6 +983,43 @@ external_table!(
     Class::Context
 );
 
+/// As with the external tables, the role says which registry `name` belongs to.
+macro_rules! unobtained_table {
+    ($ident:ident, $name:literal, $class:expr) => {
+        static $ident: Table = Table {
+            name: $name,
+            entries: &[
+                ("kind", Rule::Keep),
+                ("role", Rule::Keep),
+                ("name", Rule::Token($class)),
+                ("class", Rule::Table(&NO_ANSWER_CLASS)),
+                ("retry", Rule::Keep),
+            ],
+        };
+    };
+}
+
+unobtained_table!(
+    UNOBTAINED_ANNOTATOR,
+    "RuntimeEvent::Unobtained(annotator)",
+    Class::Annotator
+);
+unobtained_table!(
+    UNOBTAINED_SOURCE,
+    "RuntimeEvent::Unobtained(audience_source)",
+    Class::Source
+);
+unobtained_table!(
+    UNOBTAINED_SANITIZER,
+    "RuntimeEvent::Unobtained(sanitizer)",
+    Class::Sanitizer
+);
+
+static UNOBTAINED_UNNAMED: Table = Table {
+    name: "RuntimeEvent::Unobtained",
+    entries: &[("kind", Rule::Keep), ("role", Rule::Keep), ("retry", Rule::Keep)],
+};
+
 static CONTROL_CALL: Table = Table {
     name: "ControlCall",
     entries: &[
@@ -1033,6 +1071,13 @@ pub(crate) fn event_table(event: &Value) -> Option<&'static Table> {
         "control" => Some(&CONTROL_EVENT),
         "policy_published" => Some(&POLICY_PUBLISHED_EVENT),
         "store_error" => Some(&STORE_ERROR_EVENT),
+        "unobtained" => match event.get("role")?.as_str()? {
+            "annotator" => Some(&UNOBTAINED_ANNOTATOR),
+            "audience_source" => Some(&UNOBTAINED_SOURCE),
+            "sanitizer" => Some(&UNOBTAINED_SANITIZER),
+            "audience_evidence" | "session_busy" => Some(&UNOBTAINED_UNNAMED),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -1045,7 +1090,7 @@ mod tests {
 
     use crate::events::{
         ControlCall, ControlOutcome, ExternalOutcome, ExternalRole, HookKind, HookOutcome, NoAnswerClass, RuntimeEvent,
-        StoreOperation,
+        StoreOperation, Unobtained,
     };
     use crate::yell::strip::strip;
     use crate::yell::tokens::{Mode, Tokens};
@@ -1116,6 +1161,23 @@ mod tests {
                 operation: StoreOperation::Append,
                 class: appa_eventlog::StoreErrorClass::Conflict,
             },
+            Unobtained::Annotator {
+                name: "the-name".to_string(),
+                class: NoAnswerClass::Saturated,
+            }
+            .event(),
+            Unobtained::AudienceSource {
+                name: "the-name".to_string(),
+                class: NoAnswerClass::NonSuccess { status: 404 },
+            }
+            .event(),
+            Unobtained::Sanitizer {
+                name: "the-name".to_string(),
+                class: None,
+            }
+            .event(),
+            Unobtained::AudienceEvidence.event(),
+            Unobtained::SessionBusy.event(),
         ]
     }
 
