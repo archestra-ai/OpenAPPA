@@ -1155,12 +1155,16 @@ impl LogStore {
 
     /// Open the log. A fresh database gets the schema and its version stamp; an existing one is
     /// checked for damage, upgraded in place from a version this build knows how to upgrade,
-    /// and refused otherwise.
+    /// and refused otherwise. PostgreSQL retains an estimated 32 MiB of decoded logs and
+    /// 32 MiB of folded views by default. Embedders can set their process budget with
+    /// [`LogStore::open_with_cache_budget`].
     pub fn open(backend: Backend) -> Result<LogStore, OpenError> {
-        Self::open_with_cache_budget(backend, 256 * 1024 * 1024)
+        Self::open_with_cache_budget(backend, 64 * 1024 * 1024)
     }
 
     /// Open a store with a combined byte budget for PostgreSQL logs and runtime views.
+    /// Each cache gets half. Zero disables retention. The charges estimate retained data,
+    /// so budget separately for allocation overhead, active requests and other process memory.
     /// SQLite keeps its standalone cache limits.
     pub fn open_with_cache_budget(backend: Backend, postgres_cache_bytes: usize) -> Result<LogStore, OpenError> {
         #[cfg(not(feature = "postgres"))]
