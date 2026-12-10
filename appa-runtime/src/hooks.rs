@@ -567,6 +567,110 @@ pub async fn handle_embedded_with_options(
     }
 }
 
+/// Decide the identified ordinary calls of one embedded turn. Calls with a host
+/// state machine use their ordinary hook after the proposal batch commits.
+pub async fn handle_embedded_tool_calls(
+    runtime: &Runtime,
+    actor: &Actor,
+    calls: &[(String, ProposedCall)],
+    presentation: &EmbeddedPresentationOptions,
+) -> Vec<EmbeddedHookOutcome> {
+    let mut ids = std::collections::HashSet::new();
+    if calls.iter().any(|(id, _)| id.is_empty() || !ids.insert(id)) {
+        return vec![embedded_refusal(EventError::CallIdReused); calls.len()];
+    }
+    let start = MissingStart::OpenLate { prompt: None };
+    let ordinary: Vec<_> = calls
+        .iter()
+        .filter(|(_, call)| !is_control_tool(&call.tool) && call.tool != SEND_MESSAGE)
+        .cloned()
+        .collect();
+    let result = on_actor(runtime, actor, start, presentation, |session| {
+        let ordinary = &ordinary;
+        async move {
+            if runtime.prompted(actor) {
+                session.on_turn_end().await?;
+                runtime.record_turn_end(actor, EndKind::Housekeeping)?;
+            }
+            session.on_tool_calls(ordinary).await
+        }
+    })
+    .await;
+    let mut ordinary = match result {
+        Ok(results) => results.into_iter(),
+        Err(error) => return vec![embedded_refusal(error); calls.len()],
+    };
+    let mut answers = Vec::with_capacity(calls.len());
+    for (id, call) in calls {
+        let outcome = if is_control_tool(&call.tool) || call.tool == SEND_MESSAGE {
+            handle_embedded_with_options(
+                runtime,
+                HookEvent::ToolCall {
+                    actor: actor.clone(),
+                    call: call.clone(),
+                    call_id: Some(id.clone()),
+                    spawn: None,
+                    prompt: None,
+                    ruling: None,
+                    declares: None,
+                },
+                presentation.clone(),
+            )
+            .await
+        } else {
+            let mut presentation = None;
+            let decision = match ordinary.next().unwrap_or(Err(EventError::UnexpectedDecision)) {
+                Ok(ToolCallDecision::Allow { spawn, .. }) => {
+                    vouch_call(runtime, actor, call);
+                    HookDecision::AllowCall { spawn }
+                }
+                Ok(ToolCallDecision::Deny {
+                    feedback,
+                    outcomes,
+                    offers,
+                    review,
+                    display,
+                }) => {
+                    let denied = RemedyPresentation {
+                        feedback,
+                        offers,
+                        review,
+                        display,
+                        outcomes: Some(outcomes),
+                    };
+                    let decision = embedded_denial(&denied);
+                    presentation = Some(denied);
+                    decision
+                }
+                Err(error) => {
+                    answers.push(embedded_refusal(error));
+                    continue;
+                }
+            };
+            EmbeddedHookOutcome { decision, presentation }
+        };
+        answers.push(outcome);
+    }
+    answers
+}
+
+fn embedded_refusal(error: EventError) -> EmbeddedHookOutcome {
+    let decision = fold(error, Refusal::Deny);
+    EmbeddedHookOutcome {
+        presentation: presentation_for(&decision),
+        decision,
+    }
+}
+
+fn embedded_denial(presentation: &RemedyPresentation) -> HookDecision {
+    HookDecision::DenyCall {
+        feedback: presentation.feedback.clone(),
+        offers: presentation.offers.clone(),
+        review: presentation.review.clone(),
+        outcomes: presentation.outcomes,
+    }
+}
+
 /// One dispatched hook: the decision the adapters render, and the entry the runtime keeps
 /// about it.
 ///
@@ -1062,19 +1166,16 @@ impl Dispatcher<'_> {
                     ),
                     _ => feedback,
                 };
-                *self.presentation = Some(RemedyPresentation {
-                    feedback: feedback.clone(),
-                    outcomes: Some(outcomes),
-                    offers: offers.clone(),
-                    review: review.clone(),
-                    display,
-                });
-                HookDecision::DenyCall {
+                let denied = RemedyPresentation {
                     feedback,
                     offers,
                     review,
+                    display,
                     outcomes: Some(outcomes),
-                }
+                };
+                let decision = embedded_denial(&denied);
+                *self.presentation = Some(denied);
+                decision
             }
             Err(error) => fold(error, Refusal::Deny),
         }

@@ -61,6 +61,7 @@ impl HostState {
                 // the records back from the end.
                 HostObservation::Inventory { .. }
                 | HostObservation::CallBound { .. }
+                | HostObservation::ProposalCalls { .. }
                 | HostObservation::CallSettled { .. }
                 | HostObservation::CallDenied { .. }
                 | HostObservation::PromptSeen { .. }

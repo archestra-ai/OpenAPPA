@@ -415,10 +415,27 @@ fn push(log: &mut LogData, record: Record, raw_batch_len: usize) {
     log.facts.extend(record.facts);
     log.batch_ends.push(log.facts.len());
     if let Some(observation) = record.host {
-        log.host.push(HostRecord {
-            seq: log.basis,
-            observation,
-        });
+        match observation {
+            HostObservation::ProposalCalls {
+                trajectory,
+                batch,
+                calls,
+            } => {
+                for (position, call) in calls.into_iter().enumerate() {
+                    let observation = call.into_observation(trajectory.clone(), batch.clone());
+                    log.host.push(HostRecord {
+                        seq: log.basis,
+                        position,
+                        observation,
+                    });
+                }
+            }
+            observation => log.host.push(HostRecord {
+                seq: log.basis,
+                position: 0,
+                observation,
+            }),
+        }
     }
     log.basis += 1;
 }

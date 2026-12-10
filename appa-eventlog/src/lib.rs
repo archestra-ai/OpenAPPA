@@ -242,6 +242,37 @@ struct LogData {
     rosters: std::collections::HashMap<appa_engine::audience::RosterDigest, appa_engine::audience::Roster>,
 }
 
+/// The host identity of an ordinary proposal. Its index in the batch identifies
+/// the proposal even when siblings have identical tool names and arguments.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProposalCall {
+    pub call_id: String,
+    pub dispatch: Option<DispatchId>,
+}
+
+impl ProposalCall {
+    /// Single-call records keep the historical host observation encoding.
+    pub fn into_observation(self, trajectory: TrajectoryId, batch: String) -> HostObservation {
+        match self.dispatch {
+            Some(dispatch) => HostObservation::CallBound {
+                trajectory,
+                call_id: self.call_id,
+                dispatch,
+                prompt: None,
+                ahead: None,
+                naming: Default::default(),
+            },
+            None => HostObservation::CallDenied {
+                trajectory,
+                call_id: self.call_id,
+                batch,
+                ahead: None,
+            },
+        }
+    }
+}
+
 /// One thing a harness observed or did, recorded beside the engine's facts.
 ///
 /// This is neither an engine fact nor a policy update: no observation here changes what the
@@ -280,6 +311,13 @@ pub enum HostObservation {
         /// call and for an unnamed spawn.
         #[serde(default, skip_serializing_if = "SpawnNaming::is_unnamed")]
         naming: SpawnNaming,
+    },
+    /// Host identities for the ordered proposals of one decision. A release names
+    /// its dispatch and a denial names its position in `batch`.
+    ProposalCalls {
+        trajectory: TrajectoryId,
+        batch: String,
+        calls: Vec<ProposalCall>,
     },
     /// The host reported this bound call finished. A fan-out spawn's fork binds no new child
     /// after it.
@@ -383,6 +421,7 @@ impl HostObservation {
             Self::AheadDeclared { attempt, .. } => Some(attempt.key()),
             Self::Inventory { .. }
             | Self::CallBound { .. }
+            | Self::ProposalCalls { .. }
             | Self::CallSettled { .. }
             | Self::CallDenied { .. }
             | Self::PromptSeen { .. }
@@ -435,12 +474,14 @@ pub struct HostActor {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostRecord {
     pub seq: u64,
+    pub position: usize,
     pub observation: HostObservation,
 }
 
 /// One recorded call identity, as [`Log::call_bindings`] reads it back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CallBinding<'a> {
+    pub position: usize,
     pub trajectory: &'a TrajectoryId,
     pub call_id: &'a str,
     pub dispatch: &'a DispatchId,
@@ -567,6 +608,7 @@ impl Log {
                 naming,
                 ..
             } => Some(CallBinding {
+                position: record.position,
                 trajectory,
                 call_id,
                 dispatch,
@@ -581,6 +623,10 @@ impl Log {
     /// the record. The latest record wins: a call id denied again after the state moved
     /// names the denial that still stands.
     pub fn denied_call_batch(&self, trajectory: &TrajectoryId, call_id: &str) -> Option<&str> {
+        self.denied_call_position(trajectory, call_id).map(|(batch, _)| batch)
+    }
+
+    pub fn denied_call_position(&self, trajectory: &TrajectoryId, call_id: &str) -> Option<(&str, usize)> {
         self.data
             .host
             .iter()
@@ -591,7 +637,7 @@ impl Log {
                     call_id: id,
                     batch,
                     ..
-                } if owner == trajectory && id == call_id => Some(batch.as_str()),
+                } if owner == trajectory && id == call_id => Some((batch.as_str(), record.position)),
                 _ => None,
             })
     }
@@ -3464,6 +3510,7 @@ mod tests {
                 .find(|record| matches!(&record.observation, HostObservation::Vouched { .. })),
             Some(&HostRecord {
                 seq: before_vouch.basis(),
+                position: 0,
                 observation: vouched,
             }),
             "and the record reads the same through the connection thread"

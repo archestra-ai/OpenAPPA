@@ -1632,6 +1632,27 @@ impl Views<'_> {
         })
     }
 
+    /// A multi-call batch cannot spend a prepared approval. The host proposes
+    /// this ordinary call separately if a current approval can cover it.
+    pub fn has_ordinary_approval(&self, call: &ResolvedCall) -> bool {
+        self.current_approvals_for(call, false)
+            .any(|(_, approval)| approval.spendable_by(None) && approval.return_policy.is_none())
+    }
+
+    /// The standing block at one proposal position, if it still offers a remedy.
+    pub fn proposal_block(
+        &self,
+        batch: &crate::transition::ProposalBatchId,
+        position: u32,
+    ) -> Option<crate::value::BlockId> {
+        self.pending_block(&crate::basis::SubjectKey::Call {
+            trajectory: self.trajectory.clone(),
+            batch: batch.clone(),
+            position,
+        })
+        .map(|(id, _)| id)
+    }
+
     /// The unspent declaration `occurrence` owns for this exact call that `stood` admits: the
     /// one its proposal releases on, itself or through an approval that carries it.
     pub(crate) fn owned_declaration(

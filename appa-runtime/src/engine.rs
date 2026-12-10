@@ -221,9 +221,15 @@ pub enum ExternalRequest {
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExternalEvidence {
+    ForProposal {
+        id: String,
+        answer: Box<ExternalEvidence>,
+    },
     /// The held peer message a read pins from the runtime's own store, never an external
     /// Annotator answer.
-    Held { message: appa_engine::value::HeldMessage },
+    Held {
+        message: appa_engine::value::HeldMessage,
+    },
     Authority {
         authority: String,
         verdict: AuthorityVerdict,
@@ -292,6 +298,7 @@ impl ExternalEvidence {
                 principal: Err(_),
                 ..
             } => (ExternalRole::AudienceSource, provider),
+            ExternalEvidence::ForProposal { answer, .. } => return answer.unanswered(),
             ExternalEvidence::Held { .. }
             | ExternalEvidence::Authority { .. }
             | ExternalEvidence::Sanitizer { .. }
@@ -348,11 +355,23 @@ impl AuthorityVerdict {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ReplayProposal {
+    pub batch: ProposalBatchId,
+    pub position: usize,
+    pub dispatch: Option<EngineDispatchId>,
+}
+
 /// One session event in the engine boundary's vocabulary. The session
 /// constructs it; [`RuntimeEngine::handle`] translates it onto the
 /// engine's own `handle` boundary and back.
 #[derive(Debug, Clone)]
 pub enum EngineEvent {
+    ToolCalls {
+        calls: Vec<(String, ProposedCall, bool)>,
+        evidence: Vec<ExternalEvidence>,
+        entropy: OfferNonce,
+    },
     ModelResponse {
         call: ProposedCall,
         evidence: Vec<ExternalEvidence>,
@@ -361,7 +380,7 @@ pub enum EngineEvent {
         /// The batch identity this response was already decided under: the session sets it
         /// when the host's call id names a recorded decision, and the response is answered
         /// from that record rather than decided again.
-        replay: Option<ProposalBatchId>,
+        replay: Option<ReplayProposal>,
         /// The host's call id of a single spawn: an approval bound to another one is not spent.
         occurrence: Option<appa_engine::value::CallOccurrence>,
     },
@@ -406,6 +425,14 @@ pub enum EngineEvent {
     },
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum BatchAnswer {
+    Singleton,
+    Allowed(ReleasedCall),
+    Denied(Feedback),
+    Refused(EngineRefusal),
+}
+
 /// What `execute_remedy_plan` carries beside the offer id: the floor the child's return may
 /// narrow the declaring trajectory to and, for an attesting plan, the schema the return must
 /// match. Read only when the offered plan declares a return; every other plan ignores them. A
@@ -416,6 +443,12 @@ pub use appa_eventlog::LabelSpelling;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Next {
+    ProposalConsults(Vec<(String, ExternalRequest)>),
+    ToolCalls {
+        answers: Vec<BatchAnswer>,
+        recorded: Vec<usize>,
+        batch: ProposalBatchId,
+    },
     Done,
     ModelResponse {
         invocations: Vec<ReleasedCall>,
@@ -655,7 +688,7 @@ impl From<&appa_engine::audience::EvidenceRefusal> for ReplayRefusalClass {
 /// Why the engine boundary refused an event outright. Model-visible outcomes (a deny, a
 /// declined offer) are decisions, not refusals; a refusal means the event
 /// cannot be processed as it stands.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum EngineRefusal {
     #[error("the persisted log is refused: {detail}")]
     UntrustedLog {
@@ -1390,12 +1423,6 @@ impl RuntimeEngine {
         self.engine.batch_of_dispatch(view, dispatch)
     }
 
-    /// Does the denial decided under this batch identity still stand at its recorded basis?
-    /// Only while it does is the denied call's repeat answered from the record.
-    pub(crate) fn denial_stands(&self, view: &EngineView, batch: &ProposalBatchId) -> bool {
-        self.engine.denial_stands(view, batch)
-    }
-
     /// Where one fork stands in the rebuilt view. The runtime uses it
     /// to find the family's forks still open for binding, and the child
     /// a spawn's fork was bound to when that spawn's result arrives.
@@ -1805,6 +1832,11 @@ impl RuntimeEngine {
         presentation: &EmbeddedPresentationOptions,
     ) -> Result<EngineDecision, EngineRefusal> {
         match event {
+            EngineEvent::ToolCalls {
+                calls,
+                evidence,
+                entropy,
+            } => self.tool_calls(view, trajectory, &calls, &evidence, &entropy, presentation),
             EngineEvent::ModelResponse {
                 call,
                 evidence,
@@ -1873,6 +1905,177 @@ impl RuntimeEngine {
         }
     }
 
+    fn tool_calls(
+        &self,
+        view: &EngineView,
+        trajectory: &TrajectoryId,
+        calls: &[(String, ProposedCall, bool)],
+        evidence: &[ExternalEvidence],
+        entropy: &OfferNonce,
+        presentation: &EmbeddedPresentationOptions,
+    ) -> Result<EngineDecision, EngineRefusal> {
+        let views = view.views(trajectory).ok_or(EngineRefusal::Ended)?;
+        let mut answers = vec![BatchAnswer::Singleton; calls.len()];
+        let mut recorded = Vec::new();
+        let mut proposals = Vec::new();
+        let mut requests = Vec::new();
+        let batch = batch_id(entropy);
+        for (index, (id, call, singleton)) in calls.iter().enumerate() {
+            if *singleton {
+                continue;
+            }
+            let resolved = match self
+                .engine
+                .resolve_call(ToolName::new(call.tool.clone()), call.arguments.get().as_bytes())
+            {
+                Ok(call) => call,
+                Err(EngineError::UnknownTool(tool)) => {
+                    answers[index] = BatchAnswer::Refused(EngineRefusal::UndeclaredTool { tool });
+                    continue;
+                }
+                Err(error) => {
+                    answers[index] = BatchAnswer::Denied(integrity_feedback(malformed_feedback(&error, self.naming)));
+                    continue;
+                }
+            };
+            let scoped: Vec<_> = evidence
+                .iter()
+                .filter_map(|entry| match entry {
+                    ExternalEvidence::ForProposal { id: owner, answer } if owner == id => Some((**answer).clone()),
+                    _ => None,
+                })
+                .collect();
+            let annotation = match self.answers_for(&views, &resolved, call.cwd.as_deref(), &scoped) {
+                Ok(answers) => answers.annotation,
+                Err(AnnotationNeed::Consult(Resolution(asks))) => {
+                    requests.extend(asks.into_iter().map(|request| (id.clone(), request)));
+                    continue;
+                }
+                Err(AnnotationNeed::Refused(error)) => {
+                    answers[index] = BatchAnswer::Refused(error);
+                    continue;
+                }
+            };
+            if views.has_ordinary_approval(&resolved.with_annotation(annotation.clone())) {
+                continue;
+            }
+            proposals.push(CoreProposedCall {
+                tool: ToolName::new(call.tool.clone()),
+                arguments: call.arguments.get().as_bytes().to_vec(),
+                annotation,
+            });
+            recorded.push(index);
+        }
+        if !requests.is_empty() {
+            return Ok(EngineDecision::deliver(Next::ProposalConsults(requests)));
+        }
+        while !recorded.is_empty() {
+            let judged = self.judge_under_audience(
+                view.principal(),
+                evidence,
+                UnresolvedAudience::Denied {
+                    tool: &calls[recorded[0]].1.tool,
+                },
+                |audience| {
+                    self.engine.handle(
+                        view,
+                        CoreEvent::Proposals(ProposalBatch {
+                            occurrence: None,
+                            id: batch.clone(),
+                            trajectory: trajectory.clone(),
+                            provider_results: Vec::new(),
+                            proposals: proposals.clone(),
+                            spawn: None,
+                            offer_nonce: engine_nonce(entropy),
+                            evidence: Vec::new(),
+                            audience: audience.clone(),
+                        }),
+                    )
+                },
+            )?;
+            let decision = match judged {
+                AudienceRound::Judged(decision) => decision,
+                AudienceRound::Presented(decision) if matches!(decision.then, Next::ResolveExternal(_)) => {
+                    return Ok(decision);
+                }
+                // A failed membership lookup may affect only some calls. Each singleton
+                // resolves its own audience, so unrelated siblings can still proceed.
+                AudienceRound::Failed(_) if calls.len() > 1 => {
+                    recorded.clear();
+                    break;
+                }
+                AudienceRound::Presented(_) => {
+                    recorded.clear();
+                    break;
+                }
+                AudienceRound::Failed(error) => return Err(proposal_refusal(error)),
+            };
+            match decision.follow_up {
+                FollowUp::Malformed { position, error } => {
+                    answers[recorded.remove(position)] =
+                        BatchAnswer::Denied(integrity_feedback(malformed_feedback(&error, self.naming)));
+                    proposals.remove(position);
+                }
+                FollowUp::Proposals {
+                    released: releases,
+                    blocked,
+                    ..
+                } => {
+                    let facts = decision.append.map(ValidatedFactBatch::into_unsealed).ok_or_else(|| {
+                        EngineRefusal::Invariant {
+                            detail: "a fresh proposal batch has no facts".into(),
+                        }
+                    })?;
+                    let mut releases = releases.into_iter();
+                    for fact in &facts {
+                        if let Fact::DispatchOpened {
+                            dispatch,
+                            subject: appa_engine::basis::SubjectKey::Call { position, .. },
+                            ..
+                        } = fact
+                        {
+                            let release = releases.next().filter(|r| &r.dispatch == dispatch).ok_or_else(|| {
+                                EngineRefusal::Invariant {
+                                    detail: "a proposal opening has no matching release".into(),
+                                }
+                            })?;
+                            answers[recorded[*position as usize]] = BatchAnswer::Allowed(released(&batch, &release));
+                        }
+                    }
+                    let bounds = self.return_bounds(&views);
+                    let mut blocks = blocked.into_iter();
+                    for index in &recorded {
+                        if matches!(answers[*index], BatchAnswer::Singleton) {
+                            let block = blocks.next().ok_or_else(|| EngineRefusal::Invariant {
+                                detail: "a proposal has no decision".into(),
+                            })?;
+                            answers[*index] =
+                                BatchAnswer::Denied(self.block_delivery(&block, &views, &bounds, presentation));
+                        }
+                    }
+                    return Ok(EngineDecision {
+                        append: Some(facts),
+                        then: Next::ToolCalls {
+                            answers,
+                            recorded,
+                            batch,
+                        },
+                    });
+                }
+                _ => {
+                    return Err(EngineRefusal::Invariant {
+                        detail: "unexpected proposal batch decision".into(),
+                    });
+                }
+            }
+        }
+        Ok(EngineDecision::deliver(Next::ToolCalls {
+            answers,
+            recorded,
+            batch,
+        }))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn model_response(
         &self,
@@ -1882,7 +2085,7 @@ impl RuntimeEngine {
         evidence: &[ExternalEvidence],
         entropy: &OfferNonce,
         spawn: Option<SpawnMark>,
-        replay: Option<ProposalBatchId>,
+        replay: Option<ReplayProposal>,
         occurrence: Option<appa_engine::value::CallOccurrence>,
         presentation: &EmbeddedPresentationOptions,
     ) -> Result<EngineDecision, EngineRefusal> {
@@ -1990,11 +2193,12 @@ impl RuntimeEngine {
         view: &EngineView,
         trajectory: &TrajectoryId,
         call: &ProposedCall,
-        batch: &ProposalBatchId,
+        replay: &ReplayProposal,
         marked: Option<SpawnMark>,
         entropy: &OfferNonce,
         presentation: &EmbeddedPresentationOptions,
     ) -> Result<EngineDecision, EngineRefusal> {
+        let batch = &replay.batch;
         let recorded = self
             .engine
             .recorded_batch(view, batch)
@@ -2004,9 +2208,9 @@ impl RuntimeEngine {
         if recorded.trajectory != *trajectory {
             return Err(EngineRefusal::CallIdReused);
         }
-        let [proposal] = recorded.proposals.as_slice() else {
+        let Some(proposal) = recorded.proposals.get(replay.position) else {
             return Err(EngineRefusal::Invariant {
-                detail: "a bound call's recorded batch holds more than its one proposal".to_string(),
+                detail: "the bound position is outside the recorded batch".to_string(),
             });
         };
         // The repeat must name the recorded call byte for byte. It is matched on its arguments
@@ -2077,16 +2281,17 @@ impl RuntimeEngine {
             FollowUp::Proposals {
                 released: releases,
                 blocked,
-                spent,
                 settled,
                 ..
             } => {
-                if let Some(release) = releases.into_iter().next() {
+                let pending = views.proposal_block(batch, replay.position as u32);
+                let matches_dispatch = |id: &EngineDispatchId| replay.dispatch.as_ref() == Some(id);
+                if let Some(release) = releases.into_iter().find(|release| matches_dispatch(&release.dispatch)) {
                     Next::ModelResponse {
                         invocations: vec![released(batch, &release)],
                         feedback: Vec::new(),
                     }
-                } else if let Some(settled) = settled.into_iter().next() {
+                } else if let Some(settled) = settled.into_iter().find(|settled| matches_dispatch(&settled.dispatch)) {
                     // The release stands after its outcome landed: the repeat of the call is
                     // answered with the dispatch and fork binding it first released.
                     let fork = ForkId::of(&settled.dispatch);
@@ -2099,14 +2304,13 @@ impl RuntimeEngine {
                         invocations: vec![released(batch, &release)],
                         feedback: Vec::new(),
                     }
-                } else if let Some(block) = blocked.into_iter().next() {
+                } else if let Some(block) = blocked.into_iter().find(|block| Some(block.block_id) == pending) {
                     let feedback = self.block_delivery(&block, &views, &self.return_bounds(&views), presentation);
                     Next::ModelResponse {
                         invocations: Vec::new(),
                         feedback: vec![feedback],
                     }
                 } else {
-                    let _ = spent;
                     deny(
                         "[appa] this call's earlier decision no longer stands; propose it again".to_string(),
                         Outcomes::Integrity,
@@ -4438,6 +4642,17 @@ fn deny(text: String, outcomes: Outcomes) -> EngineDecision {
     EngineDecision::deliver(deny_next(text, outcomes))
 }
 
+fn integrity_feedback(text: String) -> Feedback {
+    Feedback {
+        text,
+        outcomes: Outcomes::Integrity,
+        offers: Vec::new(),
+        display: None,
+        review: Vec::new(),
+        unobtained: None,
+    }
+}
+
 fn deny_next(text: String, outcomes: Outcomes) -> Next {
     Next::ModelResponse {
         invocations: Vec::new(),
@@ -6482,12 +6697,17 @@ mod tests {
             cwd: None,
         };
         let presentation = EmbeddedPresentationOptions::default();
+        let replay = super::ReplayProposal {
+            batch: id.clone(),
+            position: 0,
+            dispatch: Some(released[0].dispatch.clone()),
+        };
         let replayed = engine
             .replay_response(
                 &view,
                 &trajectory,
                 &call,
-                &id,
+                &replay,
                 None,
                 &OfferNonce([2; 32]),
                 &presentation,
@@ -6508,7 +6728,7 @@ mod tests {
                     &view,
                     &trajectory,
                     &changed,
-                    &id,
+                    &replay,
                     None,
                     &OfferNonce([3; 32]),
                     &presentation
