@@ -15,7 +15,7 @@ use crate::api::{
     LaunchedStart, Quoted, RemedyPresentation, Runtime, Session, SpawnResultDecision, Stop, ToolCallDecision,
     ToolResultDecision, is_control_tool,
 };
-use crate::engine::{MissingIn, ValueKind};
+use crate::engine::{MissingIn, ValueKind, unchecked_call};
 use appa_eventlog::EndKind;
 
 fn wire(decision: &HookDecision) -> serde_json::Value {
@@ -398,7 +398,11 @@ fn observed(
 fn refused_hook(runtime: &Runtime, root: &TrajectoryId, event: &HookEvent, error: EventError) -> Answered {
     let (kind, tool) = hook_shape(event);
     let (status, decision) = match (event, error.missing_fact()) {
-        (HookEvent::ToolCall { .. }, Some(retry)) => (200, missing_call(retry)),
+        (HookEvent::ToolCall { .. }, Some(fact)) => {
+            let decision = missing_call(&fact);
+            runtime.record(Some(root), fact.event());
+            (200, decision)
+        }
         _ => (409, refuse(error)),
     };
     runtime.record(Some(root), bare_hook(kind, hook_result(&decision).0, tool));
@@ -1646,8 +1650,8 @@ enum Refusal {
 
 fn fold(error: EventError, refusal: Refusal) -> HookDecision {
     match (error.missing_fact(), error.is_operational(), refusal) {
-        (Some(retry), _, Refusal::Deny) => missing_call(retry),
-        (Some(retry), _, Refusal::Block) => missing_return(retry),
+        (Some(fact), _, Refusal::Deny) => missing_call(&fact),
+        (Some(fact), _, Refusal::Block) => missing_return(fact.retry()),
         (_, true, _) => refuse(error),
         (_, false, Refusal::Deny) => deny(error.to_string()),
         (_, false, Refusal::Block | Refusal::Settle) => block(error.to_string(), Outcomes::Integrity),
@@ -1674,9 +1678,8 @@ fn deny_call(feedback: String, outcomes: Outcomes) -> HookDecision {
     }
 }
 
-/// A call denied on a fact not obtained, in the one text a call reads.
-fn missing_call(retry: RetryHint) -> HookDecision {
-    deny_call(MissingIn::Call.model_text().to_string(), Outcomes::MissingFact(retry))
+fn missing_call(fact: &crate::events::Unobtained) -> HookDecision {
+    deny_call(unchecked_call(fact), Outcomes::MissingFact(fact.retry()))
 }
 
 /// A return blocked on a fact not obtained, in the one text a return reads.
@@ -1713,7 +1716,7 @@ fn with_peer_notices(runtime: &Runtime, actor: &Actor, decision: HookDecision) -
 /// A hook refused. A refusal on a fact not obtained says only that: what failed, and how,
 /// stays in the diagnostics, since a harness may show the detail to its model.
 fn refuse(error: EventError) -> HookDecision {
-    let retry = error.missing_fact();
+    let retry = error.missing_fact().map(|fact| fact.retry());
     let detail = match retry {
         Some(_) => {
             tracing::info!(%error, "a hook was refused on a fact not obtained");
@@ -3959,6 +3962,7 @@ mod tests {
         crate::yell::YellArgs {
             message: message.to_string(),
             with_trajectory,
+            session_id: None,
         }
         .ticket()
     }

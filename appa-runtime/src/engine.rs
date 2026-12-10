@@ -97,6 +97,7 @@ use crate::consult::{
     ContextArtifact, HistoryEntry, ReviewedNarrowing, SanitizerArtifact, SanitizerDeclaration, SanitizerPoint,
     ToolNameAuthor,
 };
+use crate::events::Unobtained;
 pub(crate) use appa_engine::engine::DeferredReturn;
 use appa_runtime_api::{
     AutoApply, OfferedInputSanitizer, OfferedRemedy, OfferedReturn, Outcomes, Remediable, Remedy, RetryHint, Ruling,
@@ -134,6 +135,8 @@ pub struct Feedback {
     /// Every authority an offered plan would consult, with the review a person would read.
     /// The engine lists them all; the session keeps the ones whose backend is a person.
     pub review: Vec<PendingReview>,
+    /// The fact a call was denied without, for the session to record.
+    pub(crate) unobtained: Option<crate::events::Unobtained>,
 }
 
 /// One authority an offered plan consults, and the review as a person reads it — the
@@ -2337,6 +2340,7 @@ impl RuntimeEngine {
             offers: self.offered_remedies(block, offers.into_iter().map(|(offer, _)| offer).collect()),
             display: Some(rendered.display),
             review,
+            unobtained: None,
         }
     }
 
@@ -2805,6 +2809,7 @@ impl RuntimeEngine {
             offers,
             display,
             review,
+            ..
         } = self.block_delivery(block, views, bounds, presentation);
         let feedback = match denied_by {
             Some(authority) => format!("[appa] authority {} denied this plan.\n{text}", authority.as_str()),
@@ -2820,9 +2825,23 @@ impl RuntimeEngine {
     }
 
     fn return_bounds(&self, views: &Views) -> ReturnBounds {
+        let label = views.current_label();
+        let lowest = self.engine.lowest_return_trust(views);
+        let self_only = Audience::of_clauses([
+            Clause::new([ChainAudience::Self_], [], []).expect("a chain atom alone names no reader")
+        ]);
+        // Met with this session's label, so it never stands above it. Offered only where the
+        // declaration would pass and lowers the audience: `self` lies below this session's
+        // audience, and the floor stands at or above its own.
+        let lowest_self = label.combine(&Label::new(lowest, self_only.clone()));
+        let lowest_self = (label.audience != self_only
+            && lowest_self.audience == self_only
+            && self.engine.within_own_floor(views, &lowest_self))
+        .then_some(lowest_self);
         ReturnBounds {
-            label: views.current_label(),
-            lowest: self.engine.lowest_return_trust(views),
+            label,
+            lowest,
+            lowest_self,
         }
     }
 
@@ -3863,8 +3882,8 @@ impl RuntimeEngine {
                     Next::ResolveExternal(requests),
                 )));
             }
-            Err(AudienceFailure::Refused(retry)) => {
-                return Ok(AudienceRound::Presented(unresolved.present(retry)));
+            Err(AudienceFailure::Refused(fact)) => {
+                return Ok(AudienceRound::Presented(unresolved.present(fact)));
             }
         };
         match judge(&act.payload) {
@@ -3874,7 +3893,7 @@ impl RuntimeEngine {
                     AudienceConsult::Requests(requests) => Ok(AudienceRound::Presented(EngineDecision::deliver(
                         Next::ResolveExternal(requests),
                     ))),
-                    AudienceConsult::Unresolved(retry) => Ok(AudienceRound::Presented(unresolved.present(retry))),
+                    AudienceConsult::Unresolved(fact) => Ok(AudienceRound::Presented(unresolved.present(fact))),
                     AudienceConsult::Unconfigured(level) => Ok(AudienceRound::Presented(
                         unresolved.present_unconfigured(level, self.naming),
                     )),
@@ -3960,7 +3979,7 @@ impl RuntimeEngine {
             // the model has not seen, so only its class is logged by default.
             tracing::debug!(%refusal, "gathered audience evidence refused");
             return Err(AudienceFailure::Refused(unobtained_logged(
-                RetryHint::AfterRepair,
+                Unobtained::AudienceEvidence,
                 format_args!(
                     "the gathered audience evidence is not admissible ({})",
                     refusal_class(&refusal)
@@ -3993,8 +4012,8 @@ impl RuntimeEngine {
                 )
                 .collect();
         }
-        if let Some(retry) = unobtained(&failed) {
-            return Err(AudienceFailure::Refused(retry));
+        if let Some(fact) = unobtained(&failed) {
+            return Err(AudienceFailure::Refused(fact));
         }
         if !requests.is_empty() {
             return Err(AudienceFailure::Consult(requests));
@@ -4020,7 +4039,7 @@ impl RuntimeEngine {
             // never a policy state. (A statically written one refuses at policy load.)
             Err(unroutable) => {
                 return Ok(AudienceConsult::Unresolved(unobtained_logged(
-                    RetryHint::AfterRepair,
+                    Unobtained::AudienceEvidence,
                     format_args!("{unroutable}"),
                 )));
             }
@@ -4061,8 +4080,8 @@ impl RuntimeEngine {
                 self.templates_of(&spec.provider)?,
             ));
         }
-        if let Some(retry) = unobtained(&failed) {
-            return Ok(AudienceConsult::Unresolved(retry));
+        if let Some(fact) = unobtained(&failed) {
+            return Ok(AudienceConsult::Unresolved(fact));
         }
         if requests.is_empty() {
             // Every primitive is answered and pre-validated, yet the act still asked.
@@ -4202,13 +4221,9 @@ impl NoAnswer {
     }
 }
 
-/// The facts one round did not obtain, as one refusal. A failure only a repair fixes
-/// outranks a transient one in the retry hint.
-fn unobtained(failed: &[NoAnswer]) -> Option<RetryHint> {
-    let retry = failed
-        .iter()
-        .map(|failure| retry_hint(failure.reason))
-        .max_by_key(|retry| *retry == RetryHint::AfterRepair)?;
+/// The facts one round did not obtain, as one refusal named by the failure that sets its
+/// retry hint: one only a repair fixes outranks a transient one.
+fn unobtained(failed: &[NoAnswer]) -> Option<Unobtained> {
     for failure in failed {
         tracing::info!(
             provider = %failure.provider,
@@ -4216,27 +4231,33 @@ fn unobtained(failed: &[NoAnswer]) -> Option<RetryHint> {
             "an audience source gave no answer"
         );
     }
-    Some(retry)
+    let deciding = failed
+        .iter()
+        .max_by_key(|failure| retry_hint(failure.reason) == RetryHint::AfterRepair)?;
+    Some(Unobtained::AudienceSource {
+        name: deciding.provider.clone(),
+        class: deciding.reason,
+    })
 }
 
 /// A sanitizer's missing derivation. A sanitizer of a confined value fails on what it read,
-/// so the hint for it is the same for every class: the class would carry a bit of the value.
+/// so its class is dropped: the class would carry a bit of the value.
 fn sanitizer_unobtained(
     sanitizer: &str,
     reason: crate::events::NoAnswerClass,
     subject: &SanitizerSubject<'_>,
-) -> RetryHint {
-    let retry = match subject {
-        SanitizerSubject::Input { .. } => retry_hint(reason),
-        SanitizerSubject::Output { .. } => RetryHint::AfterRepair,
+) -> Unobtained {
+    let class = match subject {
+        SanitizerSubject::Input { .. } => Some(reason),
+        SanitizerSubject::Output { .. } => None,
     };
-    match subject {
-        SanitizerSubject::Input { .. } => {
-            unobtained_logged(retry, format_args!("sanitizer {sanitizer} gave no answer: {reason}"))
-        }
-        SanitizerSubject::Output { .. } => {
-            unobtained_logged(retry, format_args!("sanitizer {sanitizer} gave no answer"))
-        }
+    let fact = Unobtained::Sanitizer {
+        name: sanitizer.to_string(),
+        class,
+    };
+    match class {
+        Some(reason) => unobtained_logged(fact, format_args!("sanitizer {sanitizer} gave no answer: {reason}")),
+        None => unobtained_logged(fact, format_args!("sanitizer {sanitizer} gave no answer")),
     }
 }
 
@@ -4273,9 +4294,8 @@ struct Resolution(Vec<ExternalRequest>);
 
 enum AudienceConsult {
     Requests(Vec<ExternalRequest>),
-    /// An answer this trajectory did not obtain, with safe guidance based on the known
-    /// failure class.
-    Unresolved(RetryHint),
+    /// An answer this trajectory did not obtain.
+    Unresolved(Unobtained),
     /// A built-in level the loaded policy maps to no sources; proposing again cannot
     /// change the answer.
     Unconfigured(ChainAudience),
@@ -4295,10 +4315,21 @@ enum UnresolvedAudience<'a> {
 }
 
 impl UnresolvedAudience<'_> {
-    fn present(self, retry: RetryHint) -> EngineDecision {
+    fn present(self, fact: Unobtained) -> EngineDecision {
+        let retry = fact.retry();
         let missing = Outcomes::MissingFact(retry);
         match self {
-            UnresolvedAudience::Denied { .. } => deny(MissingIn::Call.model_text().to_string(), missing),
+            UnresolvedAudience::Denied { .. } => EngineDecision::deliver(Next::ModelResponse {
+                invocations: Vec::new(),
+                feedback: vec![Feedback {
+                    text: unchecked_call(&fact),
+                    outcomes: missing,
+                    offers: Vec::new(),
+                    display: None,
+                    review: Vec::new(),
+                    unobtained: Some(fact),
+                }],
+            }),
             UnresolvedAudience::Withheld(kind) => EngineDecision::deliver(Next::PresentToModel(
                 blocked_without_offers(MissingIn::Value(kind).model_text().to_string(), missing),
             )),
@@ -4338,14 +4369,13 @@ enum AudienceRound<T> {
 /// operational refusal a failed or inadmissible answer forces.
 enum AudienceFailure {
     Consult(Vec<ExternalRequest>),
-    Refused(RetryHint),
+    Refused(Unobtained),
 }
 
-/// A fact an act could not obtain, as the host reads it: what asking again can do. What failed,
-/// and how, goes to the diagnostics only.
-fn unobtained_logged(retry: RetryHint, diagnostic: impl std::fmt::Display) -> RetryHint {
-    tracing::info!(%diagnostic, ?retry, "a fact was not obtained");
-    retry
+/// A fact an act could not obtain. The diagnostic may name what the fact never carries.
+fn unobtained_logged(fact: Unobtained, diagnostic: impl std::fmt::Display) -> Unobtained {
+    tracing::info!(%diagnostic, retry = ?fact.retry(), "a fact was not obtained");
+    fact
 }
 
 /// The value a withholding keeps from the model.
@@ -4364,12 +4394,42 @@ impl ValueKind {
     }
 }
 
-/// What a fact not obtained refused. The model reads one text per kind: nothing in it
-/// depends on which source failed or how, and whether asking again helps is the host's to
-/// read, from the typed retry hint.
+/// What a call denied on a fact not obtained reads: which source failed, how, and the next
+/// step. Without them a model retries what only a repair fixes, or gives up on what a retry
+/// would fix. An audience source's class and hint follow which members its lookups met,
+/// directory data the model has not seen, so its text depends on its name alone.
+pub(crate) fn unchecked_call(fact: &Unobtained) -> String {
+    let source = match fact {
+        Unobtained::Annotator { name, class } => format!("annotator {name} gave no answer ({class})"),
+        Unobtained::AudienceSource { name, .. } => {
+            return format!(
+                "[appa] this call was not checked: audience source {name} gave no answer. Make the same call \
+                 again later; if it keeps failing, the deployment needs attention."
+            );
+        }
+        Unobtained::Sanitizer {
+            name,
+            class: Some(class),
+        } => format!("sanitizer {name} gave no answer ({class})"),
+        Unobtained::Sanitizer { name, class: None } => format!("sanitizer {name} gave no answer"),
+        Unobtained::AudienceEvidence => "the audience sources' answers cannot be used".to_string(),
+        Unobtained::SessionBusy => "the session record stayed busy with other writes".to_string(),
+    };
+    let next = match fact.retry() {
+        RetryHint::Later => "This can be temporary: make the same call again later.",
+        RetryHint::AfterRepair => {
+            "The deployment needs fixing, and making the call again will not help until it is fixed."
+        }
+    };
+    format!("[appa] this call was not checked: {source}. {next}")
+}
+
+/// What a fact not obtained withheld or left standing. The model reads one text per kind:
+/// a value's facts are not the model's to know, so nothing in it depends on which source
+/// failed or how, and whether asking again helps is the host's to read, from the typed
+/// retry hint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MissingIn {
-    Call,
     Value(ValueKind),
     Remedy,
 }
@@ -4377,7 +4437,6 @@ pub(crate) enum MissingIn {
 impl MissingIn {
     pub(crate) fn model_text(self) -> &'static str {
         match self {
-            MissingIn::Call => "[appa] this call was not checked: a fact its check needs could not be obtained.",
             MissingIn::Value(ValueKind::Result) => {
                 "[appa] the result is withheld: a fact it needs could not be obtained."
             }
@@ -4505,6 +4564,7 @@ fn deny_next(text: String, outcomes: Outcomes) -> Next {
             offers: Vec::new(),
             display: None,
             review: Vec::new(),
+            unobtained: None,
         }],
     }
 }
@@ -5273,9 +5333,37 @@ fn shape_feedback(mismatch: &ReturnMismatch, policy: Option<&ReturnPolicy>) -> S
     )
 }
 
-/// Formats a return floor label for `execute_remedy_plan`.
+fn quoted(text: &str) -> String {
+    format!("\"{}\"", terminal_safe(text))
+}
+
+/// The wire spelling of an audience a declaration can name: public or one non-empty union whose
+/// entries survive quoting unchanged. An intersection of several unions, nobody, or an entry
+/// that quoting would alter has none.
+fn audience_spelling(audience: &Audience) -> Option<String> {
+    let entries = if audience.is_public() {
+        vec!["public".to_string()]
+    } else {
+        match audience.clauses().collect::<Vec<_>>().as_slice() {
+            [clause] if !clause.is_empty() => crate::consult::clause_entries(clause),
+            _ => return None,
+        }
+    };
+    if entries
+        .iter()
+        .any(|entry| entry.contains(['"', '\\']) || terminal_safe(entry) != *entry)
+    {
+        return None;
+    }
+    Some(format!(
+        "[{}]",
+        entries.iter().map(|entry| quoted(entry)).collect::<Vec<_>>().join(", ")
+    ))
+}
+
+/// Formats a return floor label for `execute_remedy_plan`. An audience with no spelling is
+/// left out, which keeps the declaring session's own audience.
 fn label_spelling(chain: &TrustChain, label: &Label) -> String {
-    let quoted = |text: &str| format!("\"{}\"", terminal_safe(text));
     let top = Trust::new((chain.len() - 1) as u8);
     let trust = chain
         .name_of(if label.trust == Trust::new(u8::MAX) {
@@ -5285,27 +5373,23 @@ fn label_spelling(chain: &TrustChain, label: &Label) -> String {
         })
         .map(quoted)
         .unwrap_or_else(|| "\"<rank>\"".to_string());
-    let audience = if label.audience.is_public() {
-        Some(vec!["public".to_string()])
-    } else {
-        match label.audience.clauses().collect::<Vec<_>>().as_slice() {
-            [clause] => Some(crate::consult::clause_entries(clause)),
-            _ => None,
-        }
-    };
-    match audience {
-        Some(entries) => format!(
-            "{{trust: {trust}, audience: [{}]}}",
-            entries.iter().map(|entry| quoted(entry)).collect::<Vec<_>>().join(", ")
-        ),
+    match audience_spelling(&label.audience) {
+        Some(audience) => format!("{{trust: {trust}, audience: {audience}}}"),
         None => format!("{{trust: {trust}}}"),
     }
 }
 
-/// Trajectory bounds for a return declaration: current label and lowest allowed trust.
+/// [`label_spelling`] where it names `label` exactly; `None` where it would leave the audience out.
+fn exact_label_spelling(chain: &TrustChain, label: &Label) -> Option<String> {
+    audience_spelling(&label.audience).map(|_| label_spelling(chain, label))
+}
+
+/// Trajectory bounds for a return declaration: current label, lowest allowed trust, and the
+/// lowest-trust floor at audience `self` where that is declarable and lowers the audience.
 struct ReturnBounds {
     label: Label,
     lowest: Trust,
+    lowest_self: Option<Label>,
 }
 
 /// Formats the example return floor label and permitted trust ranks.
@@ -5314,6 +5398,9 @@ struct ReturnSpelling {
     /// The floor at the lowest trust a return may carry, with this session's audience; `None`
     /// when that is this session's own trust.
     lowest_trust_floor: Option<String>,
+    /// The floor at the lowest trust and audience `self`, for a child that reads private data;
+    /// `None` where it is not declarable or lowers no audience.
+    lowest_self_floor: Option<String>,
     /// The trust ranks a return may carry, lowest first; `None` when only this session's own.
     ranks: Option<String>,
 }
@@ -5321,7 +5408,11 @@ struct ReturnSpelling {
 impl ReturnSpelling {
     /// Permitted trust ranks between lowest and current trust.
     fn of(chain: &TrustChain, bounds: &ReturnBounds) -> ReturnSpelling {
-        let ReturnBounds { label, lowest } = bounds;
+        let ReturnBounds {
+            label,
+            lowest,
+            lowest_self,
+        } = bounds;
         let held = if label.trust == Trust::new(u8::MAX) {
             chain.len()
         } else {
@@ -5332,6 +5423,7 @@ impl ReturnSpelling {
         ReturnSpelling {
             floor: label_spelling(chain, label),
             lowest_trust_floor: lowerable.then(|| label_spelling(chain, &Label::new(*lowest, label.audience.clone()))),
+            lowest_self_floor: lowest_self.as_ref().map(|floor| label_spelling(chain, floor)),
             ranks: lowerable.then(|| {
                 chain
                     .names()
@@ -5849,8 +5941,21 @@ fn block_feedback_with_prior(
                  or {control}(no_return: true) for no return",
                 spelling.floor,
             ));
-            if let Some(lowest) = &spelling.lowest_trust_floor {
-                reason.push_str(&format!(" ({control}(label: {lowest}) if it lowers trust)"));
+            let lower = [
+                spelling
+                    .lowest_trust_floor
+                    .as_ref()
+                    .map(|lowest| format!("{control}(label: {lowest}) if it lowers trust")),
+                spelling
+                    .lowest_self_floor
+                    .as_ref()
+                    .map(|lowest| format!("{control}(label: {lowest}) if it reads private or internal data")),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+            if !lower.is_empty() {
+                reason.push_str(&format!(" ({})", lower.join("; ")));
             }
             reason.push('.');
         }
@@ -5903,12 +6008,12 @@ fn block_feedback_with_prior(
     let display = RemedyDisplay { reasons, plans };
     if !no_continuation
         && presentation.supports_delegation
-        && let Some(advice) = planned.fork_advice
+        && let Some(advice) = &planned.fork_advice
     {
         let is_below_floor = matches!(
             advice,
             ForkAdvice::Narrowing {
-                standing: FloorStanding::Below,
+                standing: FloorStanding::Below { .. },
                 ..
             }
         );
@@ -5919,7 +6024,7 @@ fn block_feedback_with_prior(
             lines.push(fork_heading(advice).to_string());
             lines.push(format!(
                 "  {}",
-                fork_advice_text(advice, remedies_required, sanitizer_offered).replace('\n', "\n  ")
+                fork_advice_text(advice, chain, remedies_required, sanitizer_offered).replace('\n', "\n  ")
             ));
         }
     }
@@ -5945,7 +6050,7 @@ fn report_text(yell: &str) -> String {
     )
 }
 
-fn fork_heading(advice: ForkAdvice) -> &'static str {
+fn fork_heading(advice: &ForkAdvice) -> &'static str {
     match advice {
         ForkAdvice::SameLabel => "Alternative:",
         ForkAdvice::Narrowing {
@@ -5957,7 +6062,7 @@ fn fork_heading(advice: ForkAdvice) -> &'static str {
             ..
         } => "Delegation:",
         ForkAdvice::Narrowing {
-            standing: FloorStanding::Below,
+            standing: FloorStanding::Below { .. },
             ..
         } => "Refused by the parent's declaration:",
     }
@@ -5974,7 +6079,12 @@ fn output_sanitizer_offered(planned: &PlannedBlock, offers: &[(OfferId, PlanId)]
 }
 
 /// Guidance text for delegating blocked work to a subagent.
-fn fork_advice_text(advice: ForkAdvice, remedies_required: bool, sanitizer_offered: bool) -> String {
+fn fork_advice_text(
+    advice: &ForkAdvice,
+    chain: &TrustChain,
+    remedies_required: bool,
+    sanitizer_offered: bool,
+) -> String {
     let ForkAdvice::Narrowing {
         standing,
         sanitized_return,
@@ -6013,14 +6123,23 @@ fn fork_advice_text(advice: ForkAdvice, remedies_required: bool, sanitizer_offer
              message if no return is needed."
                 .to_string()
         }
-        (FloorStanding::Below, true) => format!(
-            "{raw_refused} Without an output sanitizer, delegate {delegated} to a subagent with a return sanitizer or \
-             no return."
-        ),
-        (FloorStanding::Below, false) => format!(
-            "{raw_refused} If no answer is needed, delegate to a subagent with no return, or tell the parent it needs \
-             a lower floor or no return."
-        ),
+        (FloorStanding::Below { redeclare }, true) => {
+            let mut text = format!(
+                "{raw_refused} Without an output sanitizer, delegate {delegated} to a subagent with a return \
+                 sanitizer or no return."
+            );
+            if let Some(label) = redeclare.as_ref().and_then(|label| exact_label_spelling(chain, label)) {
+                text.push_str(&format!(" Or tell the parent to re-declare with label {label}."));
+            }
+            text
+        }
+        (FloorStanding::Below { redeclare }, false) => {
+            let ask = match redeclare.as_ref().and_then(|label| exact_label_spelling(chain, label)) {
+                Some(label) => format!("tell the parent to re-declare with label {label}, or no return"),
+                None => "tell the parent it needs a lower floor or no return".to_string(),
+            };
+            format!("{raw_refused} If no answer is needed, delegate to a subagent with no return, or {ask}.")
+        }
     }
 }
 
@@ -6057,7 +6176,7 @@ mod tests {
         use crate::events::NoAnswerClass;
         let failed = |reasons: &[NoAnswerClass]| {
             let failed: Vec<NoAnswer> = reasons.iter().map(|reason| NoAnswer::of("slack", *reason)).collect();
-            unobtained(&failed)
+            unobtained(&failed).map(|fact| fact.retry())
         };
         let unavailable = NoAnswerClass::NonSuccess { status: 503 };
         for (reasons, retry) in [
@@ -6084,6 +6203,19 @@ mod tests {
         ] {
             assert_eq!(failed(&reasons), retry, "{reasons:?}");
         }
+        // The refusal names the source whose failure set the hint.
+        let failed = [
+            NoAnswer::of("slack", unavailable),
+            NoAnswer::of("hr", NoAnswerClass::Unregistered),
+            NoAnswer::of("mail", NoAnswerClass::Timeout),
+        ];
+        assert_eq!(
+            unobtained(&failed),
+            Some(crate::events::Unobtained::AudienceSource {
+                name: "hr".to_string(),
+                class: NoAnswerClass::Unregistered,
+            })
+        );
     }
 
     #[test]
@@ -6105,7 +6237,7 @@ mod tests {
                 required: vec![],
             })],
             fork_advice: Some(super::ForkAdvice::Narrowing {
-                standing: super::FloorStanding::Below,
+                standing: super::FloorStanding::Below { redeclare: None },
                 sanitized_return: false,
                 preserving_output: false,
             }),
@@ -6121,22 +6253,23 @@ mod tests {
             "an unoffered plan is not under Continue"
         );
         assert!(!super::output_sanitizer_offered(&withheld, &offers));
+        let policy = appa_policy::Config::from_toml_str("version = 2").expect("the policy compiles");
+        let chain = policy.engine().registry().trust_chain();
         for sanitized_return in [false, true] {
             let advice = super::ForkAdvice::Narrowing {
-                standing: super::FloorStanding::Below,
+                standing: super::FloorStanding::Below { redeclare: None },
                 sanitized_return,
                 preserving_output: false,
             };
             assert_ne!(
-                super::fork_advice_text(advice, false, true),
-                super::fork_advice_text(advice, false, false)
+                super::fork_advice_text(&advice, chain, false, true),
+                super::fork_advice_text(&advice, chain, false, false)
             );
         }
 
-        let policy = appa_policy::Config::from_toml_str("version = 2").expect("the policy compiles");
         let advice_in = |block: &PlannedBlock, sanitizer_offered: bool| {
-            let advice = block.fork_advice.expect("the block advises a fork");
-            assert_eq!(super::fork_heading(advice), "Refused by the parent's declaration:");
+            let advice = block.fork_advice.clone().expect("the block advises a fork");
+            assert_eq!(super::fork_heading(&advice), "Refused by the parent's declaration:");
             let text = block_feedback(
                 block,
                 &offers,
@@ -6144,6 +6277,7 @@ mod tests {
                 &ReturnBounds {
                     label: Label::top(),
                     lowest: Trust::new(0),
+                    lowest_self: None,
                 },
                 ToolNaming::AsAuthored,
                 "read",
@@ -6151,7 +6285,7 @@ mod tests {
                 &EmbeddedPresentationOptions::default(),
             )
             .text;
-            let advice = super::fork_advice_text(advice, false, sanitizer_offered);
+            let advice = super::fork_advice_text(&advice, chain, false, sanitizer_offered);
             text.contains(&format!("  {}", advice.replace('\n', "\n  ")))
         };
         for (block, offered) in [(&sanitized, true), (&withheld, false)] {
@@ -6216,7 +6350,7 @@ mod tests {
         };
         let policy = appa_policy::Config::from_toml_str("version = 2").expect("the policy compiles");
         let note = "An output sanitizer above can admit this result without changing this session's label";
-        for (standing, noted) in [(Unbound, true), (Within, true), (Below, false)] {
+        for (standing, noted) in [(Unbound, true), (Within, true), (Below { redeclare: None }, false)] {
             for preserving_output in [false, true] {
                 // The note serves a model that cannot delegate as much as one that can.
                 for supports_delegation in [false, true] {
@@ -6231,7 +6365,7 @@ mod tests {
                             required: vec![],
                         })],
                         fork_advice: Some(super::ForkAdvice::Narrowing {
-                            standing,
+                            standing: standing.clone(),
                             sanitized_return: false,
                             preserving_output,
                         }),
@@ -6244,6 +6378,7 @@ mod tests {
                         &ReturnBounds {
                             label: Label::top(),
                             lowest: Trust::new(0),
+                            lowest_self: None,
                         },
                         ToolNaming::AsAuthored,
                         "read",
@@ -6307,6 +6442,7 @@ mod tests {
         let bounds = ReturnBounds {
             label: Label::top(),
             lowest: Trust::new(0),
+            lowest_self: None,
         };
         let first = block_feedback_with_prior(
             &planned,
@@ -6861,6 +6997,7 @@ mod tests {
         let spelling = super::ReturnSpelling {
             floor: "{}".to_string(),
             lowest_trust_floor: None,
+            lowest_self_floor: None,
             ranks: None,
         };
         assert_eq!(
@@ -6925,6 +7062,7 @@ mod tests {
             &super::ReturnSpelling {
                 floor: "{}".to_string(),
                 lowest_trust_floor: None,
+                lowest_self_floor: None,
                 ranks: None,
             },
             BARE_CONTROL_TOOL,
@@ -6960,6 +7098,7 @@ mod tests {
         let spelling = super::ReturnSpelling {
             floor: "{}".to_string(),
             lowest_trust_floor: None,
+            lowest_self_floor: None,
             ranks: None,
         };
         let lines = |naming| {
@@ -7017,6 +7156,7 @@ mod tests {
         let spelling = super::ReturnSpelling {
             floor: "{}".to_string(),
             lowest_trust_floor: None,
+            lowest_self_floor: None,
             ranks: None,
         };
         let blocked = |naming| {
@@ -7081,6 +7221,28 @@ mod tests {
         TrustChain::new(vec!["suspicious".to_string(), "trusted".to_string()])
     }
 
+    /// A label is spelled exactly only where its audience parses back as written: nobody, an
+    /// intersection, or an entry quoting would alter has no exact spelling.
+    #[test]
+    fn an_exact_label_spelling_names_only_audiences_that_parse_back() {
+        use appa_engine::label::{Audience, ChainAudience, Label};
+        let chain = suspicious_trusted();
+        let exact = |audience: Audience| super::exact_label_spelling(&chain, &Label::new(Trust::new(0), audience));
+        assert_eq!(
+            exact(audience_of(ChainAudience::Self_)).as_deref(),
+            Some("{trust: \"suspicious\", audience: [\"self\"]}")
+        );
+        assert_eq!(exact(Audience::nobody()), None);
+        let clause = |chain: Option<ChainAudience>, readers: &[&str]| {
+            appa_engine::label::Clause::new(chain, [], readers.iter().map(|reader| ReaderId::new(*reader)))
+                .expect("a literal reader")
+        };
+        let intersection = Audience::of_clauses([clause(Some(ChainAudience::Internal), &[]), clause(None, &["alice"])]);
+        assert_eq!(exact(intersection), None);
+        assert_eq!(exact(restricted(&["al\"ice"])), None);
+        assert_eq!(exact(restricted(&["al\u{1b}ice"])), None);
+    }
+
     /// The strict floor is this session's label. The lower-trust floor keeps its audience
     /// and takes the lowest trust a return may carry; it is absent where that trust is this
     /// session's own.
@@ -7120,7 +7282,14 @@ mod tests {
                 None,
             ),
         ] {
-            let spelling = super::ReturnSpelling::of(&chain, &ReturnBounds { label, lowest });
+            let spelling = super::ReturnSpelling::of(
+                &chain,
+                &ReturnBounds {
+                    label,
+                    lowest,
+                    lowest_self: None,
+                },
+            );
             assert_eq!(spelling.floor, floor);
             assert_eq!(spelling.lowest_trust_floor.as_deref(), lowest_trust_floor);
             assert_eq!(spelling.ranks.as_deref(), ranks);
@@ -7137,6 +7306,7 @@ mod tests {
                     audience_of(appa_engine::label::ChainAudience::Self_),
                 ),
                 lowest: Trust::new(0),
+                lowest_self: None,
             },
         );
         assert_eq!(spelling.ranks, None, "a session at the lowest trust cannot lower it");
@@ -7254,6 +7424,7 @@ mod tests {
                     &ReturnBounds {
                         label: appa_engine::label::Label::top(),
                         lowest: Trust::new(0),
+                        lowest_self: None,
                     },
                     ToolNaming::AsAuthored,
                     "send_mail",
@@ -7338,6 +7509,7 @@ mod tests {
             &ReturnBounds {
                 label: Label::top(),
                 lowest: Trust::new(0),
+                lowest_self: None,
             },
             ToolNaming::AsAuthored,
             "send_mail",
@@ -7485,6 +7657,7 @@ mod tests {
                 &ReturnBounds {
                     label: Label::top(),
                     lowest: Trust::new(0),
+                    lowest_self: None,
                 },
                 ToolNaming::AsAuthored,
                 "send_mail",
@@ -7571,6 +7744,7 @@ mod tests {
             &ReturnBounds {
                 label: appa_engine::label::Label::top(),
                 lowest: Trust::new(0),
+                lowest_self: None,
             },
             ToolNaming::AsAuthored,
             "tool",
@@ -7613,6 +7787,7 @@ mod tests {
                 &ReturnBounds {
                     label: appa_engine::label::Label::top(),
                     lowest: Trust::new(0),
+                    lowest_self: None,
                 },
                 ToolNaming::AsAuthored,
                 "tool",
@@ -7675,6 +7850,7 @@ mod tests {
                 &ReturnBounds {
                     label: appa_engine::label::Label::top(),
                     lowest: Trust::new(0),
+                    lowest_self: None,
                 },
                 ToolNaming::AsAuthored,
                 "tool",
@@ -7713,6 +7889,7 @@ mod tests {
                 &ReturnBounds {
                     label: appa_engine::label::Label::top(),
                     lowest: Trust::new(0),
+                    lowest_self: None,
                 },
                 ToolNaming::AsAuthored,
                 "tool",

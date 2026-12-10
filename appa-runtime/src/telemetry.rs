@@ -149,6 +149,14 @@ pub(crate) fn runtime_event(root: Option<&appa_runtime_api::TrajectoryId>, event
                 "appa.policy.id" = format!("{deployment}@{revision}"), "appa.policy.deployment" = deployment,
                 "appa.policy.revision" = revision }, "policy revision published");
         }
+        RuntimeEvent::Unobtained { fact, retry } => {
+            let fact = serde_json::to_value(fact).expect("closed diagnostic enums serialize");
+            let field = |key: &str| fact.get(key).map(spelling).unwrap_or_default();
+            let source = field("name");
+            tracing::info!(target: "appa_telemetry", { "appa.event.name" = "appa.fact.unobtained",
+                "appa.trajectory.root" = root, "appa.fact.source" = field("role"), "appa.external.name" = name(&source),
+                "appa.error.type" = field("class"), "appa.retry" = spelling(retry) }, "a call was refused on a fact not obtained");
+        }
     }
 }
 
