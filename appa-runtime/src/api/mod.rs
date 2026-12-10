@@ -1511,6 +1511,7 @@ impl Prepared {
         Ok(Runtime {
             inner: Arc::new(Inner {
                 shared: Arc::new(Shared {
+                    views: Arc::new(crate::engine::HeldViews::new(store.view_cache_bytes())),
                     recorder_cursors: recorders::Cursors::default(),
                     deployment: std::sync::RwLock::new(Arc::new(deployment)),
                     line,
@@ -1656,6 +1657,7 @@ struct RevisionKey {
 /// view [`Runtime::on`] makes of it, so a reload through any of them serves every view
 /// that pins no deployment.
 struct Shared {
+    views: Arc<crate::engine::HeldViews>,
     /// How far each recorder has read each family.
     recorder_cursors: recorders::Cursors,
     deployment: std::sync::RwLock<Arc<Deployment>>,
@@ -2148,7 +2150,8 @@ impl Inner {
         Ok(match inventory {
             None => PolicyEngine::resident(&deployment.resident, earlier),
             Some(inventory) => PolicyEngine::compiled(self.inventory_engine(deployment, &inventory)?, earlier),
-        })
+        }
+        .with_views(Arc::clone(&self.shared.views)))
     }
 
     /// The replay-only engine of `revision` of this view's line, compiled once from the file the
@@ -7854,6 +7857,41 @@ delta = { audience = { resolver = "directory", argument = "customer" } }
         assert!(
             matches!(runtime.live(&root, &root), Err(EventError::PolicyUnavailable(_))),
             "the file of the revision that opened the root is gone, which is not a storage failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_committed_label_and_a_published_view_follow_the_same_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Runtime::open(versioned_policy("first"), dir.path().join("appa.db"), None).unwrap();
+        let root = TrajectoryId("published-view".into());
+        let session = runtime.create_session(root.clone(), None).unwrap();
+        let call = ProposedCall {
+            tool: "fetch".into(),
+            arguments: raw(serde_json::json!({})),
+            cwd: None,
+        };
+        let (decision, label) = Runtime::with_dispatch_label(root.clone(), session.on_tool_call(call, false)).await;
+        assert!(matches!(decision.unwrap(), ToolCallDecision::Allow { .. }));
+        let (position, label) = label.expect("the committing step reported its root label");
+        assert_eq!(position, runtime.inner.log(&root).unwrap().basis());
+        let full_replays = || {
+            runtime
+                .inner
+                .shared
+                .views
+                .full_replays
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let before = full_replays();
+        let status = runtime.try_status(&root).unwrap();
+        assert_eq!((label.trust, label.audience), (status.trust, status.audience));
+        runtime.reload(versioned_policy("second")).unwrap();
+        runtime.try_status(&root).unwrap();
+        assert_eq!(
+            full_replays(),
+            before,
+            "the published revision reused the committed view"
         );
     }
 

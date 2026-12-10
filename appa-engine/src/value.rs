@@ -491,7 +491,7 @@ pub struct BodyMismatch {
 
 /// Default byte threshold at or above which tool-result, provider-run, and confined-result
 /// bodies may detach from in-memory logs and views.
-pub const DETACH_AT: usize = 64 * 1024;
+pub const DETACH_AT: usize = 4 * 1024;
 
 #[derive(Clone, Debug)]
 enum BodyBytes {

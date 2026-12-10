@@ -296,6 +296,30 @@ async fn a_message_that_would_narrow_the_receiver_is_held_and_read_at_the_sender
 const SUSPICIOUS_BASH: &str = "[[policy.tool]]\nname = \"host/claude-code/Bash\"\ndelta = { trust = \"suspicious\" }\n";
 
 #[tokio::test]
+async fn a_status_read_at_an_intermediate_revision_preserves_the_durable_rank() {
+    let dir = tempfile::tempdir().unwrap();
+    let original =
+        std::fs::read_to_string(repo_root().join("marketplace/plugins/claude-code/default.appa.toml")).unwrap();
+    let extended = original.replacen(
+        "version = 2\n",
+        "version = 2\ntrust_chain = ['suspicious', 'reviewed', 'trusted']\n",
+        1,
+    );
+    let reviewed = SUSPICIOUS_BASH.replace("suspicious", "reviewed");
+    let first = || config_from(dir.path(), &extended, &reviewed);
+    let runtime = Runtime::open(first(), dir.path().join("appa.db"), None).unwrap();
+    start(&runtime, "a", A_ADDRESS, None).await;
+    narrowed(&runtime, "a", "a1").await;
+    assert_eq!(label(&runtime, "a").0, "reviewed");
+    runtime
+        .reload(config_from(dir.path(), &original, SUSPICIOUS_BASH))
+        .unwrap();
+    assert_eq!(label(&runtime, "a").0, "suspicious");
+    runtime.reload(first()).unwrap();
+    assert_eq!(label(&runtime, "a").0, "reviewed");
+}
+
+#[tokio::test]
 async fn a_held_message_keeps_its_trust_rank_by_name_when_a_revision_reorders_the_chain() {
     let dir = tempfile::tempdir().expect("a temp dir is creatable");
     let runtime = Runtime::open(config(dir.path(), SUSPICIOUS_BASH), dir.path().join("appa.db"), None)

@@ -256,7 +256,7 @@ impl Session {
         let opened = self.inner.log(&self.root)?;
         let deployment = self.deployment();
         let policy = self.inner.resolve_policy(&deployment, &opened)?;
-        let decision = self.drive(&policy, true, Opening::default(), |context| {
+        let decision = self.drive(&policy, Some(opened), true, Opening::default(), |context| {
             let dispatch = context.classify_resume(&call, &child)?;
             let fork = appa_engine::value::ForkId::of(&dispatch);
             match context.fork_status(&fork) {

@@ -901,6 +901,7 @@ pub struct OpenDispatch {
 /// engine decides or frames a consult; an earlier engine validates the batches its revision
 /// decided and nothing else.
 pub struct PolicyEngine<'a> {
+    views: Option<std::sync::Arc<HeldViews>>,
     deciding: Deciding<'a>,
     earlier: Vec<std::sync::Arc<RuntimeEngine>>,
 }
@@ -913,6 +914,7 @@ enum Deciding<'a> {
 impl<'a> PolicyEngine<'a> {
     pub(crate) fn resident(engine: &'a RuntimeEngine, earlier: Vec<std::sync::Arc<RuntimeEngine>>) -> Self {
         PolicyEngine {
+            views: None,
             deciding: Deciding::Resident(engine),
             earlier,
         }
@@ -920,9 +922,15 @@ impl<'a> PolicyEngine<'a> {
 
     pub(crate) fn compiled(engine: std::sync::Arc<RuntimeEngine>, earlier: Vec<std::sync::Arc<RuntimeEngine>>) -> Self {
         PolicyEngine {
+            views: None,
             deciding: Deciding::Compiled(engine),
             earlier,
         }
+    }
+
+    pub(crate) fn with_views(mut self, views: std::sync::Arc<HeldViews>) -> Self {
+        self.views = Some(views);
+        self
     }
 
     /// The engine deciding at the head.
@@ -937,7 +945,54 @@ impl<'a> PolicyEngine<'a> {
     /// [`RuntimeEngine::rebuild_view`].
     pub(crate) fn rebuild_view(&self, log: &Log) -> Result<EngineView, EngineRefusal> {
         let earlier: Vec<&Engine> = self.earlier.iter().map(|engine| &engine.engine).collect();
-        self.engine().rebuild_view(log, &earlier)
+        let deciding = self.engine();
+        let Some(views) = &self.views else {
+            return deciding.validated(log, &earlier);
+        };
+        // A status read may cross a rank that a later revision restores. Cache the view
+        // at the last durable stamp, and cross it to the deciding revision only for this read.
+        if let Some(last) = log.stamp()
+            && deciding.engine.revision() != Some(last)
+            && let Some(durable) = self
+                .earlier
+                .iter()
+                .find(|engine| engine.engine.revision() == Some(last))
+        {
+            let view = durable.rebuild_view(log, &earlier, views)?;
+            return deciding
+                .engine
+                .extend(view, &[], &earlier)
+                .or_else(|_| deciding.validated(log, &earlier));
+        }
+        deciding.rebuild_view(log, &earlier, views)
+    }
+
+    /// Fold only the batch that committed. Detach exactly the bodies a store read would detach.
+    pub(crate) fn committed(
+        &self,
+        log: &Log,
+        view: EngineView,
+        facts: &[Fact],
+        encoded_bytes: usize,
+    ) -> Option<EngineView> {
+        let tail = log.folded_tail(facts).ok()?;
+        let engine = &self.engine().engine;
+        let batch = appa_engine::engine::StampedBatch {
+            revision: engine.revision(),
+            facts: &tail,
+        };
+        let advanced = engine.extend(view, &[batch], &[]).ok()?;
+        if let Some(views) = &self.views {
+            let payload = tail
+                .iter()
+                .filter_map(Fact::detachable_body)
+                .filter(|body| body.is_detached())
+                .fold(encoded_bytes, |size, body| {
+                    size.saturating_sub(usize::try_from(body.len()).unwrap_or(usize::MAX))
+                });
+            views.keep(log, &advanced, &tail, payload);
+        }
+        Some(advanced)
     }
 
     /// Render the family's recorded decisions; see [`RuntimeEngine::audit`].
@@ -970,20 +1025,14 @@ pub struct RuntimeEngine {
     /// model to run one names it the way that model's harness dispatches it. A property of
     /// the deployment, not of the policy: an engine of any revision carries the same one.
     naming: ToolNaming,
-    /// The views this engine built last, one per family; see [`RuntimeEngine::rebuild_view`].
-    views: HeldViews,
 }
-
-/// How many families' views one engine holds at most.
-const HELD_VIEWS: usize = 128;
-
-/// How many retained log bytes one engine's held views represent at most, together.
-const HELD_VIEWS_BYTES: usize = 32 * 1024 * 1024;
 
 /// The last view this engine built for each of a bounded number of families, so the next read
 /// of a family validates only the batches its log accepted since rather than the whole log.
-#[derive(Default)]
-struct HeldViews {
+pub(crate) struct HeldViews {
+    #[cfg(test)]
+    pub(crate) full_replays: std::sync::atomic::AtomicUsize,
+    budget: usize,
     held: std::sync::Mutex<HeldFamilies>,
 }
 
@@ -1001,12 +1050,25 @@ struct HeldView {
     basis: u64,
     facts: usize,
     bytes: usize,
-    /// The view's last record, which a later log of the family must still hold at that
-    /// position for the view to describe it.
-    last: Option<Fact>,
+    tip: HeldTip,
+}
+
+#[derive(Clone)]
+enum HeldTip {
+    Read(Option<std::sync::Arc<Fact>>),
+    /// Before the first read after a commit, match every fact of the appended batch.
+    Committed(std::sync::Arc<[Fact]>),
 }
 
 impl HeldViews {
+    pub(crate) fn new(budget: usize) -> Self {
+        Self {
+            budget,
+            #[cfg(test)]
+            full_replays: Default::default(),
+            held: Default::default(),
+        }
+    }
     fn held(&self) -> std::sync::MutexGuard<'_, HeldFamilies> {
         self.held
             .lock()
@@ -1018,24 +1080,35 @@ impl HeldViews {
     /// is refused: the caller then rebuilds from the whole log.
     fn advanced(&self, engine: &Engine, log: &Log, earlier: &[&Engine]) -> Option<EngineView> {
         let key = (log.reader(), log.root().clone());
-        let (view, basis) = {
+        let (view, basis, facts, tip) = {
             let held = self.held();
             let found = held.views.get(&key)?;
-            let same_prefix = found.lineage.as_ref() == log.lineage()
+            let same_prefix = found.lineage.is_some()
+                && found.lineage.as_ref() == log.lineage()
                 && found.basis <= log.basis()
-                && found.facts <= log.facts().len()
-                && found.facts.checked_sub(1).map(|last| &log.facts()[last]) == found.last.as_ref();
+                && found.facts <= log.facts().len();
             if !same_prefix {
                 return None;
             }
-            (found.view.clone(), found.basis)
+            (found.view.clone(), found.basis, found.facts, found.tip.clone())
         };
+        let matches = match tip {
+            HeldTip::Read(last) => facts.checked_sub(1).map(|at| &log.facts()[at]) == last.as_deref(),
+            HeldTip::Committed(batch) => log.batch_at(basis.checked_sub(1)?) == Some(batch.as_ref()),
+        };
+        if !matches {
+            return None;
+        }
         engine.extend(view, &log.stamped_after(basis)?, earlier).ok()
     }
 
-    fn keep(&self, log: &Log, view: &EngineView) {
-        let byte_size = log.retained_bytes();
-        if byte_size > HELD_VIEWS_BYTES {
+    fn keep(&self, log: &Log, view: &EngineView, tail: &[Fact], extra_payload: usize) {
+        let byte_size = view
+            .index_bytes()
+            .saturating_add(log.folded_payload_bytes())
+            .saturating_add(extra_payload.saturating_mul(2))
+            .saturating_add(std::mem::size_of_val(tail));
+        if byte_size > self.budget / 2 {
             return;
         }
         let key = (log.reader(), log.root().clone());
@@ -1043,22 +1116,30 @@ impl HeldViews {
         // The family was used now, whether or not this view replaces the held one.
         held.order.retain(|entry| entry != &key);
         held.order.push_back(key.clone());
-        if held.views.get(&key).is_none_or(|found| found.basis <= log.basis()) {
+        if held
+            .views
+            .get(&key)
+            .is_none_or(|found| found.lineage.as_ref() != log.lineage() || found.basis <= view.position())
+        {
             if let Some(older) = held.views.remove(&key) {
                 held.bytes -= older.bytes;
             }
             let fresh = HeldView {
                 view: view.clone(),
                 lineage: log.lineage().cloned(),
-                basis: log.basis(),
-                facts: log.facts().len(),
+                basis: view.position(),
+                facts: log.facts().len() + tail.len(),
                 bytes: byte_size,
-                last: log.facts().last().cloned(),
+                tip: if tail.is_empty() {
+                    HeldTip::Read(log.facts().last().cloned().map(std::sync::Arc::new))
+                } else {
+                    HeldTip::Committed(tail.into())
+                },
             };
             held.bytes += byte_size;
             held.views.insert(key, fresh);
         }
-        while held.order.len() > HELD_VIEWS || held.bytes > HELD_VIEWS_BYTES {
+        while held.bytes > self.budget {
             let Some(oldest) = held.order.pop_front() else {
                 break;
             };
@@ -1113,7 +1194,6 @@ impl RuntimeEngine {
                 .collect(),
             deployment_hint: policy.deployment_hint().cloned(),
             naming,
-            views: HeldViews::default(),
         }
     }
 
@@ -1128,7 +1208,6 @@ impl RuntimeEngine {
             annotators: self.annotators.clone(),
             deployment_hint: self.deployment_hint.clone(),
             naming: self.naming,
-            views: HeldViews::default(),
         }
     }
 
@@ -1187,8 +1266,13 @@ impl RuntimeEngine {
     /// validated only from where the view stands, batch by batch, through the validator a sealed
     /// batch passes. That view equals the one a replay of the whole log builds; anything the
     /// advance refuses is judged by that whole replay instead.
-    pub(crate) fn rebuild_view(&self, log: &Log, earlier: &[&Engine]) -> Result<EngineView, EngineRefusal> {
-        let view = match self.views.advanced(&self.engine, log, earlier) {
+    pub(crate) fn rebuild_view(
+        &self,
+        log: &Log,
+        earlier: &[&Engine],
+        views: &HeldViews,
+    ) -> Result<EngineView, EngineRefusal> {
+        let view = match views.advanced(&self.engine, log, earlier) {
             Some(view) => {
                 // Every debug test build checks the advance against a whole replay.
                 #[cfg(all(test, debug_assertions))]
@@ -1200,9 +1284,13 @@ impl RuntimeEngine {
                 );
                 view
             }
-            None => self.validated(log, earlier)?,
+            None => {
+                #[cfg(test)]
+                views.full_replays.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.validated(log, earlier)?
+            }
         };
-        self.views.keep(log, &view);
+        views.keep(log, &view, &[], 0);
         Ok(view)
     }
 

@@ -883,7 +883,7 @@ impl Session {
                 None => crate::engine::policy_file_key(opened.policy_file()),
             },
         );
-        drop(opened);
+        let mut prefix = Some(opened);
 
         // External answers carry the exact call or group they answered for, and the
         // engine matches them only while that is still the one in front of it — a
@@ -896,7 +896,9 @@ impl Session {
         for consulted in 0..=RESOLUTION_ROUNDS {
             let carried = evidence.clone();
             let entering = carried.is_empty();
-            let decision = self.drive(&policy, entering, opening, |context| event(context, carried.clone()))?;
+            let decision = self.drive(&policy, prefix.take(), entering, opening, |context| {
+                event(context, carried.clone())
+            })?;
             match decision.then {
                 Next::ResolveExternal(_) | Next::ProposalConsults(_) if consulted == RESOLUTION_ROUNDS => break,
                 Next::ProposalConsults(requests) => {
@@ -954,24 +956,29 @@ impl Session {
     pub(super) fn drive(
         &self,
         policy: &crate::engine::PolicyEngine<'_>,
+        mut prefix: Option<appa_eventlog::Log>,
         entering: bool,
         opening: Opening<'_>,
         mut event: impl FnMut(&Decided<'_>) -> Result<EngineEvent, EventError>,
     ) -> Result<EngineDecision, EventError> {
         for attempt in 1..=REPLAY_LIMIT {
-            // The read, the decision and the append are one step: the family's other writers
-            // wait for it rather than lose their compare-and-swap to it.
-            // A proposal batch may need several external consults. Read a snapshot
-            // for those rounds. Only the final append takes the root lock, and its
-            // basis check restarts the decision if another writer moved the root.
+            // A single call reads the tail while holding the root lock. A proposal batch
+            // can consult external services first and checks its snapshot basis at append.
             let step = if opening.calls.is_empty() {
                 Some(self.inner.step(&self.root)?)
             } else {
                 None
             };
-            let log = match &step {
-                Some(step) => self.inner.step_log(step, &self.root)?,
-                None => self.inner.log(&self.root)?,
+            let log = match (&step, prefix.take()) {
+                (Some(step), prefix) => step
+                    .log_after(prefix.as_ref())
+                    .inspect_err(|error| {
+                        self.inner
+                            .note_store_error(Some(&self.root), crate::events::StoreOperation::Read, error)
+                    })
+                    .map_err(crate::api::read_refused)?,
+                (None, Some(opened)) => opened,
+                (None, None) => self.inner.log(&self.root)?,
             };
             let view = policy.rebuild_view(&log).map_err(EventError::from)?;
             let context = Decided {
@@ -1136,23 +1143,19 @@ impl Session {
                 Some(step) => step,
                 None => self.inner.step(&self.root)?,
             };
-            let appended = if let Some(hold) = hold {
-                step.append_holding_embedded_read(
-                    &log,
-                    facts,
-                    host_record.as_ref(),
-                    &appa_eventlog::embedded::EmbeddedAppendHold {
-                        id: &hold.id,
-                        call_id: &hold.call_id,
-                        generation: hold.generation,
-                        bind: binds_read,
-                    },
-                )
-            } else {
-                step.append(&log, facts, host_record.as_ref())
-            };
-            match appended {
-                Ok(()) => {
+            let held_read = hold.as_ref().map(|hold| appa_eventlog::embedded::EmbeddedAppendHold {
+                id: &hold.id,
+                call_id: &hold.call_id,
+                generation: hold.generation,
+                bind: binds_read,
+            });
+            match step.append_decided(&log, facts, host_record.as_ref(), held_read.as_ref()) {
+                Ok(size) => {
+                    let advanced = policy.committed(&log, view, facts, size);
+                    crate::api::embedded::observe_commit(&self.root, log.basis() + 1, || {
+                        let label = advanced.as_ref()?.views(&self.root)?.current_label();
+                        policy.engine().render_label(&label)
+                    });
                     self.inner.shared.spawn_holds.appended(&self.root);
                     self.inner.deliver_records(&self.root);
                     if let Some(slot) = opening.took {

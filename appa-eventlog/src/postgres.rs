@@ -414,14 +414,6 @@ impl Drop for HeldRoot {
     }
 }
 
-/// How many facts the cached logs of one store hold at most, together. A log read past the
-/// bound is still read, from its first batch.
-const CACHED_FACTS: usize = 250_000;
-
-/// How many retained heap bytes the cached logs of one store hold at most, together.
-/// Matches SQLite's 32 MiB retention bound.
-const CACHE_BYTES: usize = 32 * 1024 * 1024;
-
 /// Target payload byte budget per chunk when streaming event batches from PostgreSQL.
 /// A single batch larger than this budget is fetched alone.
 const STREAM_CHUNK_BYTES: usize = 16 * 1024 * 1024;
@@ -435,8 +427,8 @@ const STREAM_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 /// Every view of one store shares the cache, whatever its cipher. Each log is kept for the
 /// [`ReaderId`] that decrypted it, and only a view of that reader reads it back: a view with a
 /// different key or scope, or without a key, decodes the stored batches itself.
-#[derive(Default)]
 struct LogCache {
+    budget: usize,
     entries: Mutex<CachedLogs>,
 }
 
@@ -445,8 +437,13 @@ struct CachedLogs {
     logs: std::collections::HashMap<(ReaderId, String), CachedLog>,
     /// `(reader, root)` entries in the order they were last used, oldest first.
     order: std::collections::VecDeque<(ReaderId, String)>,
-    facts: usize,
     bytes: usize,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ReadTip {
+    store: std::sync::Weak<LogCache>,
+    digest: [u8; 32],
 }
 
 #[derive(Clone)]
@@ -498,7 +495,6 @@ impl LogCache {
         let key = (reader, root.to_owned());
         let mut entries = self.entries();
         if let Some(gone) = entries.logs.remove(&key) {
-            entries.facts -= gone.log.facts().len();
             entries.bytes -= gone.bytes;
             entries.order.retain(|cached| cached != &key);
         }
@@ -508,10 +504,9 @@ impl LogCache {
     /// root by the same reader.
     fn keep(&self, log: &Log, last_batch_digest: [u8; 32]) {
         let key = (log.reader(), log.root().as_str().to_owned());
-        let size = log.facts().len();
         let byte_size = log.retained_bytes();
         let mut entries = self.entries();
-        if size > CACHED_FACTS || byte_size > CACHE_BYTES {
+        if byte_size > self.budget / 2 {
             return;
         }
         if entries
@@ -525,23 +520,20 @@ impl LogCache {
             return;
         }
         if let Some(older) = entries.logs.remove(&key) {
-            entries.facts -= older.log.facts().len();
             entries.bytes -= older.bytes;
             entries.order.retain(|cached| cached != &key);
         }
-        while entries.facts + size > CACHED_FACTS || entries.bytes + byte_size > CACHE_BYTES {
+        while byte_size > self.budget.saturating_sub(entries.bytes) {
             let Some(oldest) = entries.order.pop_front() else {
                 break;
             };
             let gone = entries.logs.remove(&oldest);
             debug_assert!(gone.is_some(), "every key in the order has a cached log");
             if let Some(gone) = gone {
-                entries.facts -= gone.log.facts().len();
                 entries.bytes -= gone.bytes;
             }
         }
         entries.order.push_back(key.clone());
-        entries.facts += size;
         entries.bytes += byte_size;
         entries.logs.insert(
             key,
@@ -591,7 +583,11 @@ impl LeasedPostgres {
 }
 
 impl PostgresStore {
-    pub(super) fn open(url: String, max_connections: NonZeroUsize) -> Result<Self, PostgresError> {
+    pub(super) fn log_cache_bytes(&self) -> usize {
+        self.logs.budget
+    }
+
+    pub(super) fn open(url: String, max_connections: NonZeroUsize, cache_bytes: usize) -> Result<Self, PostgresError> {
         let pool = Arc::new(Pool {
             target: Target::from_url(&url)?,
             max_connections,
@@ -610,7 +606,10 @@ impl PostgresStore {
         Ok(Self {
             pool,
             lease: None,
-            logs: Arc::default(),
+            logs: Arc::new(LogCache {
+                budget: cache_bytes,
+                entries: Mutex::default(),
+            }),
             held_roots: Arc::default(),
             cipher: StorageCipher::Plain,
         })
@@ -1580,6 +1579,11 @@ impl PostgresStore {
     fn log_on(&self, worker: &Worker, root: &TrajectoryId) -> Result<Log, ReadError> {
         let reader = self.cipher.reader();
         let cached = self.logs.get(reader, root.as_str());
+        self.read_from(worker, root, cached)
+    }
+
+    fn read_from(&self, worker: &Worker, root: &TrajectoryId, cached: Option<CachedLog>) -> Result<Log, ReadError> {
+        let reader = self.cipher.reader();
         match self.read_log(worker, root, cached)? {
             Some(log) => Ok(log),
             // The cached copy no longer matches what is stored: read the whole log once.
@@ -1736,6 +1740,10 @@ impl PostgresStore {
             log.lineage = Some(LogLineage::default());
         }
         log.reader = self.cipher.reader();
+        log.postgres_tip = Some(ReadTip {
+            store: Arc::downgrade(&self.logs),
+            digest: tip_digest,
+        });
         self.logs.keep(&log, tip_digest);
         Ok(Some(log))
     }
@@ -1832,8 +1840,20 @@ impl PostgresStep<'_> {
     }
 
     /// The root's log as it stands while this step holds the root.
-    pub(super) fn log(&self) -> Result<Log, ReadError> {
-        self.store.log_on(self.worker(), &self.root)
+    pub(super) fn log_after(&self, prefix: Option<&Log>) -> Result<Log, ReadError> {
+        let reader = self.store.cipher.reader();
+        let cached = self.store.logs.get(reader, self.root.as_str());
+        let candidate = cached.or_else(|| {
+            let log = prefix?;
+            let tip = log.postgres_tip.as_ref()?;
+            (log.root() == &self.root && log.reader() == reader && tip.store.ptr_eq(&Arc::downgrade(&self.store.logs)))
+                .then(|| CachedLog {
+                    log: log.clone(),
+                    bytes: log.retained_bytes(),
+                    last_batch_digest: tip.digest,
+                })
+        });
+        self.store.read_from(self.worker(), &self.root, candidate)
     }
 
     pub(super) fn body(
@@ -2558,7 +2578,10 @@ mod tests {
 
     #[test]
     fn a_cached_log_answers_only_the_reader_that_decrypted_it() {
-        let cache = LogCache::default();
+        let cache = LogCache {
+            budget: 1024 * 1024,
+            entries: Mutex::default(),
+        };
         let reader = keyed(7, "conversation-a");
         let log = log_for(reader);
         let root = log.root().as_str().to_owned();
@@ -2581,7 +2604,10 @@ mod tests {
 
     #[test]
     fn another_readers_read_is_isolated_from_the_first_reader() {
-        let cache = LogCache::default();
+        let cache = LogCache {
+            budget: 1024 * 1024,
+            entries: Mutex::default(),
+        };
         let reader_a = keyed(7, "conversation-a");
         let log_a = log_for(reader_a);
         let log_plain = log_for(ReaderId::PLAIN);
@@ -2594,7 +2620,29 @@ mod tests {
         cache.forget(ReaderId::PLAIN, &root);
         assert!(cache.get(ReaderId::PLAIN, &root).is_none());
         assert!(cache.get(reader_a, &root).is_some());
-        assert_eq!(cache.entries().facts, log_a.facts().len());
+        assert_eq!(cache.entries().bytes, log_a.retained_bytes());
+    }
+
+    #[test]
+    fn a_large_entry_evicts_the_least_recently_used_log() {
+        let logs: Vec<_> = (1..=4).map(|key| log_for(keyed(key, "one-scope"))).collect();
+        let weight = logs[0].retained_bytes();
+        let cache = LogCache {
+            budget: 3 * weight,
+            entries: Mutex::default(),
+        };
+        let tip = batch_digest(b"tip");
+        for log in &logs[..3] {
+            cache.keep(log, tip);
+        }
+        cache.keep(&logs[0], tip);
+        let mut larger = logs[3].clone();
+        Arc::make_mut(&mut larger.data).retained_batch_bytes += weight / 2;
+        cache.keep(&larger, tip);
+        let retained = |log: &Log| cache.get(log.reader(), log.root().as_str()).is_some();
+        assert!(retained(&logs[0]) && retained(&larger));
+        assert!(!retained(&logs[1]) && !retained(&logs[2]));
+        assert_eq!(cache.entries().bytes, weight + larger.retained_bytes());
     }
 
     #[test]

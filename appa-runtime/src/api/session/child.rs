@@ -106,7 +106,7 @@ impl Session {
         let deployment = self.deployment();
         let policy = self.inner.resolve_policy(&deployment, &opened)?;
         let mut contract = None;
-        let decision = self.drive(&policy, true, Opening::default(), |context| {
+        let decision = self.drive(&policy, Some(opened), true, Opening::default(), |context| {
             let fork = fork(context)?;
             match context.fork_status(&fork) {
                 ForkStatus::Unprepared | ForkStatus::Failed | ForkStatus::ParentEnded => Err(EventError::SpawnNotTaken),

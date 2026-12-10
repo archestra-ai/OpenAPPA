@@ -118,18 +118,31 @@ fn encode_records(facts: &[Cow<'_, Fact>], host: Option<&HostObservation>) -> Ve
     }
 }
 
-/// Resolve every member list `record` names by digest from the lists the log holds, and
+impl Log {
+    /// Prepare a committed batch for the folded view, sharing member lists with this prefix
+    /// and within the batch just as a store read does. The stored facts keep their bodies.
+    pub fn folded_tail(&self, facts: &[Fact]) -> Result<Vec<Fact>, ReadError> {
+        let mut tail = facts.to_vec();
+        share_rosters(&self.data.rosters, &mut HashMap::new(), &mut tail, self.basis())?;
+        appa_engine::fact::detach_batch_bodies(&mut tail, self.basis(), appa_engine::value::DETACH_AT);
+        Ok(tail)
+    }
+}
+
+/// Resolve every member list the batch names by digest from the lists the log holds, and
 /// share every list it carries inline with an equal one already held. Returns the encoded
 /// bytes of the inline lists that became shared, which the log no longer retains.
 fn share_rosters(
+    prefix: &HashMap<RosterDigest, Roster>,
     rosters: &mut HashMap<RosterDigest, Roster>,
-    record: &mut Record,
+    facts: &mut [Fact],
     seq: u64,
 ) -> Result<usize, ReadError> {
     let mut shared = 0usize;
-    for evidence in record.facts.iter_mut().filter_map(Fact::audience_evidence_mut) {
+    for evidence in facts.iter_mut().filter_map(Fact::audience_evidence_mut) {
         for roster in evidence.rosters_mut() {
-            match (rosters.get(&roster.digest()), roster.readers()) {
+            let digest = roster.digest();
+            match (prefix.get(&digest).or_else(|| rosters.get(&digest)), roster.readers()) {
                 (Some(held), inline) => {
                     if let Some(readers) = inline {
                         shared = shared.saturating_add(encoded_len(readers));
@@ -292,15 +305,18 @@ pub(crate) fn open_log(root: &TrajectoryId, first: &[u8], policy_file: Vec<u8>) 
         policy_file,
         host: Vec::new(),
         retained_batch_bytes: 0,
+        folded_payload_bytes: 0,
         rosters: HashMap::new(),
     };
-    let shared = share_rosters(&mut data.rosters, &mut record, 0)?;
+    let shared = share_rosters(&HashMap::new(), &mut data.rosters, &mut record.facts, 0)?;
     appa_engine::fact::detach_batch_bodies(&mut record.facts, 0, appa_engine::value::DETACH_AT);
     push(&mut data, record, first.len().saturating_sub(shared));
     Ok(Log {
         data: std::sync::Arc::new(data),
         lineage: None,
         reader: crate::ReaderId::PLAIN,
+        #[cfg(feature = "postgres")]
+        postgres_tip: None,
     })
 }
 
@@ -309,7 +325,7 @@ pub(crate) fn open_log(root: &TrajectoryId, first: &[u8], policy_file: Vec<u8>) 
 pub(crate) fn push_batch(log: &mut Log, batch: &[u8]) -> Result<(), ReadError> {
     let data = std::sync::Arc::make_mut(&mut log.data);
     let mut record = decode(data.basis, batch)?;
-    let shared = share_rosters(&mut data.rosters, &mut record, data.basis)?;
+    let shared = share_rosters(&HashMap::new(), &mut data.rosters, &mut record.facts, data.basis)?;
     appa_engine::fact::detach_batch_bodies(&mut record.facts, data.basis, appa_engine::value::DETACH_AT);
     push(data, record, batch.len().saturating_sub(shared));
     Ok(())
@@ -385,9 +401,11 @@ fn push(log: &mut LogData, record: Record, raw_batch_len: usize) {
         .filter(|body| body.is_detached())
         .map(|body| usize::try_from(body.len()).unwrap_or(usize::MAX))
         .fold(0usize, usize::saturating_add);
-    log.retained_batch_bytes = log
-        .retained_batch_bytes
-        .saturating_add(raw_batch_len.saturating_sub(detached_bytes));
+    let payload = raw_batch_len.saturating_sub(detached_bytes);
+    log.retained_batch_bytes = log.retained_batch_bytes.saturating_add(payload);
+    if !record.facts.is_empty() {
+        log.folded_payload_bytes = log.folded_payload_bytes.saturating_add(payload);
+    }
     let stamp = stamp_of(&record.facts);
     if let Some(stamp) = stamp {
         log.revisions.insert(stamp);
@@ -848,6 +866,23 @@ mod tests {
                 .iter()
                 .all(|fact| std::sync::Arc::ptr_eq(&shared_readers(fact), &readers))
         );
+    }
+
+    #[test]
+    fn a_committed_tail_shares_member_lists_with_the_prefix_and_within_the_batch() {
+        let members = roster(500);
+        let new_members = roster(501);
+        let mut log = opened_log();
+        push_batch(&mut log, &encode(&[ruling(&members)], None)).unwrap();
+        let prefix = shared_readers(log.facts().last().unwrap());
+        let tail = log
+            .folded_tail(&[ruling(&members), ruling(&new_members), ruling(&new_members)])
+            .unwrap();
+        assert!(std::sync::Arc::ptr_eq(&prefix, &shared_readers(&tail[0])));
+        assert!(std::sync::Arc::ptr_eq(
+            &shared_readers(&tail[1]),
+            &shared_readers(&tail[2])
+        ));
     }
 
     #[test]

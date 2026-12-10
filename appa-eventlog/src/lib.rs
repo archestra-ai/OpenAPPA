@@ -173,6 +173,8 @@ pub struct Log {
     data: std::sync::Arc<LogData>,
     lineage: Option<LogLineage>,
     reader: ReaderId,
+    #[cfg(feature = "postgres")]
+    postgres_tip: Option<postgres::ReadTip>,
 }
 
 /// Opaque identity of the reader that decrypted a [`Log`].
@@ -235,6 +237,7 @@ struct LogData {
     /// detached body lengths), maintained incrementally on push so cache checks are O(1) and
     /// include call arguments and host payloads.
     retained_batch_bytes: usize,
+    folded_payload_bytes: usize,
     /// Every member list the log's records pin, once, by digest.
     rosters: std::collections::HashMap<appa_engine::audience::RosterDigest, appa_engine::audience::Roster>,
 }
@@ -514,6 +517,12 @@ impl Log {
             )
     }
 
+    /// Compact payload charge of batches that contributed engine facts. Standalone host
+    /// observations and the opening policy file belong only to the decoded log.
+    pub fn folded_payload_bytes(&self) -> usize {
+        self.data.folded_payload_bytes
+    }
+
     pub fn facts(&self) -> &[Fact] {
         &self.data.facts
     }
@@ -543,6 +552,14 @@ impl Log {
     pub fn stamped_batches(&self) -> Vec<StampedBatch<'_>> {
         self.stamped_after(0)
             .expect("every read stands at or after the empty log")
+    }
+
+    /// Engine facts at one durable batch position, excluding its host observation.
+    pub fn batch_at(&self, seq: u64) -> Option<&[Fact]> {
+        let seq = usize::try_from(seq).ok()?;
+        let end = *self.data.batch_ends.get(seq)?;
+        let start = seq.checked_sub(1).map_or(0, |i| self.data.batch_ends[i]);
+        Some(&self.data.facts[start..end])
     }
 
     /// Every batch after position `basis` in log order, with the revision its first record
@@ -905,13 +922,22 @@ enum StepBackend<'a> {
 impl Step<'_> {
     /// The root's log as it stands within this step.
     pub fn log(&self) -> Result<Log, ReadError> {
+        self.log_after(None)
+    }
+
+    /// Recheck a prior read of this family inside the step. PostgreSQL verifies its last
+    /// batch and decodes the tail even when the shared cache evicted the prior read.
+    pub fn log_after(&self, prefix: Option<&Log>) -> Result<Log, ReadError> {
         match &self.backend {
-            StepBackend::Sqlite(_) => self.store.log(&self.root),
+            StepBackend::Sqlite(_) => {
+                let _ = prefix;
+                self.store.log(&self.root)
+            }
             #[cfg(feature = "postgres")]
             StepBackend::Postgres(step) => {
                 #[cfg(feature = "fault-injection")]
                 self.store.read_refused()?;
-                step.log()
+                step.log_after(prefix)
             }
         }
     }
@@ -942,6 +968,20 @@ impl Step<'_> {
         observation: Option<&HostObservation>,
     ) -> Result<(), AppendError> {
         self.write(based_on, Batch::of(based_on, facts, observation)?, None)
+    }
+
+    /// Commit a decided batch and return its encoded size for cache accounting.
+    pub fn append_decided(
+        self,
+        based_on: &Log,
+        facts: &[Fact],
+        observation: Option<&HostObservation>,
+        hold: Option<&embedded::EmbeddedAppendHold<'_>>,
+    ) -> Result<usize, AppendError> {
+        let batch = Batch::of(based_on, facts, observation)?;
+        let size = batch.bytes.len();
+        self.write(based_on, batch, hold)?;
+        Ok(size)
     }
 
     /// [`LogStore::append_host`] within this step.
@@ -1115,21 +1155,44 @@ impl LogStore {
 
     /// Open the log. A fresh database gets the schema and its version stamp; an existing one is
     /// checked for damage, upgraded in place from a version this build knows how to upgrade,
-    /// and refused otherwise.
+    /// and refused otherwise. PostgreSQL retains an estimated 32 MiB of decoded logs and
+    /// 32 MiB of folded views by default. Embedders can set their process budget with
+    /// [`LogStore::open_with_cache_budget`].
     pub fn open(backend: Backend) -> Result<LogStore, OpenError> {
+        Self::open_with_cache_budget(backend, 64 * 1024 * 1024)
+    }
+
+    /// Open a store with a combined byte budget for PostgreSQL logs and runtime views.
+    /// Each cache gets half. Zero disables retention. The charges estimate retained data,
+    /// so budget separately for allocation overhead, active requests and other process memory.
+    /// SQLite keeps its standalone cache limits.
+    pub fn open_with_cache_budget(backend: Backend, postgres_cache_bytes: usize) -> Result<LogStore, OpenError> {
+        #[cfg(not(feature = "postgres"))]
+        let _ = postgres_cache_bytes;
         let store = match backend {
             Backend::Sqlite { path } => Store::Sqlite(Sqlite::open(&path)?),
             Backend::Memory => Store::Sqlite(Sqlite::memory()?),
             #[cfg(feature = "postgres")]
-            Backend::Postgres { url, max_connections } => {
-                Store::Postgres(postgres::PostgresStore::open(url, max_connections)?)
-            }
+            Backend::Postgres { url, max_connections } => Store::Postgres(postgres::PostgresStore::open(
+                url,
+                max_connections,
+                postgres_cache_bytes / 2,
+            )?),
         };
         Ok(LogStore {
             store,
             #[cfg(feature = "fault-injection")]
             faults: Default::default(),
         })
+    }
+
+    /// The runtime's share of the retention budget. PostgreSQL reserves the other half for decoded logs.
+    pub fn view_cache_bytes(&self) -> usize {
+        match &self.store {
+            Store::Sqlite(_) => 32 * 1024 * 1024,
+            #[cfg(feature = "postgres")]
+            Store::Postgres(pg) => pg.log_cache_bytes(),
+        }
     }
 
     /// Where `deployment`'s line stands, or `None` for a deployment that has published nothing.
@@ -4103,6 +4166,33 @@ mod tests {
     #[cfg(feature = "postgres")]
     #[test]
     #[ignore = "requires OPENAPPA_TEST_DATABASE_URL and host migrations"]
+    fn postgres_a_step_reuses_its_read_after_cache_eviction() {
+        let store = LogStore::open_with_cache_budget(
+            Backend::Postgres {
+                url: std::env::var("OPENAPPA_TEST_DATABASE_URL").unwrap(),
+                max_connections: std::num::NonZeroUsize::MIN,
+            },
+            0,
+        )
+        .unwrap();
+        let root = postgres_root(&store, "uncached-step");
+        let first = store.log(&root).unwrap();
+        let step = store.step(&root).unwrap();
+        let read = step.log_after(Some(&first)).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first.data, &read.data));
+        drop(step);
+        let other = postgres_store(1);
+        let unrelated = other.log(&root).unwrap();
+        let step = store.step(&root).unwrap();
+        let read = step.log_after(Some(&unrelated)).unwrap();
+        assert_ne!(unrelated.lineage(), read.lineage());
+        drop(step);
+        forget_postgres_roots(&store, vec![root]);
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    #[ignore = "requires OPENAPPA_TEST_DATABASE_URL and host migrations"]
     fn postgres_a_cached_log_reads_new_batches_and_drops_a_rewritten_tail() {
         let reader = postgres_store(1);
         let writer = postgres_store(1);
@@ -5382,12 +5472,38 @@ mod tests {
     }
 
     #[test]
+    fn decoded_result_history_stays_compact_as_durable_payloads_grow() {
+        use appa_engine::value::{DispatchId, LabeledValue, Provenance, ValueBody};
+        let mut log = opened().log(&root()).unwrap();
+        let call_digest = serde_json::from_value(serde_json::json!("ab".repeat(32))).unwrap();
+        let body = ValueBody::new("a".repeat(16 * 1024));
+        let mut encoded = 0;
+        for occurrence in 0..2048 {
+            let admitted = Fact::ValueAdmitted {
+                trajectory: root(),
+                value: LabeledValue {
+                    label: Label::top(),
+                    body: body.clone(),
+                },
+                provenance: Provenance::ToolResult {
+                    dispatch: DispatchId::new(root(), call_digest, occurrence),
+                },
+            };
+            let batch = encoding::encode(&decided_at(PolicyRevision::FIRST, &[admitted]), None);
+            encoded += batch.len();
+            encoding::push_batch(&mut log, &batch).unwrap();
+        }
+        assert!(encoded > 32 * 1024 * 1024);
+        assert!(log.retained_bytes() < encoded / 4);
+    }
+
+    #[test]
     fn a_large_tool_result_detaches_on_decode_and_loads_via_body() {
         use appa_engine::value::{BodyAt, DETACH_AT, DispatchId, LabeledValue, Provenance, RawResultDigest, ValueBody};
 
         let store = opened();
         let log = store.log(&root()).expect("the opening log reads");
-        let payload = "x".repeat(DETACH_AT + 4096);
+        let payload = "x".repeat(8 * 1024);
         let digest = RawResultDigest::of(payload.as_bytes());
         let call_digest = serde_json::from_value(serde_json::json!("ab".repeat(32))).expect("a digest decodes");
         let admitted = Fact::ValueAdmitted {
