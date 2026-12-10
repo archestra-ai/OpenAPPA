@@ -401,6 +401,123 @@ async fn an_allowed_call_is_released_with_canonical_bytes() {
 }
 
 #[tokio::test]
+async fn ordinary_batch_binds_identical_calls_and_replays_each_position_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("batch.db");
+    let runtime = Runtime::open(config_with(FETCH_AND_SEND, None), db.clone(), None).unwrap();
+    let session = runtime.create_session(root(), None).unwrap();
+    let mut calls: Vec<_> = (0..8)
+        .map(|i| (format!("read-{i}"), fetch(serde_json::json!({"a":1}))))
+        .collect();
+    calls.insert(
+        2,
+        (
+            "blocked".into(),
+            ProposedCall {
+                tool: "taint".into(),
+                ..fetch(serde_json::json!({}))
+            },
+        ),
+    );
+    calls.insert(
+        4,
+        (
+            "unknown".into(),
+            ProposedCall {
+                tool: "unknown".into(),
+                ..fetch(serde_json::json!({}))
+            },
+        ),
+    );
+    let before = runtime.log_basis(&root());
+    let answers = session.on_tool_calls(&calls).await.unwrap();
+    assert_eq!(runtime.log_basis(&root()), before + 1);
+    assert_eq!(runtime.open_dispatches(&root(), &root()).len(), 8);
+    assert!(matches!(&answers[2], Ok(ToolCallDecision::Deny {offers,..}) if !offers.is_empty()));
+    assert!(matches!(&answers[4], Err(EventError::UndeclaredTool { .. })));
+    drop(session);
+    drop(runtime);
+    let runtime = Runtime::open(config_with(FETCH_AND_SEND, None), db, None).unwrap();
+    let session = runtime.session(&root(), &root()).unwrap();
+    for ((id, call), answer) in calls.iter().zip(&answers).rev() {
+        if let Ok(expected) = answer {
+            let replay = session
+                .on_tool_call_identified(call.clone(), Some(id.clone()), None, None)
+                .await
+                .unwrap();
+            assert_eq!(&replay, expected);
+        }
+    }
+    assert_eq!(runtime.log_basis(&root()), before + 1);
+    for ((id, call), answer) in calls.iter().zip(answers).rev() {
+        if matches!(answer, Ok(ToolCallDecision::Allow { .. })) {
+            session
+                .on_tool_result_identified(
+                    call.clone(),
+                    Some(id.clone()),
+                    ToolOutcome::Success {
+                        body: OutcomeBody::Available(id.clone()),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+    }
+    assert!(runtime.open_dispatches(&root(), &root()).is_empty());
+}
+
+#[tokio::test]
+async fn a_batch_preserves_the_blocked_calls_remedy_presentation() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::open(config_with(FETCH_AND_SEND, None), dir.path().join("batch.db"), None).unwrap();
+    runtime.create_session(root(), None).unwrap();
+    let actor = Actor {
+        root: root(),
+        child: None,
+    };
+    let calls = [
+        ("allowed".into(), fetch(serde_json::json!({}))),
+        ("blocked".into(), taint(serde_json::json!({}))),
+    ];
+    let answers = crate::hooks::handle_embedded_tool_calls(
+        &runtime,
+        &actor,
+        &calls,
+        &crate::api::EmbeddedPresentationOptions {
+            include_display_plan: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(answers[0].presentation.is_none());
+    let shown = answers[1].presentation.as_ref().unwrap();
+    assert!(!shown.offers.is_empty());
+    assert!(
+        matches!(&answers[1].decision, appa_runtime_api::HookDecision::DenyCall { feedback, offers, review, .. } if (&shown.feedback, &shown.offers, &shown.review) == (feedback, offers, review))
+    );
+}
+
+#[tokio::test]
+async fn reusing_a_call_id_with_new_arguments_does_not_refuse_its_fresh_sibling() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::open(config_with(FETCH_AND_SEND, None), dir.path().join("batch.db"), None).unwrap();
+    let session = runtime.create_session(root(), None).unwrap();
+    session
+        .on_tool_call_identified(fetch(serde_json::json!({"a":1})), Some("first".into()), None, None)
+        .await
+        .unwrap();
+    let calls = [
+        ("first".into(), fetch(serde_json::json!({"a":2}))),
+        ("second".into(), fetch(serde_json::json!({"a":3}))),
+    ];
+    let answers = session.on_tool_calls(&calls).await.unwrap();
+    assert!(matches!(
+        answers.as_slice(),
+        [Err(EventError::CallIdReused), Ok(ToolCallDecision::Allow { .. })]
+    ));
+}
+
+#[tokio::test]
 async fn identified_calls_run_in_parallel_and_report_after_restart_in_any_order() {
     let dir = tempfile::tempdir().expect("a temp dir is creatable");
     let db = dir.path().join("appa.db");
@@ -1860,6 +1977,47 @@ async fn an_authority_approval_authorizes_the_exact_call() {
         .filter(|fact| matches!(fact, appa_engine::fact::Fact::CallApprovalConsumed { .. }))
         .count();
     assert_eq!(consumed, 1, "the approval is consumed exactly once");
+}
+
+#[tokio::test]
+async fn batch_retries_a_prepared_approval_separately_from_fresh_siblings() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = stub(serde_json::json!({"ruling":"approve"})).await;
+    let policy = format!("{ATTENTION}\n[[policy.tool]]\nname = \"read\"\ndelta = {{}}\n");
+    let runtime = Runtime::open(config_with(&policy, Some(&url)), dir.path().join("batch.db"), None).unwrap();
+    let session = runtime.create_session(root(), None).unwrap();
+    let mut calls = vec![
+        ("first".into(), bare("read")),
+        ("approved".into(), wire(500)),
+        ("last".into(), bare("read")),
+    ];
+    let first = session.on_tool_calls(&calls).await.unwrap();
+    assert!(matches!(&first[1],Ok(ToolCallDecision::Deny { offers,.. }) if offers.len()==1));
+    let offer = surfaced_offer(&runtime);
+    assert!(matches!(
+        session
+            .on_remedy(offer, RemedyArguments::default(), None, None)
+            .await
+            .unwrap(),
+        RemedyDecision::Authorized { .. }
+    ));
+    calls[0].0 = "new-first".into();
+    calls[2].0 = "new-last".into();
+    let before = runtime.log_basis(&root());
+    let resumed = session.on_tool_calls(&calls).await.unwrap();
+    assert!(
+        resumed.iter().all(|d| matches!(d, Ok(ToolCallDecision::Allow { .. }))),
+        "{resumed:?}"
+    );
+    assert_eq!(runtime.log_basis(&root()), before + 2);
+    assert_eq!(
+        runtime
+            .log_facts(&root())
+            .iter()
+            .filter(|fact| matches!(fact, appa_engine::fact::Fact::CallApprovalConsumed { .. }))
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]
