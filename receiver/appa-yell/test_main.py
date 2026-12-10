@@ -213,6 +213,12 @@ def test_entries_counts_both_lists_and_survives_a_report_with_none():
     assert main.entries(one_report()) == 0
     assert main.entries(one_report(trajectory="not an object")) == 0
     assert main.entries(one_report(trajectory={"facts": [1, 2], "runtime_events": [3]})) == 3
+    assert main.entries(one_report(subject={"facts": [1], "runtime_events": [2]})) == 2
+
+
+def test_a_report_may_name_the_session_it_is_about():
+    about = one_report(subject={"facts": [], "runtime_events": [], "branches": []})
+    assert main.validated(json.dumps(about).encode()) == about
 
 
 def test_the_signature_is_over_the_document_and_not_the_gzip():

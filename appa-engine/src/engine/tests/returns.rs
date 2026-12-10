@@ -291,12 +291,14 @@ fn the_floor_removes_acceptances_below_it_from_the_childs_menu() {
     assert_eq!(
         block.block.fork_advice,
         Some(crate::plan::ForkAdvice::Narrowing {
-            standing: crate::plan::FloorStanding::Below,
+            standing: crate::plan::FloorStanding::Below {
+                redeclare: Some(Label::new(SUSPICIOUS, Audience::public())),
+            },
             sanitized_return: true,
             preserving_output: true,
         }),
         "the child is told a grandchild under the bare floor cannot take the drop either, but one with a \
-         return sanitizer can"
+         return sanitizer can, and which floor its parent could declare instead"
     );
 
     // Under a sanitizer that raises trust, the trust dimension is unbound: the child may
@@ -356,11 +358,14 @@ fn the_floor_removes_acceptances_below_it_from_the_childs_menu() {
     assert_eq!(
         block.block.fork_advice,
         Some(crate::plan::ForkAdvice::Narrowing {
-            standing: crate::plan::FloorStanding::Below,
+            standing: crate::plan::FloorStanding::Below {
+                redeclare: Some(Label::new(TRUSTED, Audience::restricted([ReaderId::new("insider")]))),
+            },
             sanitized_return: false,
             preserving_output: false,
         }),
-        "a trust-raising sanitizer lifts no audience drop, so no sanitized delegation is advised"
+        "a trust-raising sanitizer lifts no audience drop, so no sanitized delegation is advised; a floor \
+         at the narrowed audience would hold"
     );
 }
 
@@ -504,11 +509,47 @@ fn a_child_boxed_by_its_floor_with_no_return_sanitizer_is_told_not_to_delegate()
     assert_eq!(
         block.block.fork_advice,
         Some(crate::plan::ForkAdvice::Narrowing {
-            standing: crate::plan::FloorStanding::Below,
+            standing: crate::plan::FloorStanding::Below {
+                redeclare: Some(Label::new(SUSPICIOUS, Audience::public())),
+            },
             sanitized_return: false,
             preserving_output: false,
         }),
         "with no return sanitizer registered, no grandchild can take the drop either"
+    );
+
+    // A grandchild's parent stands under its own floor, which refuses the lower declaration:
+    // there is no floor to name.
+    let grandchild = TrajectoryId::new("grandchild");
+    let log = [
+        log.clone(),
+        spawn_family_marked(
+            &e,
+            &log,
+            &child,
+            &grandchild,
+            floor_policy(&e, &log),
+            crate::transition::SpawnMark::at(0),
+        ),
+    ]
+    .concat();
+    let blocked = e
+        .handle(
+            &viewing(&e, &log),
+            batch_on(&grandchild, "read", Vec::new(), vec![raw(&read)], None),
+        )
+        .expect("a narrowing read blocks");
+    let ([], [block]) = answered(&blocked) else {
+        panic!("the read blocks, got {:?}", answered(&blocked))
+    };
+    assert_eq!(
+        block.block.fork_advice,
+        Some(crate::plan::ForkAdvice::Narrowing {
+            standing: crate::plan::FloorStanding::Below { redeclare: None },
+            sanitized_return: false,
+            preserving_output: false,
+        }),
+        "the child's own floor refuses a lower declaration, so none is advised"
     );
 }
 
