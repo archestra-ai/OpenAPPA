@@ -439,17 +439,7 @@ async fn a_lower_trust_floor_declared_ahead_lets_a_subagent_whose_trust_drops_re
     let (status, answer) = claude_hook(&runtime, &lifecycle(&events, "SubagentStart")).await;
     assert_eq!(status, 200, "{answer}");
     let read = hook(&events, "PreToolUse", "Bash", true);
-    let (_, answer) = claude_hook(&runtime, &read).await;
-    let reason = answer["hookSpecificOutput"]["permissionDecisionReason"]
-        .as_str()
-        .expect("the read that lowers the subagent's trust is blocked with its offers");
-    let accepted = runtime
-        .execute_remedy(
-            &actor_of(&read),
-            offers(reason).pop().expect("the floor admits the narrowing"),
-        )
-        .await;
-    assert!(matches!(accepted, RemedyOutcome::Authorized { .. }), "{accepted:?}");
+    // The floor declared ahead holds the narrowing, so the runtime accepts it at the block.
     let (_, answer) = claude_hook(&runtime, &read).await;
     assert_ne!(answer["hookSpecificOutput"]["permissionDecision"], "deny", "{answer}");
     claude_hook(&runtime, &hook(&events, "PostToolUse", "Bash", true)).await;
@@ -530,18 +520,9 @@ async fn a_subagent_below_its_floor_names_the_floor_that_admits_its_read() {
         "the named floor is advice to relay, not an offer: {reason}"
     );
 
-    let (runtime, answer) = private_read_under("suspicious", "self").await;
-    let reason = answer["hookSpecificOutput"]["permissionDecisionReason"]
-        .as_str()
-        .expect("the read is blocked with its offers");
-    let read = hook(&events(), "PreToolUse", "Bash", true);
-    let accepted = runtime
-        .execute_remedy(
-            &actor_of(&read),
-            offers(reason).pop().expect("the named floor admits the narrowing"),
-        )
-        .await;
-    assert!(matches!(accepted, RemedyOutcome::Authorized { .. }), "{accepted:?}");
+    // The named floor holds the narrowing, so the runtime accepts it at the block.
+    let (_, answer) = private_read_under("suspicious", "self").await;
+    assert_ne!(answer["hookSpecificOutput"]["permissionDecision"], "deny", "{answer}");
 }
 
 /// `claude -p` running a `Workflow` script that starts subagents: a fan-out spawn.

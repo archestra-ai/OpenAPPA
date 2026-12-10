@@ -2394,32 +2394,53 @@ fn substituted_send(decision: &RemedyDecision) -> ProposedCall {
     }
 }
 
-async fn narrowed_and_blocked(runtime: &Runtime, session: &mut Session) -> OfferId {
-    narrowed_and_blocked_on(runtime, session, &root()).await
+/// Who accepts a narrowing: the agent, executing the offer its block shows, or the runtime at
+/// the block, where a floor declared on the child's return holds it.
+#[derive(Clone, Copy, Debug)]
+enum Accepted {
+    ByAgent,
+    AtBlock,
 }
 
-async fn narrowed_and_blocked_on(runtime: &Runtime, session: &mut Session, trajectory: &TrajectoryId) -> OfferId {
+async fn narrowed_and_blocked(runtime: &Runtime, session: &mut Session) -> OfferId {
+    narrowed_and_blocked_on(runtime, session, &root(), Accepted::ByAgent).await
+}
+
+async fn narrowed_and_blocked_on(
+    runtime: &Runtime,
+    session: &mut Session,
+    trajectory: &TrajectoryId,
+    accepted: Accepted,
+) -> OfferId {
     let read = ProposedCall {
         tool: "read_hr".to_string(),
         arguments: raw(serde_json::json!({})),
         cwd: None,
     };
-    assert!(matches!(
-        session.on_tool_call(read.clone(), false).await,
-        Ok(ToolCallDecision::Deny { .. }),
-    ));
-    let accept = surfaced_offer_for(runtime, &root(), trajectory);
-    assert!(matches!(
-        session.on_remedy(accept, RemedyArguments::default(), None, None).await,
-        Ok(RemedyDecision::Authorized { .. }),
-    ));
-    assert!(matches!(
+    match (
+        accepted,
         session
             .on_tool_call(read.clone(), false)
             .await
-            .expect("the read releases"),
-        ToolCallDecision::Allow { spawn: None, .. }
-    ));
+            .expect("the read is judged"),
+    ) {
+        (Accepted::AtBlock, ToolCallDecision::Allow { spawn: None, .. }) => {}
+        (Accepted::ByAgent, ToolCallDecision::Deny { .. }) => {
+            let accept = surfaced_offer_for(runtime, &root(), trajectory);
+            assert!(matches!(
+                session.on_remedy(accept, RemedyArguments::default(), None, None).await,
+                Ok(RemedyDecision::Authorized { .. }),
+            ));
+            assert!(matches!(
+                session
+                    .on_tool_call(read.clone(), false)
+                    .await
+                    .expect("the read releases"),
+                ToolCallDecision::Allow { spawn: None, .. }
+            ));
+        }
+        (accepted, decision) => panic!("the narrowing is accepted {accepted:?}, got {decision:?}"),
+    }
     session
         .on_tool_result(
             read,
@@ -6479,7 +6500,7 @@ async fn a_childs_end_leaves_its_untaken_derivation_and_returns() {
         floor_audience(&["hr"]),
     )
     .await;
-    let hop = narrowed_and_blocked_on(&runtime, &mut child_session, &child("c1")).await;
+    let hop = narrowed_and_blocked_on(&runtime, &mut child_session, &child("c1"), Accepted::AtBlock).await;
     assert!(matches!(
         child_session
             .on_remedy(hop, RemedyArguments::default(), None, None)

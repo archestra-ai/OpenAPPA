@@ -837,6 +837,27 @@ impl Engine {
             .map(|recorded| recorded.plan.clone())
     }
 
+    /// Of `offers` recorded on `trajectory`, each whose plan the runtime applies at its block
+    /// under `auto_apply` with rulings only by authorities `rules` accepts, in the given order.
+    pub fn auto_applied_plans(
+        &self,
+        view: &EngineView,
+        trajectory: &TrajectoryId,
+        offers: &[crate::value::OfferId],
+        auto_apply: appa_runtime_api::AutoApply,
+        rules: impl Fn(&AuthorityName) -> bool,
+    ) -> Vec<(crate::value::OfferId, plan::ExecutableRemedyPlan)> {
+        let Some(views) = view.views(trajectory) else {
+            return Vec::new();
+        };
+        let declared = plan::raw_floor(&views);
+        offers
+            .iter()
+            .filter_map(|offer| Some((*offer, views.offer(offer)?.plan.clone())))
+            .filter(|(_, plan)| plan.auto_applies(auto_apply, declared.as_ref(), &rules))
+            .collect()
+    }
+
     /// Where one fork stands: never prepared, prepared and open for binding,
     /// bound to a child, or unbindable because its spawn failed or its parent ended before any
     /// child bound.
