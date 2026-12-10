@@ -77,6 +77,11 @@ impl Session {
             return Err(EventError::CallIdReused);
         }
         let mut auto_apply = appa_runtime_api::AutoApply::default();
+        let record_missing = |error: &EventError| {
+            if let Some(fact) = error.missing_fact() {
+                self.inner.record(Some(&self.root), fact.event());
+            }
+        };
         let decision = self
             .drive_with_evidence(
                 |context, evidence| {
@@ -98,7 +103,8 @@ impl Session {
                 None,
                 Occasion::Batch(calls),
             )
-            .await?;
+            .await
+            .inspect_err(record_missing)?;
         let Next::ToolCalls { answers, .. } = decision.then else {
             return Err(EventError::UnexpectedDecision);
         };
@@ -108,7 +114,7 @@ impl Session {
             let one = || self.on_tool_call_identified(call.clone(), Some(id.clone()), None, None);
             let decision = match answer {
                 BatchAnswer::Singleton => one().await,
-                BatchAnswer::Refused(error) => Err(EventError::from(error)),
+                BatchAnswer::Refused(error) => Err(EventError::from(error)).inspect_err(record_missing),
                 BatchAnswer::Allowed(release) => Ok(ToolCallDecision::Allow {
                     spawn: release.fork,
                     dispatch: release.dispatch,
@@ -116,13 +122,18 @@ impl Session {
                 BatchAnswer::Denied(entry) => match self.auto_applied_offer(&entry.offers, auto_apply) {
                     Ok(Some(_)) => one().await,
                     Err(error) => Err(error),
-                    Ok(None) => Ok(ToolCallDecision::Deny {
-                        feedback: entry.text,
-                        outcomes: entry.outcomes,
-                        offers: entry.offers,
-                        display: entry.display.into_iter().collect(),
-                        review: reviews(&entry.review, &self.deployment().externals),
-                    }),
+                    Ok(None) => {
+                        if let Some(fact) = entry.unobtained {
+                            self.inner.record(Some(&self.root), fact.event());
+                        }
+                        Ok(ToolCallDecision::Deny {
+                            feedback: entry.text,
+                            outcomes: entry.outcomes,
+                            offers: entry.offers,
+                            display: entry.display.into_iter().collect(),
+                            review: reviews(&entry.review, &self.deployment().externals),
+                        })
+                    }
                 },
             };
             decisions.push(decision);

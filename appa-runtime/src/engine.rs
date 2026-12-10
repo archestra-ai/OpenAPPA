@@ -4552,6 +4552,7 @@ fn integrity_feedback(text: String) -> Feedback {
         offers: Vec::new(),
         display: None,
         review: Vec::new(),
+        unobtained: None,
     }
 }
 

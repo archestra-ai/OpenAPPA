@@ -221,7 +221,7 @@ async fn batch_consults_overlap_and_one_failed_answer_only_refuses_its_call() {
     assert!(
         matches!(
             &decisions[1],
-            HookDecision::DenyCall { .. } | HookDecision::Refuse { .. }
+            HookDecision::DenyCall { feedback, .. } if feedback.contains("annotator classifier gave no answer")
         ),
         "{decisions:?}"
     );
