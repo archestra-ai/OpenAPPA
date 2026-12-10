@@ -4115,6 +4115,33 @@ mod tests {
     #[cfg(feature = "postgres")]
     #[test]
     #[ignore = "requires OPENAPPA_TEST_DATABASE_URL and host migrations"]
+    fn postgres_a_step_reuses_its_read_after_cache_eviction() {
+        let store = LogStore::open_with_cache_budget(
+            Backend::Postgres {
+                url: std::env::var("OPENAPPA_TEST_DATABASE_URL").unwrap(),
+                max_connections: std::num::NonZeroUsize::MIN,
+            },
+            0,
+        )
+        .unwrap();
+        let root = postgres_root(&store, "uncached-step");
+        let first = store.log(&root).unwrap();
+        let step = store.step(&root).unwrap();
+        let read = step.log_after(Some(&first)).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first.data, &read.data));
+        drop(step);
+        let other = postgres_store(1);
+        let unrelated = other.log(&root).unwrap();
+        let step = store.step(&root).unwrap();
+        let read = step.log_after(Some(&unrelated)).unwrap();
+        assert_ne!(unrelated.lineage(), read.lineage());
+        drop(step);
+        forget_postgres_roots(&store, vec![root]);
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    #[ignore = "requires OPENAPPA_TEST_DATABASE_URL and host migrations"]
     fn postgres_a_cached_log_reads_new_batches_and_drops_a_rewritten_tail() {
         let reader = postgres_store(1);
         let writer = postgres_store(1);

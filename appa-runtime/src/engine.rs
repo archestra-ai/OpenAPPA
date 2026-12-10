@@ -909,10 +909,26 @@ impl<'a> PolicyEngine<'a> {
     /// [`RuntimeEngine::rebuild_view`].
     pub(crate) fn rebuild_view(&self, log: &Log) -> Result<EngineView, EngineRefusal> {
         let earlier: Vec<&Engine> = self.earlier.iter().map(|engine| &engine.engine).collect();
-        match &self.views {
-            Some(views) => self.engine().rebuild_view(log, &earlier, views),
-            None => self.engine().validated(log, &earlier),
+        let deciding = self.engine();
+        let Some(views) = &self.views else {
+            return deciding.validated(log, &earlier);
+        };
+        // A status read may cross a rank that a later revision restores. Cache the view
+        // at the last durable stamp, and cross it to the deciding revision only for this read.
+        if let Some(last) = log.stamp()
+            && deciding.engine.revision() != Some(last)
+            && let Some(durable) = self
+                .earlier
+                .iter()
+                .find(|engine| engine.engine.revision() == Some(last))
+        {
+            let view = durable.rebuild_view(log, &earlier, views)?;
+            return deciding
+                .engine
+                .extend(view, &[], &earlier)
+                .or_else(|_| deciding.validated(log, &earlier));
         }
+        deciding.rebuild_view(log, &earlier, views)
     }
 
     /// Fold only the batch that committed. Detach exactly the bodies a store read would detach.
