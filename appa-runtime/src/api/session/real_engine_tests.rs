@@ -6659,6 +6659,128 @@ async fn a_permanently_contended_proposal_is_denied_on_a_missing_fact() {
         ),
         "{decision:?}"
     );
+    #[cfg(feature = "daemon")]
+    assert_eq!(
+        unobtained(&runtime),
+        vec![(
+            crate::events::Unobtained::SessionBusy,
+            appa_runtime_api::RetryHint::Later
+        )]
+    );
+}
+
+/// The facts this family's calls were refused without, as its runtime events recorded them.
+/// Reading the recorded events back needs the daemon's report surface.
+#[cfg(feature = "daemon")]
+fn unobtained(runtime: &Runtime) -> Vec<(crate::events::Unobtained, appa_runtime_api::RetryHint)> {
+    runtime
+        .inner
+        .events(&root())
+        .entries
+        .into_iter()
+        .filter_map(|entry| match entry.event {
+            crate::events::RuntimeEvent::Unobtained { fact, retry } => Some((fact, retry)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// An endpoint that answers every request with `status`.
+async fn failing(status: u16) -> String {
+    use axum::routing::post;
+    let status = axum::http::StatusCode::from_u16(status).expect("a valid status");
+    let app = axum::Router::new().route("/", post(move || async move { status }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a loopback stub binds");
+    let addr = listener.local_addr().expect("the stub has an address");
+    tokio::spawn(async move { axum::serve(listener, app).await.expect("the stub serves") });
+    format!("http://{addr}/")
+}
+
+/// An Annotator that answers 404 denies the call on a fact only a repair obtains, and the
+/// record names the Annotator and the class.
+#[tokio::test]
+async fn an_unanswered_annotator_is_named_in_the_denial_and_the_record() {
+    let url = failing(404).await;
+    let dir = tempfile::tempdir().expect("a temp dir is creatable");
+    let runtime = Runtime::open(
+        annotated(dir.path(), &format!("url = \"{url}\"")),
+        dir.path().join("appa.db"),
+        None,
+    )
+    .expect("the deployment opens");
+    let session = runtime.create_session(root(), None).expect("a fresh id opens");
+    let error = session
+        .on_tool_call(fetch(serde_json::json!({"a": 1})), false)
+        .await
+        .expect_err("the call cannot be judged");
+    let fact = crate::events::Unobtained::Annotator {
+        name: "gatekeeper".to_string(),
+        class: crate::events::NoAnswerClass::NonSuccess { status: 404 },
+    };
+    assert_eq!(error.missing_fact(), Some(fact.clone()));
+    assert!(matches!(
+        ToolCallDecision::missing_fact(&error),
+        Some(ToolCallDecision::Deny {
+            outcomes: appa_runtime_api::Outcomes::MissingFact(appa_runtime_api::RetryHint::AfterRepair),
+            ..
+        })
+    ));
+    #[cfg(feature = "daemon")]
+    assert_eq!(
+        unobtained(&runtime),
+        vec![(fact, appa_runtime_api::RetryHint::AfterRepair)]
+    );
+}
+
+/// An audience source that answers 503 denies the call on a fact a later try may obtain,
+/// and the record names the source by its policy name.
+#[tokio::test]
+async fn an_unanswered_audience_source_is_named_in_the_denial_and_the_record() {
+    let source = failing(503).await;
+    let text = format!(
+        "[policy]\nversion = 2\n\n[policy.audience.group.team]\nfrom = [\"slack:user-group/team\"]\n\n\
+         [[policy.tool]]\nname = \"send\"\nrequires = {{ audience = {{ contains = [\"@team\"] }} }}\ndelta = {{}}\n\n\
+         [policy.deployment]\nstarting_label = {{ audience = [\"alice@corp.example\"] }}\n\n\
+         [externals]\ntimeout_ms = 2000\nmax_body_bytes = 65536\n[externals.audience.slack]\nurl = \"{source}\"\n\
+         selectors = [{{ template = \"user-group/<handle>\" }}]\n"
+    );
+    let dir = tempfile::tempdir().expect("a temp dir is creatable");
+    let path = dir.path().join("appa.toml");
+    std::fs::write(&path, text).expect("the fixture writes");
+    let runtime = Runtime::open(
+        Config::load(&path).expect("the fixture validates"),
+        dir.path().join("appa.db"),
+        None,
+    )
+    .expect("the deployment opens");
+    let session = runtime.create_session(root(), None).expect("a fresh id opens");
+    let decision = session
+        .on_tool_call(bare("send"), false)
+        .await
+        .expect("the denial is delivered");
+    assert!(
+        matches!(
+            decision,
+            ToolCallDecision::Deny {
+                outcomes: appa_runtime_api::Outcomes::MissingFact(appa_runtime_api::RetryHint::Later),
+                ..
+            }
+        ),
+        "{decision:?}"
+    );
+    #[cfg(feature = "daemon")]
+    assert_eq!(
+        unobtained(&runtime),
+        vec![(
+            crate::events::Unobtained::AudienceSource {
+                name: "slack".to_string(),
+                class: crate::events::NoAnswerClass::NonSuccess { status: 503 },
+            },
+            appa_runtime_api::RetryHint::Later
+        )]
+    );
 }
 
 /// So does the inventory a contended proposal carries: it cannot land, and the call is

@@ -1878,7 +1878,8 @@ mod tests {
     }
 
     /// With the one permit held by a hung consult, a second consult with a shorter budget
-    /// waits for it until its own deadline and sends nothing.
+    /// waits for it until its own deadline and sends nothing: the external never timed out
+    /// on it, the gate did.
     #[tokio::test]
     async fn a_consult_waits_for_a_permit_within_its_budget() {
         let (url, stub) = serve(vec![Scripted::Late(Duration::from_secs(30))], vec![]).await;
@@ -1897,7 +1898,7 @@ mod tests {
         let ((first, _), ((second, record), waited)) = tokio::join!(patient.consult(&consult), late);
         assert!(waited < Duration::from_secs(1), "{waited:?}");
         assert_eq!(first, Err(NoAnswerReason::Timeout));
-        assert_eq!(second, Err(NoAnswerReason::Timeout));
+        assert_eq!(second, Err(NoAnswerReason::Saturated));
         assert_eq!(attempts(&record), json!([]));
         assert_eq!(diagnostics(&record)["error"], "no_answer");
         assert_eq!(stub.requests().len(), 2, "the first consult and its hedge");

@@ -144,6 +144,11 @@ impl Session {
         let started = std::time::Instant::now();
         let tool = proposal.call.tool.clone();
         let result = self.check_tool_call(proposal).await;
+        // A fact the engine went without is recorded where its denial is formed; one an
+        // error carries is recorded here, the one exit every proposal leaves through.
+        if let Some(fact) = result.as_ref().err().and_then(EventError::missing_fact) {
+            self.inner.record(Some(&self.root), fact.event());
+        }
         crate::telemetry::policy(&result, &tool, started.elapsed().as_secs_f64());
         result
     }
@@ -556,6 +561,9 @@ impl Session {
                 }
                 ([], [entry]) => {
                     tracing::debug!(trajectory = %self.trajectory.0, "call blocked");
+                    if let Some(fact) = &entry.unobtained {
+                        self.inner.record(Some(&self.root), fact.clone().event());
+                    }
                     Ok(ToolCallDecision::Deny {
                         feedback: entry.text.clone(),
                         outcomes: entry.outcomes,

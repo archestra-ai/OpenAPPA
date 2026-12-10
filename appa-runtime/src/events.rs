@@ -99,6 +99,59 @@ pub(crate) enum RuntimeEvent {
         operation: StoreOperation,
         class: appa_eventlog::StoreErrorClass,
     },
+    /// A call was refused unchecked: a fact its check needs was not obtained.
+    Unobtained {
+        #[serde(flatten)]
+        fact: Unobtained,
+        retry: appa_runtime_api::RetryHint,
+    },
+}
+
+/// The fact a check could not obtain, by the source that owed it. Names are the policy's own;
+/// nothing here comes from the call, the external's answer, or the directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "role", rename_all = "snake_case")]
+pub(crate) enum Unobtained {
+    Annotator {
+        name: String,
+        class: NoAnswerClass,
+    },
+    AudienceSource {
+        name: String,
+        class: NoAnswerClass,
+    },
+    /// The audience sources answered, but their answers cannot be used as evidence.
+    AudienceEvidence,
+    /// `class` is `None` where the sanitizer read a confined value: how it failed would carry
+    /// a bit of that value.
+    Sanitizer {
+        name: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        class: Option<NoAnswerClass>,
+    },
+    /// Other writers kept the session's record busy through every replay.
+    SessionBusy,
+}
+
+impl Unobtained {
+    /// What asking again can do.
+    pub(crate) fn retry(&self) -> appa_runtime_api::RetryHint {
+        use appa_runtime_api::RetryHint;
+        match self {
+            Unobtained::Annotator { class, .. }
+            | Unobtained::AudienceSource { class, .. }
+            | Unobtained::Sanitizer { class: Some(class), .. } => crate::engine::retry_hint(*class),
+            Unobtained::Sanitizer { class: None, .. } | Unobtained::AudienceEvidence => RetryHint::AfterRepair,
+            Unobtained::SessionBusy => RetryHint::Later,
+        }
+    }
+
+    pub(crate) fn event(self) -> RuntimeEvent {
+        RuntimeEvent::Unobtained {
+            retry: self.retry(),
+            fact: self,
+        }
+    }
 }
 
 /// Which hook arrived. One variant per `HookEvent`, plus the two answers that never become
@@ -175,6 +228,9 @@ pub enum NoAnswerClass {
         status: u16,
     },
     Timeout,
+    /// The budget ran out while the consult waited for a concurrency slot: the external was
+    /// never asked.
+    Saturated,
     Transport,
     Malformed,
     Oversized,
@@ -193,6 +249,7 @@ impl std::fmt::Display for NoAnswerClass {
             #[cfg(feature = "daemon")]
             NoAnswerClass::Dismissed => f.write_str("dismissed"),
             NoAnswerClass::Timeout => f.write_str("timeout"),
+            NoAnswerClass::Saturated => f.write_str("saturated"),
             NoAnswerClass::Transport => f.write_str("transport"),
             NoAnswerClass::Malformed => f.write_str("malformed"),
             NoAnswerClass::Oversized => f.write_str("oversized"),
@@ -209,7 +266,10 @@ impl NoAnswerClass {
     /// also arrives as `NonSuccess`; on Unix it is at most 255, so it never reads as transient.
     pub fn is_transient(&self) -> bool {
         match self {
-            NoAnswerClass::Unreachable | NoAnswerClass::Timeout | NoAnswerClass::Transport => true,
+            NoAnswerClass::Unreachable
+            | NoAnswerClass::Timeout
+            | NoAnswerClass::Saturated
+            | NoAnswerClass::Transport => true,
             NoAnswerClass::NonSuccess { status } => matches!(status, 429 | 500..=599),
             NoAnswerClass::Unregistered
             | NoAnswerClass::Malformed
@@ -234,6 +294,7 @@ impl From<&crate::external::NoAnswerReason> for NoAnswerClass {
             // The detail is what the command said on stderr, and it is not carried.
             Reason::NonSuccess { status, .. } => NoAnswerClass::NonSuccess { status: *status },
             Reason::Timeout => NoAnswerClass::Timeout,
+            Reason::Saturated => NoAnswerClass::Saturated,
             Reason::Transport => NoAnswerClass::Transport,
             // The detail is what the external said, and it is not carried.
             Reason::Malformed | Reason::MalformedAnswer(_) => NoAnswerClass::Malformed,
@@ -347,6 +408,12 @@ impl RecordedEvent {
                     deployment, policy_key, ..
                 } => deployment.len() + policy_key.len(),
                 RuntimeEvent::StoreError { .. } => 0,
+                RuntimeEvent::Unobtained { fact, .. } => match fact {
+                    Unobtained::Annotator { name, .. }
+                    | Unobtained::AudienceSource { name, .. }
+                    | Unobtained::Sanitizer { name, .. } => name.len(),
+                    Unobtained::AudienceEvidence | Unobtained::SessionBusy => 0,
+                },
             }
     }
 }
