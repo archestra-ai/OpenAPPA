@@ -362,11 +362,18 @@ impl Session {
         proposal: &Proposal,
         invocation: Option<appa_eventlog::InvocationNonce>,
     ) -> Result<(ToolCallDecision, Option<appa_eventlog::AheadAttempt>), EventError> {
-        let (mut decision, took, mut auto_apply) = self.propose_once(proposal, invocation).await?;
+        let (mut decision, took, mut auto_apply, mut raw_floor) = self.propose_once(proposal, invocation).await?;
+        // With no stock approve, only an acceptance within a raw floor declared on this
+        // trajectory's return can qualify under `RulingsOnly`: without one, the denial stands
+        // as decided, with no second read of the store.
+        let rulings = self.deployment().externals.has_stock_approve();
         for _ in 0..AUTO_APPLY_ROUNDS {
             let ToolCallDecision::Deny { offers, .. } = &decision else {
                 break;
             };
+            if auto_apply == appa_runtime_api::AutoApply::RulingsOnly && !rulings && !raw_floor {
+                break;
+            }
             let Some(offer) = self.auto_applied_offer(offers, auto_apply)? else {
                 break;
             };
@@ -382,7 +389,7 @@ impl Session {
                     tracing::debug!(trajectory = %self.trajectory.0, ?applied, "an auto-applied plan was not applied");
                 }
             }
-            (decision, _, auto_apply) = self.propose_once(proposal, took.as_ref().and(invocation)).await?;
+            (decision, _, auto_apply, raw_floor) = self.propose_once(proposal, took.as_ref().and(invocation)).await?;
         }
         Ok((decision, took))
     }
@@ -405,24 +412,10 @@ impl Session {
             .filter(|offer| offer.returns.is_none() && offer.input_sanitizer.is_none())
             .map(|offer| OfferId(offer.id.clone()))
             .collect();
-        // With no stock approve, only an acceptance within a raw floor declared on this
-        // trajectory's return can qualify under `RulingsOnly`; a root has none, so it skips the
-        // store read.
-        let floor_only =
-            auto_apply == appa_runtime_api::AutoApply::RulingsOnly && !deployment.externals.has_stock_approve();
-        if eligible.is_empty() || (floor_only && self.trajectory == self.root) {
+        if eligible.is_empty() {
             return Ok(None);
         }
         self.with_view(|context| {
-            let raw_floor = matches!(
-                context.engine().return_policy_of(context.view, &self.trajectory),
-                Some(appa_engine::fact::ReturnPolicy::Crossing(
-                    appa_engine::fact::CrossingReturn { sanitizer: None, .. }
-                ))
-            );
-            if floor_only && !raw_floor {
-                return Ok(None);
-            }
             let resolved: Vec<OfferId> = crate::engine::resolve_rendered_all(context.log, &eligible)
                 .into_iter()
                 .flatten()
@@ -458,8 +451,8 @@ impl Session {
         })
     }
 
-    /// One proposal, with the auto-apply its family pinned as the snapshot that decided it read
-    /// it.
+    /// One proposal, with the auto-apply its family pinned and whether this trajectory's return
+    /// declares a raw floor, as the snapshot that decided it read them.
     async fn propose_once(
         &self,
         proposal: &Proposal,
@@ -469,6 +462,7 @@ impl Session {
             ToolCallDecision,
             Option<appa_eventlog::AheadAttempt>,
             appa_runtime_api::AutoApply,
+            bool,
         ),
         EventError,
     > {
@@ -499,6 +493,7 @@ impl Session {
             });
         }
         let mut auto_apply = appa_runtime_api::AutoApply::default();
+        let mut raw_floor = false;
         let decision = self
             .drive_with_evidence(
                 |context, mut evidence| {
@@ -512,6 +507,12 @@ impl Session {
                         }
                     }
                     auto_apply = crate::api::pinned_settings(context.log).auto_apply;
+                    raw_floor = matches!(
+                        context.engine().return_policy_of(context.view, &self.trajectory),
+                        Some(appa_engine::fact::ReturnPolicy::Crossing(
+                            appa_engine::fact::CrossingReturn { sanitizer: None, .. }
+                        ))
+                    );
                     if let Some(message) = held_message {
                         evidence.push(ExternalEvidence::Held {
                             message: message.clone(),
@@ -567,7 +568,7 @@ impl Session {
             },
             _ => Err(EventError::UnexpectedDecision),
         };
-        decision.map(|decision| (decision, took, auto_apply))
+        decision.map(|decision| (decision, took, auto_apply, raw_floor))
     }
 
     /// Whether the serving policy writes a contract for this tool's exact name — the
