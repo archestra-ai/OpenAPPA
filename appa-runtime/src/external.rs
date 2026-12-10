@@ -50,6 +50,7 @@ pub enum NoAnswerReason {
         detail: Option<String>,
     },
     Timeout,
+    Saturated,
     Transport,
     Malformed,
     MalformedAnswer(String),
@@ -861,7 +862,8 @@ impl ExternalServices {
 }
 
 /// Wait for a permit of a consult gate until `deadline`, the same deadline the consult
-/// itself runs under; a gate saturated for the whole budget is a timeout.
+/// itself runs under. A gate saturated for the whole budget is told apart from a slow
+/// external, since the fix is the deployment's concurrency rather than the external.
 pub(crate) async fn acquire_within<'gate>(
     gate: &'gate tokio::sync::Semaphore,
     deadline: tokio::time::Instant,
@@ -872,7 +874,7 @@ pub(crate) async fn acquire_within<'gate>(
         Ok(permit) => Ok(permit.expect("a consult gate is never closed")),
         Err(_) => {
             tracing::warn!(name, "the {what} consult gate stayed saturated for the whole budget");
-            Err(NoAnswerReason::Timeout)
+            Err(NoAnswerReason::Saturated)
         }
     }
 }
