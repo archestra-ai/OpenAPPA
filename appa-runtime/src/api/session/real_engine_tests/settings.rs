@@ -352,6 +352,32 @@ async fn a_child_inherits_its_familys_settings() {
 /// offer: the parent already chose to receive that label. The child's return then crosses at
 /// the label it holds.
 #[tokio::test]
+async fn a_batch_accepts_a_narrowing_within_a_declared_floor_under_rulings_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::open(config_with(FETCH_AND_SEND, None), dir.path().join("appa.db"), None).unwrap();
+    let mut session = runtime.create_pinned_session(root(), None, enforce()).unwrap();
+    let child = open_child_floored(
+        &mut session,
+        fetch(serde_json::json!({"a": 9})),
+        TrajectoryId("cc:child".into()),
+        floor_trust("suspicious"),
+    )
+    .await;
+    let calls = [
+        ("read".into(), fetch(serde_json::json!({}))),
+        ("narrow".into(), taint(serde_json::json!({}))),
+    ];
+    let decisions = child.on_tool_calls(&calls).await.unwrap();
+    assert!(
+        decisions
+            .iter()
+            .all(|decision| matches!(decision, Ok(ToolCallDecision::Allow { .. }))),
+        "{decisions:?}"
+    );
+    assert_eq!(acceptances(&runtime, "cc:child"), [Some(Initiator::AutoApply)]);
+}
+
+#[tokio::test]
 async fn a_narrowing_within_a_declared_floor_is_accepted_at_the_block_under_either_setting() {
     for settings in [enforce(), SessionSettings::default(), observe()] {
         let dir = tempfile::tempdir().expect("a temp dir is creatable");

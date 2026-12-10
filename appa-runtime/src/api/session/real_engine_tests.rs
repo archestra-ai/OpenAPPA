@@ -467,6 +467,57 @@ async fn ordinary_batch_binds_identical_calls_and_replays_each_position_after_re
 }
 
 #[tokio::test]
+async fn a_batch_preserves_the_blocked_calls_remedy_presentation() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::open(config_with(FETCH_AND_SEND, None), dir.path().join("batch.db"), None).unwrap();
+    runtime.create_session(root(), None).unwrap();
+    let actor = Actor {
+        root: root(),
+        child: None,
+    };
+    let calls = [
+        ("allowed".into(), fetch(serde_json::json!({}))),
+        ("blocked".into(), taint(serde_json::json!({}))),
+    ];
+    let answers = crate::hooks::handle_embedded_tool_calls(
+        &runtime,
+        &actor,
+        &calls,
+        &crate::api::EmbeddedPresentationOptions {
+            include_display_plan: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(answers[0].presentation.is_none());
+    let shown = answers[1].presentation.as_ref().unwrap();
+    assert!(!shown.offers.is_empty());
+    assert!(
+        matches!(&answers[1].decision, appa_runtime_api::HookDecision::DenyCall { feedback, offers, review, .. } if (&shown.feedback, &shown.offers, &shown.review) == (feedback, offers, review))
+    );
+}
+
+#[tokio::test]
+async fn reusing_a_call_id_with_new_arguments_does_not_refuse_its_fresh_sibling() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::open(config_with(FETCH_AND_SEND, None), dir.path().join("batch.db"), None).unwrap();
+    let session = runtime.create_session(root(), None).unwrap();
+    session
+        .on_tool_call_identified(fetch(serde_json::json!({"a":1})), Some("first".into()), None, None)
+        .await
+        .unwrap();
+    let calls = [
+        ("first".into(), fetch(serde_json::json!({"a":2}))),
+        ("second".into(), fetch(serde_json::json!({"a":3}))),
+    ];
+    let answers = session.on_tool_calls(&calls).await.unwrap();
+    assert!(matches!(
+        answers.as_slice(),
+        [Err(EventError::CallIdReused), Ok(ToolCallDecision::Allow { .. })]
+    ));
+}
+
+#[tokio::test]
 async fn identified_calls_run_in_parallel_and_report_after_restart_in_any_order() {
     let dir = tempfile::tempdir().expect("a temp dir is creatable");
     let db = dir.path().join("appa.db");

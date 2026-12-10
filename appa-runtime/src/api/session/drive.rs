@@ -287,6 +287,15 @@ impl Session {
 }
 
 impl Decided<'_> {
+    pub(super) fn raw_return_floor(&self) -> bool {
+        matches!(
+            self.engine().return_policy_of(self.view, &self.session.trajectory),
+            Some(appa_engine::fact::ReturnPolicy::Crossing(
+                appa_engine::fact::CrossingReturn { sanitizer: None, .. }
+            ))
+        )
+    }
+
     /// An unnamed single spawn binds whichever child starts naming no spawn, so it is released
     /// only while no single spawn of the family waits for its child. A named one's child
     /// presents its binding, so it waits beside other named spawns, but not beside an unnamed

@@ -217,15 +217,21 @@ async fn batch_consults_overlap_and_one_failed_answer_only_refuses_its_call() {
     let calls =
         ["a.example", "down.example", "b.example"].map(|name| (name.to_owned(), fetch(&format!("https://{name}"))));
     let decisions = hooks::handle_embedded_tool_calls(&runtime, &actor(), &calls, &Default::default()).await;
-    assert!(matches!(&decisions[0], HookDecision::AllowCall { .. }), "{decisions:?}");
+    assert!(
+        matches!(&decisions[0].decision, HookDecision::AllowCall { .. }),
+        "{decisions:?}"
+    );
     assert!(
         matches!(
-            &decisions[1],
+            &decisions[1].decision,
             HookDecision::DenyCall { feedback, .. } if feedback.contains("annotator classifier gave no answer")
         ),
         "{decisions:?}"
     );
-    assert!(matches!(&decisions[2], HookDecision::AllowCall { .. }), "{decisions:?}");
+    assert!(
+        matches!(&decisions[2].decision, HookDecision::AllowCall { .. }),
+        "{decisions:?}"
+    );
     assert_eq!(store.log(&root()).unwrap().basis(), before + 1);
 }
 
