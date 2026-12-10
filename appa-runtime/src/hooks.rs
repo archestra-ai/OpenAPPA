@@ -563,6 +563,86 @@ pub async fn handle_embedded_with_options(
     }
 }
 
+/// Decide the identified ordinary calls of one embedded turn. Calls with a host
+/// state machine use their ordinary hook after the proposal batch commits.
+pub async fn handle_embedded_tool_calls(
+    runtime: &Runtime,
+    actor: &Actor,
+    calls: &[(String, ProposedCall)],
+    presentation: &EmbeddedPresentationOptions,
+) -> Vec<HookDecision> {
+    let mut ids = std::collections::HashSet::new();
+    if calls.iter().any(|(id, _)| id.is_empty() || !ids.insert(id)) {
+        return calls
+            .iter()
+            .map(|_| fold(EventError::CallIdReused, Refusal::Deny))
+            .collect();
+    }
+    let start = MissingStart::OpenLate { prompt: None };
+    let ordinary: Vec<_> = calls
+        .iter()
+        .filter(|(_, call)| !is_control_tool(&call.tool) && call.tool != SEND_MESSAGE)
+        .cloned()
+        .collect();
+    let result = on_actor(runtime, actor, start, presentation, |session| {
+        let ordinary = &ordinary;
+        async move {
+            if runtime.prompted(actor) {
+                session.on_turn_end().await?;
+                runtime.record_turn_end(actor, EndKind::Housekeeping)?;
+            }
+            session.on_tool_calls(ordinary).await
+        }
+    })
+    .await;
+    let mut ordinary = match result {
+        Ok(results) => results.into_iter(),
+        Err(error) => return vec![fold(error, Refusal::Deny); calls.len()],
+    };
+    let mut answers = Vec::with_capacity(calls.len());
+    for (id, call) in calls {
+        let decision = if is_control_tool(&call.tool) || call.tool == SEND_MESSAGE {
+            handle_embedded_with_options(
+                runtime,
+                HookEvent::ToolCall {
+                    actor: actor.clone(),
+                    call: call.clone(),
+                    call_id: Some(id.clone()),
+                    spawn: None,
+                    prompt: None,
+                    ruling: None,
+                    declares: None,
+                },
+                presentation.clone(),
+            )
+            .await
+            .decision
+        } else {
+            match ordinary.next().unwrap_or(Err(EventError::UnexpectedDecision)) {
+                Ok(ToolCallDecision::Allow { spawn, .. }) => {
+                    vouch_call(runtime, actor, call);
+                    HookDecision::AllowCall { spawn }
+                }
+                Ok(ToolCallDecision::Deny {
+                    feedback,
+                    outcomes,
+                    offers,
+                    review,
+                    ..
+                }) => HookDecision::DenyCall {
+                    feedback,
+                    offers,
+                    review,
+                    outcomes: Some(outcomes),
+                },
+                Err(error) => fold(error, Refusal::Deny),
+            }
+        };
+        answers.push(decision);
+    }
+    answers
+}
+
 /// One dispatched hook: the decision the adapters render, and the entry the runtime keeps
 /// about it.
 ///

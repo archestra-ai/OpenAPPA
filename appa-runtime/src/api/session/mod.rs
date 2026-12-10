@@ -70,6 +70,7 @@ pub(crate) fn is_control_tool(tool: &str) -> bool {
 /// and its prompt keys a fan-out spawn it releases.
 #[derive(Debug, Clone, Copy)]
 enum Occasion<'a> {
+    Batch(&'a [(String, ProposedCall)]),
     Proposal {
         call_id: Option<&'a str>,
         prompt: Option<&'a PromptKey>,
@@ -117,7 +118,7 @@ impl<'a> Occasion<'a> {
     fn call_id(self) -> Option<&'a str> {
         match self {
             Occasion::Proposal { call_id, .. } | Occasion::Report { call_id } => call_id,
-            Occasion::Remedy { .. } | Occasion::AheadApply { .. } | Occasion::Other => None,
+            Occasion::Batch(_) | Occasion::Remedy { .. } | Occasion::AheadApply { .. } | Occasion::Other => None,
         }
     }
 }

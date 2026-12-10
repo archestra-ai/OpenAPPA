@@ -905,6 +905,7 @@ fn a_judged_write_every_publish_outruns_refuses_as_a_policy_move() {
 async fn a_declaration_that_spends_a_vouch_folds_as_its_release() {
     let key = PermitKey::call("execute_remedy_plan", &serde_json::json!({}));
     let vouched = |actor: &Actor, seq| appa_eventlog::HostRecord {
+        position: 0,
         seq,
         observation: HostObservation::Vouched {
             actor: host_actor(actor),
@@ -936,6 +937,7 @@ async fn a_declaration_that_spends_a_vouch_folds_as_its_release() {
             records.push(vouched(&child(), 2));
         }
         records.push(appa_eventlog::HostRecord {
+            position: 0,
             seq: 3,
             observation: last,
         });

@@ -68,6 +68,68 @@ struct Proposal {
 }
 
 impl Session {
+    pub(crate) async fn on_tool_calls(
+        &self,
+        calls: &[(String, ProposedCall)],
+    ) -> Result<Vec<Result<ToolCallDecision, EventError>>, EventError> {
+        let mut ids = std::collections::HashSet::new();
+        if calls.iter().any(|(id, _)| id.is_empty() || !ids.insert(id)) {
+            return Err(EventError::CallIdReused);
+        }
+        let mut auto_apply = appa_runtime_api::AutoApply::default();
+        let decision = self
+            .drive_with_evidence(
+                |context, evidence| {
+                    auto_apply = crate::api::pinned_settings(context.log).auto_apply;
+                    let mut proposals = Vec::with_capacity(calls.len());
+                    for (id, call) in calls {
+                        let singleton = call.tool == crate::do_something::NAME
+                            || crate::api::peer::held_read(call).is_some()
+                            || context.replay_batch(call, Some(id))?.is_some();
+                        proposals.push((id.clone(), call.clone(), singleton));
+                    }
+                    Ok(EngineEvent::ToolCalls {
+                        calls: proposals,
+                        evidence,
+                        entropy: fresh_entropy(),
+                    })
+                },
+                None,
+                None,
+                Occasion::Batch(calls),
+            )
+            .await?;
+        let Next::ToolCalls { answers, .. } = decision.then else {
+            return Err(EventError::UnexpectedDecision);
+        };
+        let mut decisions = Vec::with_capacity(calls.len());
+        for ((id, call), answer) in calls.iter().zip(answers) {
+            use crate::engine::BatchAnswer;
+            let one = || self.on_tool_call_identified(call.clone(), Some(id.clone()), None, None);
+            let decision = match answer {
+                BatchAnswer::Singleton => one().await,
+                BatchAnswer::Refused(error) => Err(EventError::from(error)),
+                BatchAnswer::Allowed(release) => Ok(ToolCallDecision::Allow {
+                    spawn: release.fork,
+                    dispatch: release.dispatch,
+                }),
+                BatchAnswer::Denied(entry) => match self.auto_applied_offer(&entry.offers, auto_apply) {
+                    Ok(Some(_)) => one().await,
+                    Err(error) => Err(error),
+                    Ok(None) => Ok(ToolCallDecision::Deny {
+                        feedback: entry.text,
+                        outcomes: entry.outcomes,
+                        offers: entry.offers,
+                        display: entry.display.into_iter().collect(),
+                        review: reviews(&entry.review, &self.deployment().externals),
+                    }),
+                },
+            };
+            decisions.push(decision);
+        }
+        Ok(decisions)
+    }
+
     pub async fn on_tool_call_identified(
         &self,
         call: ProposedCall,

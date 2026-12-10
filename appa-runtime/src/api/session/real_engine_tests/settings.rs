@@ -150,6 +150,35 @@ async fn a_narrowing_is_accepted_at_the_block_only_under_rulings_and_accept() {
     }
 }
 
+#[tokio::test]
+async fn observing_a_batch_with_two_narrowings_releases_each_call_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::open(config_with(FETCH_AND_SEND, None), dir.path().join("appa.db"), None).unwrap();
+    let session = runtime.create_pinned_session(root(), None, observe()).unwrap();
+    let calls = [
+        ("read".into(), fetch(serde_json::json!({}))),
+        ("first".into(), taint(serde_json::json!({"a":1}))),
+        ("second".into(), taint(serde_json::json!({"a":2}))),
+    ];
+    let decisions = session.on_tool_calls(&calls).await.unwrap();
+    for decision in &decisions {
+        assert!(matches!(decision, Ok(ToolCallDecision::Allow { .. })), "{decisions:?}");
+    }
+    assert_eq!(runtime.open_dispatches(&root(), &root()).len(), calls.len());
+    let before = runtime.log_basis(&root());
+    assert_eq!(
+        session
+            .on_tool_calls(&calls)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>(),
+        decisions.into_iter().map(Result::unwrap).collect::<Vec<_>>()
+    );
+    assert_eq!(runtime.log_basis(&root()), before);
+}
+
 /// A plan that accepts the narrowing beside a stock `approve` ruling is applied at the block
 /// under `RulingsAndAccept`, and reaches the agent under `RulingsOnly`. A stock approve plan
 /// alone is applied under either.

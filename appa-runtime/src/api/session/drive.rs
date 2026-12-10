@@ -118,6 +118,7 @@ pub(super) const REPLAY_LIMIT: u32 = 8;
 /// declaration ahead; or the declaration an approved remedy applies.
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct Opening<'a> {
+    calls: &'a [(String, ProposedCall)],
     call_id: Option<&'a str>,
     prompt: Option<&'a PromptKey>,
     spawn: Option<SpawnKind>,
@@ -638,7 +639,7 @@ impl Decided<'_> {
         &self,
         call: &ProposedCall,
         call_id: Option<&str>,
-    ) -> Result<Option<ProposalBatchId>, EventError> {
+    ) -> Result<Option<crate::engine::ReplayProposal>, EventError> {
         let Some(call_id) = call_id else {
             return Ok(None);
         };
@@ -658,12 +659,24 @@ impl Decided<'_> {
                 .engine()
                 .decided_batch_of(self.view, binding.dispatch)
                 .ok_or_else(|| EventError::EngineInvariant("a bound call names no decided batch".to_string()))?;
-            return Ok(Some(batch));
+            return Ok(Some(crate::engine::ReplayProposal {
+                batch,
+                position: binding.position,
+                dispatch: Some(binding.dispatch.clone()),
+            }));
         }
-        if let Some(batch) = self.log.denied_call_batch(&self.session.trajectory, call_id) {
+        if let Some((batch, position)) = self.log.denied_call_position(&self.session.trajectory, call_id) {
             let batch = ProposalBatchId::new(batch);
-            if self.engine().denial_stands(self.view, &batch) {
-                return Ok(Some(batch));
+            if self
+                .view
+                .views(&self.session.trajectory)
+                .is_some_and(|v| v.proposal_block(&batch, position as u32).is_some())
+            {
+                return Ok(Some(crate::engine::ReplayProposal {
+                    batch,
+                    position,
+                    dispatch: None,
+                }));
             }
         }
         Ok(None)
@@ -840,6 +853,11 @@ impl Session {
                 invocation,
                 applies: None,
                 took: Some(took),
+                calls: &[],
+            },
+            Occasion::Batch(calls) => Opening {
+                calls,
+                ..Opening::default()
             },
             Occasion::AheadApply { claim, .. } => Opening {
                 applies: Some(claim),
@@ -871,7 +889,22 @@ impl Session {
             let entering = carried.is_empty();
             let decision = self.drive(&policy, entering, opening, |context| event(context, carried.clone()))?;
             match decision.then {
-                Next::ResolveExternal(_) if consulted == RESOLUTION_ROUNDS => break,
+                Next::ResolveExternal(_) | Next::ProposalConsults(_) if consulted == RESOLUTION_ROUNDS => break,
+                Next::ProposalConsults(requests) => {
+                    let mut consults = Vec::with_capacity(requests.len());
+                    for (id, request) in requests {
+                        consults.push(async move {
+                            let answer = self
+                                .consult(request, None, ruling, Occasion::Report { call_id: Some(&id) })
+                                .await;
+                            ExternalEvidence::ForProposal {
+                                id,
+                                answer: Box::new(answer),
+                            }
+                        });
+                    }
+                    evidence.extend(crate::external::settle_batch(consults).await);
+                }
                 // The engine batches every missing answer into one request set, and evidence
                 // is matched by name, never by position. Without a reviewer the
                 // consults run concurrently — an annotation consult can take a model call's
@@ -919,8 +952,18 @@ impl Session {
         for attempt in 1..=REPLAY_LIMIT {
             // The read, the decision and the append are one step: the family's other writers
             // wait for it rather than lose their compare-and-swap to it.
-            let step = self.inner.step(&self.root)?;
-            let log = self.inner.step_log(&step, &self.root)?;
+            // A proposal batch may need several external consults. Read a snapshot
+            // for those rounds. Only the final append takes the root lock, and its
+            // basis check restarts the decision if another writer moved the root.
+            let step = if opening.calls.is_empty() {
+                Some(self.inner.step(&self.root)?)
+            } else {
+                None
+            };
+            let log = match &step {
+                Some(step) => self.inner.step_log(step, &self.root)?,
+                None => self.inner.log(&self.root)?,
+            };
             let view = policy.rebuild_view(&log).map_err(EventError::from)?;
             let context = Decided {
                 session: self,
@@ -956,7 +999,14 @@ impl Session {
                             if hydrations < MAX_HYDRATIONS =>
                         {
                             hydrations += 1;
-                            let text = self.inner.step_body(&step, &self.root, at, digest)?;
+                            let text = match &step {
+                                Some(step) => self.inner.step_body(step, &self.root, at, digest)?,
+                                None => self
+                                    .inner
+                                    .store
+                                    .body(&self.root, at, digest)
+                                    .map_err(crate::api::read_refused)?,
+                            };
                             let target = hydrated.get_or_insert_with(|| view.clone());
                             let attached = target.attach_body(at, text).map_err(|error| {
                                 EventError::UntrustedLog(format!(
@@ -1010,7 +1060,7 @@ impl Session {
                 if policy
                     .engine()
                     .opens_a_second_dispatch(&view, &self.trajectory, facts, &spawns)
-                    && (opening.call_id.is_none() || context.has_unbound_open_dispatch())
+                    && ((opening.calls.is_empty() && opening.call_id.is_none()) || context.has_unbound_open_dispatch())
                 {
                     return Err(EventError::CallOutstanding);
                 }
@@ -1019,6 +1069,37 @@ impl Session {
             // An approved application of a declaration ahead settles it in the remedy's own
             // batch, which is stamped, so the settlement is fenced with the approval.
             let (host_record, took) = match (opening.applies, &decision.then) {
+                (
+                    None,
+                    Next::ToolCalls {
+                        answers,
+                        recorded,
+                        batch,
+                    },
+                ) => {
+                    let mut calls: Vec<_> = recorded
+                        .iter()
+                        .map(|i| appa_eventlog::ProposalCall {
+                            call_id: opening.calls[*i].0.clone(),
+                            dispatch: match &answers[*i] {
+                                crate::engine::BatchAnswer::Allowed(released) => Some(released.dispatch.clone()),
+                                _ => None,
+                            },
+                        })
+                        .collect();
+                    let trajectory = self.trajectory.clone();
+                    let batch = batch.as_str().to_owned();
+                    let observation = if calls.len() == 1 {
+                        calls.pop().map(|call| call.into_observation(trajectory, batch))
+                    } else {
+                        Some(appa_eventlog::HostObservation::ProposalCalls {
+                            trajectory,
+                            batch,
+                            calls,
+                        })
+                    };
+                    (observation, None)
+                }
                 (Some(claim), Next::Approved { .. }) => (
                     Some(appa_eventlog::HostObservation::AheadSettled {
                         trajectory: self.trajectory.clone(),
@@ -1042,6 +1123,10 @@ impl Session {
                 .filter(|hold| hold.root == self.root.as_str());
             // A batch an engine at a revision decided carries that revision on its first record,
             // and commits only while the revision is still the deployment's head.
+            let step = match step {
+                Some(step) => step,
+                None => self.inner.step(&self.root)?,
+            };
             let appended = if let Some(hold) = hold {
                 step.append_holding_embedded_read(
                     &log,
