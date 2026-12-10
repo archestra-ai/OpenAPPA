@@ -942,8 +942,7 @@ impl<'a> PolicyEngine<'a> {
         facts: &[Fact],
         encoded_bytes: usize,
     ) -> Option<EngineView> {
-        let mut tail = facts.to_vec();
-        appa_engine::fact::detach_batch_bodies(&mut tail, log.basis(), appa_engine::value::DETACH_AT);
+        let tail = log.folded_tail(facts).ok()?;
         let engine = &self.engine().engine;
         let batch = appa_engine::engine::StampedBatch {
             revision: engine.revision(),
