@@ -577,13 +577,7 @@ pub async fn handle_embedded_tool_calls(
 ) -> Vec<EmbeddedHookOutcome> {
     let mut ids = std::collections::HashSet::new();
     if calls.iter().any(|(id, _)| id.is_empty() || !ids.insert(id)) {
-        return calls
-            .iter()
-            .map(|_| EmbeddedHookOutcome {
-                decision: fold(EventError::CallIdReused, Refusal::Deny),
-                presentation: None,
-            })
-            .collect();
+        return vec![embedded_refusal(EventError::CallIdReused); calls.len()];
     }
     let start = MissingStart::OpenLate { prompt: None };
     let ordinary: Vec<_> = calls
@@ -604,15 +598,7 @@ pub async fn handle_embedded_tool_calls(
     .await;
     let mut ordinary = match result {
         Ok(results) => results.into_iter(),
-        Err(error) => {
-            return vec![
-                EmbeddedHookOutcome {
-                    decision: fold(error, Refusal::Deny),
-                    presentation: None
-                };
-                calls.len()
-            ];
-        }
+        Err(error) => return vec![embedded_refusal(error); calls.len()],
     };
     let mut answers = Vec::with_capacity(calls.len());
     for (id, call) in calls {
@@ -656,13 +642,24 @@ pub async fn handle_embedded_tool_calls(
                     presentation = Some(denied);
                     decision
                 }
-                Err(error) => fold(error, Refusal::Deny),
+                Err(error) => {
+                    answers.push(embedded_refusal(error));
+                    continue;
+                }
             };
             EmbeddedHookOutcome { decision, presentation }
         };
         answers.push(outcome);
     }
     answers
+}
+
+fn embedded_refusal(error: EventError) -> EmbeddedHookOutcome {
+    let decision = fold(error, Refusal::Deny);
+    EmbeddedHookOutcome {
+        presentation: presentation_for(&decision),
+        decision,
+    }
 }
 
 fn embedded_denial(presentation: &RemedyPresentation) -> HookDecision {

@@ -1912,7 +1912,7 @@ impl RuntimeEngine {
                 }
                 // A failed membership lookup may affect only some calls. Each singleton
                 // resolves its own audience, so unrelated siblings can still proceed.
-                AudienceRound::Failed(_) if recorded.len() > 1 => {
+                AudienceRound::Failed(_) if calls.len() > 1 => {
                     recorded.clear();
                     break;
                 }
