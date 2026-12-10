@@ -324,9 +324,9 @@ impl ToolCallDecision {
     /// The denial a proposal gets when judging it met a fact it could not obtain, as every
     /// proposal exit classifies it; `None` for any other error.
     pub(crate) fn missing_fact(error: &EventError) -> Option<ToolCallDecision> {
-        error.missing_fact().map(|missing| ToolCallDecision::Deny {
-            feedback: crate::engine::MissingIn::Call.model_text().to_string(),
-            outcomes: appa_runtime_api::Outcomes::MissingFact(missing),
+        error.missing_fact().map(|fact| ToolCallDecision::Deny {
+            feedback: crate::engine::unchecked_call(&fact),
+            outcomes: appa_runtime_api::Outcomes::MissingFact(fact.retry()),
             offers: Vec::new(),
             display: Vec::new(),
             review: Vec::new(),
@@ -903,13 +903,17 @@ impl EventError {
 
     /// The fact the check reads and could not obtain, where that is the failure: an
     /// Annotator that gave no answer, or a family log other writers kept contended.
-    pub(crate) fn missing_fact(&self) -> Option<appa_runtime_api::RetryHint> {
+    pub(crate) fn missing_fact(&self) -> Option<crate::events::Unobtained> {
         match self {
             EventError::AnnotationRefused {
-                no_answer: Some(class), ..
-            } => Some(crate::engine::retry_hint(*class)),
-            // Nothing was decided, and asking again later may decide it.
-            EventError::Contended { .. } => Some(appa_runtime_api::RetryHint::Later),
+                annotator,
+                no_answer: Some(class),
+                ..
+            } => Some(crate::events::Unobtained::Annotator {
+                name: annotator.clone(),
+                class: *class,
+            }),
+            EventError::Contended { .. } => Some(crate::events::Unobtained::SessionBusy),
             _ => None,
         }
     }

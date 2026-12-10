@@ -97,6 +97,7 @@ use crate::consult::{
     ContextArtifact, HistoryEntry, ReviewedNarrowing, SanitizerArtifact, SanitizerDeclaration, SanitizerPoint,
     ToolNameAuthor,
 };
+use crate::events::Unobtained;
 pub(crate) use appa_engine::engine::DeferredReturn;
 use appa_runtime_api::{
     AutoApply, OfferedInputSanitizer, OfferedRemedy, OfferedReturn, Outcomes, Remediable, Remedy, RetryHint, Ruling,
@@ -134,6 +135,8 @@ pub struct Feedback {
     /// Every authority an offered plan would consult, with the review a person would read.
     /// The engine lists them all; the session keeps the ones whose backend is a person.
     pub review: Vec<PendingReview>,
+    /// The fact a call was denied without, for the session to record.
+    pub(crate) unobtained: Option<crate::events::Unobtained>,
 }
 
 /// One authority an offered plan consults, and the review as a person reads it — the
@@ -2137,6 +2140,7 @@ impl RuntimeEngine {
             offers: self.offered_remedies(block, offers.into_iter().map(|(offer, _)| offer).collect()),
             display: Some(rendered.display),
             review,
+            unobtained: None,
         }
     }
 
@@ -2605,6 +2609,7 @@ impl RuntimeEngine {
             offers,
             display,
             review,
+            ..
         } = self.block_delivery(block, views, bounds, presentation);
         let feedback = match denied_by {
             Some(authority) => format!("[appa] authority {} denied this plan.\n{text}", authority.as_str()),
@@ -3663,8 +3668,8 @@ impl RuntimeEngine {
                     Next::ResolveExternal(requests),
                 )));
             }
-            Err(AudienceFailure::Refused(retry)) => {
-                return Ok(AudienceRound::Presented(unresolved.present(retry)));
+            Err(AudienceFailure::Refused(fact)) => {
+                return Ok(AudienceRound::Presented(unresolved.present(fact)));
             }
         };
         match judge(&act.payload) {
@@ -3674,7 +3679,7 @@ impl RuntimeEngine {
                     AudienceConsult::Requests(requests) => Ok(AudienceRound::Presented(EngineDecision::deliver(
                         Next::ResolveExternal(requests),
                     ))),
-                    AudienceConsult::Unresolved(retry) => Ok(AudienceRound::Presented(unresolved.present(retry))),
+                    AudienceConsult::Unresolved(fact) => Ok(AudienceRound::Presented(unresolved.present(fact))),
                     AudienceConsult::Unconfigured(level) => Ok(AudienceRound::Presented(
                         unresolved.present_unconfigured(level, self.naming),
                     )),
@@ -3760,7 +3765,7 @@ impl RuntimeEngine {
             // the model has not seen, so only its class is logged by default.
             tracing::debug!(%refusal, "gathered audience evidence refused");
             return Err(AudienceFailure::Refused(unobtained_logged(
-                RetryHint::AfterRepair,
+                Unobtained::AudienceEvidence,
                 format_args!(
                     "the gathered audience evidence is not admissible ({})",
                     refusal_class(&refusal)
@@ -3793,8 +3798,8 @@ impl RuntimeEngine {
                 )
                 .collect();
         }
-        if let Some(retry) = unobtained(&failed) {
-            return Err(AudienceFailure::Refused(retry));
+        if let Some(fact) = unobtained(&failed) {
+            return Err(AudienceFailure::Refused(fact));
         }
         if !requests.is_empty() {
             return Err(AudienceFailure::Consult(requests));
@@ -3820,7 +3825,7 @@ impl RuntimeEngine {
             // never a policy state. (A statically written one refuses at policy load.)
             Err(unroutable) => {
                 return Ok(AudienceConsult::Unresolved(unobtained_logged(
-                    RetryHint::AfterRepair,
+                    Unobtained::AudienceEvidence,
                     format_args!("{unroutable}"),
                 )));
             }
@@ -3861,8 +3866,8 @@ impl RuntimeEngine {
                 self.templates_of(&spec.provider)?,
             ));
         }
-        if let Some(retry) = unobtained(&failed) {
-            return Ok(AudienceConsult::Unresolved(retry));
+        if let Some(fact) = unobtained(&failed) {
+            return Ok(AudienceConsult::Unresolved(fact));
         }
         if requests.is_empty() {
             // Every primitive is answered and pre-validated, yet the act still asked.
@@ -4002,13 +4007,9 @@ impl NoAnswer {
     }
 }
 
-/// The facts one round did not obtain, as one refusal. A failure only a repair fixes
-/// outranks a transient one in the retry hint.
-fn unobtained(failed: &[NoAnswer]) -> Option<RetryHint> {
-    let retry = failed
-        .iter()
-        .map(|failure| retry_hint(failure.reason))
-        .max_by_key(|retry| *retry == RetryHint::AfterRepair)?;
+/// The facts one round did not obtain, as one refusal named by the failure that sets its
+/// retry hint: one only a repair fixes outranks a transient one.
+fn unobtained(failed: &[NoAnswer]) -> Option<Unobtained> {
     for failure in failed {
         tracing::info!(
             provider = %failure.provider,
@@ -4016,27 +4017,33 @@ fn unobtained(failed: &[NoAnswer]) -> Option<RetryHint> {
             "an audience source gave no answer"
         );
     }
-    Some(retry)
+    let deciding = failed
+        .iter()
+        .max_by_key(|failure| retry_hint(failure.reason) == RetryHint::AfterRepair)?;
+    Some(Unobtained::AudienceSource {
+        name: deciding.provider.clone(),
+        class: deciding.reason,
+    })
 }
 
 /// A sanitizer's missing derivation. A sanitizer of a confined value fails on what it read,
-/// so the hint for it is the same for every class: the class would carry a bit of the value.
+/// so its class is dropped: the class would carry a bit of the value.
 fn sanitizer_unobtained(
     sanitizer: &str,
     reason: crate::events::NoAnswerClass,
     subject: &SanitizerSubject<'_>,
-) -> RetryHint {
-    let retry = match subject {
-        SanitizerSubject::Input { .. } => retry_hint(reason),
-        SanitizerSubject::Output { .. } => RetryHint::AfterRepair,
+) -> Unobtained {
+    let class = match subject {
+        SanitizerSubject::Input { .. } => Some(reason),
+        SanitizerSubject::Output { .. } => None,
     };
-    match subject {
-        SanitizerSubject::Input { .. } => {
-            unobtained_logged(retry, format_args!("sanitizer {sanitizer} gave no answer: {reason}"))
-        }
-        SanitizerSubject::Output { .. } => {
-            unobtained_logged(retry, format_args!("sanitizer {sanitizer} gave no answer"))
-        }
+    let fact = Unobtained::Sanitizer {
+        name: sanitizer.to_string(),
+        class,
+    };
+    match class {
+        Some(reason) => unobtained_logged(fact, format_args!("sanitizer {sanitizer} gave no answer: {reason}")),
+        None => unobtained_logged(fact, format_args!("sanitizer {sanitizer} gave no answer")),
     }
 }
 
@@ -4073,9 +4080,8 @@ struct Resolution(Vec<ExternalRequest>);
 
 enum AudienceConsult {
     Requests(Vec<ExternalRequest>),
-    /// An answer this trajectory did not obtain, with safe guidance based on the known
-    /// failure class.
-    Unresolved(RetryHint),
+    /// An answer this trajectory did not obtain.
+    Unresolved(Unobtained),
     /// A built-in level the loaded policy maps to no sources; proposing again cannot
     /// change the answer.
     Unconfigured(ChainAudience),
@@ -4095,10 +4101,21 @@ enum UnresolvedAudience<'a> {
 }
 
 impl UnresolvedAudience<'_> {
-    fn present(self, retry: RetryHint) -> EngineDecision {
+    fn present(self, fact: Unobtained) -> EngineDecision {
+        let retry = fact.retry();
         let missing = Outcomes::MissingFact(retry);
         match self {
-            UnresolvedAudience::Denied { .. } => deny(MissingIn::Call.model_text().to_string(), missing),
+            UnresolvedAudience::Denied { .. } => EngineDecision::deliver(Next::ModelResponse {
+                invocations: Vec::new(),
+                feedback: vec![Feedback {
+                    text: unchecked_call(&fact),
+                    outcomes: missing,
+                    offers: Vec::new(),
+                    display: None,
+                    review: Vec::new(),
+                    unobtained: Some(fact),
+                }],
+            }),
             UnresolvedAudience::Withheld(kind) => EngineDecision::deliver(Next::PresentToModel(
                 blocked_without_offers(MissingIn::Value(kind).model_text().to_string(), missing),
             )),
@@ -4138,14 +4155,13 @@ enum AudienceRound<T> {
 /// operational refusal a failed or inadmissible answer forces.
 enum AudienceFailure {
     Consult(Vec<ExternalRequest>),
-    Refused(RetryHint),
+    Refused(Unobtained),
 }
 
-/// A fact an act could not obtain, as the host reads it: what asking again can do. What failed,
-/// and how, goes to the diagnostics only.
-fn unobtained_logged(retry: RetryHint, diagnostic: impl std::fmt::Display) -> RetryHint {
-    tracing::info!(%diagnostic, ?retry, "a fact was not obtained");
-    retry
+/// A fact an act could not obtain. The diagnostic may name what the fact never carries.
+fn unobtained_logged(fact: Unobtained, diagnostic: impl std::fmt::Display) -> Unobtained {
+    tracing::info!(%diagnostic, retry = ?fact.retry(), "a fact was not obtained");
+    fact
 }
 
 /// The value a withholding keeps from the model.
@@ -4164,12 +4180,36 @@ impl ValueKind {
     }
 }
 
-/// What a fact not obtained refused. The model reads one text per kind: nothing in it
-/// depends on which source failed or how, and whether asking again helps is the host's to
-/// read, from the typed retry hint.
+/// What a call denied on a fact not obtained reads: which source failed, how, and the next
+/// step. Without them a model retries what only a repair fixes, or gives up on what a retry
+/// would fix.
+pub(crate) fn unchecked_call(fact: &Unobtained) -> String {
+    let source = match fact {
+        Unobtained::Annotator { name, class } => format!("annotator {name} gave no answer ({class})"),
+        Unobtained::AudienceSource { name, class } => format!("audience source {name} gave no answer ({class})"),
+        Unobtained::Sanitizer {
+            name,
+            class: Some(class),
+        } => format!("sanitizer {name} gave no answer ({class})"),
+        Unobtained::Sanitizer { name, class: None } => format!("sanitizer {name} gave no answer"),
+        Unobtained::AudienceEvidence => "the audience sources' answers cannot be used".to_string(),
+        Unobtained::SessionBusy => "the session record stayed busy with other writes".to_string(),
+    };
+    let next = match fact.retry() {
+        RetryHint::Later => "This can be temporary: make the same call again later.",
+        RetryHint::AfterRepair => {
+            "The deployment needs fixing, and making the call again will not help until it is fixed."
+        }
+    };
+    format!("[appa] this call was not checked: {source}. {next}")
+}
+
+/// What a fact not obtained withheld or left standing. The model reads one text per kind:
+/// a value's facts are not the model's to know, so nothing in it depends on which source
+/// failed or how, and whether asking again helps is the host's to read, from the typed
+/// retry hint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MissingIn {
-    Call,
     Value(ValueKind),
     Remedy,
 }
@@ -4177,7 +4217,6 @@ pub(crate) enum MissingIn {
 impl MissingIn {
     pub(crate) fn model_text(self) -> &'static str {
         match self {
-            MissingIn::Call => "[appa] this call was not checked: a fact its check needs could not be obtained.",
             MissingIn::Value(ValueKind::Result) => {
                 "[appa] the result is withheld: a fact it needs could not be obtained."
             }
@@ -4295,6 +4334,7 @@ fn deny_next(text: String, outcomes: Outcomes) -> Next {
             offers: Vec::new(),
             display: None,
             review: Vec::new(),
+            unobtained: None,
         }],
     }
 }
@@ -5847,7 +5887,7 @@ mod tests {
         use crate::events::NoAnswerClass;
         let failed = |reasons: &[NoAnswerClass]| {
             let failed: Vec<NoAnswer> = reasons.iter().map(|reason| NoAnswer::of("slack", *reason)).collect();
-            unobtained(&failed)
+            unobtained(&failed).map(|fact| fact.retry())
         };
         let unavailable = NoAnswerClass::NonSuccess { status: 503 };
         for (reasons, retry) in [
@@ -5874,6 +5914,19 @@ mod tests {
         ] {
             assert_eq!(failed(&reasons), retry, "{reasons:?}");
         }
+        // The refusal names the source whose failure set the hint.
+        let failed = [
+            NoAnswer::of("slack", unavailable),
+            NoAnswer::of("hr", NoAnswerClass::Unregistered),
+            NoAnswer::of("mail", NoAnswerClass::Timeout),
+        ];
+        assert_eq!(
+            unobtained(&failed),
+            Some(crate::events::Unobtained::AudienceSource {
+                name: "hr".to_string(),
+                class: NoAnswerClass::Unregistered,
+            })
+        );
     }
 
     #[test]
