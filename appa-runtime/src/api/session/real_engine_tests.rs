@@ -6638,6 +6638,7 @@ async fn a_permanently_contended_proposal_is_denied_on_a_missing_fact() {
         ),
         "{decision:?}"
     );
+    #[cfg(feature = "daemon")]
     assert_eq!(
         unobtained(&runtime),
         vec![(
@@ -6648,6 +6649,8 @@ async fn a_permanently_contended_proposal_is_denied_on_a_missing_fact() {
 }
 
 /// The facts this family's calls were refused without, as its runtime events recorded them.
+/// Reading the recorded events back needs the daemon's report surface.
+#[cfg(feature = "daemon")]
 fn unobtained(runtime: &Runtime) -> Vec<(crate::events::Unobtained, appa_runtime_api::RetryHint)> {
     runtime
         .inner
@@ -6703,6 +6706,7 @@ async fn an_unanswered_annotator_is_named_in_the_denial_and_the_record() {
             ..
         })
     ));
+    #[cfg(feature = "daemon")]
     assert_eq!(
         unobtained(&runtime),
         vec![(fact, appa_runtime_api::RetryHint::AfterRepair)]
@@ -6745,6 +6749,7 @@ async fn an_unanswered_audience_source_is_named_in_the_denial_and_the_record() {
         ),
         "{decision:?}"
     );
+    #[cfg(feature = "daemon")]
     assert_eq!(
         unobtained(&runtime),
         vec![(
