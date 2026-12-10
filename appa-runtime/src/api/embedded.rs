@@ -36,6 +36,8 @@ pub(crate) struct EmbeddedReadHold {
 
 tokio::task_local! {
     pub(crate) static EMBEDDED_READ_HOLD: EmbeddedReadHold;
+    static DISPATCH_LABEL: (TrajectoryId, std::cell::Cell<Option<(u64, super::AuditLabel)>>);
+
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -88,7 +90,28 @@ pub enum EmbeddedPeerError {
     Refused(String),
 }
 
+pub(super) fn observe_commit(root: &TrajectoryId, basis: u64, label: impl FnOnce() -> Option<super::AuditLabel>) {
+    let _ = DISPATCH_LABEL.try_with(|(observed, slot)| {
+        if root == observed {
+            slot.set(label().map(|label| (basis, label)));
+        }
+    });
+}
+
 impl Runtime {
+    /// Run a host dispatch and return the root label at its last observed committed position.
+    pub async fn with_dispatch_label<T>(
+        root: TrajectoryId,
+        dispatch: impl std::future::Future<Output = T>,
+    ) -> (T, Option<(u64, super::AuditLabel)>) {
+        DISPATCH_LABEL
+            .scope((root, std::cell::Cell::new(None)), async {
+                let result = dispatch.await;
+                (result, DISPATCH_LABEL.with(|(_, label)| label.take()))
+            })
+            .await
+    }
+
     pub fn send_embedded_peer(
         &self,
         family: &TrajectoryId,

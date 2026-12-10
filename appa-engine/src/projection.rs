@@ -440,6 +440,54 @@ fn end_offer(offers: &mut OrdMap<crate::value::OfferId, RecordedOffer>, offer: &
 }
 
 impl Projection {
+    /// Flat storage for the folded indexes. Charge variable-sized payloads separately.
+    pub(crate) fn index_bytes(&self) -> usize {
+        fn map<K: Clone + Ord, V: Clone>(entries: &OrdMap<K, V>) -> usize {
+            entries.len().saturating_mul(std::mem::size_of::<(K, V)>())
+        }
+        fn set<T: Clone + Ord>(entries: &OrdSet<T>) -> usize {
+            entries.len().saturating_mul(std::mem::size_of::<T>())
+        }
+        fn vector<T: Clone>(entries: &Vector<T>) -> usize {
+            entries.len().saturating_mul(std::mem::size_of::<T>())
+        }
+        std::mem::size_of::<Self>()
+            .saturating_add(vector(&self.values))
+            .saturating_add(map(&self.local))
+            .saturating_add(map(&self.local_label))
+            .saturating_add(vector(&self.effects))
+            .saturating_add(set(&self.open))
+            .saturating_add(map(&self.reservations))
+            .saturating_add(map(&self.closed))
+            .saturating_add(map(&self.occurrences))
+            .saturating_add(map(&self.dispatch_calls))
+            .saturating_add(map(&self.receiving_bounds))
+            .saturating_add(map(&self.sent_labels))
+            .saturating_add(map(&self.pinned_releases))
+            .saturating_add(map(&self.dispatch_evidence))
+            .saturating_add(map(&self.subject_dispatches))
+            .saturating_add(map(&self.observations))
+            .saturating_add(map(&self.prepared))
+            .saturating_add(map(&self.bound))
+            .saturating_add(map(&self.fork_of))
+            .saturating_add(vector(&self.child_returns))
+            .saturating_add(map(&self.returns_by))
+            .saturating_add(set(&self.resumed_since_return))
+            .saturating_add(map(&self.resumed))
+            .saturating_add(set(&self.ended))
+            .saturating_add(map(&self.deferrals))
+            .saturating_add(map(&self.bound_sanitizers))
+            .saturating_add(set(&self.withheld_outputs))
+            .saturating_add(set(&self.admitted_results))
+            .saturating_add(map(&self.candidates))
+            .saturating_add(map(&self.denials))
+            .saturating_add(map(&self.decided))
+            .saturating_add(map(&self.admissions))
+            .saturating_add(map(&self.offers))
+            .saturating_add(map(&self.approvals))
+            .saturating_add(set(&self.unspent))
+    }
+
     pub(crate) fn empty(position: u64) -> Self {
         Projection {
             position,

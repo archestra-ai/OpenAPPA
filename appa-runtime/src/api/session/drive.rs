@@ -856,7 +856,7 @@ impl Session {
                 None => crate::engine::policy_file_key(opened.policy_file()),
             },
         );
-        drop(opened);
+        let mut prefix = Some(opened);
 
         // External answers carry the exact call or group they answered for, and the
         // engine matches them only while that is still the one in front of it — a
@@ -869,7 +869,9 @@ impl Session {
         for consulted in 0..=RESOLUTION_ROUNDS {
             let carried = evidence.clone();
             let entering = carried.is_empty();
-            let decision = self.drive(&policy, entering, opening, |context| event(context, carried.clone()))?;
+            let decision = self.drive(&policy, prefix.take(), entering, opening, |context| {
+                event(context, carried.clone())
+            })?;
             match decision.then {
                 Next::ResolveExternal(_) if consulted == RESOLUTION_ROUNDS => break,
                 // The engine batches every missing answer into one request set, and evidence
@@ -912,6 +914,7 @@ impl Session {
     pub(super) fn drive(
         &self,
         policy: &crate::engine::PolicyEngine<'_>,
+        mut prefix: Option<appa_eventlog::Log>,
         entering: bool,
         opening: Opening<'_>,
         mut event: impl FnMut(&Decided<'_>) -> Result<EngineEvent, EventError>,
@@ -920,7 +923,13 @@ impl Session {
             // The read, the decision and the append are one step: the family's other writers
             // wait for it rather than lose their compare-and-swap to it.
             let step = self.inner.step(&self.root)?;
-            let log = self.inner.step_log(&step, &self.root)?;
+            let log = step
+                .log_after(prefix.take().as_ref())
+                .inspect_err(|error| {
+                    self.inner
+                        .note_store_error(Some(&self.root), crate::events::StoreOperation::Read, error)
+                })
+                .map_err(crate::api::read_refused)?;
             let view = policy.rebuild_view(&log).map_err(EventError::from)?;
             let context = Decided {
                 session: self,
@@ -1042,23 +1051,19 @@ impl Session {
                 .filter(|hold| hold.root == self.root.as_str());
             // A batch an engine at a revision decided carries that revision on its first record,
             // and commits only while the revision is still the deployment's head.
-            let appended = if let Some(hold) = hold {
-                step.append_holding_embedded_read(
-                    &log,
-                    facts,
-                    host_record.as_ref(),
-                    &appa_eventlog::embedded::EmbeddedAppendHold {
-                        id: &hold.id,
-                        call_id: &hold.call_id,
-                        generation: hold.generation,
-                        bind: binds_read,
-                    },
-                )
-            } else {
-                step.append(&log, facts, host_record.as_ref())
-            };
-            match appended {
-                Ok(()) => {
+            let held_read = hold.as_ref().map(|hold| appa_eventlog::embedded::EmbeddedAppendHold {
+                id: &hold.id,
+                call_id: &hold.call_id,
+                generation: hold.generation,
+                bind: binds_read,
+            });
+            match step.append_decided(&log, facts, host_record.as_ref(), held_read.as_ref()) {
+                Ok(size) => {
+                    let advanced = policy.committed(&log, view, facts, size);
+                    crate::api::embedded::observe_commit(&self.root, log.basis() + 1, || {
+                        let label = advanced.as_ref()?.views(&self.root)?.current_label();
+                        policy.engine().render_label(&label)
+                    });
                     self.inner.shared.spawn_holds.appended(&self.root);
                     self.inner.deliver_records(&self.root);
                     if let Some(slot) = opening.took {

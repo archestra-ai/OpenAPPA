@@ -292,6 +292,7 @@ pub(crate) fn open_log(root: &TrajectoryId, first: &[u8], policy_file: Vec<u8>) 
         policy_file,
         host: Vec::new(),
         retained_batch_bytes: 0,
+        folded_payload_bytes: 0,
         rosters: HashMap::new(),
     };
     let shared = share_rosters(&mut data.rosters, &mut record, 0)?;
@@ -301,6 +302,8 @@ pub(crate) fn open_log(root: &TrajectoryId, first: &[u8], policy_file: Vec<u8>) 
         data: std::sync::Arc::new(data),
         lineage: None,
         reader: crate::ReaderId::PLAIN,
+        #[cfg(feature = "postgres")]
+        postgres_tip: None,
     })
 }
 
@@ -385,9 +388,11 @@ fn push(log: &mut LogData, record: Record, raw_batch_len: usize) {
         .filter(|body| body.is_detached())
         .map(|body| usize::try_from(body.len()).unwrap_or(usize::MAX))
         .fold(0usize, usize::saturating_add);
-    log.retained_batch_bytes = log
-        .retained_batch_bytes
-        .saturating_add(raw_batch_len.saturating_sub(detached_bytes));
+    let payload = raw_batch_len.saturating_sub(detached_bytes);
+    log.retained_batch_bytes = log.retained_batch_bytes.saturating_add(payload);
+    if !record.facts.is_empty() {
+        log.folded_payload_bytes = log.folded_payload_bytes.saturating_add(payload);
+    }
     let stamp = stamp_of(&record.facts);
     if let Some(stamp) = stamp {
         log.revisions.insert(stamp);

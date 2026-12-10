@@ -802,6 +802,11 @@ impl EngineView {
         }
     }
 
+    /// Estimated flat storage of the family's folded indexes, excluding variable-sized payloads.
+    pub fn index_bytes(&self) -> usize {
+        self.projection.index_bytes()
+    }
+
     pub(crate) fn projection(&self) -> &Projection {
         &self.projection
     }
