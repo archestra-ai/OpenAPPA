@@ -3879,6 +3879,7 @@ mod tests {
         crate::yell::YellArgs {
             message: message.to_string(),
             with_trajectory,
+            session_id: None,
         }
         .ticket()
     }

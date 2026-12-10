@@ -33,6 +33,13 @@ pub(crate) struct YellArgs {
     pub(crate) message: String,
     /// Whether the report carries this session's decisions as well as the policy.
     pub(crate) with_trajectory: bool,
+    /// Another session the report is about, as an embedding host names its sessions. Part
+    /// of the ticket, so a release covers only the session its call named; absent, the ticket
+    /// is what it was before the field existed. Only an embedding host that authorizes the
+    /// caller to read that session can attach it, so the standalone tool does not offer it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(skip)]
+    pub(crate) session_id: Option<String>,
 }
 
 impl YellArgs {
@@ -73,6 +80,9 @@ pub(crate) enum Outcome {
 #[cfg(feature = "daemon")]
 #[tracing::instrument(target = "appa_telemetry", name = "appa.yell", skip_all)]
 pub(crate) async fn yell(runtime: &std::sync::Arc<Runtime>, harness: Harness, args: &YellArgs) -> Outcome {
+    if args.session_id.is_some() {
+        return Outcome::Refused("this harness cannot attach another session to a report".into());
+    }
     let acting = match runtime.take_vouched(&args.ticket()) {
         Ok((acting, _)) => acting,
         Err(refusal) => return Outcome::Unvouched(refusal),
@@ -86,6 +96,7 @@ pub(crate) async fn yell(runtime: &std::sync::Arc<Runtime>, harness: Harness, ar
         author: Author::Agent,
         mode: Mode::Baseline,
         selection: selection(&acting, args.with_trajectory),
+        subject: None,
         harness,
         hostname: None,
     };
@@ -120,6 +131,7 @@ mod tests {
         YellArgs {
             message: message.to_string(),
             with_trajectory,
+            session_id: None,
         }
     }
 
@@ -147,6 +159,17 @@ mod tests {
         assert_ne!(ticket, args("the hook blocked", false).ticket());
         assert_ne!(ticket, args("the hook blocked ", true).ticket());
         assert_ne!(ticket, args("something else", true).ticket());
+        let about = |session: &str| YellArgs {
+            session_id: Some(session.to_string()),
+            ..args("the hook blocked", true)
+        };
+        assert_ne!(ticket, about("s1").ticket());
+        assert_ne!(about("s1").ticket(), about("s2").ticket());
+        // A call naming no session keeps the ticket a release recorded before the field existed.
+        assert_eq!(
+            serde_json::to_value(args("x", true)).expect("two scalars serialize"),
+            serde_json::json!({ "message": "x", "with_trajectory": true })
+        );
     }
 
     /// A ticket and an offer id are different things, and a map holding both must not
