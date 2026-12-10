@@ -520,15 +520,6 @@ impl ExternalServices {
         )
     }
 
-    /// Whether any authority is the stock `approve` builtin.
-    pub(crate) fn has_stock_approve(&self) -> bool {
-        self.backends.get(&ConsultKind::Authority).is_some_and(|table| {
-            table
-                .values()
-                .any(|backend| matches!(backend, Backend::Stock(Stock::Approve)))
-        })
-    }
-
     /// One consult of a registered component, dispatched on its configured
     /// implementation. `elicitation` is the open request that asked for a ruling; it is
     /// present only for an authority consult raised inside the remedy tool, and only

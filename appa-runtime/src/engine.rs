@@ -2711,8 +2711,12 @@ impl RuntimeEngine {
         rules: impl Fn(&str) -> bool,
     ) -> Option<Remedy> {
         parse_offer(offer)
-            .and_then(|offer| self.engine.offer_plan(view, trajectory, &offer))
-            .filter(|plan| plan.auto_applies(auto_apply, |authority| rules(authority.as_str())))
+            .and_then(|offer| {
+                self.engine
+                    .auto_applied_plan(view, trajectory, &offer, auto_apply, |authority| {
+                        rules(authority.as_str())
+                    })
+            })
             .and_then(|plan| plan.steps.iter().map(step_remedy).min())
     }
 

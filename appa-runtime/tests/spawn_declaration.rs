@@ -439,17 +439,7 @@ async fn a_lower_trust_floor_declared_ahead_lets_a_subagent_whose_trust_drops_re
     let (status, answer) = claude_hook(&runtime, &lifecycle(&events, "SubagentStart")).await;
     assert_eq!(status, 200, "{answer}");
     let read = hook(&events, "PreToolUse", "Bash", true);
-    let (_, answer) = claude_hook(&runtime, &read).await;
-    let reason = answer["hookSpecificOutput"]["permissionDecisionReason"]
-        .as_str()
-        .expect("the read that lowers the subagent's trust is blocked with its offers");
-    let accepted = runtime
-        .execute_remedy(
-            &actor_of(&read),
-            offers(reason).pop().expect("the floor admits the narrowing"),
-        )
-        .await;
-    assert!(matches!(accepted, RemedyOutcome::Authorized { .. }), "{accepted:?}");
+    // The floor declared ahead holds the narrowing, so the runtime accepts it at the block.
     let (_, answer) = claude_hook(&runtime, &read).await;
     assert_ne!(answer["hookSpecificOutput"]["permissionDecision"], "deny", "{answer}");
     claude_hook(&runtime, &hook(&events, "PostToolUse", "Bash", true)).await;

@@ -78,13 +78,6 @@ fn as_spoken() -> RemedyArguments {
     }
 }
 
-fn acting_child() -> Actor {
-    Actor {
-        root: root(),
-        child: Some(child()),
-    }
-}
-
 fn root() -> TrajectoryId {
     TrajectoryId("audit-test".to_string())
 }
@@ -402,12 +395,7 @@ async fn a_branch_records_its_seed_its_own_flows_and_how_its_return_crossed() {
         "a sanitized route tells the starting child what its return goes through"
     );
 
-    let blocked = propose(&runtime, Some(&child()), call("read_hr")).await;
-    let offer = first_offer(&feedback_of(&blocked));
-    assert!(matches!(
-        runtime.execute_remedy(&acting_child(), offer).await,
-        RemedyOutcome::Authorized { .. }
-    ));
+    // The redactor's route leaves the audience unbound, so the runtime accepts the narrowing.
     released(&runtime, Some(&child()), "read_hr", "Alice Chen, alice@corp.example").await;
 
     let end = HookEvent::ChildEnd {
@@ -539,12 +527,7 @@ async fn a_child_bound_attest_schema_return_crosses_in_engine() {
         "an attesting fork tells the starting child its schema"
     );
 
-    let blocked = propose(&runtime, Some(&child()), call("read_untrusted")).await;
-    let accept = first_offer(&feedback_of(&blocked));
-    assert!(matches!(
-        runtime.execute_remedy(&acting_child(), accept).await,
-        RemedyOutcome::Authorized { .. }
-    ));
+    // The attestation's route leaves trust unbound, so the runtime accepts the narrowing.
     released(&runtime, Some(&child()), "read_untrusted", "raw notes").await;
 
     let end = HookEvent::ChildEnd {

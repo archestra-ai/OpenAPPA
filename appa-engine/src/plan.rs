@@ -147,13 +147,23 @@ impl ExecutableRemedyPlan {
 
     /// May the runtime apply this plan at its block, under `auto_apply`, with rulings only by
     /// authorities `rules` accepts? Such a plan treats no result, rewrites no argument and
-    /// declares no return; under [`AutoApply::RulingsOnly`] it also accepts no narrowing. So
-    /// executing it settles nothing the agent would otherwise choose.
-    pub fn auto_applies(&self, auto_apply: AutoApply, rules: impl Fn(&AuthorityName) -> bool) -> bool {
+    /// declares no return. Under [`AutoApply::RulingsOnly`] it accepts a narrowing only within
+    /// `declared`, the floor the parent declared on this trajectory's return: the parent already
+    /// chose to receive that label, so the block would only stall a child, often a background
+    /// one, on a choice made for it.
+    pub(crate) fn auto_applies(
+        &self,
+        auto_apply: AutoApply,
+        declared: Option<&Floor>,
+        rules: impl Fn(&AuthorityName) -> bool,
+    ) -> bool {
         !self.steps.is_empty()
             && self.steps.iter().all(|step| match step {
                 RemedyStep::Authorize(authority) => rules(authority),
-                RemedyStep::Accept(_) => auto_apply == AutoApply::RulingsAndAccept,
+                RemedyStep::Accept(narrowing) => match auto_apply {
+                    AutoApply::RulingsAndAccept => true,
+                    AutoApply::RulingsOnly => declared.is_some_and(|floor| floor.holds(&narrowing.to)),
+                },
                 RemedyStep::Withhold | RemedyStep::Sanitize(_) | RemedyStep::Derive(_) | RemedyStep::Return(_) => false,
             })
     }
@@ -1382,6 +1392,16 @@ pub(crate) fn floor_of(registry: &Registry, views: &Views) -> Option<Floor> {
                 ..Floor::new(policy.floor.combine(&views.branch_label(parent)), raised)
             })
         }
+    }
+}
+
+/// The floor this trajectory's parent declared on its return, as [`floor_of`] reads it. A
+/// deferred return declares none: the floor it stands under was set for its parent, whose
+/// own choice the child's acceptance would then make.
+pub(crate) fn declared_floor(registry: &Registry, views: &Views) -> Option<Floor> {
+    match views.return_policy_of(views.trajectory())? {
+        ReturnPolicy::Crossing(_) => floor_of(registry, views),
+        ReturnPolicy::Void | ReturnPolicy::Deferred => None,
     }
 }
 
@@ -4705,7 +4725,8 @@ mod tests {
     }
 
     /// The runtime applies a plan at its block only when every step is a ruling by an
-    /// authority it accepts, or, where the family allows it, the acceptance of a narrowing.
+    /// authority it accepts, or the acceptance of a narrowing where the family allows any or the
+    /// parent's declared floor holds its target. A floor below the target accepts nothing.
     #[test]
     fn a_plan_auto_applies_only_as_rulings_and_the_acceptances_its_family_allows() {
         let narrowing = Narrowing {
@@ -4718,24 +4739,32 @@ mod tests {
         let output = || RemedyStep::Sanitize(SanitizerName::new("scrub"));
         let input = || RemedyStep::Derive(SanitizerName::new("redact"));
         let declare = || RemedyStep::Return(ReturnRoute::Raw);
-        // (steps, under rulings only, under rulings and accept)
+        let within = Floor::new(Label::new(SUSPICIOUS, Audience::public()), None);
+        let above = Floor::new(Label::new(TRUSTED, Audience::public()), None);
+        // (steps, under rulings only, under rulings only within a declared floor, under rulings
+        // and accept)
         let table = [
-            (vec![stock()], true, true),
-            (vec![stock(), stock()], true, true),
-            (vec![accept()], false, true),
-            (vec![accept(), stock()], false, true),
-            (vec![other()], false, false),
-            (vec![accept(), other()], false, false),
-            (vec![RemedyStep::Withhold], false, false),
-            (vec![accept(), output()], false, false),
-            (vec![output()], false, false),
-            (vec![input()], false, false),
-            (vec![stock(), input()], false, false),
-            (vec![declare()], false, false),
-            (vec![accept(), RemedyStep::Return(ReturnRoute::Void)], false, false),
-            (vec![], false, false),
+            (vec![stock()], true, true, true),
+            (vec![stock(), stock()], true, true, true),
+            (vec![accept()], false, true, true),
+            (vec![accept(), stock()], false, true, true),
+            (vec![other()], false, false, false),
+            (vec![accept(), other()], false, false, false),
+            (vec![RemedyStep::Withhold], false, false, false),
+            (vec![accept(), output()], false, false, false),
+            (vec![output()], false, false, false),
+            (vec![input()], false, false, false),
+            (vec![stock(), input()], false, false, false),
+            (vec![declare()], false, false, false),
+            (
+                vec![accept(), RemedyStep::Return(ReturnRoute::Void)],
+                false,
+                false,
+                false,
+            ),
+            (vec![], false, false, false),
         ];
-        for (steps, rulings_only, rulings_and_accept) in table {
+        for (steps, rulings_only, rulings_only_within, rulings_and_accept) in table {
             let plan = ExecutableRemedyPlan {
                 id: PlanId::new(0),
                 steps: steps.clone(),
@@ -4743,12 +4772,22 @@ mod tests {
             };
             let rules = |authority: &AuthorityName| authority.as_str() == "stock";
             assert_eq!(
-                plan.auto_applies(AutoApply::RulingsOnly, rules),
+                plan.auto_applies(AutoApply::RulingsOnly, None, rules),
                 rulings_only,
                 "{steps:?} under rulings only"
             );
             assert_eq!(
-                plan.auto_applies(AutoApply::RulingsAndAccept, rules),
+                plan.auto_applies(AutoApply::RulingsOnly, Some(&above), rules),
+                rulings_only,
+                "{steps:?} under rulings only, below the declared floor"
+            );
+            assert_eq!(
+                plan.auto_applies(AutoApply::RulingsOnly, Some(&within), rules),
+                rulings_only_within,
+                "{steps:?} under rulings only, within the declared floor"
+            );
+            assert_eq!(
+                plan.auto_applies(AutoApply::RulingsAndAccept, None, rules),
                 rulings_and_accept,
                 "{steps:?} under rulings and accept"
             );

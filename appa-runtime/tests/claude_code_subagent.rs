@@ -550,25 +550,7 @@ async fn delegation_guidance_leads_to_a_floor_that_admits_the_private_read_befor
         "the attested spawn tells the child its return schema: {answer}"
     );
     replay(&compatible, &events[start + 1..=ack]).await;
-    let (status, answer) = call(&compatible, &read).await;
-    assert_eq!(status, 200);
-    assert_eq!(answer["hookSpecificOutput"]["permissionDecision"], "deny", "{answer}");
-    let reason = answer["hookSpecificOutput"]["permissionDecisionReason"]
-        .as_str()
-        .expect("the compatible child read carries its acceptance offer");
-    let offer = offers(reason)
-        .pop()
-        .expect("the private audience floor permits accepting the suspicious/private read");
-    let accepted = compatible
-        .execute_remedy(
-            &Actor {
-                root: ASYNC.root(),
-                child: Some(ASYNC.child()),
-            },
-            offer,
-        )
-        .await;
-    assert!(matches!(accepted, RemedyOutcome::Authorized { .. }), "{accepted:?}");
+    // The private audience floor holds the suspicious/private read, so the runtime accepts it.
     replay(&compatible, &[read, hook(&events, "PostToolUse", Some("Bash"), true)]).await;
 
     let mut empty_stop = child_stop(&events);
@@ -602,26 +584,26 @@ async fn a_parent_that_declared_a_suspicious_floor_takes_the_narrowing_return_at
     .await;
     replay(&runtime, &events[..=ack]).await;
 
-    let read = hook(&events, "PreToolUse", Some("Bash"), true);
-    let (status, answer) = call(&runtime, &read).await;
-    assert_eq!(status, 200);
-    assert_eq!(answer["hookSpecificOutput"]["permissionDecision"], "deny", "{answer}");
-    let reason = answer["hookSpecificOutput"]["permissionDecisionReason"]
-        .as_str()
-        .expect("the block names its offers");
-    let offer = offers(reason)
-        .pop()
-        .expect("the suspicious read is offered for acceptance");
-    let acting_child = Actor {
-        root: root.clone(),
-        child: Some(child.clone()),
-    };
-    let accepted = runtime.execute_remedy(&acting_child, offer).await;
-    assert!(
-        matches!(accepted, RemedyOutcome::Authorized { .. }),
-        "the subagent accepts the narrowing: {accepted:?} (offered by: {reason})"
-    );
-    replay(&runtime, &[read, hook(&events, "PostToolUse", Some("Bash"), true)]).await;
+    // The declared floor holds the suspicious read, so the runtime accepts it at the block.
+    replay(
+        &runtime,
+        &[
+            hook(&events, "PreToolUse", Some("Bash"), true),
+            hook(&events, "PostToolUse", Some("Bash"), true),
+        ],
+    )
+    .await;
+    let narrowed = runtime
+        .audit(&root)
+        .expect("the root audits")
+        .into_iter()
+        .filter(|entry| entry.trajectory == child.0)
+        .filter_map(|entry| match entry.event {
+            AuditEvent::Narrowed { initiator, .. } => Some(initiator),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(narrowed, [Some(appa_runtime_api::Initiator::AutoApply)]);
 
     let stop = child_stop(&events);
     let (status, answer) = call(&runtime, &stop).await;

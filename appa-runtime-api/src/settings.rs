@@ -5,7 +5,10 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AutoApply {
-    /// A plan whose every step is a stock `approve` ruling.
+    /// A plan whose every step is a stock `approve` ruling, or the acceptance of a narrowing
+    /// that the floor a parent declared on this child's return holds. That parent already chose
+    /// to receive such a label, so the block would only stall the child on a choice made for
+    /// it. Any other narrowing, in a root or a child without a declared floor, is the agent's.
     #[default]
     RulingsOnly,
     /// A plan whose every step is a stock `approve` ruling or the acceptance of a narrowing. A

@@ -389,7 +389,8 @@ impl Session {
 
     /// The offered plan the runtime applies itself under `auto_apply`, the family's pinned
     /// setting as the snapshot that decided the block read it, if the block has one: stock
-    /// `approve` rulings, and the acceptance of a narrowing where the family allows it. Of
+    /// `approve` rulings, and the acceptance of a narrowing where the family or the floor
+    /// declared on this child's return allows it. Of
     /// several, the one whose most demanding step asks the least, and the first of those in
     /// offer order.
     pub(super) fn auto_applied_offer(
@@ -404,12 +405,8 @@ impl Session {
             .filter(|offer| offer.returns.is_none() && offer.input_sanitizer.is_none())
             .map(|offer| OfferId(offer.id.clone()))
             .collect();
-        match (auto_apply, eligible.is_empty()) {
-            (_, true) => return Ok(None),
-            (appa_runtime_api::AutoApply::RulingsOnly, _) if !deployment.externals.has_stock_approve() => {
-                return Ok(None);
-            }
-            _ => {}
+        if eligible.is_empty() {
+            return Ok(None);
         }
         self.with_view(|context| {
             Ok(crate::engine::resolve_rendered_all(context.log, &eligible)

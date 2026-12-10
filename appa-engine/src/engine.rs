@@ -831,6 +831,22 @@ impl Engine {
             .map(|recorded| recorded.plan.clone())
     }
 
+    /// The plan of one recorded offer of `trajectory`, where the runtime applies it at its block
+    /// under `auto_apply` with rulings only by authorities `rules` accepts.
+    pub fn auto_applied_plan(
+        &self,
+        view: &EngineView,
+        trajectory: &TrajectoryId,
+        offer: &crate::value::OfferId,
+        auto_apply: appa_runtime_api::AutoApply,
+        rules: impl Fn(&AuthorityName) -> bool,
+    ) -> Option<plan::ExecutableRemedyPlan> {
+        let views = view.views(trajectory)?;
+        let plan = views.offer(offer)?.plan.clone();
+        let declared = plan::declared_floor(&self.registry, &views);
+        plan.auto_applies(auto_apply, declared.as_ref(), rules).then_some(plan)
+    }
+
     /// Where one fork stands: never prepared, prepared and open for binding,
     /// bound to a child, or unbindable because its spawn failed or its parent ended before any
     /// child bound.

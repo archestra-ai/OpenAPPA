@@ -731,32 +731,37 @@ async fn deferred_child(runtime: &Runtime) -> Session {
         .expect("the fork binds and the child opens")
 }
 
-/// Run `taint` in `child`, accepting the narrowing its block offers.
+/// Run `taint` in `child`, its narrowing accepted: by the agent where the block reaches it, or
+/// at the block by the runtime where the child's declared floor holds it.
 async fn tainted(runtime: &Runtime, child: &Session) {
     let taint = call("taint", 1);
-    let blocked = child
+    let released = match child
         .on_tool_call_identified(taint.clone(), Some("toolu-c1".to_string()), None, None)
         .await
-        .expect("the child's call is judged");
-    let ToolCallDecision::Deny { offers, .. } = &blocked else {
-        panic!("the narrowing blocks the child's call: {blocked:?}");
+        .expect("the child's call is judged")
+    {
+        ToolCallDecision::Allow { .. } => "toolu-c1",
+        ToolCallDecision::Deny { offers, .. } => {
+            let log = runtime.inner.log(&root()).expect("the log reads");
+            let narrowing =
+                crate::engine::resolve_rendered(&log, &OfferId(offers[0].id.clone())).expect("the offer resolves");
+            assert!(matches!(
+                child.on_remedy(narrowing, RemedyArguments::default(), None, None).await,
+                Ok(RemedyDecision::Authorized { .. })
+            ));
+            assert!(matches!(
+                child
+                    .on_tool_call_identified(taint.clone(), Some("toolu-c2".to_string()), None, None)
+                    .await,
+                Ok(ToolCallDecision::Allow { .. })
+            ));
+            "toolu-c2"
+        }
     };
-    let log = runtime.inner.log(&root()).expect("the log reads");
-    let narrowing = crate::engine::resolve_rendered(&log, &OfferId(offers[0].id.clone())).expect("the offer resolves");
-    assert!(matches!(
-        child.on_remedy(narrowing, RemedyArguments::default(), None, None).await,
-        Ok(RemedyDecision::Authorized { .. })
-    ));
-    assert!(matches!(
-        child
-            .on_tool_call_identified(taint.clone(), Some("toolu-c2".to_string()), None, None)
-            .await,
-        Ok(ToolCallDecision::Allow { .. })
-    ));
     child
         .on_tool_result_identified(
             taint,
-            Some("toolu-c2".to_string()),
+            Some(released.to_string()),
             ToolOutcome::Success {
                 body: OutcomeBody::Available("tainted".to_string()),
             },
@@ -816,6 +821,69 @@ async fn a_deferred_child_that_narrowed_nothing_returns_at_its_stop() {
     ));
     assert_eq!(deferred_returns(&runtime), 0);
     assert_eq!(crossings(&runtime), 1);
+}
+
+/// A deferred return declares no floor: a grandchild opened under one stands under the floor
+/// its own parent was declared, which that floor was set for, so under `RulingsOnly` a
+/// narrowing within it still reaches the grandchild's agent. Its parent, under that declared
+/// floor, has the same narrowing accepted at the block.
+#[tokio::test]
+async fn only_a_floor_declared_for_the_child_accepts_its_narrowing_at_the_block() {
+    let Deployed { runtime, .. } = deployed(false);
+    let suspicious = RemedyArguments {
+        label: Some(LabelSpelling {
+            trust: Some("suspicious".to_string()),
+            audience: None,
+        }),
+        ..RemedyArguments::default()
+    };
+    let declared = session(&runtime)
+        .on_spawn_declaring(
+            call("fetch", 1),
+            Some("toolu-1".to_string()),
+            SpawnNaming::Unnamed,
+            None,
+            DeclaredReturn::Arguments(suspicious),
+        )
+        .await;
+    let child = session(&runtime)
+        .on_child_start(
+            TrajectoryId("cc:root:child".to_string()),
+            SpawnRef::Binding(binding(declared)),
+        )
+        .expect("the declared child opens");
+    let deferring = child
+        .on_spawn_declaring(
+            call("fetch", 2),
+            Some("toolu-2".to_string()),
+            SpawnNaming::Unnamed,
+            None,
+            DeclaredReturn::Deferred,
+        )
+        .await;
+    let grandchild = child
+        .on_child_start(
+            TrajectoryId("cc:root:child:grandchild".to_string()),
+            SpawnRef::Binding(binding(deferring)),
+        )
+        .expect("the deferred grandchild opens");
+
+    let blocked = grandchild
+        .on_tool_call_identified(call("taint", 1), Some("toolu-g1".to_string()), None, None)
+        .await
+        .expect("the grandchild's call is judged");
+    let ToolCallDecision::Deny { offers, outcomes, .. } = &blocked else {
+        panic!("the narrowing reaches the grandchild's agent: {blocked:?}");
+    };
+    assert_eq!(offers.len(), 1, "{offers:?}");
+    assert_eq!(outcomes.deciding(), appa_runtime_api::Outcome::Consent);
+
+    assert!(matches!(
+        child
+            .on_tool_call_identified(call("taint", 1), Some("toolu-c1".to_string()), None, None)
+            .await,
+        Ok(ToolCallDecision::Allow { spawn: None, .. })
+    ));
 }
 
 fn parent() -> Actor {

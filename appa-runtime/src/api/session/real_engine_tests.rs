@@ -2297,22 +2297,25 @@ async fn narrowed_and_blocked_on(runtime: &Runtime, session: &mut Session, traje
         arguments: raw(serde_json::json!({})),
         cwd: None,
     };
-    assert!(matches!(
-        session.on_tool_call(read.clone(), false).await,
-        Ok(ToolCallDecision::Deny { .. }),
-    ));
-    let accept = surfaced_offer_for(runtime, &root(), trajectory);
-    assert!(matches!(
-        session.on_remedy(accept, RemedyArguments::default(), None, None).await,
-        Ok(RemedyDecision::Authorized { .. }),
-    ));
-    assert!(matches!(
-        session
-            .on_tool_call(read.clone(), false)
-            .await
-            .expect("the read releases"),
-        ToolCallDecision::Allow { spawn: None, .. }
-    ));
+    // A child whose declared floor holds the narrowing has it accepted at the block.
+    if let ToolCallDecision::Deny { .. } = session
+        .on_tool_call(read.clone(), false)
+        .await
+        .expect("the read is judged")
+    {
+        let accept = surfaced_offer_for(runtime, &root(), trajectory);
+        assert!(matches!(
+            session.on_remedy(accept, RemedyArguments::default(), None, None).await,
+            Ok(RemedyDecision::Authorized { .. }),
+        ));
+        assert!(matches!(
+            session
+                .on_tool_call(read.clone(), false)
+                .await
+                .expect("the read releases"),
+            ToolCallDecision::Allow { spawn: None, .. }
+        ));
+    }
     session
         .on_tool_result(
             read,
@@ -3564,22 +3567,25 @@ async fn narrowed_child(runtime: &Runtime, session: &mut Session, floor: crate::
         arguments: raw(serde_json::json!({})),
         cwd: None,
     };
-    assert!(matches!(
-        child.on_tool_call(browse.clone(), false).await,
-        Ok(ToolCallDecision::Deny { .. })
-    ));
-    let offer = surfaced_offer_for(runtime, &root(), &child_id);
-    assert!(matches!(
-        child.on_remedy(offer, RemedyArguments::default(), None, None).await,
-        Ok(RemedyDecision::Authorized { .. })
-    ));
-    assert!(matches!(
-        child
-            .on_tool_call(browse.clone(), false)
-            .await
-            .expect("the accepted narrowing releases the call"),
-        ToolCallDecision::Allow { spawn: None, .. }
-    ));
+    // A floor that holds the narrowing has it accepted at the block.
+    if let ToolCallDecision::Deny { .. } = child
+        .on_tool_call(browse.clone(), false)
+        .await
+        .expect("the call is judged")
+    {
+        let offer = surfaced_offer_for(runtime, &root(), &child_id);
+        assert!(matches!(
+            child.on_remedy(offer, RemedyArguments::default(), None, None).await,
+            Ok(RemedyDecision::Authorized { .. })
+        ));
+        assert!(matches!(
+            child
+                .on_tool_call(browse.clone(), false)
+                .await
+                .expect("the accepted narrowing releases the call"),
+            ToolCallDecision::Allow { spawn: None, .. }
+        ));
+    }
     assert_eq!(
         child
             .on_tool_result(
