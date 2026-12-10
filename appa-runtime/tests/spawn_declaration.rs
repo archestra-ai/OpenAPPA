@@ -725,7 +725,7 @@ async fn a_return_declared_on_the_wire_for_a_call_that_starts_no_subagent_writes
 }
 
 #[tokio::test]
-async fn a_return_declared_on_a_call_that_starts_no_single_subagent_is_refused() {
+async fn a_return_declared_on_a_call_that_starts_no_subagent_is_refused_while_fan_out_releases() {
     let runtime = deployment("delta = {}");
     let mut read = hook(&events(), "PreToolUse", "Bash", true);
     read.as_object_mut().unwrap().remove("agent_id");
@@ -740,11 +740,7 @@ async fn a_return_declared_on_a_call_that_starts_no_single_subagent_is_refused()
         panic!("the event is a tool call");
     };
     *spawn = Some(SpawnKind::Single(SpawnNaming::Unnamed));
-    let events = [
-        declaring(&read, this_floor()),
-        declaring(&workflow, this_floor()),
-        control,
-    ];
+    let events = [declaring(&read, this_floor()), control];
     for event in events {
         let decision = hooks::handle(&runtime, event).await;
         assert!(
@@ -758,6 +754,14 @@ async fn a_return_declared_on_a_call_that_starts_no_single_subagent_is_refused()
             "{decision:?}"
         );
     }
+
+    // A fan-out spawn (`Workflow`) accepts argument declarations (`as_spoken`, `floor`, `no_return`)
+    // directly on Turn 1 without a two-turn control block.
+    for event in &workflow_events()[..2] {
+        hooks::handle(&runtime, parsed(event)).await;
+    }
+    let released = hooks::handle(&runtime, declaring(&workflow, this_floor())).await;
+    assert!(matches!(released, HookDecision::AllowCall { .. }), "{released:?}");
 }
 
 /// The daemon's control tool, served over MCP as `appa runtime` serves it to Claude Code.

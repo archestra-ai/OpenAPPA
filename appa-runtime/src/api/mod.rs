@@ -24,12 +24,14 @@ pub use crate::engine::{
 pub use crate::events::{ExternalOutcome, ExternalRole, NoAnswerClass};
 pub use crate::external::Diagnostics;
 pub use crate::transcriber::{ConsultBackend, ConsultContext, ConsultRecord, ConsultTranscriber};
+pub use appa_engine::value::ImportSource;
 pub use appa_runtime_api::{
     Actor, OfferedRemedy, OutcomeBody, PromptKey, ProposedCall, Review, SpawnBinding, SpawnKind, SpawnNaming, SpawnRef,
     ToolOutcome, TrajectoryId,
 };
-pub use embedded::{EmbeddedPeerArrival, EmbeddedPeerError, EmbeddedPeerId, EmbeddedPeerNotice};
+pub use embedded::{EmbeddedPeerArrival, EmbeddedPeerError, EmbeddedPeerId, EmbeddedPeerNotice, PeerReceive};
 pub(crate) use launch::{Deciding, LaunchedStart};
+pub use session::ImportRefusal;
 pub(crate) use session::{LateOpen, Session, Stop, is_control_tool};
 
 /// Why a host could not read a root's current status.
@@ -138,6 +140,17 @@ impl Quoted {
 /// control call may quote.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeferredReturnNotice {
+    pub feedback: String,
+    pub accept: ReturnReference,
+    pub discard: ReturnReference,
+}
+
+/// One deferred return owned by a parent trajectory, paired with its child trajectory and the
+/// parent's spawn `call_id` (if bound).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedDeferredReturn {
+    pub call_id: Option<String>,
+    pub child: TrajectoryId,
     pub feedback: String,
     pub accept: ReturnReference,
     pub discard: ReturnReference,
@@ -749,9 +762,13 @@ pub(crate) enum EventError {
     FanOutOutstanding,
     #[error("a fan-out spawn needs the host's call id and prompt id: its subagents bind to it by prompt")]
     FanOutUnkeyed,
-    /// The host carried a return declaration on a call that starts no single subagent.
-    #[error("only a call that starts a single subagent declares its return; this call starts none")]
+    /// The host carried a return declaration on a call that starts no subagent.
+    #[error("only a call that starts a subagent declares its return; this call starts none")]
     DeclaresOffSpawn,
+    /// A fan-out spawn may freeze more than one member child, so the single-spawn lookup cannot
+    /// represent its references.
+    #[error("a fan-out spawn may own multiple deferred returns; read them with Runtime::deferred_returns")]
+    FanOutDeferredReturn,
     /// The host declared a deferred return on a spawn it gave no call id: the parent finds
     /// the answer it decides on by that id.
     #[error("a spawn that declares a deferred return carries the host's call id; this one carries none")]
@@ -942,6 +959,7 @@ impl EventError {
             | EventError::SpawnStopped
             | EventError::SpawnNeverStarted
             | EventError::DeclaresOffSpawn
+            | EventError::FanOutDeferredReturn
             | EventError::DeferralUnkeyed
             | EventError::NamedSpawnUnkeyed => RefusalClass::Spawn,
         }
@@ -979,6 +997,7 @@ impl EventError {
             | EventError::SpawnOutstanding
             | EventError::FanOutOutstanding
             | EventError::FanOutUnkeyed
+            | EventError::FanOutDeferredReturn
             | EventError::CallIdReused
             | EventError::TrajectoryEnded
             | EventError::ChildDispatchOpen
@@ -2138,10 +2157,7 @@ impl Inner {
     ) -> Result<Arc<RuntimeEngine>, EventError> {
         let line = self.line();
         let stamp = appa_engine::profile::PolicyRevision::new(revision);
-        let file = self
-            .store
-            .policy_key(line, stamp)
-            .map_err(|error| EventError::PolicyUnavailable(error.to_string()))?;
+        let file = self.store.policy_key(line, stamp).map_err(read_refused)?;
         let key = RevisionKey {
             line: line.to_string(),
             file: file.as_str().to_string(),
@@ -2152,7 +2168,7 @@ impl Inner {
             let bytes = self
                 .store
                 .policy_file(line, appa_engine::profile::PolicyRevision::new(revision))
-                .map_err(|error| EventError::PolicyUnavailable(error.to_string()))?;
+                .map_err(read_refused)?;
             compile_stored_with_inventory(&bytes, inventory, self.shared.naming).map_err(EventError::PolicyUnavailable)
         })
     }
@@ -4077,8 +4093,9 @@ impl Runtime {
             .unwrap_or(false)
     }
 
-    /// What the spawn `call_id` of `acting` is told when its subagent's answer was deferred,
-    /// before and after `acting` decides; `None` for a spawn with no deferred return.
+    /// What the single-spawn `call_id` of `acting` is told when its subagent's answer was deferred,
+    /// before and after `acting` decides; `None` for a single spawn with no deferred return.
+    /// Refuses a fan-out spawn `call_id`; read fan-out deferrals with [`Runtime::deferred_returns`].
     pub fn deferred_return(
         &self,
         acting: &Actor,
@@ -4090,11 +4107,55 @@ impl Runtime {
             .map_err(embedded::peer_error)
     }
 
+    /// All deferred returns `acting` owns, pending and settled, paired with each child trajectory
+    /// and its bound spawn `call_id`.
+    pub fn deferred_returns(
+        &self,
+        acting: &Actor,
+        presentation: &EmbeddedPresentationOptions,
+    ) -> Result<Vec<OwnedDeferredReturn>, EmbeddedPeerError> {
+        self.session_with_presentation(&acting.root, acting_trajectory(acting), presentation.clone())
+            .and_then(|session| session.deferred_returns())
+            .map_err(embedded::peer_error)
+    }
+
+    /// Clear any unspent ahead declaration on `acting` so the next spawn runs under its host
+    /// default (`deferred`).
+    pub fn clear_return_ahead(&self, acting: &Actor) -> Result<(), EmbeddedPeerError> {
+        self.session(&acting.root, acting_trajectory(acting))
+            .and_then(|session| session.clear_ahead())
+            .map_err(embedded::peer_error)
+    }
+
     /// Was the spawn `call_id` of `acting` released under a deferred return? A declaration made
     /// ahead of a spawn can release it under another return than the one its host declared.
     pub fn defers_return(&self, acting: &Actor, call_id: &str) -> Result<bool, EmbeddedPeerError> {
         self.session(&acting.root, acting_trajectory(acting))
             .and_then(|session| session.defers_return(call_id))
+            .map_err(embedded::peer_error)
+    }
+
+    /// Was the spawn `call_id` of `acting` released under a void (`no_return`) contract?
+    pub fn takes_no_return(&self, acting: &Actor, call_id: &str) -> Result<bool, EmbeddedPeerError> {
+        self.session(&acting.root, acting_trajectory(acting))
+            .and_then(|session| session.takes_no_return(call_id))
+            .map_err(embedded::peer_error)
+    }
+
+    /// Record that `acting`'s bound `call_id` has finished, closing any fan-out window opened by
+    /// that call. Idempotent when `call_id` was never bound or is already settled.
+    pub fn settle_call(&self, acting: &Actor, call_id: String) -> Result<(), EmbeddedPeerError> {
+        self.record_call_settled(acting, call_id).map_err(embedded::peer_error)
+    }
+
+    /// The bound call id of the open fan-out spawn released under `prompt` on `acting`, if any.
+    pub fn open_fan_out_call_id(
+        &self,
+        acting: &Actor,
+        prompt: &PromptKey,
+    ) -> Result<Option<String>, EmbeddedPeerError> {
+        self.session(&acting.root, acting_trajectory(acting))
+            .and_then(|session| session.open_fan_out_call_id(prompt))
             .map_err(embedded::peer_error)
     }
 

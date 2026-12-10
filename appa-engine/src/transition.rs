@@ -143,14 +143,11 @@ impl TryFrom<MarkRecord> for SpawnMark {
     type Error = &'static str;
 
     fn try_from(record: MarkRecord) -> Result<SpawnMark, Self::Error> {
-        match (record.kind, record.deferral) {
-            (SpawnKind::FanOut, true) => Err("a fan-out spawn declares no deferred return"),
-            (kind, deferral) => Ok(SpawnMark {
-                index: record.index,
-                kind,
-                deferral,
-            }),
-        }
+        Ok(SpawnMark {
+            index: record.index,
+            kind: record.kind,
+            deferral: record.deferral,
+        })
     }
 }
 
@@ -186,6 +183,15 @@ impl SpawnMark {
             index,
             kind: SpawnKind::FanOut,
             deferral: false,
+        }
+    }
+
+    /// A fan-out spawn whose host declared a deferred return on this proposal.
+    pub const fn deferred_fan_out(index: usize) -> SpawnMark {
+        SpawnMark {
+            index,
+            kind: SpawnKind::FanOut,
+            deferral: true,
         }
     }
 
@@ -1011,6 +1017,10 @@ pub enum TransitionRefusal {
     SplitAdmission,
     #[error("an admitted value does not carry the label its source derives")]
     ForgedLabel,
+    #[error("an imported value stands outside an import into its own trajectory")]
+    UndeclaredImport,
+    #[error("an imported value carries a body: only its label enters")]
+    ImportedBody,
     #[error("a record persists audience evidence or an annotation other than what its operation consumed")]
     ForgedEvidence,
     #[error("a record pins audience evidence its operation could not have consumed: {0}")]
@@ -3015,6 +3025,29 @@ impl<'a> Sequence<'a> {
         provenance: &Provenance,
     ) -> Result<(), TransitionRefusal> {
         match provenance {
+            // A session source's label was read from a log a replay does not read: it is trusted
+            // log content, as a root fork's origin is. The floor is the engine's own.
+            Provenance::Imported { source } => {
+                if !self
+                    .declared
+                    .as_ref()
+                    .is_some_and(|open| open.act == crate::basis::DecidedAct::Import(trajectory.clone()))
+                {
+                    return Err(TransitionRefusal::UndeclaredImport);
+                }
+                if self.projection.view(trajectory).has_ended(trajectory) {
+                    return Err(TransitionRefusal::BranchEnded);
+                }
+                if !value.body.is_empty() {
+                    return Err(TransitionRefusal::ImportedBody);
+                }
+                match source {
+                    crate::value::ImportSource::Floor if value.label != crate::label::Label::bottom() => {
+                        Err(TransitionRefusal::ForgedLabel)
+                    }
+                    crate::value::ImportSource::Floor | crate::value::ImportSource::Session { .. } => Ok(()),
+                }
+            }
             Provenance::ProviderRun {
                 tool,
                 batch,
@@ -3997,6 +4030,14 @@ fn belongs_to(sequence: &Sequence<'_>, act: &crate::basis::DecidedAct, fact: &Fa
             },
         ) => confines(sequence, act, dispatch),
         (DecidedAct::Offer(_), Fact::Denial { .. }) => true,
+        (
+            DecidedAct::Import(act),
+            Fact::ValueAdmitted {
+                trajectory,
+                provenance: crate::value::Provenance::Imported { .. },
+                ..
+            },
+        ) => trajectory == act,
         _ => false,
     }
 }

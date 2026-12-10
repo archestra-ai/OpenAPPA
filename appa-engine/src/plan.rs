@@ -1527,7 +1527,7 @@ pub enum ReturnPolicyRefusal {
 /// trajectory itself stands under, so a grandchild inherits the bound; an attestation needs the
 /// reserved sanitizer registered at a rank this label covers; a named sanitizer is a registered
 /// untagged output sanitizer, which is what the step offered. A deferred return is declared only
-/// for the single spawn whose own proposal carries the host's deferral.
+/// for a spawn whose own proposal carries the host's deferral.
 pub(crate) fn declared_return_policy(
     registry: &Registry,
     views: &Views,
@@ -1544,7 +1544,7 @@ pub(crate) fn declared_return_policy(
         (
             ReturnPolicy::Deferred,
             CallRole::MarkedSpawn(crate::check::SpawnClass {
-                kind: crate::transition::SpawnKind::Single,
+                kind: crate::transition::SpawnKind::Single | crate::transition::SpawnKind::FanOut,
                 deferral: true,
             }),
         ) => Ok(()),

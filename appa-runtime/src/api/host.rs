@@ -288,12 +288,13 @@ impl AheadState {
     }
 
     /// The declaration the trajectory's next spawn takes: its latest, unless a spawn already
-    /// took it or a turn boundary cleared it.
+    /// took it, it was settled, or a turn boundary cleared it.
     pub(crate) fn live(&self, trajectory: &TrajectoryId) -> Option<&AheadAttempt> {
         let attempt = self.latest.get(trajectory)?;
         let key = (trajectory.clone(), attempt.clone());
         let declared = self.declared.get(&key)?;
-        (!self.taken.contains(&key) && !self.cleared(trajectory, declared)).then_some(attempt)
+        (!self.taken.contains(&key) && !self.settled.contains_key(&key) && !self.cleared(trajectory, declared))
+            .then_some(attempt)
     }
 
     pub(crate) fn declared(&self, trajectory: &TrajectoryId, attempt: &AheadAttempt) -> Option<&Declared> {

@@ -713,7 +713,7 @@ fn a_sanitized_result_of_a_deferred_spawn_s_own_dispatch_does_not_replay() {
 }
 
 #[test]
-fn a_mark_cannot_spell_a_deferred_fan_out() {
+fn a_mark_spells_single_and_fan_out_deferrals() {
     let single = serde_json::to_value(SpawnMark::deferred(0)).expect("a mark serializes");
     assert_eq!(single, json!({ "index": 0, "kind": "Single", "deferral": true }));
     assert_eq!(
@@ -721,5 +721,10 @@ fn a_mark_cannot_spell_a_deferred_fan_out() {
         json!({ "index": 0, "kind": "Single" }),
         "a mark without the deferral is recorded as it was before deferral existed"
     );
-    assert!(serde_json::from_value::<SpawnMark>(json!({ "index": 0, "kind": "FanOut", "deferral": true })).is_err());
+    let fan_out = serde_json::to_value(SpawnMark::deferred_fan_out(0)).expect("a fan-out mark serializes");
+    assert_eq!(fan_out, json!({ "index": 0, "kind": "FanOut", "deferral": true }));
+    assert_eq!(
+        serde_json::from_value::<SpawnMark>(fan_out).expect("a deferred fan-out mark deserializes"),
+        SpawnMark::deferred_fan_out(0)
+    );
 }

@@ -79,11 +79,13 @@
 use serde::Deserialize;
 
 use appa_runtime_api::{
-    Actor, HookEvent, OpenCalls, OutcomeBody, ParseRefusal, PeerFrame, PromptKey, ProposedCall, SessionTitle,
-    SpawnKind, SpawnRef, StartKind, ToolOutcome, TrajectoryId,
+    Actor, DeclaredArguments, DeclaredReturn, HookEvent, LabelSpelling, OpenCalls, OutcomeBody, ParseRefusal,
+    PeerFrame, PromptKey, ProposedCall, SessionTitle, SpawnKind, SpawnRef, StartKind, ToolOutcome, TrajectoryId,
 };
 
 use crate::identity::spawn_kind;
+
+pub(crate) const INLINE_SPAWN_RETURN_FIELDS: [&str; 3] = ["return_label", "return_schema", "no_return"];
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct WireEvent {
@@ -192,6 +194,7 @@ impl WireEvent {
             (Some(tool), Some(arguments)) => {
                 let arguments = match tool.as_str() {
                     "AskUserQuestion" => strip_collected_answers(arguments),
+                    _ if spawn_kind(&tool).is_some() => strip_inline_spawn_return(arguments),
                     _ => arguments,
                 };
                 Some(ProposedCall {
@@ -255,6 +258,82 @@ pub(crate) fn strip_collected_answers(arguments: Box<serde_json::value::RawValue
     serde_json::value::to_raw_value(&parsed).expect("a parsed value re-serializes")
 }
 
+pub(crate) fn strip_inline_spawn_return(
+    arguments: Box<serde_json::value::RawValue>,
+) -> Box<serde_json::value::RawValue> {
+    let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(arguments.get()) else {
+        return arguments;
+    };
+    let Some(object) = parsed.as_object_mut() else {
+        return arguments;
+    };
+    let mut removed = false;
+    for field in INLINE_SPAWN_RETURN_FIELDS {
+        if object.remove(field).is_some() {
+            removed = true;
+        }
+    }
+    if !removed {
+        return arguments;
+    }
+    serde_json::value::to_raw_value(&parsed).expect("a parsed value re-serializes")
+}
+
+fn extract_inline_spawn_return(
+    kind: SpawnKind,
+    raw: Option<&serde_json::value::RawValue>,
+) -> Result<Option<DeclaredReturn>, ParseRefusal> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(raw.get()) else {
+        return Ok(None);
+    };
+    if !INLINE_SPAWN_RETURN_FIELDS.iter().any(|field| map.contains_key(*field)) {
+        return Ok(None);
+    }
+    let no_return = match map.get("no_return") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Bool(flag)) => Some(*flag),
+        Some(_) => return Err(malformed("inline `no_return` must be a boolean")),
+    };
+    let return_label = match map.get("return_label") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(
+            serde_json::from_value::<LabelSpelling>(value.clone())
+                .map_err(|error| malformed(&format!("invalid inline `return_label`: {error}")))?,
+        ),
+    };
+    let return_schema = match map.get("return_schema") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) if value.is_object() => Some(value.clone()),
+        Some(_) => return Err(malformed("inline `return_schema` must be a JSON Schema object")),
+    };
+    if kind == SpawnKind::FanOut && return_schema.is_some() {
+        return Err(malformed("inline `return_schema` is not supported on fan-out spawns"));
+    }
+    if no_return == Some(true) && (return_label.is_some() || return_schema.is_some()) {
+        return Err(malformed(
+            "inline `no_return: true` cannot be combined with `return_label` or `return_schema`",
+        ));
+    }
+    if no_return == Some(true) {
+        return Ok(Some(DeclaredReturn::Arguments(DeclaredArguments {
+            label: None,
+            return_schema: None,
+            no_return: true,
+        })));
+    }
+    if return_label.is_some() || return_schema.is_some() || no_return == Some(false) {
+        return Ok(Some(DeclaredReturn::Arguments(DeclaredArguments {
+            label: return_label,
+            return_schema,
+            no_return: false,
+        })));
+    }
+    Ok(None)
+}
+
 pub(crate) fn malformed(detail: &str) -> ParseRefusal {
     ParseRefusal::Malformed {
         detail: detail.to_string(),
@@ -299,15 +378,22 @@ pub(crate) fn parse(body: &[u8]) -> Result<Option<HookEvent>, ParseRefusal> {
                     ))),
                 }
             }
-            (Some(call), _) => Ok(Some(HookEvent::ToolCall {
-                actor: event.actor(),
-                spawn: spawn_kind(&call.tool),
-                prompt: event.call_prompt(),
-                call,
-                call_id: event.tool_use_id.clone(),
-                ruling: None,
-                declares: None,
-            })),
+            (Some(call), _) => {
+                let spawn = spawn_kind(&call.tool);
+                let declares = match spawn {
+                    Some(kind) => extract_inline_spawn_return(kind, event.tool_input.as_deref())?,
+                    None => None,
+                };
+                Ok(Some(HookEvent::ToolCall {
+                    actor: event.actor(),
+                    spawn,
+                    prompt: event.call_prompt(),
+                    call,
+                    call_id: event.tool_use_id.clone(),
+                    ruling: None,
+                    declares,
+                }))
+            }
             (None, _) => Err(malformed("PreToolUse without a tool call")),
         },
         // A subagent's structured return crossed at its `PreToolUse`; the tool's run reports
@@ -1280,5 +1366,96 @@ mod tests {
         assert_eq!(title, None, "an invalid title is no title");
         let (_, title) = prompted(serde_json::json!({"prompt": "hi"}));
         assert_eq!(title, None);
+    }
+
+    #[test]
+    fn inline_spawn_return_fields_extract_into_declares_and_strip_from_arguments() {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "s1",
+            "tool_name": "Agent",
+            "tool_use_id": "toolu_1",
+            "tool_input": {
+                "prompt": "inspect logs",
+                "return_label": { "trust": "untrusted", "audience": ["team"] },
+            },
+        }))
+        .unwrap();
+        let Some(HookEvent::ToolCall {
+            call, spawn, declares, ..
+        }) = parse(&body).unwrap()
+        else {
+            panic!("expected ToolCall");
+        };
+        assert_eq!(spawn, Some(SpawnKind::Single(appa_runtime_api::SpawnNaming::Unnamed)));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(call.arguments.get()).unwrap(),
+            serde_json::json!({ "prompt": "inspect logs" })
+        );
+        assert_eq!(
+            declares,
+            Some(DeclaredReturn::Arguments(DeclaredArguments {
+                label: Some(LabelSpelling {
+                    trust: Some("untrusted".to_string()),
+                    audience: Some(vec!["team".to_string()]),
+                }),
+                return_schema: None,
+                no_return: false,
+            }))
+        );
+
+        let schema_body = serde_json::to_vec(&serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "s1",
+            "tool_name": "Agent",
+            "tool_use_id": "toolu_schema",
+            "tool_input": {
+                "prompt": "check status",
+                "return_schema": {
+                    "type": "object",
+                    "properties": { "ok": { "type": "boolean" } },
+                    "required": ["ok"],
+                },
+            },
+        }))
+        .unwrap();
+        let Some(HookEvent::ToolCall {
+            call: schema_call,
+            declares: schema_declares,
+            ..
+        }) = parse(&schema_body).unwrap()
+        else {
+            panic!("expected ToolCall for inline return_schema");
+        };
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(schema_call.arguments.get()).unwrap(),
+            serde_json::json!({ "prompt": "check status" })
+        );
+        assert_eq!(
+            schema_declares,
+            Some(DeclaredReturn::Arguments(DeclaredArguments {
+                label: None,
+                return_schema: Some(serde_json::json!({
+                    "type": "object",
+                    "properties": { "ok": { "type": "boolean" } },
+                    "required": ["ok"],
+                })),
+                no_return: false,
+            }))
+        );
+
+        let fan_out_schema = serde_json::to_vec(&serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "s1",
+            "prompt_id": "p1",
+            "tool_name": "Workflow",
+            "tool_use_id": "toolu_wf",
+            "tool_input": {
+                "script": "export default async () => ({})",
+                "return_schema": { "type": "object" },
+            },
+        }))
+        .unwrap();
+        assert!(parse(&fan_out_schema).is_err());
     }
 }

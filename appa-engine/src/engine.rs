@@ -773,6 +773,20 @@ impl Engine {
             .map(|prepared| prepared.return_policy.clone())
     }
 
+    /// The spawn kind (`Single` or `FanOut`) of the fork `parent` prepared, before or after
+    /// children bind to it.
+    pub fn prepared_spawn_kind(
+        &self,
+        view: &EngineView,
+        parent: &TrajectoryId,
+        fork: &crate::value::ForkId,
+    ) -> Option<crate::transition::SpawnKind> {
+        view.crossed_to(self)
+            .views(parent)?
+            .prepared_fork(fork)
+            .map(|prepared| prepared.kind)
+    }
+
     /// The deferred returns `parent` owns, pending and settled: those of its direct children.
     pub fn deferred_returns(&self, view: &EngineView, parent: &TrajectoryId) -> Vec<DeferredReturn> {
         let views = view.projection().view(parent);
@@ -789,6 +803,17 @@ impl Engine {
                 },
             })
             .collect()
+    }
+
+    /// The spawn dispatch on `parent` that opened `child` (whether a single spawn fork or a
+    /// member fork of a fan-out spawn).
+    pub fn child_spawn_dispatch(
+        &self,
+        view: &EngineView,
+        parent: &TrajectoryId,
+        child: &TrajectoryId,
+    ) -> Option<DispatchId> {
+        view.views(parent)?.fork_of(child).map(|fork| fork.dispatch().clone())
     }
 
     /// The value `child` crossed most recently: a stop or a spawn result repeating it replays
@@ -896,6 +921,47 @@ impl Engine {
     ) -> Result<ValidatedFactBatch, TransitionRefusal> {
         let principal = forked_from.principal.clone();
         self.opening(trajectory, policy_file_key, Some(forked_from), principal, settings)
+    }
+
+    /// Import the context of other trajectories into `trajectory`: one admitted value per source,
+    /// at the label read for it and with no body. Each distinct (source, label) pair is recorded
+    /// once, even while the trajectory's label already covers it: a later policy revision may
+    /// reorder the trust chain, and the fold it then rebuilds needs every captured label. A top
+    /// label restricts nothing under any chain and is not recorded. Importing the same pairs
+    /// again decides nothing and returns `None`. An import only narrows: it releases, offers and
+    /// approves nothing, and leaves the family's opening, a root fork's origin among it, as it was.
+    pub fn import_context(
+        &self,
+        view: &EngineView,
+        trajectory: &TrajectoryId,
+        sources: Vec<(crate::value::ImportSource, Label)>,
+    ) -> Result<Option<ValidatedFactBatch>, TransitionError> {
+        let view = &*self.current(view)?;
+        if !view.projection().is_opened(trajectory) {
+            return Err(TransitionError::UnopenedTrajectory);
+        }
+        let mut recorded: Vec<(crate::value::ImportSource, Label)> = Vec::new();
+        for (source, label) in sources {
+            if label != Label::top()
+                && !view.projection().has_imported(trajectory, &source, &label)
+                && !recorded.contains(&(source.clone(), label.clone()))
+            {
+                recorded.push((source, label));
+            }
+        }
+        if recorded.is_empty() {
+            return Ok(None);
+        }
+        let facts = recorded
+            .into_iter()
+            .map(|(source, label)| Fact::ValueAdmitted {
+                trajectory: trajectory.clone(),
+                value: LabeledValue::new(ValueBody::new(""), label),
+                provenance: Provenance::Imported { source },
+            })
+            .collect();
+        self.decided(view, crate::basis::DecidedAct::Import(trajectory.clone()), facts)
+            .map(Some)
     }
 
     fn opening(
