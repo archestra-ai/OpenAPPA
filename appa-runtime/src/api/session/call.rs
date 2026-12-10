@@ -389,7 +389,7 @@ impl Session {
 
     /// The offered plan the runtime applies itself under `auto_apply`, the family's pinned
     /// setting as the snapshot that decided the block read it, if the block has one: stock
-    /// `approve` rulings, and the acceptance of a narrowing where the family or the floor
+    /// `approve` rulings, and the acceptance of a narrowing where the family or the raw floor
     /// declared on this child's return allows it. Of
     /// several, the one whose most demanding step asks the least, and the first of those in
     /// offer order.
@@ -405,19 +405,22 @@ impl Session {
             .filter(|offer| offer.returns.is_none() && offer.input_sanitizer.is_none())
             .map(|offer| OfferId(offer.id.clone()))
             .collect();
-        // With no stock approve, only an acceptance within a floor declared on this trajectory's
-        // return can qualify under `RulingsOnly`; a root has none, so it skips the store read.
+        // With no stock approve, only an acceptance within a raw floor declared on this
+        // trajectory's return can qualify under `RulingsOnly`; a root has none, so it skips the
+        // store read.
         let floor_only =
             auto_apply == appa_runtime_api::AutoApply::RulingsOnly && !deployment.externals.has_stock_approve();
         if eligible.is_empty() || (floor_only && self.trajectory == self.root) {
             return Ok(None);
         }
         self.with_view(|context| {
-            let declared = matches!(
+            let raw_floor = matches!(
                 context.engine().return_policy_of(context.view, &self.trajectory),
-                Some(appa_engine::fact::ReturnPolicy::Crossing(_))
+                Some(appa_engine::fact::ReturnPolicy::Crossing(
+                    appa_engine::fact::CrossingReturn { sanitizer: None, .. }
+                ))
             );
-            if floor_only && !declared {
+            if floor_only && !raw_floor {
                 return Ok(None);
             }
             let resolved: Vec<OfferId> = crate::engine::resolve_rendered_all(context.log, &eligible)

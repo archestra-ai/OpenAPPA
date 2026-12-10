@@ -821,19 +821,9 @@ async fn a_deferred_child_that_narrowed_is_answered_deferred_at_its_stop_and_not
     assert_eq!(crossings(&runtime), 0);
 }
 
-/// An attested return leaves trust unbound by the floor, but the attestation still needs its
-/// `from`. A narrowing that keeps it is accepted at the block; one below it would leave no
-/// return to deliver, so it reaches the agent with its acceptance, and the child's answer still
-/// crosses.
-#[tokio::test]
-async fn a_narrowing_the_declared_return_cannot_deliver_from_reaches_the_agent() {
-    let Deployed { runtime, .. } = deployed_serving(&format!(
-        "[policy]\nversion = 2\ntrust_chain = [\"untrusted\", \"suspicious\", \"trusted\"]\n{}\n\
-         [[policy.tool]]\nname = \"poison\"\nparameters = {{ type = \"object\", properties = {{ a = {{ type = \"integer\" }} }} }}\n\
-         delta = {{ trust = \"untrusted\" }}\n{ATTEST}{DEPLOYMENT}",
-        TOOLS.trim_start_matches("\n[policy]\nversion = 2\n")
-    ));
-    let declared = session(&runtime)
+/// A child whose parent attested its return.
+async fn attested_child(runtime: &Runtime) -> Session {
+    let declared = session(runtime)
         .on_spawn_declaring(
             call("fetch", 1),
             Some("toolu-1".to_string()),
@@ -842,33 +832,58 @@ async fn a_narrowing_the_declared_return_cannot_deliver_from_reaches_the_agent()
             DeclaredReturn::Arguments(attested()),
         )
         .await;
-    let (child, _) = session(&runtime)
+    let (child, _) = session(runtime)
         .start_child(
             TrajectoryId("cc:root:child".to_string()),
             SpawnRef::Binding(binding(declared)),
         )
         .expect("the attested child opens");
+    child
+}
 
-    assert!(matches!(
-        child
-            .on_tool_call_identified(call("taint", 1), Some("toolu-c1".to_string()), None, None)
-            .await,
-        Ok(ToolCallDecision::Allow { spawn: None, .. })
+/// Only a raw floor is accepted at the block: under an attested return, a narrowing at any
+/// label reaches the agent with its acceptance, whether or not the attestation could still
+/// derive the return from it.
+#[tokio::test]
+async fn an_attested_childs_narrowing_reaches_the_agent_at_any_label() {
+    let Deployed { runtime, .. } = deployed_serving(&format!(
+        "[policy]\nversion = 2\ntrust_chain = [\"untrusted\", \"suspicious\", \"trusted\"]\n{}\n\
+         [[policy.tool]]\nname = \"poison\"\nparameters = {{ type = \"object\", properties = {{ a = {{ type = \"integer\" }} }} }}\n\
+         delta = {{ trust = \"untrusted\" }}\n{ATTEST}{DEPLOYMENT}",
+        TOOLS.trim_start_matches("\n[policy]\nversion = 2\n")
     ));
-    let poisoned = child
-        .on_tool_call_identified(call("poison", 1), Some("toolu-c2".to_string()), None, None)
+    let child = attested_child(&runtime).await;
+    for (read, call_id) in [("taint", "toolu-c1"), ("poison", "toolu-c2")] {
+        let decided = child
+            .on_tool_call_identified(call(read, 1), Some(call_id.to_string()), None, None)
+            .await
+            .expect("the child's call is judged");
+        let ToolCallDecision::Deny { offers, outcomes, .. } = &decided else {
+            panic!("{read}: the narrowing reaches the agent, got {decided:?}");
+        };
+        assert_eq!(offers.len(), 1, "{read}: the acceptance stays the agent's: {offers:?}");
+        assert_eq!(outcomes.deciding(), appa_runtime_api::Outcome::Consent, "{read}");
+    }
+}
+
+/// A return route the registry no longer resolves is still a named route, never a raw floor:
+/// the narrowing reaches the agent.
+#[tokio::test]
+async fn a_narrowing_under_an_attestation_gone_from_the_registry_reaches_the_agent() {
+    let deployed = deployed(true);
+    let child = attested_child(&deployed.runtime).await;
+    deployed
+        .runtime
+        .reload(deployed.config(&policy(false)))
+        .expect("the runtime reloads");
+    let decided = child
+        .on_tool_call_identified(call("taint", 1), Some("toolu-c1".to_string()), None, None)
         .await
         .expect("the child's call is judged");
-    let ToolCallDecision::Deny { offers, outcomes, .. } = &poisoned else {
-        panic!("the undeliverable narrowing reaches the agent: {poisoned:?}");
-    };
-    assert_eq!(offers.len(), 1, "the acceptance stays the agent's: {offers:?}");
-    assert_eq!(outcomes.deciding(), appa_runtime_api::Outcome::Consent);
-
-    assert!(matches!(
-        child.on_child_end(Some(r#"{"days":3}"#.to_string())).await,
-        Ok(ChildReturnDecision::Returned { .. })
-    ));
+    assert!(
+        matches!(decided, ToolCallDecision::Deny { .. }),
+        "the narrowing reaches the agent, got {decided:?}"
+    );
 }
 
 #[tokio::test]

@@ -550,7 +550,25 @@ async fn delegation_guidance_leads_to_a_floor_that_admits_the_private_read_befor
         "the attested spawn tells the child its return schema: {answer}"
     );
     replay(&compatible, &events[start + 1..=ack]).await;
-    // The private audience floor holds the suspicious/private read, so the runtime accepts it.
+    let (status, answer) = call(&compatible, &read).await;
+    assert_eq!(status, 200);
+    assert_eq!(answer["hookSpecificOutput"]["permissionDecision"], "deny", "{answer}");
+    let reason = answer["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .expect("the compatible child read carries its acceptance offer");
+    let offer = offers(reason)
+        .pop()
+        .expect("the private audience floor permits accepting the suspicious/private read");
+    let accepted = compatible
+        .execute_remedy(
+            &Actor {
+                root: ASYNC.root(),
+                child: Some(ASYNC.child()),
+            },
+            offer,
+        )
+        .await;
+    assert!(matches!(accepted, RemedyOutcome::Authorized { .. }), "{accepted:?}");
     replay(&compatible, &[read, hook(&events, "PostToolUse", Some("Bash"), true)]).await;
 
     let mut empty_stop = child_stop(&events);

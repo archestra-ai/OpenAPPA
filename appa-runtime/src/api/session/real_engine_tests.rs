@@ -3577,20 +3577,28 @@ fn partly_cleared_child_config(url: &str) -> Config {
 }
 
 /// A child routed through `scrub` whose own browsing narrowed it to suspicious.
-async fn narrowed_child(session: &mut Session, floor: crate::engine::LabelSpelling) -> Session {
+async fn narrowed_child(runtime: &Runtime, session: &mut Session, floor: crate::engine::LabelSpelling) -> Session {
     let child_id = TrajectoryId("cc:child".to_string());
-    let child = open_child_via(session, fetch(serde_json::json!({})), child_id, "scrub", floor).await;
+    let child = open_child_via(session, fetch(serde_json::json!({})), child_id.clone(), "scrub", floor).await;
     let browse = ProposedCall {
         tool: "browse".to_string(),
         arguments: raw(serde_json::json!({})),
         cwd: None,
     };
-    // The declared floor holds the narrowing, so the runtime accepts it at the block.
+    assert!(matches!(
+        child.on_tool_call(browse.clone(), false).await,
+        Ok(ToolCallDecision::Deny { .. })
+    ));
+    let offer = surfaced_offer_for(runtime, &root(), &child_id);
+    assert!(matches!(
+        child.on_remedy(offer, RemedyArguments::default(), None, None).await,
+        Ok(RemedyDecision::Authorized { .. })
+    ));
     assert!(matches!(
         child
             .on_tool_call(browse.clone(), false)
             .await
-            .expect("the call is judged"),
+            .expect("the accepted narrowing releases the call"),
         ToolCallDecision::Allow { spawn: None, .. }
     ));
     assert_eq!(
@@ -3615,7 +3623,7 @@ async fn a_parent_that_declared_a_lower_floor_takes_the_sanitized_return_and_nar
     let runtime = Runtime::open(partly_cleared_child_config(&url), dir.path().join("appa.db"), None)
         .expect("the deployment opens");
     let mut session = runtime.create_session(root(), None).expect("a fresh id opens");
-    let child = narrowed_child(&mut session, floor_trust("suspicious")).await;
+    let child = narrowed_child(&runtime, &mut session, floor_trust("suspicious")).await;
 
     let staged = child
         .on_child_end(Some("raw with pii".to_string()))

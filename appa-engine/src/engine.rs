@@ -844,15 +844,11 @@ impl Engine {
         let Some(views) = view.views(trajectory) else {
             return Vec::new();
         };
-        let declared = plan::declared_floor(&self.registry, &views);
-        // No operation pins directory answers here: an acceptance that needs one is the agent's.
-        let no_expansions = Expansions::default();
-        let audience = self.registry.audience();
-        let context = MembershipContext::new(audience.within_assertions(), audience.providers(), &no_expansions);
+        let declared = plan::raw_floor(&views);
         offers
             .iter()
             .filter_map(|offer| Some((*offer, views.offer(offer)?.plan.clone())))
-            .filter(|(_, plan)| plan.auto_applies(auto_apply, declared.as_ref(), &context, &rules))
+            .filter(|(_, plan)| plan.auto_applies(auto_apply, declared.as_ref(), &rules))
             .collect()
     }
 

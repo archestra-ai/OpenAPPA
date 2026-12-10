@@ -5,10 +5,12 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AutoApply {
-    /// A plan whose every step is a stock `approve` ruling, or the acceptance of a narrowing
-    /// that the floor a parent declared on this child's return holds. That parent already chose
-    /// to receive such a label, so the block would only stall the child on a choice made for
-    /// it. Any other narrowing, in a root or a child without a declared floor, is the agent's.
+    /// A plan whose every step is a stock `approve` ruling, or, at a call block only, the
+    /// acceptance of a narrowing that the raw label floor a parent declared on this child's
+    /// return holds: a crossing that names no sanitizer or attestation. That parent already
+    /// chose to receive such a label as it stands, so the block would only stall the child on a
+    /// choice made for it. Left to the agent: narrowings at a staged result, and children whose
+    /// declared return goes through a sanitizer or attestation.
     #[default]
     RulingsOnly,
     /// A plan whose every step is a stock `approve` ruling or the acceptance of a narrowing. A
