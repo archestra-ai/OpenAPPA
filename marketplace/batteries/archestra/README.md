@@ -12,10 +12,11 @@ sharing tool, first match wins:
 | --- | --- | --- | --- |
 | Own surfaces | `search_tools`, `search_files`, `load_skill`, `ask_user`, `todo_write`, `whoami`, `validate_guardrails_policy`, `resolve_openappa_yell`, credential setup cards, `cancel_agent_run` and other writes that carry no session data | nothing | nothing |
 | Organization records | configuration, rosters, `get_resource_permissions`, roles, service accounts, members, audit logs, provider keys, model pools, virtual keys, OAuth clients, identity providers, environments, organization settings, the guardrails policy and its previews, an MCP server's own rules, their previews and pull request state, yells, consults, files, apps, run state, `list_llm_sessions`, `list_openappa_operations` | `internal` | nothing |
-| Text strangers write | `query_knowledge_sources`, `get_schedule_trigger_run_transcript`, `list_llm_interactions`, `get_llm_interaction`, `get_llm_session_logs` | `internal`, `suspicious` | nothing |
+| Text strangers write | `query_knowledge_sources`, `get_schedule_trigger_run_transcript`, `list_llm_interactions`, `get_llm_interaction`, `get_llm_session_logs`, `read_channel_messages` | `internal`, `suspicious` | nothing |
 | Control plane | deletes, unassigns and member removals, switches and selections in organization settings, model prices, guardrails publishes, repository connection and sync, credential bindings, schedule controls, team changes, limits, tool assignments | nothing | `trusted` |
 | Read or run by others, or read back as trusted | agents, gateways, MCP servers, hooks, skills, plugins, apps and app specs, knowledge base updates, scheduled tasks, run posts, credential transfers, persistent file writes, `propose_tuner_suggestion`, `propose_guardrails_server_rules_change`, `update_resource_permissions`, roles, service accounts, environments, model pools, virtual keys, provider key and OAuth client edits, integration names, `transfer_ownership` | nothing | `trusted`, `internal` |
 | Runs | `start_agent_run`, `steer_agent_run` (and their Archestra 1.4 names), workspace writes and uploads | nothing | `internal` |
+| Agent channels | `post_channel_message` | nothing | `internal` |
 | Shares | `publish_app` by `scope`, `update_knowledge_connector` by `visibility` or a sent `team_ids`, `add_team_member` | nothing | `trusted` and `internal` / `@archestra:team/<team>` / `@archestra:user/$user` |
 | Sandbox | `run_command` | the `archestra.run-command` Annotator | |
 
@@ -40,6 +41,12 @@ connected system's own ACLs, which this source cannot read, so such a
 connector requires `internal`. Every rule of a sharing tool declares its
 lists as arrays of strings, so a malformed list is refused rather than
 read as no list.
+
+An agent reads and posts only in its own messaging channels: Slack
+channels its bot was added to, its Jira bot's projects, and Telegram
+groups assigned to it. A post reaches only those channels' members, so it requires
+`internal` but not `trusted`: an unattended run can read its channel,
+which makes the session suspicious, and still answer there.
 
 A run and its workspace are one container the organization may read,
 since admins can open any run. What enters it must be sharable with

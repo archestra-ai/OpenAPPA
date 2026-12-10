@@ -275,6 +275,7 @@ const TABLE: &[Class] = &[
             ("list_llm_interactions", r#"{"limit": 10}"#),
             ("get_llm_interaction", r#"{"interaction_id": "i"}"#),
             ("get_llm_session_logs", r#"{"session_id": "s"}"#),
+            ("read_channel_messages", r#"{"channel": "C0ALERTS"}"#),
         ],
     },
     // Guardrails, destructive and control-plane writes.
@@ -383,7 +384,8 @@ const TABLE: &[Class] = &[
             ("transfer_credential", r#"{"agent_id": "a"}"#),
         ],
     },
-    // Writes into a run, and credential declarations an agent's readers see.
+    // Writes into a run, credential declarations an agent's readers see, and posts in an
+    // agent's own messaging channels.
     Class {
         adds: Adds::Nothing,
         needs: Needs::Internal,
@@ -391,6 +393,7 @@ const TABLE: &[Class] = &[
             ("start_agent_run", r#"{"agent_id": "a", "message": "m"}"#),
             ("start_run", r#"{"agent_id": "a", "message": "m"}"#),
             ("transfer_credential", r#"{"agent_id": "a", "transferModes": ["link"]}"#),
+            ("post_channel_message", r#"{"channel": "C0ALERTS", "text": "done"}"#),
         ],
     },
 ];
