@@ -1981,6 +1981,15 @@ mod tests {
             ),
             (
                 ReviewScopeItem::Narrowing {
+                    narrowing: ReviewNarrowing::Unanswerable {
+                        audience: "internal".to_string(),
+                    },
+                    text: "t".to_string(),
+                },
+                serde_json::json!({"kind": "narrowing", "narrowing": {"type": "unanswerable", "audience": "internal"}, "text": "t"}),
+            ),
+            (
+                ReviewScopeItem::Narrowing {
                     narrowing: ReviewNarrowing::Unjudged,
                     text: "t".to_string(),
                 },
