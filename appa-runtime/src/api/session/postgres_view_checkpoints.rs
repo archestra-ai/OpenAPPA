@@ -404,13 +404,61 @@ async fn postgres_stale_engine_version_and_pre_migration_schema_fall_back_cleanl
     // Cold Pod C now sees the self-warmed checkpoint at the current `engine_version` -> `full_replays == 0`!
     let store_c = open_pg_store(&url, 64 * 1024 * 1024);
     store_c.set_checkpoint_interval(NonZeroU64::new(4).unwrap());
-    let pod_c = Runtime::open_with_store_on(config_from(POLICY_V1), Arc::clone(&store_c), line).expect("pod C opens");
+    let pod_c =
+        Runtime::open_with_store_on(config_from(POLICY_V1), Arc::clone(&store_c), line.clone()).expect("pod C opens");
     run_fetch_turn(&pod_c, &root, 4, "warm-after-upgrade", "ok").await;
     assert_eq!(
         pod_c.full_replays(),
         0,
         "self-warmed checkpoint prevents subsequent cold pods from replaying Fact 0"
     );
+
+    // Clear the stored checkpoint row, publish POLICY_V2 (revision 2) ahead of the family's
+    // revision-1 log stamp, and run a no-append repeat decision on a zero-budget pod (`cache_bytes = 0`):
+    // `durable_view` must rebuild and persist the uncrossed revision-1 checkpoint instead of
+    // returning the revision-2 crossed working view.
+    let clear_key = root.0.clone();
+    store_a
+        .lease()
+        .expect("lease")
+        .postgres()
+        .expect("pg")
+        .with_client(move |client| {
+            client.execute("DELETE FROM openappa_view_checkpoints WHERE root = $1", &[&clear_key])?;
+            Ok(())
+        })
+        .expect("clear checkpoint before revision-crossed no-append read");
+    let store_no_append = open_pg_store(&url, 0);
+    store_no_append.set_checkpoint_interval(NonZeroU64::new(4).unwrap());
+    let pod_v2_no_append = Runtime::open_with_store_on(config_from(POLICY_V2), Arc::clone(&store_no_append), line)
+        .expect("pod opens with v2 policy");
+    let replay_session = pod_v2_no_append.session(&root, &root).expect("session attaches");
+    let repeated = replay_session
+        .on_tool_call_identified(
+            fetch_call(4, "warm-after-upgrade"),
+            Some("call-4".to_owned()),
+            None,
+            None,
+        )
+        .await
+        .expect("repeat tool call succeeds without appending");
+    assert!(matches!(repeated, ToolCallDecision::Allow { .. }));
+    let check_key = root.0.clone();
+    let (saved_basis, saved_rev): (i64, Option<i64>) = store_a
+        .lease()
+        .expect("lease")
+        .postgres()
+        .expect("pg")
+        .with_client(move |client| {
+            let row = client.query_one(
+                "SELECT basis_seq, policy_revision FROM openappa_view_checkpoints WHERE root = $1",
+                &[&check_key],
+            )?;
+            Ok((row.get(0), row.get(1)))
+        })
+        .expect("no-append decision after policy publish persisted durable checkpoint");
+    assert_eq!(saved_basis, 11);
+    assert_eq!(saved_rev, Some(1));
 
     cleanup_root(&store_a, &root);
 

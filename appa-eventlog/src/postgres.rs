@@ -1926,7 +1926,6 @@ impl PostgresStore {
         }
         let reader = self.cipher.reader();
         let root_id = log.root().as_str().to_owned();
-        self.logs.note_checkpoint(reader, &root_id, log.basis());
 
         let compressed = match crate::checkpoint::encode_checkpoint(log, tip.digest, view) {
             Ok(bytes) => bytes,
@@ -1947,6 +1946,7 @@ impl PostgresStore {
             }
         };
         drop(compressed);
+        self.logs.note_checkpoint(reader, &root_id, log.basis());
 
         let logs = Arc::clone(&self.logs);
         let version_owned = version.to_owned();

@@ -971,9 +971,12 @@ impl<'a> PolicyEngine<'a> {
 
     /// The family's working view at its last durable batch stamp `log.stamp()`, suitable for
     /// persisting into `openappa_view_checkpoints` without prematurely crossing to an uncommitted
-    /// deciding revision.
+    /// deciding revision or trust chain.
     pub(crate) fn durable_view(&self, log: &Log, current_view: &EngineView) -> Option<EngineView> {
-        if current_view.position() == log.basis() && current_view.stamp() == log.stamp() {
+        if self.engine().engine.revision() == log.stamp()
+            && current_view.position() == log.basis()
+            && current_view.stamp() == log.stamp()
+        {
             return Some(current_view.clone());
         }
         let last = log.stamp()?;
@@ -982,10 +985,11 @@ impl<'a> PolicyEngine<'a> {
             .iter()
             .find(|engine| engine.engine.revision() == Some(last))?;
         let earlier: Vec<&Engine> = self.earlier.iter().map(|engine| &engine.engine).collect();
-        let views = self.views.as_ref()?;
-        views
-            .advanced(&durable.engine, log, &earlier)
+        self.views
+            .as_ref()
+            .and_then(|views| views.advanced(&durable.engine, log, &earlier))
             .or_else(|| durable.extended_from_checkpoint(log, &earlier))
+            .or_else(|| durable.validated(log, &earlier).ok())
             .filter(|view| view.position() == log.basis() && view.stamp() == log.stamp())
     }
 
