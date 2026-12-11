@@ -5458,6 +5458,8 @@ fn block_feedback(
     for gap in &planned.raw.requirement_gaps {
         reasons.push(terminal_safe(&gap_text(gap, chain)));
     }
+    // Name the cause an operator can fix: a level with no membership source in this session.
+    reasons.extend(planned.unanswerable.iter().map(|level| unconfigured_audience(*level)));
     let public_expansion_required = planned.raw.requirement_gaps.iter().any(|gap| {
         matches!(
             gap,
@@ -5531,6 +5533,12 @@ fn block_feedback(
                  may also need an authority's sign-off."
                     .to_string(),
             );
+        }
+        for level in &impact.unanswerable {
+            reasons.push(format!(
+                "Accepting is one-way: no membership source answers the built-in audience {level} in this \
+                 session, so after accepting, calls that name readers are blocked."
+            ));
         }
     }
     if planned.plans.iter().any(|plan| match plan {
@@ -5799,6 +5807,7 @@ mod tests {
         use appa_engine::label::Label;
 
         let below = |steps: Vec<RemedyStep>| PlannedBlock {
+            unanswerable: Vec::new(),
             raw: RawBlock {
                 requirement_gaps: vec![],
                 narrowing: Some(Narrowing {
@@ -5928,6 +5937,7 @@ mod tests {
                 // The note serves a model that cannot delegate as much as one that can.
                 for supports_delegation in [false, true] {
                     let planned = PlannedBlock {
+                        unanswerable: Vec::new(),
                         raw: RawBlock {
                             requirement_gaps: vec![],
                             narrowing: Some(narrowing.clone()),
@@ -6461,6 +6471,7 @@ mod tests {
             required: vec![],
         };
         let planned = PlannedBlock {
+            unanswerable: Vec::new(),
             raw: appa_engine::check::RawBlock {
                 requirement_gaps: vec![],
                 narrowing: None,
@@ -6568,6 +6579,7 @@ mod tests {
         )
         .expect("a prior gap is one of the redispatch shapes");
         let planned = PlannedBlock {
+            unanswerable: Vec::new(),
             raw: RawBlock {
                 requirement_gaps: vec![],
                 narrowing: None,
@@ -6624,6 +6636,7 @@ mod tests {
             required: vec![],
         };
         let planned = PlannedBlock {
+            unanswerable: Vec::new(),
             raw: RawBlock {
                 requirement_gaps: vec![],
                 narrowing: None,
@@ -6835,6 +6848,7 @@ mod tests {
         for (to, change) in cases {
             for (include_display_plan, required) in [(false, false), (false, true), (true, false), (true, true)] {
                 let planned = PlannedBlock {
+                    unanswerable: Vec::new(),
                     raw: RawBlock {
                         requirement_gaps: vec![],
                         narrowing: Some(Narrowing {
@@ -6922,6 +6936,7 @@ mod tests {
             })
         };
         let planned = PlannedBlock {
+            unanswerable: Vec::new(),
             raw: RawBlock {
                 requirement_gaps: vec![],
                 narrowing: Some(narrowing.clone()),
@@ -7043,6 +7058,7 @@ mod tests {
         }));
         let sanitizes = plan(RemedyStep::Sanitize(SanitizerName::new("strip")));
         let impact = NarrowingImpact {
+            unanswerable: Vec::new(),
             sign_off: vec![ToolName::new("host/claude-code/Bash")],
             blocked: vec![ToolName::new("send\nmail")],
             recipient_checked: vec![],
@@ -7073,6 +7089,7 @@ mod tests {
         let policy = appa_policy::Config::from_toml_str("version = 2").expect("the policy compiles");
         let reasons = |narrowing_impact| {
             let planned = PlannedBlock {
+                unanswerable: Vec::new(),
                 raw: RawBlock {
                     requirement_gaps: vec![],
                     narrowing: Some(Narrowing {
@@ -7122,6 +7139,7 @@ mod tests {
         };
         let impact_with = |sign_off: &[&str], blocked: &[&str], recipient_checked: &[&str], per_call: &[&str]| {
             Some(NarrowingImpact {
+                unanswerable: Vec::new(),
                 sign_off: names(sign_off),
                 blocked: names(blocked),
                 recipient_checked: names(recipient_checked),
@@ -7167,6 +7185,7 @@ mod tests {
             yell_tool: None,
         };
         let planned = PlannedBlock {
+            unanswerable: Vec::new(),
             raw: RawBlock {
                 requirement_gaps: vec![],
                 narrowing: None,
@@ -7215,6 +7234,7 @@ mod tests {
     #[test]
     fn a_host_reporting_tool_ends_the_block_with_a_report_section() {
         let planned = PlannedBlock {
+            unanswerable: Vec::new(),
             raw: RawBlock {
                 requirement_gaps: vec![],
                 narrowing: None,
@@ -7274,6 +7294,7 @@ mod tests {
             ))
             .expect("the authority policy compiles");
             let planned = PlannedBlock {
+                unanswerable: Vec::new(),
                 raw: RawBlock {
                     requirement_gaps: vec![
                         Gap::Includes {
@@ -7317,6 +7338,7 @@ mod tests {
         let policy = appa_policy::Config::from_toml_str("version = 2").expect("the policy compiles");
         let reasons = |recipients: DeclaredAudience| {
             let planned = PlannedBlock {
+                unanswerable: Vec::new(),
                 raw: RawBlock {
                     requirement_gaps: vec![Gap::Includes { recipients }],
                     narrowing: None,

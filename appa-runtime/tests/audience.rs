@@ -292,6 +292,33 @@ async fn an_unanswered_source_denies_on_a_missing_fact() {
     );
 }
 
+/// A built-in level whose source is configured but gives no answer is a missing fact, not a
+/// failed check: only a level with no source at all fails for good.
+#[tokio::test]
+async fn an_unanswered_self_source_denies_on_a_missing_fact() {
+    let dir = tempfile::tempdir().expect("a temp dir is creatable");
+    let (url, source) = serve_source().await;
+    let policy = POLICY.replace(
+        "[policy]\nversion = 2\n",
+        "[policy]\nversion = 2\n\n[policy.audience]\nself = [\"slack:viewer\"]\n",
+    );
+    let runtime = narrowed_under(&dir, &policy, &url).await;
+
+    source.members(None);
+    let decision = propose(&runtime, send("self")).await;
+    let HookDecision::DenyCall { offers, outcomes, .. } = decision else {
+        panic!("the call is denied, got {decision:?}");
+    };
+    assert!(offers.is_empty());
+    assert_eq!(outcomes, Some(Outcomes::MissingFact(RetryHint::Later)));
+
+    source.members(Some(vec!["alice@corp.example"]));
+    assert_eq!(
+        propose(&runtime, send("self")).await,
+        HookDecision::AllowCall { spawn: None }
+    );
+}
+
 /// A call that reads two groups: one source answers 404, which only a repair fixes; the other
 /// reports a member whose lookup answers 503, which a later try may get past. The repair
 /// decides the hint, whichever consult round failed last.
@@ -604,10 +631,10 @@ async fn an_unconfigured_group_argument_fails_operationally() {
 
 /// A policy that maps `internal` to no sources loads, and a contract can still require
 /// it. Once the trajectory narrows to `self`, that requirement needs the members of
-/// `internal` and can never obtain them: a static policy gap, denied as one — the same
-/// answer on every proposal, no consult, no engine act.
+/// `internal` and can never obtain them: the check fails, the same way on every proposal,
+/// with no consult and no retry hint. No authority permits the gap, so nothing is offered.
 #[tokio::test]
-async fn an_unmapped_built_in_level_denies_without_a_retry_hint() {
+async fn an_unmapped_built_in_level_fails_the_check_without_a_retry_hint() {
     const UNMAPPED: &str = r#"
 [policy]
 version = 2
@@ -686,8 +713,8 @@ max_body_bytes = 4096
         assert!(offers.is_empty());
         assert_eq!(
             outcomes,
-            Some(Outcomes::Integrity),
-            "a misconfigured policy, not a missing fact"
+            Some(Outcomes::HardBlock),
+            "a failed check no authority permits, not a missing fact or an integrity fault"
         );
         assert_eq!(audit_len(&runtime), before);
     }
