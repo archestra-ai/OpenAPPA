@@ -5,9 +5,7 @@ use std::sync::Arc;
 
 use appa_runtime::api::Runtime;
 use appa_runtime::{config::Config, hooks, mcp};
-use appa_runtime_api::{
-    Actor, HookDecision, HookEvent, ProposedCall, Review, ReviewNarrowing, ReviewScopeItem, Ruling, TrajectoryId,
-};
+use appa_runtime_api::{Actor, HookDecision, HookEvent, ProposedCall, Review, ReviewScopeItem, Ruling, TrajectoryId};
 use rmcp::ClientHandler;
 use rmcp::model::ProtocolVersion;
 use rmcp::model::{ElicitRequestParams, ElicitResult, ElicitationAction};
@@ -485,21 +483,15 @@ fn coverage_lines(review: &str) -> Vec<&str> {
         .collect()
 }
 
-/// The block names the tools a narrowing limits; the review shown while the offer executes
-/// has the narrowing but not its impact, so it says so in general.
+/// Accepting the narrowing is the agent's step of the plan, not the person's: neither the
+/// block's review nor the one shown while the offer executes mentions it.
 #[tokio::test]
-async fn a_narrowing_review_covers_its_consequence_on_both_paths() {
+async fn a_review_beside_a_narrowing_covers_only_its_requirements_on_both_paths() {
     let deployment = deployment_from(NARROWING_POLICY.to_string()).await;
     let [block_review] = deployment.block_review.as_slice() else {
         panic!("the block stages one review: {:?}", deployment.block_review);
     };
-    assert_eq!(
-        coverage_lines(block_review),
-        [
-            "  - attention: signoff",
-            "  - after this, `deploy` will need approval in this conversation",
-        ]
-    );
+    assert_eq!(coverage_lines(block_review), ["  - attention: signoff"]);
 
     let reviewer = Reviewer::new(ElicitationAction::Accept);
     execute(&deployment, reviewer.clone()).await;
@@ -507,13 +499,7 @@ async fn a_narrowing_review_covers_its_consequence_on_both_paths() {
     let [execution_review] = reviews.as_slice() else {
         panic!("one decision asks one time: {reviews:?}");
     };
-    assert_eq!(
-        coverage_lines(execution_review),
-        [
-            "  - attention: signoff",
-            "  - after this, some tools may be blocked or need approval in this conversation",
-        ]
-    );
+    assert_eq!(coverage_lines(execution_review), ["  - attention: signoff"]);
 }
 
 #[tokio::test]
@@ -876,7 +862,7 @@ async fn the_block_names_the_authority_hint_and_attention_scope() {
 }
 
 #[tokio::test]
-async fn the_block_scope_matches_the_printed_coverage_including_a_narrowing() {
+async fn the_block_scope_beside_a_narrowing_holds_only_the_requirements() {
     let reviews = reviews_of_blocked_publish(NARROWING_POLICY.to_string()).await;
     let [review] = reviews.as_slice() else {
         panic!("one offer, one authority: {reviews:?}");
@@ -885,18 +871,10 @@ async fn the_block_scope_matches_the_printed_coverage_including_a_narrowing() {
     let scope = review.scope.clone().expect("a fresh block knows its scope");
     assert_eq!(
         scope,
-        [
-            ReviewScopeItem::Attention {
-                mark: "signoff".to_string(),
-                text: "attention: signoff".to_string(),
-            },
-            ReviewScopeItem::Narrowing {
-                narrowing: ReviewNarrowing::SignOff {
-                    tools: vec!["deploy".to_string()],
-                },
-                text: "after this, `deploy` will need approval in this conversation".to_string(),
-            },
-        ]
+        [ReviewScopeItem::Attention {
+            mark: "signoff".to_string(),
+            text: "attention: signoff".to_string(),
+        }]
     );
     let bullets = scope
         .iter()

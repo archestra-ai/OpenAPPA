@@ -71,14 +71,14 @@ use rmcp::service::{PeerRequestOptions, RequestContext, RoleServer, ServiceError
 
 #[cfg(feature = "daemon")]
 use crate::consult::AuthorityAnswer;
-use crate::consult::{AudienceRequirement, AuthorityArtifact, AuthorityDeclaration, Requirement, ReviewedNarrowing};
+use crate::consult::{AudienceRequirement, AuthorityArtifact, AuthorityDeclaration, Requirement};
 use crate::engine::{recipient_list, terminal_safe};
 use crate::external::ConsultOutcome;
 #[cfg(feature = "daemon")]
 use crate::external::NoAnswerReason;
 #[cfg(feature = "daemon")]
 use appa_runtime_api::Ruling;
-use appa_runtime_api::{ReviewNarrowing, ReviewRequirement, ReviewScopeItem};
+use appa_runtime_api::{ReviewRequirement, ReviewScopeItem};
 
 /// Which channel carries one review back to a person. An enum rather than a
 /// struct because a build without the server stack has no channel at all: the
@@ -367,12 +367,7 @@ pub(crate) fn review_text(authority: &str, declaration: &AuthorityDeclaration, a
 /// What approving this consult accepts. The review's coverage bullets are printed from these
 /// items, so a bullet and its item cannot disagree.
 pub(crate) fn review_scope(artifact: &AuthorityArtifact) -> Vec<ReviewScopeItem> {
-    artifact
-        .requirements
-        .iter()
-        .map(requirement_item)
-        .chain(artifact.narrows.iter().flat_map(narrowing_items))
-        .collect()
+    artifact.requirements.iter().map(requirement_item).collect()
 }
 
 /// The widest a headline line's call text runs: a harness counts a wrapped row against
@@ -474,90 +469,6 @@ fn requirement_item(requirement: &Requirement) -> ReviewScopeItem {
     ReviewScopeItem::Requirement { requirement, text }
 }
 
-/// The most tools one bullet names before it counts the rest.
-const NAMED_TOOLS: usize = 5;
-
-enum ToolsJoinedBy {
-    And,
-    Or,
-}
-
-fn tool_list(tools: &[String], joined_by: ToolsJoinedBy) -> String {
-    let quoted = |tools: &[String]| {
-        tools
-            .iter()
-            .map(|tool| format!("`{tool}`"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let word = match joined_by {
-        ToolsJoinedBy::And => "and",
-        ToolsJoinedBy::Or => "or",
-    };
-    match (tools.len().checked_sub(NAMED_TOOLS), tools) {
-        (Some(rest @ 1..), _) => format!("{} and {rest} more", quoted(&tools[..NAMED_TOOLS])),
-        (_, [named @ .., last]) if !named.is_empty() => format!("{} {word} `{last}`", quoted(named)),
-        _ => quoted(tools),
-    }
-}
-
-fn narrowing_items(narrows: &ReviewedNarrowing) -> Vec<ReviewScopeItem> {
-    let item = |narrowing, text| ReviewScopeItem::Narrowing { narrowing, text };
-    match narrows {
-        ReviewedNarrowing::Unjudged => vec![item(
-            ReviewNarrowing::Unjudged,
-            "after this, some tools may be blocked or need approval in this conversation".to_string(),
-        )],
-        ReviewedNarrowing::Judged {
-            blocked,
-            sign_off,
-            recipient_checked,
-            per_call,
-        } => [
-            (!blocked.is_empty()).then(|| {
-                item(
-                    ReviewNarrowing::Blocked { tools: blocked.clone() },
-                    format!(
-                        "after this, the agent can't use {} in this conversation",
-                        tool_list(blocked, ToolsJoinedBy::Or)
-                    ),
-                )
-            }),
-            (!sign_off.is_empty()).then(|| {
-                item(
-                    ReviewNarrowing::SignOff {
-                        tools: sign_off.clone(),
-                    },
-                    format!(
-                        "after this, {} will need approval in this conversation",
-                        tool_list(sign_off, ToolsJoinedBy::And)
-                    ),
-                )
-            }),
-            (!recipient_checked.is_empty()).then(|| {
-                item(
-                    ReviewNarrowing::RecipientChecked {
-                        tools: recipient_checked.clone(),
-                    },
-                    format!(
-                        "after this, {} can only send to people allowed to read this data",
-                        tool_list(recipient_checked, ToolsJoinedBy::And)
-                    ),
-                )
-            }),
-            per_call.then(|| {
-                item(
-                    ReviewNarrowing::PerCall,
-                    "other tools may also need approval, decided call by call".to_string(),
-                )
-            }),
-        ]
-        .into_iter()
-        .flatten()
-        .collect(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -567,7 +478,6 @@ mod tests {
             tool: "host/claude-code/Bash".to_string(),
             arguments,
             requirements: Vec::new(),
-            narrows: None,
         }
     }
 
@@ -695,121 +605,6 @@ mod tests {
             .collect()
     }
 
-    fn tools(names: &[&str]) -> Vec<String> {
-        names.iter().map(|name| name.to_string()).collect()
-    }
-
-    fn judged(
-        blocked: &[&str],
-        sign_off: &[&str],
-        recipient_checked: &[&str],
-        per_call: bool,
-    ) -> Option<ReviewedNarrowing> {
-        Some(ReviewedNarrowing::Judged {
-            blocked: tools(blocked),
-            sign_off: tools(sign_off),
-            recipient_checked: tools(recipient_checked),
-            per_call,
-        })
-    }
-
-    fn narrowing_review(narrows: Option<ReviewedNarrowing>) -> AuthorityArtifact {
-        AuthorityArtifact {
-            requirements: vec![Requirement::Attention {
-                mark: "signoff".to_string(),
-            }],
-            narrows,
-            ..artifact(serde_json::json!({}))
-        }
-    }
-
-    #[test]
-    fn each_impact_of_a_narrowing_is_one_bullet_inside_the_coverage() {
-        assert_eq!(
-            coverage(&narrowing_review(judged(
-                &["create_issue", "send_mail"],
-                &["deploy"],
-                &["send_mail"],
-                true,
-            ))),
-            [
-                "  - attention: signoff",
-                "  - after this, the agent can't use `create_issue` or `send_mail` in this conversation",
-                "  - after this, `deploy` will need approval in this conversation",
-                "  - after this, `send_mail` can only send to people allowed to read this data",
-                "  - other tools may also need approval, decided call by call",
-            ]
-        );
-    }
-
-    #[test]
-    fn several_tools_read_as_a_list_in_each_bullet() {
-        assert_eq!(
-            coverage(&AuthorityArtifact {
-                requirements: vec![],
-                ..narrowing_review(judged(&["a", "b", "c"], &["d", "e"], &["f", "g", "h"], false))
-            }),
-            [
-                "  - after this, the agent can't use `a`, `b` or `c` in this conversation",
-                "  - after this, `d` and `e` will need approval in this conversation",
-                "  - after this, `f`, `g` and `h` can only send to people allowed to read this data",
-            ]
-        );
-    }
-
-    #[test]
-    fn a_bullet_names_five_tools_and_counts_the_rest() {
-        let five = ["a", "b", "c", "d", "e"];
-        let seven = ["a", "b", "c", "d", "e", "f", "g"];
-        assert_eq!(
-            coverage(&AuthorityArtifact {
-                requirements: vec![],
-                ..narrowing_review(judged(&five, &seven, &[], false))
-            }),
-            [
-                "  - after this, the agent can't use `a`, `b`, `c`, `d` or `e` in this conversation",
-                "  - after this, `a`, `b`, `c`, `d`, `e` and 2 more will need approval in this conversation",
-            ]
-        );
-    }
-
-    #[test]
-    fn a_narrowing_with_no_impact_adds_no_bullet() {
-        let expected = ["  - attention: signoff"];
-        assert_eq!(coverage(&narrowing_review(None)), expected);
-        assert_eq!(coverage(&narrowing_review(judged(&[], &[], &[], false))), expected);
-    }
-
-    #[test]
-    fn an_execution_time_review_says_tools_may_be_limited() {
-        assert_eq!(
-            coverage(&narrowing_review(Some(ReviewedNarrowing::Unjudged))),
-            [
-                "  - attention: signoff",
-                "  - after this, some tools may be blocked or need approval in this conversation",
-            ]
-        );
-    }
-
-    /// A review with only narrowing bullets lists them alone, with no `(none)` beside them.
-    #[test]
-    fn narrowing_bullets_stand_alone_without_requirements() {
-        assert_eq!(
-            coverage(&AuthorityArtifact {
-                requirements: vec![],
-                ..narrowing_review(judged(&["deploy"], &[], &[], false))
-            }),
-            ["  - after this, the agent can't use `deploy` in this conversation"]
-        );
-        assert_eq!(
-            coverage(&AuthorityArtifact {
-                requirements: vec![],
-                ..narrowing_review(None)
-            }),
-            ["  (none)"]
-        );
-    }
-
     /// A line break in a policy-authored name cannot start a line of its own.
     #[test]
     fn a_line_break_in_a_policy_name_stays_inside_its_bullet() {
@@ -835,13 +630,6 @@ mod tests {
     fn requirement_item(requirement: ReviewRequirement, text: &str) -> ReviewScopeItem {
         ReviewScopeItem::Requirement {
             requirement,
-            text: text.to_string(),
-        }
-    }
-
-    fn narrowing_item(narrowing: ReviewNarrowing, text: &str) -> ReviewScopeItem {
-        ReviewScopeItem::Narrowing {
-            narrowing,
             text: text.to_string(),
         }
     }
@@ -898,53 +686,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn each_impact_of_a_narrowing_is_one_scope_item_naming_every_tool() {
-        let seven = ["a", "b", "c", "d", "e", "f", "g"];
-        assert_eq!(
-            review_scope(&AuthorityArtifact {
-                requirements: vec![],
-                ..narrowing_review(judged(&["create_issue"], &seven, &["send_mail"], true))
-            }),
-            [
-                narrowing_item(
-                    ReviewNarrowing::Blocked {
-                        tools: tools(&["create_issue"])
-                    },
-                    "after this, the agent can't use `create_issue` in this conversation"
-                ),
-                narrowing_item(
-                    ReviewNarrowing::SignOff { tools: tools(&seven) },
-                    "after this, `a`, `b`, `c`, `d`, `e` and 2 more will need approval in this conversation"
-                ),
-                narrowing_item(
-                    ReviewNarrowing::RecipientChecked {
-                        tools: tools(&["send_mail"])
-                    },
-                    "after this, `send_mail` can only send to people allowed to read this data"
-                ),
-                narrowing_item(
-                    ReviewNarrowing::PerCall,
-                    "other tools may also need approval, decided call by call"
-                ),
-            ]
-        );
-    }
-
-    #[test]
-    fn an_unjudged_narrowing_is_one_scope_item() {
-        assert_eq!(
-            review_scope(&AuthorityArtifact {
-                requirements: vec![],
-                ..narrowing_review(Some(ReviewedNarrowing::Unjudged))
-            }),
-            [narrowing_item(
-                ReviewNarrowing::Unjudged,
-                "after this, some tools may be blocked or need approval in this conversation"
-            )]
-        );
-    }
-
     /// `(none)` in the text is an empty scope, known to accept nothing else.
     #[test]
     fn a_review_covering_nothing_has_an_empty_scope() {
@@ -980,23 +721,13 @@ mod tests {
                     required: AudienceRequirement::Public,
                 },
             ],
-            ..narrowing_review(judged(&["a"], &["b", "c"], &["d"], true))
+            ..artifact(serde_json::json!({}))
         };
         let bullets = review_scope(&full)
             .iter()
             .map(|item| format!("  - {}", item.text()))
             .collect::<Vec<_>>();
-        assert_eq!(
-            bullets,
-            [
-                "  - attention: signoff",
-                "  - public sharing",
-                "  - after this, the agent can't use `a` in this conversation",
-                "  - after this, `b` and `c` will need approval in this conversation",
-                "  - after this, `d` can only send to people allowed to read this data",
-                "  - other tools may also need approval, decided call by call",
-            ]
-        );
+        assert_eq!(bullets, ["  - attention: signoff", "  - public sharing"]);
         assert_eq!(coverage(&full), bullets);
     }
 
