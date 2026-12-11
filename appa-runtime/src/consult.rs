@@ -308,8 +308,6 @@ pub(crate) enum ReviewedNarrowing {
         sign_off: Vec<String>,
         recipient_checked: Vec<String>,
         per_call: bool,
-        /// Levels accepting narrows into that no membership source answers: one-way.
-        unanswerable: Vec<appa_engine::label::ChainAudience>,
     },
     /// Read while the offer executes, where the narrowing is known but its impact is not.
     Unjudged,

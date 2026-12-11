@@ -72,7 +72,7 @@ use rmcp::service::{PeerRequestOptions, RequestContext, RoleServer, ServiceError
 #[cfg(feature = "daemon")]
 use crate::consult::AuthorityAnswer;
 use crate::consult::{AudienceRequirement, AuthorityArtifact, AuthorityDeclaration, Requirement, ReviewedNarrowing};
-use crate::engine::{one_way_acceptance, recipient_list, terminal_safe};
+use crate::engine::{recipient_list, terminal_safe};
 use crate::external::ConsultOutcome;
 #[cfg(feature = "daemon")]
 use crate::external::NoAnswerReason;
@@ -513,7 +513,6 @@ fn narrowing_items(narrows: &ReviewedNarrowing) -> Vec<ReviewScopeItem> {
             sign_off,
             recipient_checked,
             per_call,
-            unanswerable,
         } => [
             (!blocked.is_empty()).then(|| {
                 item(
@@ -555,14 +554,6 @@ fn narrowing_items(narrows: &ReviewedNarrowing) -> Vec<ReviewScopeItem> {
         ]
         .into_iter()
         .flatten()
-        .chain(unanswerable.iter().map(|level| {
-            item(
-                ReviewNarrowing::Unanswerable {
-                    audience: level.as_str().to_string(),
-                },
-                one_way_acceptance(*level),
-            )
-        }))
         .collect(),
     }
 }
@@ -719,7 +710,6 @@ mod tests {
             sign_off: tools(sign_off),
             recipient_checked: tools(recipient_checked),
             per_call,
-            unanswerable: Vec::new(),
         })
     }
 
@@ -939,43 +929,6 @@ mod tests {
                 ),
             ]
         );
-    }
-
-    /// A narrowing into a level no membership source answers tells the person, as it tells the
-    /// model, that accepting is one-way; one whose levels are all answered says nothing of it.
-    #[test]
-    fn a_narrowing_into_an_unanswerable_level_is_a_one_way_scope_item() {
-        use appa_engine::label::ChainAudience;
-
-        let review = |unanswerable| AuthorityArtifact {
-            requirements: vec![],
-            ..narrowing_review(Some(ReviewedNarrowing::Judged {
-                blocked: tools(&["send_mail"]),
-                sign_off: vec![],
-                recipient_checked: vec![],
-                per_call: false,
-                unanswerable,
-            }))
-        };
-        let blocked = narrowing_item(
-            ReviewNarrowing::Blocked {
-                tools: tools(&["send_mail"]),
-            },
-            "after this, the agent can't use `send_mail` in this conversation",
-        );
-        let one_way = ReviewScopeItem::Narrowing {
-            narrowing: ReviewNarrowing::Unanswerable {
-                audience: "internal".to_string(),
-            },
-            text: one_way_acceptance(ChainAudience::Internal),
-        };
-        let unanswered = review(vec![ChainAudience::Internal]);
-        assert_eq!(review_scope(&unanswered), [blocked.clone(), one_way.clone()]);
-        assert_eq!(
-            coverage(&unanswered).last().map(String::as_str),
-            Some(format!("  - {}", one_way.text()).as_str())
-        );
-        assert_eq!(review_scope(&review(vec![])), [blocked]);
     }
 
     #[test]

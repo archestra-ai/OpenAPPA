@@ -551,11 +551,6 @@ pub enum ReviewNarrowing {
         tools: Vec<String>,
     },
     PerCall,
-    /// Accepting narrows into a built-in audience level (`self` or `internal`) that no
-    /// membership source answers, so no later recipient check can pass: accepting is one-way.
-    Unanswerable {
-        audience: String,
-    },
     /// The narrowing is known but its impact on each tool is not.
     Unjudged,
 }

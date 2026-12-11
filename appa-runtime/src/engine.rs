@@ -4366,15 +4366,6 @@ pub(crate) fn retry_hint(reason: crate::events::NoAnswerClass) -> RetryHint {
     }
 }
 
-/// What accepting a narrowing into `level` costs when no membership source answers it: the
-/// model's block feedback and the person's review say it in the same words.
-pub(crate) fn one_way_acceptance(level: ChainAudience) -> String {
-    format!(
-        "Accepting is one-way: no membership source answers the built-in audience {level} in this \
-         session, so after accepting, calls that name readers are blocked."
-    )
-}
-
 fn unconfigured_audience(level: ChainAudience) -> String {
     format!(
         "the policy configures no membership sources for the built-in audience {level} \
@@ -5731,7 +5722,6 @@ fn reviewed_narrowing(
         sign_off: spell(&impact.sign_off),
         recipient_checked: spell(&impact.recipient_checked),
         per_call: !impact.per_call.is_empty(),
-        unanswerable: impact.unanswerable.clone(),
     })
 }
 
@@ -6035,7 +6025,12 @@ fn block_feedback_with_prior(
         if !impact.per_call.is_empty() {
             reasons.push("Per-call tools (e.g. shell) may also need sign-off.".to_string());
         }
-        reasons.extend(impact.unanswerable.iter().map(|level| one_way_acceptance(*level)));
+        for level in &impact.unanswerable {
+            reasons.push(format!(
+                "Accepting is one-way: no membership source answers the built-in audience {level} in this \
+                 session, so after accepting, calls that name readers are blocked."
+            ));
+        }
     }
     let has_return_decl = planned.plans.iter().any(|plan| match plan {
         RemedyPlan::Executable(plan) => plan.return_step().is_some(),
@@ -7701,7 +7696,7 @@ mod tests {
     fn only_a_plan_accepting_the_narrowing_reviews_its_impact_in_the_hosts_spelling() {
         use crate::consult::ReviewedNarrowing;
         use appa_engine::check::Narrowing;
-        use appa_engine::label::{ChainAudience, Label};
+        use appa_engine::label::Label;
         use appa_engine::plan::NarrowingImpact;
 
         let plan = |step| ExecutableRemedyPlan {
@@ -7715,7 +7710,7 @@ mod tests {
         }));
         let sanitizes = plan(RemedyStep::Sanitize(SanitizerName::new("strip")));
         let impact = NarrowingImpact {
-            unanswerable: vec![ChainAudience::Internal],
+            unanswerable: Vec::new(),
             sign_off: vec![ToolName::new("host/claude-code/Bash")],
             blocked: vec![ToolName::new("send\nmail")],
             recipient_checked: vec![],
@@ -7731,7 +7726,6 @@ mod tests {
                 sign_off: vec!["Bash".to_string()],
                 recipient_checked: vec![],
                 per_call: true,
-                unanswerable: vec![ChainAudience::Internal],
             })
         );
         assert_eq!(super::reviewed_narrowing(&sanitizes, Some(&impact), naming), None);
