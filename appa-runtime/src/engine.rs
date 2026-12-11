@@ -2467,7 +2467,7 @@ impl RuntimeEngine {
             seen_output_sanitizer: views
                 .has_prior_offer_matching(current_block, |plan| plan.sanitizer().is_some() && plan.hop().is_none()),
         };
-        let rendered = block_feedback_with_prior(
+        let rendered = block_feedback(
             &block.block,
             &offers,
             registry,
@@ -5642,14 +5642,14 @@ fn return_description(route: &ReturnRoute) -> String {
     }
 }
 
-fn sanitizer_hint(registry: Option<&Registry>, sanitizer: &appa_engine::names::SanitizerName) -> Option<String> {
+fn sanitizer_hint(registry: &Registry, sanitizer: &appa_engine::names::SanitizerName) -> Option<String> {
     registry
-        .and_then(|registry| registry.sanitizer(sanitizer))
+        .sanitizer(sanitizer)
         .and_then(|sanitizer| sanitizer.hint.as_ref())
         .map(|hint| terminal_safe(hint.as_str()))
 }
 
-fn remedy_action(plan: &ExecutableRemedyPlan, registry: Option<&Registry>, target: &str) -> String {
+fn remedy_action(plan: &ExecutableRemedyPlan, registry: &Registry, target: &str) -> String {
     let needs_approval = !plan.required.is_empty();
     if let Some(sanitizer) = plan.hop() {
         let mut action = format!(
@@ -5680,7 +5680,7 @@ fn remedy_action(plan: &ExecutableRemedyPlan, registry: Option<&Registry>, targe
                 format!("{lead} sanitizer {}'s result", terminal_safe(sanitizer.as_str()))
             }
             (needs_approval, Some(narrowing), None) => {
-                let chain = registry.map(Registry::trust_chain);
+                let chain = registry.trust_chain();
                 match (needs_approval, SessionNarrowing::of(narrowing, chain)) {
                     (true, Some(change)) => {
                         format!("Submit this call for approval; once approved, {change} for the rest of this session")
@@ -5699,18 +5699,15 @@ fn remedy_action(plan: &ExecutableRemedyPlan, registry: Option<&Registry>, targe
 /// Where accepting a narrowing moves this session's label, by the names the reasons use. The
 /// move is permanent: labels only narrow, so a plan offering it binds more than its one call.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum SessionNarrowing {
+enum SessionNarrowing {
     Trust(String),
     Audience(String),
     Both { trust: String, audience: String },
 }
 
 impl SessionNarrowing {
-    pub(crate) fn of(narrowing: &appa_engine::check::Narrowing, chain: Option<&TrustChain>) -> Option<Self> {
-        let trust = (narrowing.from.trust != narrowing.to.trust).then(|| match chain {
-            Some(chain) => trust_feedback(narrowing.to.trust, chain),
-            None => format!("rank {}", narrowing.to.trust.rank()),
-        });
+    fn of(narrowing: &appa_engine::check::Narrowing, chain: &TrustChain) -> Option<Self> {
+        let trust = (narrowing.from.trust != narrowing.to.trust).then(|| trust_feedback(narrowing.to.trust, chain));
         let audience =
             (narrowing.from.audience != narrowing.to.audience).then(|| audience_count(&narrowing.to.audience));
         match (trust, audience) {
@@ -5737,7 +5734,7 @@ impl std::fmt::Display for SessionNarrowing {
     }
 }
 
-fn remedy_description(plan: &ExecutableRemedyPlan, registry: Option<&Registry>, target: &str) -> String {
+fn remedy_description(plan: &ExecutableRemedyPlan, registry: &Registry, target: &str) -> String {
     match plan.return_step() {
         Some(route) => return_description(route),
         None => remedy_action(plan, registry, target),
@@ -5757,7 +5754,7 @@ fn remedy_instruction(
     id: &OfferId,
     spelling: &ReturnSpelling,
     control: &str,
-    registry: Option<&Registry>,
+    registry: &Registry,
     target: &str,
     include_display_plan: bool,
 ) -> String {
@@ -5796,7 +5793,7 @@ fn remedy_instruction(
 }
 
 struct RemedyRenderContext<'a> {
-    registry: Option<&'a Registry>,
+    registry: &'a Registry,
     target: &'a str,
     presentation: &'a EmbeddedPresentationOptions,
 }
@@ -5877,7 +5874,7 @@ fn display_plans(
     planned: &PlannedBlock,
     offers: &[(OfferId, PlanId)],
     reasons: &[String],
-    registry: Option<&Registry>,
+    registry: &Registry,
     target: &str,
 ) -> Vec<RemedyDisplayPlan> {
     planned
@@ -5912,33 +5909,8 @@ struct PriorGuidance {
     seen_output_sanitizer: bool,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 fn block_feedback(
-    planned: &PlannedBlock,
-    offers: &[(OfferId, PlanId)],
-    registry: &Registry,
-    bounds: &ReturnBounds,
-    naming: ToolNaming,
-    target: &str,
-    spawn: Option<appa_engine::transition::SpawnKind>,
-    presentation: &EmbeddedPresentationOptions,
-) -> RenderedBlock {
-    block_feedback_with_prior(
-        planned,
-        offers,
-        registry,
-        bounds,
-        naming,
-        target,
-        spawn,
-        presentation,
-        PriorGuidance::default(),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn block_feedback_with_prior(
     planned: &PlannedBlock,
     offers: &[(OfferId, PlanId)],
     registry: &Registry,
@@ -5962,7 +5934,7 @@ fn block_feedback_with_prior(
         chain,
         naming,
         RemedyRenderContext {
-            registry: Some(registry),
+            registry,
             target,
             presentation,
         },
@@ -6122,7 +6094,7 @@ fn block_feedback_with_prior(
             );
         }
     }
-    let plans = display_plans(planned, offers, &reasons, Some(registry), target);
+    let plans = display_plans(planned, offers, &reasons, registry, target);
     let display = RemedyDisplay { reasons, plans };
     if !no_continuation
         && presentation.supports_delegation
@@ -6274,9 +6246,9 @@ mod tests {
 
     use super::{
         AnnotationNeed, BARE_CONTROL_TOOL, EngineEvent, EngineRefusal, EngineView, ExternalEvidence, ExternalRequest,
-        Next, NoAnswer, OfferId, OfferNonce, Presentation, ProposedCall, Resolution, RetryHint, ReturnBounds,
-        RuntimeEngine, SanitizerSubject, TrajectoryId, audience_wire, block_feedback, remedy_instruction, remedy_lines,
-        terminal_safe, unobtained,
+        Next, NoAnswer, OfferId, OfferNonce, Presentation, PriorGuidance, ProposedCall, Resolution, RetryHint,
+        ReturnBounds, RuntimeEngine, SanitizerSubject, TrajectoryId, audience_wire, block_feedback, remedy_instruction,
+        remedy_lines, terminal_safe, unobtained,
     };
     use crate::api::{EmbeddedPresentationOptions, ToolNaming, ToolOutcome};
     use crate::consult::{AnnotationAnswer, AnswerDelta, HistoryEntry, SanitizerPoint, ToolNameAuthor};
@@ -6402,6 +6374,7 @@ mod tests {
                 "read",
                 None,
                 &EmbeddedPresentationOptions::default(),
+                PriorGuidance::default(),
             )
             .text;
             let advice = super::fork_advice_text(&advice, chain, false, sanitizer_offered);
@@ -6507,6 +6480,7 @@ mod tests {
                             supports_delegation,
                             ..EmbeddedPresentationOptions::default()
                         },
+                        PriorGuidance::default(),
                     )
                     .text;
                     assert_eq!(
@@ -6522,7 +6496,7 @@ mod tests {
 
     #[test]
     fn subsequent_blocks_in_a_trajectory_omit_repeated_static_guidance() {
-        use super::{FloorStanding, PriorGuidance, block_feedback_with_prior};
+        use super::FloorStanding;
         use appa_engine::check::Narrowing;
         use appa_engine::label::Label;
 
@@ -6565,7 +6539,7 @@ mod tests {
             lowest: Trust::new(0),
             lowest_self: None,
         };
-        let first = block_feedback_with_prior(
+        let first = block_feedback(
             &planned,
             &offers,
             policy.engine().registry(),
@@ -6577,7 +6551,7 @@ mod tests {
             PriorGuidance::default(),
         )
         .text;
-        let repeat = block_feedback_with_prior(
+        let repeat = block_feedback(
             &planned,
             &offers,
             policy.engine().registry(),
@@ -7091,6 +7065,7 @@ mod tests {
 
     #[test]
     fn remedies_pair_each_plan_with_its_own_offer() {
+        let policy = appa_policy::Config::from_toml_str("version = 2").expect("the policy compiles");
         let plan = |id: u32| ExecutableRemedyPlan {
             id: PlanId::new(id),
             steps: vec![RemedyStep::Authorize(appa_engine::names::AuthorityName::new(format!(
@@ -7130,7 +7105,7 @@ mod tests {
                 &TrustChain::new(Vec::new()),
                 ToolNaming::AsAuthored,
                 super::RemedyRenderContext {
-                    registry: None,
+                    registry: policy.engine().registry(),
                     target: "tool",
                     presentation: &EmbeddedPresentationOptions::default(),
                 },
@@ -7141,7 +7116,7 @@ mod tests {
                     &offers[1].0,
                     &spelling,
                     BARE_CONTROL_TOOL,
-                    None,
+                    policy.engine().registry(),
                     "tool",
                     false
                 ),
@@ -7150,7 +7125,7 @@ mod tests {
                     &offers[0].0,
                     &spelling,
                     BARE_CONTROL_TOOL,
-                    None,
+                    policy.engine().registry(),
                     "tool",
                     false
                 ),
@@ -7188,7 +7163,7 @@ mod tests {
                 ranks: None,
             },
             BARE_CONTROL_TOOL,
-            Some(policy.engine().registry()),
+            policy.engine().registry(),
             "shell",
             false,
         );
@@ -7203,6 +7178,7 @@ mod tests {
     /// identity the contract is keyed on.
     #[test]
     fn a_redispatch_line_names_the_tool_the_host_dispatches() {
+        let policy = appa_policy::Config::from_toml_str("version = 2").expect("the policy compiles");
         let redispatch = appa_engine::plan::RedispatchPlan::new(
             appa_engine::value::ToolName::new("host/claude-code/Bash"),
             vec![Gap::Prior(EffectKind::new("reviewed"))],
@@ -7232,7 +7208,7 @@ mod tests {
                 &TrustChain::new(Vec::new()),
                 naming,
                 super::RemedyRenderContext {
-                    registry: None,
+                    registry: policy.engine().registry(),
                     target: "tool",
                     presentation: &EmbeddedPresentationOptions::default(),
                 },
@@ -7255,6 +7231,7 @@ mod tests {
     /// bare name it serves the tool under.
     #[test]
     fn remedy_feedback_names_the_control_tool_the_host_dispatches() {
+        let policy = appa_policy::Config::from_toml_str("version = 2").expect("the policy compiles");
         let claude_code = ToolNaming::Canonical {
             adapter: appa_adapter_claude_code::adapter(),
         };
@@ -7291,7 +7268,7 @@ mod tests {
                 &TrustChain::new(Vec::new()),
                 naming,
                 super::RemedyRenderContext {
-                    registry: None,
+                    registry: policy.engine().registry(),
                     target: "tool",
                     presentation: &EmbeddedPresentationOptions::default(),
                 },
@@ -7422,6 +7399,7 @@ mod tests {
 
     #[test]
     fn a_declaration_renders_a_ready_call_and_a_gap_plan_says_it_asks_for_approval() {
+        let policy = appa_policy::Config::from_toml_str("version = 2").expect("the policy compiles");
         let spelling = super::ReturnSpelling::of(
             &suspicious_trusted(),
             &ReturnBounds {
@@ -7440,7 +7418,7 @@ mod tests {
                 &OfferId("0123456789abcdef".to_string()),
                 &spelling,
                 "approve_remedy",
-                None,
+                policy.engine().registry(),
                 "subagent",
                 display,
             )
@@ -7555,6 +7533,7 @@ mod tests {
                     "send_mail",
                     None,
                     &options,
+                    PriorGuidance::default(),
                 );
                 let label = if required {
                     format!("Submit this call for approval; once approved, {change} for the rest of this session")
@@ -7641,6 +7620,7 @@ mod tests {
             "send_mail",
             None,
             &EmbeddedPresentationOptions::default(),
+            PriorGuidance::default(),
         )
         .text;
 
@@ -7751,6 +7731,7 @@ mod tests {
                 "send_mail",
                 None,
                 &options,
+                PriorGuidance::default(),
             )
             .display
             .reasons
@@ -7840,6 +7821,7 @@ mod tests {
             "tool",
             None,
             &options,
+            PriorGuidance::default(),
         );
         assert!(feedback.text.contains("approve_remedy(offer_id"));
         assert!(feedback.text.contains("plan: \"Submit for approval\""));
@@ -7887,6 +7869,7 @@ mod tests {
                     yell_tool: yell_tool.map(str::to_string),
                     ..EmbeddedPresentationOptions::default()
                 },
+                PriorGuidance::default(),
             )
             .text
         };
@@ -7948,6 +7931,7 @@ mod tests {
                 "tool",
                 None,
                 &EmbeddedPresentationOptions::default(),
+                PriorGuidance::default(),
             )
         };
         let diagnostic = "Fresh review is configured for this call, but no authority can review the required expansion to the public audience.";
@@ -7988,6 +7972,7 @@ mod tests {
                 "tool",
                 None,
                 &EmbeddedPresentationOptions::default(),
+                PriorGuidance::default(),
             )
             .text
             .lines()

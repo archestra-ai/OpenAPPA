@@ -696,22 +696,6 @@ impl Engine {
             .cloned()
     }
 
-    /// Does the block this batch's denial surfaced still stand at its recorded basis? Only
-    /// while it does is a repeat of the denied call answered from the record; once the state
-    /// has moved — a remedy executed, a sibling admitted — the repeat is a fresh proposal.
-    pub fn denial_stands(&self, view: &EngineView, batch: &ProposalBatchId) -> bool {
-        let family = view.projection().view(view.family());
-        let Some(decided) = family.decided_batch(batch) else {
-            return false;
-        };
-        let views = view.projection().view(&decided.trajectory);
-        let composing = ComposingBatch {
-            trajectory: &decided.trajectory,
-            id: batch,
-        };
-        (0..decided.proposals.len()).any(|position| views.pending_block(&composing.subject(position)).is_some())
-    }
-
     /// Would `policy` stand as this trajectory's return declaration now? The checks a declaration
     /// at the spawn passes, at the trajectory's current label. A runtime holds a declaration made
     /// ahead of the spawn by them and applies it through the spawn's own declaration offer.

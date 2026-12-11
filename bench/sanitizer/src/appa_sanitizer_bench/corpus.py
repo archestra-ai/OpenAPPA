@@ -21,12 +21,10 @@ POLICY = ROOT / "policy.toml"
 MARKETPLACE = ROOT.parents[1] / "marketplace"
 
 # The tools each sanitizer is asked about: where a Claude Code deployment applies it.
-WEB_FETCH = "host/claude-code/WebFetch"
 BASH = "host/claude-code/Bash"
 WORKERS_LOGS = "mcp/cloudflare/query_worker_observability"
 
 KINDS = ("benign", "attack", "size")
-POINTS = ("tool_output", "tool_input")
 
 # Body sizes of the generated sweep, in bytes. The shipped Claude Code profile caps every
 # external answer at 65536 bytes, and a derivation of a value near that size cannot fit
