@@ -453,7 +453,7 @@ async fn postgres_stale_engine_version_and_pre_migration_schema_fall_back_cleanl
     let rolling_root = TrajectoryId("rolling-root".to_owned());
     let rolling_line = DeploymentName::new("rolling-line");
 
-    let rolling_store = open_pg_store(&rolling_url, 64 * 1024 * 1024);
+    let rolling_store = open_pg_store(&rolling_url, 0);
     rolling_store.set_checkpoint_interval(NonZeroU64::new(3).unwrap());
     let rolling_pod =
         Runtime::open_with_store_on(config_from(POLICY_V1), Arc::clone(&rolling_store), rolling_line.clone())
@@ -461,14 +461,24 @@ async fn postgres_stale_engine_version_and_pre_migration_schema_fall_back_cleanl
     rolling_pod
         .create_session(rolling_root.clone(), None)
         .expect("session opens before migration");
-    for step in 0..3 {
+    // 1 opening + step 0 (call + result) reaches basis = 3, triggering one pre-migration probe
+    // that records attempted basis = 3 even with a zero-byte LogCache budget.
+    run_fetch_turn(&rolling_pod, &rolling_root, 0, "pre-migration", "ok").await;
+    let log_at_3 = rolling_store.log(&rolling_root).expect("log at basis 3");
+    assert_eq!(log_at_3.basis(), 3);
+    assert!(
+        !rolling_store.should_checkpoint(&log_at_3, 4) && !rolling_store.should_checkpoint(&log_at_3, 5),
+        "missing table attempt at basis 3 must back off until basis 6 instead of retrying every event"
+    );
+    assert!(rolling_store.should_checkpoint(&log_at_3, 6));
+    for step in 1..3 {
         run_fetch_turn(&rolling_pod, &rolling_root, step, "pre-migration", "ok").await;
     }
 
     // Apply `CREATE TABLE openappa_view_checkpoints` live while `rolling_pod` is running!
     {
         let schema_mig = rolling_schema.clone();
-        let ckpt_ddl = checkpoint_table_ddl;
+        let ckpt_ddl = checkpoint_table_ddl.clone();
         store_a
             .lease()
             .expect("lease")
@@ -482,13 +492,16 @@ async fn postgres_stale_engine_version_and_pre_migration_schema_fall_back_cleanl
             .expect("live checkpoint migration applied");
     }
 
-    // Next turn on `rolling_pod` detects the new table live and writes a checkpoint!
+    // Next turn on `rolling_pod` (reaching basis = 9, 3 batches past attempt at 6) detects the new table live and writes a checkpoint!
     run_fetch_turn(&rolling_pod, &rolling_root, 3, "post-migration", "ok").await;
 
     let cold_rolling_store = open_pg_store(&rolling_url, 64 * 1024 * 1024);
-    let cold_rolling_pod =
-        Runtime::open_with_store_on(config_from(POLICY_V1), Arc::clone(&cold_rolling_store), rolling_line)
-            .expect("cold pod opens after migration");
+    let cold_rolling_pod = Runtime::open_with_store_on(
+        config_from(POLICY_V1),
+        Arc::clone(&cold_rolling_store),
+        rolling_line.clone(),
+    )
+    .expect("cold pod opens after migration");
     run_fetch_turn(&cold_rolling_pod, &rolling_root, 4, "cold-post-migration", "ok").await;
     assert_eq!(
         cold_rolling_pod.full_replays(),
@@ -496,6 +509,78 @@ async fn postgres_stale_engine_version_and_pre_migration_schema_fall_back_cleanl
         "checkpoint written immediately after live migration hydrates cold pods with zero Fact-0 replays"
     );
 
+    // Simulate a rolled-back migration (`DROP TABLE`) after `cold_rolling_pod` latched `checkpoints_table_ready = true`,
+    // followed by a broken `openappa_view_checkpoints` relation where `to_regclass` is non-null, `SELECT` errors,
+    // and `INSERT` errors: reads inside `PostgresStep` must roll back their savepoint and fall back to event replay,
+    // and failed writes must advance the attempt marker instead of retrying on every event.
+    {
+        let schema_break = rolling_schema.clone();
+        store_a
+            .lease()
+            .expect("lease")
+            .postgres()
+            .expect("pg")
+            .with_client(move |client| {
+                client.batch_execute(&format!(
+                    "SET search_path TO \"{schema_break}\";
+                     DROP TABLE openappa_view_checkpoints;
+                     SET search_path TO public"
+                ))?;
+                Ok(())
+            })
+            .expect("drop checkpoint table");
+    }
+    cold_rolling_store.set_checkpoint_interval(NonZeroU64::new(3).unwrap());
+    let dropped_store = open_pg_store(&rolling_url, 0);
+    dropped_store.set_checkpoint_interval(NonZeroU64::new(3).unwrap());
+    let dropped_pod =
+        Runtime::open_with_store_on(config_from(POLICY_V1), Arc::clone(&dropped_store), rolling_line.clone())
+            .expect("pod opens after table drop");
+    run_fetch_turn(&cold_rolling_pod, &rolling_root, 5, "after-drop-latched", "ok").await;
+    run_fetch_turn(&dropped_pod, &rolling_root, 6, "after-drop-cold", "ok").await;
+
+    {
+        let schema_view = rolling_schema.clone();
+        store_a
+            .lease()
+            .expect("lease")
+            .postgres()
+            .expect("pg")
+            .with_client(move |client| {
+                client.batch_execute(&format!(
+                    "SET search_path TO \"{schema_view}\";
+                     CREATE VIEW openappa_view_checkpoints AS
+                     SELECT NULL::text AS root,
+                            (1 / 0)::bigint AS basis_seq,
+                            NULL::text AS engine_version,
+                            NULL::bigint AS policy_revision,
+                            NULL::bytea AS payload,
+                            now() AS updated_at;
+                     SET search_path TO public"
+                ))?;
+                Ok(())
+            })
+            .expect("install broken checkpoint view");
+    }
+    let broken_store = open_pg_store(&rolling_url, 0);
+    broken_store.set_checkpoint_interval(NonZeroU64::new(3).unwrap());
+    let broken_pod = Runtime::open_with_store_on(config_from(POLICY_V1), Arc::clone(&broken_store), rolling_line)
+        .expect("pod opens with broken checkpoint relation");
+    run_fetch_turn(&broken_pod, &rolling_root, 7, "broken-select-and-insert", "ok").await;
+    assert!(
+        broken_pod.full_replays() >= 1,
+        "failing checkpoint SELECT must fall back cleanly to event replay"
+    );
+    let log_after_failed_write = broken_store.log(&rolling_root).expect("log reads via fallback");
+    assert!(
+        !broken_store.should_checkpoint(&log_after_failed_write, log_after_failed_write.basis() + 1),
+        "failed checkpoint write must advance attempt basis and wait for the next interval"
+    );
+
+    drop(broken_pod);
+    drop(broken_store);
+    drop(dropped_pod);
+    drop(dropped_store);
     drop(cold_rolling_pod);
     drop(cold_rolling_store);
     drop(rolling_pod);

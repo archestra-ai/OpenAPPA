@@ -1279,8 +1279,8 @@ impl LogStore {
         }
     }
 
-    /// Whether `target_basis` has advanced far enough past `based_on`'s last checkpoint to persist
-    /// a fresh PostgreSQL view checkpoint. Always `false` on SQLite.
+    /// Whether `target_basis` has advanced far enough past `based_on`'s last checkpoint attempt to
+    /// persist a fresh PostgreSQL view checkpoint. Always `false` on SQLite.
     pub fn should_checkpoint(&self, based_on: &Log, target_basis: u64) -> bool {
         #[cfg(not(feature = "postgres"))]
         let _ = (based_on, target_basis);
@@ -1288,6 +1288,20 @@ impl LogStore {
             Store::Sqlite(_) => false,
             #[cfg(feature = "postgres")]
             Store::Postgres(pg) => pg.should_checkpoint(based_on, target_basis),
+        }
+    }
+
+    /// Whether the PostgreSQL `openappa_view_checkpoints` table is ready to accept a checkpoint
+    /// write at `target_basis`. When the table is absent (pre-migration) or cannot be probed,
+    /// records the attempt at `target_basis` so the next probe waits another checkpoint interval.
+    /// Always `false` on SQLite.
+    pub fn checkpoints_ready_for_write(&self, based_on: &Log, target_basis: u64) -> bool {
+        #[cfg(not(feature = "postgres"))]
+        let _ = (based_on, target_basis);
+        match &self.store {
+            Store::Sqlite(_) => false,
+            #[cfg(feature = "postgres")]
+            Store::Postgres(pg) => pg.checkpoints_ready_for_write(based_on, target_basis),
         }
     }
 

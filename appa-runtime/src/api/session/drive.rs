@@ -1045,6 +1045,7 @@ impl Session {
             let Some(facts) = decision.append.as_ref() else {
                 drop(step);
                 if self.inner.store.should_checkpoint(&log, log.basis())
+                    && self.inner.store.checkpoints_ready_for_write(&log, log.basis())
                     && let Some(durable) = policy.durable_view(&log, &view)
                 {
                     self.inner.store.save_checkpoint(&log, &durable);

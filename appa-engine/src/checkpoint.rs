@@ -46,12 +46,34 @@ static ENGINE_VERSION: LazyLock<String> = LazyLock::new(|| {
     hasher.update(b"appa-checkpoint-v1\0");
     hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
     for source in [
-        include_bytes!("checkpoint.rs").as_slice(),
-        include_bytes!("projection.rs").as_slice(),
-        include_bytes!("transition.rs").as_slice(),
-        include_bytes!("fact.rs").as_slice(),
-        include_bytes!("value.rs").as_slice(),
+        include_bytes!("admit.rs").as_slice(),
+        include_bytes!("audience.rs").as_slice(),
+        include_bytes!("authority.rs").as_slice(),
         include_bytes!("basis.rs").as_slice(),
+        include_bytes!("branch.rs").as_slice(),
+        include_bytes!("candidate.rs").as_slice(),
+        include_bytes!("check.rs").as_slice(),
+        include_bytes!("checkpoint.rs").as_slice(),
+        include_bytes!("contract.rs").as_slice(),
+        include_bytes!("engine.rs").as_slice(),
+        include_bytes!("engine/compose.rs").as_slice(),
+        include_bytes!("engine/fork.rs").as_slice(),
+        include_bytes!("engine/offers.rs").as_slice(),
+        include_bytes!("engine/outcome.rs").as_slice(),
+        include_bytes!("engine/proposals.rs").as_slice(),
+        include_bytes!("execute.rs").as_slice(),
+        include_bytes!("fact.rs").as_slice(),
+        include_bytes!("label.rs").as_slice(),
+        include_bytes!("names.rs").as_slice(),
+        include_bytes!("params.rs").as_slice(),
+        include_bytes!("plan.rs").as_slice(),
+        include_bytes!("profile.rs").as_slice(),
+        include_bytes!("projection.rs").as_slice(),
+        include_bytes!("registry.rs").as_slice(),
+        include_bytes!("route.rs").as_slice(),
+        include_bytes!("shape.rs").as_slice(),
+        include_bytes!("transition.rs").as_slice(),
+        include_bytes!("value.rs").as_slice(),
     ] {
         hasher.update((source.len() as u64).to_be_bytes());
         hasher.update(source);
@@ -60,10 +82,10 @@ static ENGINE_VERSION: LazyLock<String> = LazyLock::new(|| {
     format!("appa-checkpoint-v1:{}:{}", env!("CARGO_PKG_VERSION"), &digest[..16])
 });
 
-/// Deterministic version stamp of this build's [`EngineView`] projection and checkpoint format.
+/// Deterministic version stamp of this build's [`EngineView`] fold and checkpoint format.
 ///
-/// Any edit to the engine's projection, fact, value, basis, transition, or checkpoint shapes
-/// changes this identifier so rolling upgrades treat checkpoints from another engine layout as
+/// Any edit to the engine's fold logic, domain types, projection, or checkpoint encoding
+/// changes this identifier so rolling upgrades treat checkpoints from another engine build as
 /// cache misses and rebuild from the event log.
 pub fn checkpoint_engine_version() -> &'static str {
     ENGINE_VERSION.as_str()

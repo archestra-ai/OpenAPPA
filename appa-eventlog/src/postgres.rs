@@ -28,7 +28,7 @@
 //! The host's migrations provide the schema: `openappa_events`, `openappa_policy_files`,
 //! `openappa_deployments`, `openappa_policy_revisions`, `openappa_host_keys`, the receipt tables `openappa_operations` and
 //! `openappa_processed_results`, `openappa_held_peer_messages` with
-//! `openappa_peer_inboxes`, and `openappa_roots`.
+//! `openappa_peer_inboxes`, `openappa_roots`, and optionally `openappa_view_checkpoints`.
 //! `tests/fixtures/host_schema.sql` holds the full DDL.
 
 use std::fmt::Write;
@@ -434,12 +434,19 @@ struct LogCache {
     entries: Mutex<CachedLogs>,
 }
 
+const MAX_TRACKED_CHECKPOINT_ROOTS: usize = 4096;
+
 #[derive(Default)]
 struct CachedLogs {
     logs: std::collections::HashMap<(ReaderId, String), CachedLog>,
     /// `(reader, root)` entries in the order they were last used, oldest first.
     order: std::collections::VecDeque<(ReaderId, String)>,
     bytes: usize,
+    /// Last checkpoint basis attempted per `(reader, root)`, retained even when `logs` has zero
+    /// byte budget or a family exceeds `budget / 2` so missing-table or failed writes wait another
+    /// checkpoint interval instead of re-encoding on every event.
+    attempted_checkpoints: std::collections::HashMap<(ReaderId, String), u64>,
+    attempted_order: std::collections::VecDeque<(ReaderId, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -509,6 +516,9 @@ impl LogCache {
             entries.bytes -= gone.bytes;
             entries.order.retain(|cached| cached != &key);
         }
+        if entries.attempted_checkpoints.remove(&key).is_some() {
+            entries.attempted_order.retain(|tracked| tracked != &key);
+        }
     }
 
     /// Keep `log`, keyed by `log.reader()`, unless the cache already holds a later read of its
@@ -557,6 +567,11 @@ impl LogCache {
         );
     }
 
+    fn attempted_checkpoint_basis(&self, reader: ReaderId, root: &str) -> u64 {
+        let key = (reader, root.to_owned());
+        self.entries().attempted_checkpoints.get(&key).copied().unwrap_or(0)
+    }
+
     fn note_checkpoint(&self, reader: ReaderId, root: &str, basis: u64) {
         let key = (reader, root.to_owned());
         let mut entries = self.entries();
@@ -565,6 +580,20 @@ impl LogCache {
         {
             entry.log.checkpoint_basis = basis;
         }
+        if let Some(existing) = entries.attempted_checkpoints.get_mut(&key) {
+            if *existing < basis {
+                *existing = basis;
+            }
+            return;
+        }
+        while entries.attempted_checkpoints.len() >= MAX_TRACKED_CHECKPOINT_ROOTS {
+            let Some(oldest) = entries.attempted_order.pop_front() else {
+                break;
+            };
+            entries.attempted_checkpoints.remove(&oldest);
+        }
+        entries.attempted_order.push_back(key.clone());
+        entries.attempted_checkpoints.insert(key, basis);
     }
 }
 
@@ -621,10 +650,51 @@ impl PostgresStore {
 
     pub(super) fn should_checkpoint(&self, based_on: &Log, target_basis: u64) -> bool {
         let interval = self.checkpoint_interval();
-        target_basis > 0 && target_basis.saturating_sub(based_on.checkpoint_basis()) >= interval
+        let last_basis = based_on.checkpoint_basis().max(
+            self.logs
+                .attempted_checkpoint_basis(self.cipher.reader(), based_on.root().as_str()),
+        );
+        target_basis > 0 && target_basis.saturating_sub(last_basis) >= interval
+    }
+
+    pub(super) fn checkpoints_ready_for_write(&self, based_on: &Log, target_basis: u64) -> bool {
+        if self
+            .logs
+            .checkpoints_table_ready
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return true;
+        }
+        let reader = self.cipher.reader();
+        let root_id = based_on.root().as_str();
+        match self.query(|client| {
+            Ok(client
+                .query_one("SELECT to_regclass('openappa_view_checkpoints') IS NOT NULL", &[])?
+                .get::<_, bool>(0))
+        }) {
+            Ok(true) => {
+                self.logs
+                    .checkpoints_table_ready
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                true
+            }
+            Ok(false) => {
+                self.logs.note_checkpoint(reader, root_id, target_basis);
+                false
+            }
+            Err(error) => {
+                tracing::warn!(root = %root_id, basis = target_basis, %error, "failed to probe view checkpoints table");
+                self.logs.note_checkpoint(reader, root_id, target_basis);
+                false
+            }
+        }
     }
 
     pub(super) fn advance_log_for_checkpoint(&self, based_on: &Log, batch_plaintext: &[u8]) -> Option<Log> {
+        let target_basis = based_on.basis() + 1;
+        if !self.checkpoints_ready_for_write(based_on, target_basis) {
+            return None;
+        }
         let mut next = based_on.clone();
         push_batch(&mut next, batch_plaintext).ok()?;
         next.reader = self.cipher.reader();
@@ -1624,49 +1694,122 @@ impl PostgresStore {
     fn log_on(&self, worker: &Worker, root: &TrajectoryId) -> Result<Log, ReadError> {
         let reader = self.cipher.reader();
         let cached = self.logs.get(reader, root.as_str());
-        self.read_from(worker, root, cached)
+        self.read_from(worker, root, cached, false)
     }
 
-    fn checkpoints_table_exists(&self, worker: &Worker) -> Result<bool, PostgresError> {
-        if self
+    fn load_checkpoint(
+        &self,
+        worker: &Worker,
+        root: &TrajectoryId,
+        in_step_transaction: bool,
+    ) -> Result<Option<CachedLog>, ReadError> {
+        struct RawCheckpointRow {
+            basis: i64,
+            version: String,
+            payload: Vec<u8>,
+        }
+
+        enum QueriedCheckpoint {
+            TableAbsent,
+            Loaded(Option<RawCheckpointRow>),
+        }
+
+        enum QueryOutcome {
+            Queried(QueriedCheckpoint),
+            Failed {
+                error: PostgresError,
+                undefined_table: bool,
+            },
+        }
+
+        let ready = self
             .logs
             .checkpoints_table_ready
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            return Ok(true);
-        }
-        let exists = worker.run(|state| {
-            let row = state
-                .client
-                .query_one("SELECT to_regclass('openappa_view_checkpoints') IS NOT NULL", &[])?;
-            Ok(row.get::<_, bool>(0))
-        })?;
-        if exists {
-            self.logs
-                .checkpoints_table_ready
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        Ok(exists)
-    }
-
-    fn load_checkpoint(&self, worker: &Worker, root: &TrajectoryId) -> Result<Option<CachedLog>, ReadError> {
-        if !self.checkpoints_table_exists(worker)? {
-            return Ok(None);
-        }
+            .load(std::sync::atomic::Ordering::Relaxed);
         let id = root.as_str().to_owned();
-        let row = worker.run({
+        let outcome = worker.run({
             let id = id.clone();
             move |state| {
-                Ok(state
-                    .client
-                    .query_opt(
-                        "SELECT basis_seq, engine_version, payload FROM openappa_view_checkpoints WHERE root = $1",
-                        &[&id],
-                    )?
-                    .map(|row| (row.get::<_, i64>(0), row.get::<_, String>(1), row.get::<_, Vec<u8>>(2))))
+                if in_step_transaction {
+                    state.client.batch_execute("SAVEPOINT appa_checkpoint_load")?;
+                }
+                let queried = (|| -> Result<QueriedCheckpoint, ::postgres::Error> {
+                    if !ready {
+                        let exists: bool = state
+                            .client
+                            .query_one("SELECT to_regclass('openappa_view_checkpoints') IS NOT NULL", &[])?
+                            .get(0);
+                        if !exists {
+                            return Ok(QueriedCheckpoint::TableAbsent);
+                        }
+                    }
+                    let row = state
+                        .client
+                        .query_opt(
+                            "SELECT basis_seq, engine_version, payload FROM openappa_view_checkpoints WHERE root = $1",
+                            &[&id],
+                        )?
+                        .map(|row| RawCheckpointRow {
+                            basis: row.get(0),
+                            version: row.get(1),
+                            payload: row.get(2),
+                        });
+                    Ok(QueriedCheckpoint::Loaded(row))
+                })();
+                match queried {
+                    Ok(result) => {
+                        if in_step_transaction {
+                            state.client.batch_execute("RELEASE SAVEPOINT appa_checkpoint_load")?;
+                        }
+                        Ok(QueryOutcome::Queried(result))
+                    }
+                    Err(pg_err) => {
+                        let undefined_table = pg_err
+                            .as_db_error()
+                            .is_some_and(|db| db.code() == &::postgres::error::SqlState::UNDEFINED_TABLE);
+                        if in_step_transaction {
+                            let _ = state.client.batch_execute(
+                                "ROLLBACK TO SAVEPOINT appa_checkpoint_load; RELEASE SAVEPOINT appa_checkpoint_load",
+                            );
+                        }
+                        Ok(QueryOutcome::Failed {
+                            error: PostgresError::from(pg_err),
+                            undefined_table,
+                        })
+                    }
+                }
             }
         })?;
-        let Some((raw_basis, row_version, raw_payload)) = row else {
+        let row = match outcome {
+            QueryOutcome::Queried(QueriedCheckpoint::TableAbsent) => return Ok(None),
+            QueryOutcome::Queried(QueriedCheckpoint::Loaded(row)) => {
+                if !ready {
+                    self.logs
+                        .checkpoints_table_ready
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                row
+            }
+            QueryOutcome::Failed { error, undefined_table } => {
+                if undefined_table {
+                    self.logs
+                        .checkpoints_table_ready
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+                tracing::warn!(
+                    root = %id,
+                    %error,
+                    "ignoring failed view checkpoint query and falling back to event replay"
+                );
+                return Ok(None);
+            }
+        };
+        let Some(RawCheckpointRow {
+            basis: raw_basis,
+            version: row_version,
+            payload: raw_payload,
+        }) = row
+        else {
             return Ok(None);
         };
         let Ok(basis) = u64::try_from(raw_basis) else {
@@ -1711,16 +1854,34 @@ impl PostgresStore {
         drop(compressed);
         let hash = decoded.policy_file_key.as_str().to_owned();
         let lookup = hash.clone();
-        let policy = worker
-            .run(move |state| {
-                Ok(state
-                    .client
-                    .query_opt("SELECT bytes FROM openappa_policy_files WHERE hash = $1", &[&lookup])?
-                    .map(|row| row.get::<_, Vec<u8>>(0)))
-            })?
-            .ok_or(ReadError::PolicyFileMissing { key: hash })?;
+        let Some(policy) = worker.run(move |state| {
+            Ok(state
+                .client
+                .query_opt("SELECT bytes FROM openappa_policy_files WHERE hash = $1", &[&lookup])?
+                .map(|row| row.get::<_, Vec<u8>>(0)))
+        })?
+        else {
+            tracing::warn!(
+                root = %id,
+                basis,
+                policy_hash = %hash,
+                "ignoring view checkpoint with missing policy file and falling back to event replay"
+            );
+            return Ok(None);
+        };
         let last_batch_digest = decoded.last_batch_digest;
-        let log = decoded.into_log(policy)?;
+        let log = match decoded.into_log(policy) {
+            Ok(log) => log,
+            Err(error) => {
+                tracing::warn!(
+                    root = %id,
+                    basis,
+                    %error,
+                    "ignoring view checkpoint with invalid policy bytes and falling back to event replay"
+                );
+                return Ok(None);
+            }
+        };
         let bytes = log.retained_bytes();
         Ok(Some(CachedLog {
             log,
@@ -1747,15 +1908,21 @@ impl PostgresStore {
             Ok(rev) => rev,
             Err(_) => return,
         };
+        if !self.checkpoints_ready_for_write(log, log.basis()) {
+            return;
+        }
+        let reader = self.cipher.reader();
+        let root_id = log.root().as_str().to_owned();
+        self.logs.note_checkpoint(reader, &root_id, log.basis());
+
         let compressed = match crate::checkpoint::encode_checkpoint(log, tip.digest, view) {
             Ok(bytes) => bytes,
             Err(reason) => {
-                tracing::warn!(root = %log.root().as_str(), basis = log.basis(), %reason, "failed to encode view checkpoint");
+                tracing::warn!(root = %root_id, basis = log.basis(), %reason, "failed to encode view checkpoint");
                 return;
             }
         };
         let version = crate::checkpoint::checkpoint_version();
-        let root_id = log.root().as_str().to_owned();
         let sealed = match self.cipher.seal_bytes(
             &crate::checkpoint::checkpoint_field(&root_id, log.basis(), version),
             &compressed,
@@ -1768,25 +1935,11 @@ impl PostgresStore {
         };
         drop(compressed);
 
-        let ready = self
-            .logs
-            .checkpoints_table_ready
-            .load(std::sync::atomic::Ordering::Relaxed);
         let logs = Arc::clone(&self.logs);
         let version_owned = version.to_owned();
         let saved_root = root_id.clone();
         let result = self.query(move |client| {
-            if !ready {
-                let exists: bool = client
-                    .query_one("SELECT to_regclass('openappa_view_checkpoints') IS NOT NULL", &[])?
-                    .get(0);
-                if !exists {
-                    return Ok(false);
-                }
-                logs.checkpoints_table_ready
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-            client.execute(
+            if let Err(pg_err) = client.execute(
                 "INSERT INTO openappa_view_checkpoints (root, basis_seq, engine_version, policy_revision, payload, updated_at)
                  VALUES ($1, $2, $3, $4, $5, now())
                  ON CONFLICT (root) DO UPDATE SET
@@ -1801,25 +1954,34 @@ impl PostgresStore {
                         AND openappa_view_checkpoints.engine_version <> EXCLUDED.engine_version
                     )",
                 &[&saved_root, &basis_i64, &version_owned, &policy_revision, &sealed],
-            )?;
-            Ok(true)
+            ) {
+                if pg_err
+                    .as_db_error()
+                    .is_some_and(|db| db.code() == &::postgres::error::SqlState::UNDEFINED_TABLE)
+                {
+                    logs.checkpoints_table_ready
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+                return Err(PostgresError::from(pg_err));
+            }
+            Ok(())
         });
-        match result {
-            Ok(true) => {
-                self.logs.note_checkpoint(self.cipher.reader(), &root_id, log.basis());
-            }
-            Ok(false) => {}
-            Err(error) => {
-                tracing::warn!(root = %root_id, basis = log.basis(), %error, "failed to persist view checkpoint");
-            }
+        if let Err(error) = result {
+            tracing::warn!(root = %root_id, basis = log.basis(), %error, "failed to persist view checkpoint");
         }
     }
 
-    fn read_from(&self, worker: &Worker, root: &TrajectoryId, cached: Option<CachedLog>) -> Result<Log, ReadError> {
+    fn read_from(
+        &self,
+        worker: &Worker,
+        root: &TrajectoryId,
+        cached: Option<CachedLog>,
+        in_step_transaction: bool,
+    ) -> Result<Log, ReadError> {
         let reader = self.cipher.reader();
         let seed = match cached {
             Some(cached) => Some(cached),
-            None => self.load_checkpoint(worker, root)?,
+            None => self.load_checkpoint(worker, root, in_step_transaction)?,
         };
         match self.read_log(worker, root, seed)? {
             Some(log) => Ok(log),
@@ -1977,6 +2139,9 @@ impl PostgresStore {
             log.lineage = Some(LogLineage::default());
         }
         log.reader = self.cipher.reader();
+        log.checkpoint_basis = log
+            .checkpoint_basis
+            .max(self.logs.attempted_checkpoint_basis(log.reader, &id));
         log.postgres_tip = Some(ReadTip {
             store: Arc::downgrade(&self.logs),
             digest: tip_digest,
@@ -2090,7 +2255,7 @@ impl PostgresStep<'_> {
                     last_batch_digest: tip.digest,
                 })
         });
-        self.store.read_from(self.worker(), &self.root, candidate)
+        self.store.read_from(self.worker(), &self.root, candidate, true)
     }
 
     pub(super) fn body(
