@@ -66,7 +66,8 @@ use crate::check::{self, CallRole, Gap, Narrowing, RawBlock};
 use crate::contract::{StaticAnnotation, ToolAnnotation, ToolDeclaration};
 use crate::fact::{CrossingReturn, EffectKind, EffectSet, ReturnPolicy, ReturnRoute, ReturnSanitizer};
 use crate::label::{
-    Audience, Evaluation, Expansions, Label, MembershipContext, MembershipNeeded, SymbolicAtom, WithinAssertions,
+    Audience, ChainAudience, Clause, DeclaredAudience, Evaluation, Expansions, Label, MembershipContext,
+    MembershipNeeded, SymbolicAtom, WithinAssertions,
 };
 use crate::names::{AuthorityName, SanitizerName, TagName};
 use crate::projection::Views;
@@ -296,6 +297,9 @@ pub struct PlannedBlock {
     /// Advice, never a remedy: what accepting the block's narrowing does to the rest of the
     /// policy's argument-free tools. `None` when nothing narrows, or nothing gets worse and no tool is labeled per call.
     pub narrowing_impact: Option<NarrowingImpact>,
+    /// The built-in levels the block's recipient comparisons read that no source and no
+    /// principal answers in this session: each such comparison failed for want of members.
+    pub unanswerable: Vec<ChainAudience>,
 }
 
 /// How a narrowing moves the policy's argument-free tools, judged on the current history:
@@ -305,12 +309,16 @@ pub struct PlannedBlock {
 /// narrowing reduces; they are not judged, since the verdict depends on the recipients.
 /// `per_call` names each contract an Annotator labels per call, the wildcard `*` among them, once
 /// each; they are not judged either, since their labels exist only per call.
+/// `unanswerable` names each built-in level the narrowed audience brings in that no source and
+/// no principal answers in this session: accepting is one-way, and every later check that
+/// needs that level's members fails.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NarrowingImpact {
     pub sign_off: Vec<ToolName>,
     pub blocked: Vec<ToolName>,
     pub recipient_checked: Vec<ToolName>,
     pub per_call: Vec<ToolName>,
+    pub unanswerable: Vec<ChainAudience>,
 }
 
 /// Advice, never a remedy, on delegating a blocked call to a child. The planner decides which
@@ -387,9 +395,34 @@ pub(crate) fn plan(
             plans: Vec::new(),
             fork_advice: None,
             narrowing_impact: None,
+            unanswerable: unanswerable_levels(&views.current_label(), blocked.raw, context),
         }),
         false => planned(registry, views, blocked, context),
     }
+}
+
+/// The built-in levels the block's `includes` gaps compared that this session can never answer:
+/// the recipients' level and the label's, when either is unmapped.
+fn unanswerable_levels(current: &Label, raw: &RawBlock, context: &MembershipContext<'_>) -> Vec<ChainAudience> {
+    let mut compared = raw
+        .requirement_gaps
+        .iter()
+        .filter_map(|gap| match gap {
+            Gap::Includes {
+                recipients: DeclaredAudience::Union(clause),
+            } => Some(clause.chain()),
+            _ => None,
+        })
+        .peekable();
+    if compared.peek().is_none() {
+        return Vec::new();
+    }
+    let levels: BTreeSet<ChainAudience> = compared
+        .flatten()
+        .chain(current.audience.clauses().filter_map(Clause::chain))
+        .filter(|level| context.expansions.unmapped().contains(level))
+        .collect();
+    levels.into_iter().collect()
 }
 
 /// The menu a planner before hard blocks recorded for one: what it planned for the block's
@@ -494,6 +527,7 @@ fn planned(
         plans,
         fork_advice,
         narrowing_impact,
+        unanswerable: unanswerable_levels(&current, raw, context),
     })
 }
 
@@ -505,8 +539,9 @@ enum Standing {
 }
 
 /// Each argument-free variant judged by the planner's one-stage remedies before and after the narrowing;
-/// a tool counts by its worst variant. Reads a fresh `Expansions`, so an undecided membership
-/// drops the variant instead of asking, and the operation's evidence stays untouched.
+/// a tool counts by its worst variant. Reads a fresh `Expansions` that keeps only the session's
+/// unanswerable levels, so a membership not yet answered drops the variant instead of asking,
+/// one never answerable fails the check, and the operation's evidence stays untouched.
 fn narrowing_impact(
     registry: &Registry,
     narrowing: &Narrowing,
@@ -516,12 +551,33 @@ fn narrowing_impact(
     has_reserved: &impl Fn(&EffectKind) -> bool,
     context: &MembershipContext<'_>,
 ) -> Option<NarrowingImpact> {
-    let unanswered = Expansions::default();
+    let unmapped = context.expansions.unmapped();
+    let levels = |audience: &Audience| audience.clauses().filter_map(Clause::chain).collect::<Vec<_>>();
+    let before = levels(&narrowing.from.audience);
+    let unanswerable: Vec<ChainAudience> = levels(&narrowing.to.audience)
+        .into_iter()
+        .filter(|level| !before.contains(level) && unmapped.contains(level))
+        .collect();
+    let unanswered = Expansions::default().with_unmapped(unmapped.iter().copied());
     let context = MembershipContext::new(context.within, context.providers, &unanswered);
     let accepted = |kind: &EffectKind| emits.contains(kind) || has_committed(kind);
     let standing = |tool: &StaticAnnotation<'_>, label: &Label, has_committed: &dyn Fn(&EffectKind) -> bool| {
         let annotation = tool.annotation();
-        let block = check::evaluate_static(tool, label, &has_committed, has_reserved, &context).ok()?;
+        let block = match check::evaluate_static(tool, label, &has_committed, has_reserved, &context) {
+            Ok(block) => block,
+            // Past derivation a recipient check reads the label's members, which an
+            // unanswerable level never has: the check fails, whatever else it still asks.
+            Err(_)
+                if label
+                    .audience
+                    .clauses()
+                    .filter_map(Clause::chain)
+                    .any(|l| unmapped.contains(&l)) =>
+            {
+                return Some(Standing::Blocked);
+            }
+            Err(_) => return None,
+        };
         let gaps = &block.requirement_gaps;
         let mut needs = NeededAtoms::default();
         let settles = !narrowing_remedies(
@@ -578,6 +634,7 @@ fn narrowing_impact(
         blocked: Vec::new(),
         recipient_checked: Vec::new(),
         per_call: Vec::new(),
+        unanswerable,
     };
     let audience_narrows = narrowing.to.audience != narrowing.from.audience;
     for name in registry.tool_names() {
@@ -620,7 +677,8 @@ fn narrowing_impact(
     (!impact.sign_off.is_empty()
         || !impact.blocked.is_empty()
         || !impact.recipient_checked.is_empty()
-        || !impact.per_call.is_empty())
+        || !impact.per_call.is_empty()
+        || !impact.unanswerable.is_empty())
     .then_some(impact)
 }
 
@@ -1893,13 +1951,21 @@ mod tests {
     }
 
     fn plan_of(registry: &Registry, log: &[Fact], call: &ResolvedCall) -> PlannedBlock {
+        plan_under(registry, log, call, &crate::label::TestContext::default())
+    }
+
+    fn plan_under(
+        registry: &Registry,
+        log: &[Fact],
+        call: &ResolvedCall,
+        parts: &crate::label::TestContext,
+    ) -> PlannedBlock {
         let projection = Projection::build(log, log.len() as u64);
         let trajectory = traj();
         let views = projection.view(&trajectory);
         let contract = registry
             .annotation_of(call)
             .expect("a test call resolves its annotation");
-        let parts = crate::label::TestContext::default();
         let raw = match check::evaluate(
             &contract,
             &views,
@@ -3560,6 +3626,7 @@ mod tests {
             )
             .narrowing_impact,
             Some(NarrowingImpact {
+                unanswerable: vec![],
                 sign_off: vec![],
                 blocked: vec![],
                 recipient_checked: vec![],
@@ -3571,6 +3638,50 @@ mod tests {
             }),
             "the annotated tool, the annotated name selector and the wildcard are labeled per call, so the impact marks them unjudged"
         );
+    }
+
+    /// A narrowing into a level this session can never answer stays on offer, and its impact
+    /// says the step is one-way: a recipient check after it fails rather than going unjudged.
+    #[test]
+    fn a_narrowing_into_an_unanswerable_level_is_marked_one_way() {
+        let level = |name: &str| DeclaredAudience::parse_entries(&[name.to_string()]).expect("a built-in level parses");
+        let read_secret = ToolAnnotation {
+            delta: Delta {
+                trust: None,
+                audience: Some(DeltaAudience::Static(level("self"))),
+            },
+            ..plain_tool("read_secret")
+        };
+        let send_internal = gated(
+            "send_internal",
+            LabelRequirements {
+                trust_floor: None,
+                audience: vec![AudienceRequirement::Includes(RecipientSpec::Static(level("internal")))],
+            },
+        );
+        let registry = build(config(vec![read_secret, send_internal]));
+        let log = vec![opened(Label::new(TRUSTED, Audience::of_declared(&level("internal"))))];
+        let read = call("read_secret", json!({}));
+        let unanswerable = crate::label::TestContext {
+            expansions: Expansions::default().with_unmapped([ChainAudience::Self_]),
+            ..Default::default()
+        };
+
+        let planned = plan_under(&registry, &log, &read, &unanswerable);
+        assert!(
+            planned
+                .plans
+                .iter()
+                .filter_map(RemedyPlan::executable)
+                .any(|plan| plan.narrowing().is_some()),
+            "the acceptance stays on offer"
+        );
+        let impact = planned.narrowing_impact.expect("the narrowing has an impact");
+        assert_eq!(impact.unanswerable, vec![ChainAudience::Self_]);
+        assert_eq!(impact.blocked, vec![ToolName::new("send_internal")]);
+
+        let mapped = plan_of(&registry, &log, &read).narrowing_impact;
+        assert!(mapped.is_none_or(|impact| impact.unanswerable.is_empty()));
     }
 
     #[test]
@@ -3602,6 +3713,7 @@ mod tests {
         assert_eq!(
             plan_of(&registry, &log, &call("fetch", json!({}))).narrowing_impact,
             Some(NarrowingImpact {
+                unanswerable: vec![],
                 sign_off: vec![],
                 blocked: vec![ToolName::new("deploy")],
                 recipient_checked: vec![],
@@ -3692,6 +3804,7 @@ mod tests {
         assert_eq!(
             plan_of(&registry, &log, &call("fetch", json!({}))).narrowing_impact,
             Some(NarrowingImpact {
+                unanswerable: vec![],
                 sign_off: vec![ToolName::new("post")],
                 blocked: vec![ToolName::new("drain"), ToolName::new("read")],
                 recipient_checked: vec![ToolName::new("post"), ToolName::new("reply")],
@@ -3790,6 +3903,7 @@ mod tests {
         assert_eq!(
             impact(None),
             Some(NarrowingImpact {
+                unanswerable: vec![],
                 sign_off: vec![ToolName::new("lookup"), ToolName::new("post")],
                 blocked: vec![],
                 recipient_checked: vec![],
@@ -3800,6 +3914,7 @@ mod tests {
         assert_eq!(
             impact(Some(&Floor::new(Label::new(TRUSTED, insider()), None))),
             Some(NarrowingImpact {
+                unanswerable: vec![],
                 sign_off: vec![ToolName::new("post")],
                 blocked: vec![],
                 recipient_checked: vec![],
