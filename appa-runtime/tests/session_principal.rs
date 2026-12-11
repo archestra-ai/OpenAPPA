@@ -3,10 +3,14 @@ use common::{actor, last_offer, propose, ran, raw, root};
 
 use std::sync::Arc;
 
+use appa_engine::fact::Fact;
+use appa_engine::names::AuthorityName;
+use appa_engine::plan::RemedyStep;
+use appa_eventlog::{Backend, LogStore};
 use appa_runtime::api::{RemedyOutcome, Runtime};
 use appa_runtime::{config::Config, hooks};
 use appa_runtime_api::{
-    Actor, HookDecision, HookEvent, OutcomeBody, PrincipalSource, ProposedCall, ToolOutcome, TrajectoryId,
+    Actor, HookDecision, HookEvent, OutcomeBody, Outcomes, PrincipalSource, ProposedCall, ToolOutcome, TrajectoryId,
 };
 
 /// No audience source at all: `self` has members only when a session names its principal.
@@ -33,8 +37,12 @@ max_body_bytes = 4096
 const ALICE: &str = "alice@corp.example";
 
 fn open(dir: &tempfile::TempDir) -> Arc<Runtime> {
+    open_with(dir, POLICY)
+}
+
+fn open_with(dir: &tempfile::TempDir, policy: &str) -> Arc<Runtime> {
     let path = dir.path().join("appa.toml");
-    std::fs::write(&path, POLICY).expect("the fixture writes");
+    std::fs::write(&path, policy).expect("the fixture writes");
     let config = Config::load(&path).expect("the fixture validates");
     Arc::new(Runtime::open(config, dir.path().join("appa.db"), None).expect("the deployment opens"))
 }
@@ -73,18 +81,104 @@ fn send(to: &str) -> ProposedCall {
 
 /// Narrow the root to `self` through the accepted read.
 async fn narrow_to_self(runtime: &Arc<Runtime>) {
-    let HookDecision::DenyCall { feedback, .. } = propose(runtime, read_secret()).await else {
+    narrow_through(runtime, read_secret).await;
+}
+
+/// Narrow the root through `call`'s accepted delta.
+async fn narrow_through(runtime: &Arc<Runtime>, call: fn() -> ProposedCall) {
+    let HookDecision::DenyCall { feedback, .. } = propose(runtime, call()).await else {
         panic!("the narrowing read is offered for acceptance");
     };
     assert!(matches!(
         runtime.execute_remedy(&actor(), last_offer(&feedback)).await,
         RemedyOutcome::Authorized { .. }
     ));
-    assert_eq!(
-        propose(runtime, read_secret()).await,
-        HookDecision::AllowCall { spawn: None }
+    assert_eq!(propose(runtime, call()).await, HookDecision::AllowCall { spawn: None });
+    ran(runtime, call()).await;
+}
+
+/// The facts the family's log holds, read back from the store the runtime writes.
+fn recorded(dir: &tempfile::TempDir) -> Vec<Fact> {
+    let store = LogStore::open(Backend::Sqlite {
+        path: dir.path().join("appa.db"),
+    })
+    .expect("the family's store reopens");
+    let log = store
+        .log(&appa_eventlog::TrajectoryId::new(root().0))
+        .expect("the family's log reads");
+    log.facts().to_vec()
+}
+
+/// No source answers `self` here and no principal stands for it, so a recipient check under a
+/// `self` label fails: the call is decided and recorded like any failed requirement, and an
+/// authority that permits the gap is offered for it.
+#[tokio::test]
+async fn without_a_principal_an_unsourced_self_fails_the_check_and_offers_the_authority() {
+    let dir = tempfile::tempdir().expect("a temp dir is creatable");
+    let policy = POLICY.replace(
+        "[externals]",
+        "[[policy.authority]]\nname = \"reviewer\"\n[policy.authority.permits]\naudience_missing = [\"public\"]\n\n[externals]",
     );
-    ran(runtime, read_secret()).await;
+    let runtime = open_with(&dir, &policy);
+    assert_eq!(start(&runtime, None).await, HookDecision::Ack);
+    narrow_to_self(&runtime).await;
+    let before = recorded(&dir).len();
+
+    let HookDecision::DenyCall { offers, outcomes, .. } = propose(&runtime, send(ALICE)).await else {
+        panic!("the send is denied");
+    };
+    assert_ne!(outcomes, Some(Outcomes::Integrity));
+    assert_eq!(offers.len(), 1);
+
+    let facts = recorded(&dir);
+    let decided = facts[before..].iter().find_map(|fact| match fact {
+        Fact::ProposalBatchDecided {
+            proposals, released, ..
+        } => Some((proposals.len(), released.len())),
+        _ => None,
+    });
+    assert_eq!(
+        decided,
+        Some((1, 0)),
+        "the blocked proposal is decided and released nothing"
+    );
+    let authorities: Vec<&RemedyStep> = facts[before..]
+        .iter()
+        .filter_map(|fact| match fact {
+            Fact::OfferOpened { plan, .. } => Some(plan.steps.iter()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(
+        authorities,
+        vec![&RemedyStep::Authorize(AuthorityName::new("reviewer"))]
+    );
+}
+
+/// The unanswerable level on the recipients' side fails the check too: an empty `self`
+/// would let a requirement naming it pass under any label.
+#[tokio::test]
+async fn without_a_principal_a_requirement_naming_an_unsourced_self_is_not_met() {
+    let dir = tempfile::tempdir().expect("a temp dir is creatable");
+    let policy = POLICY.replace(
+        "[externals]",
+        &format!("[[policy.tool]]\nname = \"read_alice\"\ndelta = {{ audience = [\"{ALICE}\"] }}\n\n[externals]"),
+    );
+    let runtime = open_with(&dir, &policy);
+    assert_eq!(start(&runtime, None).await, HookDecision::Ack);
+    narrow_through(&runtime, || ProposedCall {
+        tool: "read_alice".to_string(),
+        arguments: raw(serde_json::json!({})),
+        cwd: None,
+    })
+    .await;
+
+    let HookDecision::DenyCall { offers, outcomes, .. } = propose(&runtime, send("self")).await else {
+        panic!("the send to `self` is denied");
+    };
+    assert!(offers.is_empty());
+    assert_eq!(outcomes, Some(Outcomes::HardBlock));
 }
 
 #[tokio::test]
