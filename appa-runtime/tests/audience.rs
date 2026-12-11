@@ -287,10 +287,10 @@ async fn an_unconfigured_group_argument_fails_operationally() {
 
 /// A policy that maps `internal` to no sources loads, and a contract can still require
 /// it. Once the trajectory narrows to `self`, that requirement needs the members of
-/// `internal` and can never obtain them: a static policy gap, denied as one — the same
-/// answer on every proposal, no consult, no engine act.
+/// `internal` and can never obtain them: the check fails, the same way on every proposal,
+/// with no consult and no retry hint. No authority permits the gap, so nothing is offered.
 #[tokio::test]
-async fn an_unmapped_built_in_level_denies_without_a_retry_hint() {
+async fn an_unmapped_built_in_level_fails_the_check_without_a_retry_hint() {
     const UNMAPPED: &str = r#"
 [policy]
 version = 2
