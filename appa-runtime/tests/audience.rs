@@ -1,5 +1,5 @@
 use crate::common;
-use common::{actor, audit_len, last_offer, propose, ran, raw, root, serve};
+use common::{actor, audit_len, last_offer, no_remedy_feedback, propose, ran, raw, root, serve};
 
 use std::sync::{Arc, Mutex};
 
@@ -708,8 +708,9 @@ max_body_bytes = 4096
         else {
             panic!("the call is denied");
         };
-        // The feedback points at the key the operator must fill, not at a retry.
-        assert!(feedback.contains("[policy.audience] internal"), "{feedback}");
+        // The missing `[policy.audience] internal` key is the operator's to fill: the agent
+        // reads only that the policy refused the call.
+        assert_eq!(feedback, no_remedy_feedback("send_internal"));
         assert!(offers.is_empty());
         assert_eq!(
             outcomes,
@@ -761,23 +762,8 @@ async fn a_refusal_without_a_continuation_explains_how_to_finish() {
             panic!("public is outside the private read's audience");
         };
         assert!(offers.is_empty());
-        assert!(feedback.starts_with("[appa] Blocked: send cannot run."), "{feedback}");
-        for guidance in [
-            "No remedy is offered for this call in the current state.",
-            "Do not retry this flow or reuse an earlier offer for it.",
-            "Tell the user that the policy refused this part of the task, and finish any permitted work.",
-        ] {
-            assert!(feedback.contains(guidance), "{feedback}");
-        }
-        for misleading in [
-            "cannot run yet",
-            "Accepting the narrowing",
-            "After accepting",
-            "Continue:",
-            "delegate",
-        ] {
-            assert!(!feedback.contains(misleading), "{feedback}");
-        }
+        // No reason, no narrowing to accept, no delegation: the same refusal either way.
+        assert_eq!(feedback, no_remedy_feedback("send"));
         // The refusal does not stop permitted work in the same trajectory.
         assert_eq!(
             propose(&runtime, read_hr()).await,

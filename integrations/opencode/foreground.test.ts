@@ -744,7 +744,7 @@ test('operator setup proposes without writing, rejects invalid and stale policie
   const before = await client.session.create({ location: { directory } })
   await client.session.prompt({ sessionID: before.id, text: 'probe-shell:setup' })
   await client.session.wait({ sessionID: before.id })
-  expect(JSON.stringify(await client.session.context({ sessionID: before.id }))).toContain("narrow this session's audience")
+  expect(JSON.stringify(await client.session.context({ sessionID: before.id }))).toContain('Blocked: appa_safebash cannot run.')
   const target = `${directory}/deployment/appa.toml`
   const projectSettings = await readFile(`${directory}/opencode.json`, 'utf8')
   await install(`${directory}/config/opencode`, target, proxy.url.toString().replace(/\/$/, ''))
