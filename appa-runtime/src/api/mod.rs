@@ -1761,6 +1761,21 @@ impl Runtime {
         })
     }
 
+    /// Override the number of committed batches between PostgreSQL view checkpoints (default 64).
+    /// Shared across every leased and encrypted view of this runtime's underlying PostgreSQL store.
+    pub fn set_checkpoint_interval(&self, interval: std::num::NonZeroU64) {
+        self.inner.store.set_checkpoint_interval(interval);
+    }
+
+    #[cfg(all(test, feature = "postgres"))]
+    pub(crate) fn full_replays(&self) -> usize {
+        self.inner
+            .shared
+            .views
+            .full_replays
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// This view with every consult its sessions make handed to `transcriber`, once the
     /// consult's outcome is known. Deployment probes and [`Runtime::on`] views of it
     /// transcribe nothing.

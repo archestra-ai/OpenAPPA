@@ -429,6 +429,8 @@ const STREAM_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 /// different key or scope, or without a key, decodes the stored batches itself.
 struct LogCache {
     budget: usize,
+    checkpoint_interval: std::sync::atomic::AtomicU64,
+    checkpoints_table_ready: std::sync::atomic::AtomicBool,
     entries: Mutex<CachedLogs>,
 }
 
@@ -479,6 +481,15 @@ fn plan_chunks(rows: &[(u64, usize)], max_bytes: usize) -> Vec<(u64, u64)> {
 }
 
 impl LogCache {
+    fn new(budget: usize) -> Self {
+        Self {
+            budget,
+            checkpoint_interval: std::sync::atomic::AtomicU64::new(crate::checkpoint::DEFAULT_CHECKPOINT_INTERVAL),
+            checkpoints_table_ready: std::sync::atomic::AtomicBool::new(false),
+            entries: Mutex::default(),
+        }
+    }
+
     fn entries(&self) -> std::sync::MutexGuard<'_, CachedLogs> {
         self.entries
             .lock()
@@ -533,16 +544,27 @@ impl LogCache {
                 entries.bytes -= gone.bytes;
             }
         }
+        let cached_log = log.clone();
         entries.order.push_back(key.clone());
         entries.bytes += byte_size;
         entries.logs.insert(
             key,
             CachedLog {
-                log: log.clone(),
+                log: cached_log,
                 bytes: byte_size,
                 last_batch_digest,
             },
         );
+    }
+
+    fn note_checkpoint(&self, reader: ReaderId, root: &str, basis: u64) {
+        let key = (reader, root.to_owned());
+        let mut entries = self.entries();
+        if let Some(entry) = entries.logs.get_mut(&key)
+            && entry.log.checkpoint_basis < basis
+        {
+            entry.log.checkpoint_basis = basis;
+        }
     }
 }
 
@@ -587,6 +609,32 @@ impl PostgresStore {
         self.logs.budget
     }
 
+    pub(super) fn set_checkpoint_interval(&self, interval: std::num::NonZeroU64) {
+        self.logs
+            .checkpoint_interval
+            .store(interval.get(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(super) fn checkpoint_interval(&self) -> u64 {
+        self.logs.checkpoint_interval.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(super) fn should_checkpoint(&self, based_on: &Log, target_basis: u64) -> bool {
+        let interval = self.checkpoint_interval();
+        target_basis > 0 && target_basis.saturating_sub(based_on.checkpoint_basis()) >= interval
+    }
+
+    pub(super) fn advance_log_for_checkpoint(&self, based_on: &Log, batch_plaintext: &[u8]) -> Option<Log> {
+        let mut next = based_on.clone();
+        push_batch(&mut next, batch_plaintext).ok()?;
+        next.reader = self.cipher.reader();
+        next.postgres_tip = Some(ReadTip {
+            store: Arc::downgrade(&self.logs),
+            digest: batch_digest(batch_plaintext),
+        });
+        Some(next)
+    }
+
     pub(super) fn open(url: String, max_connections: NonZeroUsize, cache_bytes: usize) -> Result<Self, PostgresError> {
         let pool = Arc::new(Pool {
             target: Target::from_url(&url)?,
@@ -606,10 +654,7 @@ impl PostgresStore {
         Ok(Self {
             pool,
             lease: None,
-            logs: Arc::new(LogCache {
-                budget: cache_bytes,
-                entries: Mutex::default(),
-            }),
+            logs: Arc::new(LogCache::new(cache_bytes)),
             held_roots: Arc::default(),
             cipher: StorageCipher::Plain,
         })
@@ -1582,11 +1627,203 @@ impl PostgresStore {
         self.read_from(worker, root, cached)
     }
 
+    fn checkpoints_table_exists(&self, worker: &Worker) -> Result<bool, PostgresError> {
+        if self
+            .logs
+            .checkpoints_table_ready
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Ok(true);
+        }
+        let exists = worker.run(|state| {
+            let row = state
+                .client
+                .query_one("SELECT to_regclass('openappa_view_checkpoints') IS NOT NULL", &[])?;
+            Ok(row.get::<_, bool>(0))
+        })?;
+        if exists {
+            self.logs
+                .checkpoints_table_ready
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(exists)
+    }
+
+    fn load_checkpoint(&self, worker: &Worker, root: &TrajectoryId) -> Result<Option<CachedLog>, ReadError> {
+        if !self.checkpoints_table_exists(worker)? {
+            return Ok(None);
+        }
+        let id = root.as_str().to_owned();
+        let row = worker.run({
+            let id = id.clone();
+            move |state| {
+                Ok(state
+                    .client
+                    .query_opt(
+                        "SELECT basis_seq, engine_version, payload FROM openappa_view_checkpoints WHERE root = $1",
+                        &[&id],
+                    )?
+                    .map(|row| (row.get::<_, i64>(0), row.get::<_, String>(1), row.get::<_, Vec<u8>>(2))))
+            }
+        })?;
+        let Some((raw_basis, row_version, raw_payload)) = row else {
+            return Ok(None);
+        };
+        let Ok(basis) = u64::try_from(raw_basis) else {
+            return Ok(None);
+        };
+        if basis == 0 {
+            return Ok(None);
+        }
+        // Authenticate / decrypt BEFORE checking `engine_version` so missing keys, wrong keys,
+        // wrong scopes, plaintext rows in encrypted sessions, or tampered ciphertexts always fail
+        // closed rather than bypassing cipher verification as an upgrade cache miss.
+        let compressed = self
+            .cipher
+            .open_bytes(
+                &crate::checkpoint::checkpoint_field(&id, basis, &row_version),
+                &raw_payload,
+            )
+            .map_err(PostgresError::from)?;
+        drop(raw_payload);
+        if row_version != crate::checkpoint::checkpoint_version() {
+            tracing::debug!(
+                root = %id,
+                basis,
+                found_version = %row_version,
+                expected_version = %crate::checkpoint::checkpoint_version(),
+                "ignoring view checkpoint written by another engine version"
+            );
+            return Ok(None);
+        }
+        let decoded = match crate::checkpoint::decode_checkpoint(root, basis, &compressed) {
+            Ok(decoded) => decoded,
+            Err(reason) => {
+                tracing::warn!(
+                    root = %id,
+                    basis,
+                    %reason,
+                    "ignoring unreadable view checkpoint and falling back to event replay"
+                );
+                return Ok(None);
+            }
+        };
+        drop(compressed);
+        let hash = decoded.policy_file_key.as_str().to_owned();
+        let lookup = hash.clone();
+        let policy = worker
+            .run(move |state| {
+                Ok(state
+                    .client
+                    .query_opt("SELECT bytes FROM openappa_policy_files WHERE hash = $1", &[&lookup])?
+                    .map(|row| row.get::<_, Vec<u8>>(0)))
+            })?
+            .ok_or(ReadError::PolicyFileMissing { key: hash })?;
+        let last_batch_digest = decoded.last_batch_digest;
+        let log = decoded.into_log(policy)?;
+        let bytes = log.retained_bytes();
+        Ok(Some(CachedLog {
+            log,
+            bytes,
+            last_batch_digest,
+        }))
+    }
+
+    pub(super) fn save_checkpoint(&self, log: &Log, view: &appa_engine::transition::EngineView) {
+        let Some(tip) = log.postgres_tip.as_ref() else {
+            return;
+        };
+        if log.basis() == 0
+            || view.family() != log.root()
+            || view.position() != log.basis()
+            || view.stamp() != log.stamp()
+        {
+            return;
+        }
+        let Ok(basis_i64) = stored_position(log.basis()) else {
+            return;
+        };
+        let policy_revision = match view.stamp().map(|rev| i64::try_from(rev.value())).transpose() {
+            Ok(rev) => rev,
+            Err(_) => return,
+        };
+        let compressed = match crate::checkpoint::encode_checkpoint(log, tip.digest, view) {
+            Ok(bytes) => bytes,
+            Err(reason) => {
+                tracing::warn!(root = %log.root().as_str(), basis = log.basis(), %reason, "failed to encode view checkpoint");
+                return;
+            }
+        };
+        let version = crate::checkpoint::checkpoint_version();
+        let root_id = log.root().as_str().to_owned();
+        let sealed = match self.cipher.seal_bytes(
+            &crate::checkpoint::checkpoint_field(&root_id, log.basis(), version),
+            &compressed,
+        ) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                tracing::warn!(root = %root_id, basis = log.basis(), %error, "failed to seal view checkpoint");
+                return;
+            }
+        };
+        drop(compressed);
+
+        let ready = self
+            .logs
+            .checkpoints_table_ready
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let logs = Arc::clone(&self.logs);
+        let version_owned = version.to_owned();
+        let saved_root = root_id.clone();
+        let result = self.query(move |client| {
+            if !ready {
+                let exists: bool = client
+                    .query_one("SELECT to_regclass('openappa_view_checkpoints') IS NOT NULL", &[])?
+                    .get(0);
+                if !exists {
+                    return Ok(false);
+                }
+                logs.checkpoints_table_ready
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            client.execute(
+                "INSERT INTO openappa_view_checkpoints (root, basis_seq, engine_version, policy_revision, payload, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, now())
+                 ON CONFLICT (root) DO UPDATE SET
+                     basis_seq = EXCLUDED.basis_seq,
+                     engine_version = EXCLUDED.engine_version,
+                     policy_revision = EXCLUDED.policy_revision,
+                     payload = EXCLUDED.payload,
+                     updated_at = now()
+                 WHERE openappa_view_checkpoints.basis_seq < EXCLUDED.basis_seq
+                    OR (
+                        openappa_view_checkpoints.basis_seq = EXCLUDED.basis_seq
+                        AND openappa_view_checkpoints.engine_version <> EXCLUDED.engine_version
+                    )",
+                &[&saved_root, &basis_i64, &version_owned, &policy_revision, &sealed],
+            )?;
+            Ok(true)
+        });
+        match result {
+            Ok(true) => {
+                self.logs.note_checkpoint(self.cipher.reader(), &root_id, log.basis());
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(root = %root_id, basis = log.basis(), %error, "failed to persist view checkpoint");
+            }
+        }
+    }
+
     fn read_from(&self, worker: &Worker, root: &TrajectoryId, cached: Option<CachedLog>) -> Result<Log, ReadError> {
         let reader = self.cipher.reader();
-        match self.read_log(worker, root, cached)? {
+        let seed = match cached {
+            Some(cached) => Some(cached),
+            None => self.load_checkpoint(worker, root)?,
+        };
+        match self.read_log(worker, root, seed)? {
             Some(log) => Ok(log),
-            // The cached copy no longer matches what is stored: read the whole log once.
+            // The cached copy or stored checkpoint no longer matches what is stored: read the whole log once.
             None => {
                 self.logs.forget(reader, root.as_str());
                 Ok(self
@@ -2578,10 +2815,7 @@ mod tests {
 
     #[test]
     fn a_cached_log_answers_only_the_reader_that_decrypted_it() {
-        let cache = LogCache {
-            budget: 1024 * 1024,
-            entries: Mutex::default(),
-        };
+        let cache = LogCache::new(1024 * 1024);
         let reader = keyed(7, "conversation-a");
         let log = log_for(reader);
         let root = log.root().as_str().to_owned();
@@ -2604,10 +2838,7 @@ mod tests {
 
     #[test]
     fn another_readers_read_is_isolated_from_the_first_reader() {
-        let cache = LogCache {
-            budget: 1024 * 1024,
-            entries: Mutex::default(),
-        };
+        let cache = LogCache::new(1024 * 1024);
         let reader_a = keyed(7, "conversation-a");
         let log_a = log_for(reader_a);
         let log_plain = log_for(ReaderId::PLAIN);
@@ -2627,10 +2858,7 @@ mod tests {
     fn a_large_entry_evicts_the_least_recently_used_log() {
         let logs: Vec<_> = (1..=4).map(|key| log_for(keyed(key, "one-scope"))).collect();
         let weight = logs[0].retained_bytes();
-        let cache = LogCache {
-            budget: 3 * weight,
-            entries: Mutex::default(),
-        };
+        let cache = LogCache::new(3 * weight);
         let tip = batch_digest(b"tip");
         for log in &logs[..3] {
             cache.keep(log, tip);

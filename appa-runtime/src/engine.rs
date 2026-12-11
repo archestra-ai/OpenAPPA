@@ -947,7 +947,9 @@ impl<'a> PolicyEngine<'a> {
         let earlier: Vec<&Engine> = self.earlier.iter().map(|engine| &engine.engine).collect();
         let deciding = self.engine();
         let Some(views) = &self.views else {
-            return deciding.validated(log, &earlier);
+            return deciding
+                .extended_from_checkpoint(log, &earlier)
+                .map_or_else(|| deciding.validated(log, &earlier), Ok);
         };
         // A status read may cross a rank that a later revision restores. Cache the view
         // at the last durable stamp, and cross it to the deciding revision only for this read.
@@ -965,6 +967,26 @@ impl<'a> PolicyEngine<'a> {
                 .or_else(|_| deciding.validated(log, &earlier));
         }
         deciding.rebuild_view(log, &earlier, views)
+    }
+
+    /// The family's working view at its last durable batch stamp `log.stamp()`, suitable for
+    /// persisting into `openappa_view_checkpoints` without prematurely crossing to an uncommitted
+    /// deciding revision.
+    pub(crate) fn durable_view(&self, log: &Log, current_view: &EngineView) -> Option<EngineView> {
+        if current_view.position() == log.basis() && current_view.stamp() == log.stamp() {
+            return Some(current_view.clone());
+        }
+        let last = log.stamp()?;
+        let durable = self
+            .earlier
+            .iter()
+            .find(|engine| engine.engine.revision() == Some(last))?;
+        let earlier: Vec<&Engine> = self.earlier.iter().map(|engine| &engine.engine).collect();
+        let views = self.views.as_ref()?;
+        views
+            .advanced(&durable.engine, log, &earlier)
+            .or_else(|| durable.extended_from_checkpoint(log, &earlier))
+            .filter(|view| view.position() == log.basis() && view.stamp() == log.stamp())
     }
 
     /// Fold only the batch that committed. Detach exactly the bodies a store read would detach.
@@ -1138,6 +1160,9 @@ impl HeldViews {
             };
             held.bytes += byte_size;
             held.views.insert(key, fresh);
+            // Once `HeldViews` holds the family's folded view, release any cold checkpoint view
+            // still attached to the shared `LogCache` entry so the view is not retained twice.
+            log.clear_checkpoint_view();
         }
         while held.bytes > self.budget {
             let Some(oldest) = held.order.pop_front() else {
@@ -1284,14 +1309,39 @@ impl RuntimeEngine {
                 );
                 view
             }
-            None => {
-                #[cfg(test)]
-                views.full_replays.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.validated(log, earlier)?
-            }
+            None => match self.extended_from_checkpoint(log, earlier) {
+                Some(view) => {
+                    #[cfg(all(test, debug_assertions))]
+                    assert_eq!(
+                        view,
+                        self.validated(log, earlier)
+                            .expect("a whole replay accepts every log a checkpoint advance accepts"),
+                        "a checkpoint-hydrated view equals the view a replay of the whole log builds"
+                    );
+                    view
+                }
+                None => {
+                    #[cfg(test)]
+                    views.full_replays.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.validated(log, earlier)?
+                }
+            },
         };
         views.keep(log, &view, &[], 0);
         Ok(view)
+    }
+
+    pub(crate) fn extended_from_checkpoint(&self, log: &Log, earlier: &[&Engine]) -> Option<EngineView> {
+        let checkpoint = log.checkpoint_view()?;
+        if checkpoint.family() != log.root() || checkpoint.position() > log.basis() {
+            return None;
+        }
+        let tail = log.stamped_after(checkpoint.position())?;
+        let base_view = match std::sync::Arc::try_unwrap(checkpoint) {
+            Ok(owned) => owned,
+            Err(shared) => (*shared).clone(),
+        };
+        self.engine.extend(base_view, &tail, earlier).ok()
     }
 
     /// Where this trajectory stands in the log:

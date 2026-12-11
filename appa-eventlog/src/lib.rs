@@ -87,6 +87,8 @@ use appa_runtime_api::{
 };
 
 mod ahead;
+#[cfg(feature = "postgres")]
+pub mod checkpoint;
 pub mod embedded;
 mod encoding;
 #[cfg(feature = "postgres")]
@@ -167,12 +169,45 @@ pub struct PolicyHead {
     pub key: PolicyFileKey,
 }
 
+/// One-shot cold-loaded checkpoint [`appa_engine::transition::EngineView`], shared across cached
+/// clones of a [`Log`] until the runtime's view cache retains the folded view and clears the slot.
+#[derive(Debug, Clone)]
+pub(crate) struct CheckpointSlot(
+    std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<appa_engine::transition::EngineView>>>>,
+);
+
+impl CheckpointSlot {
+    #[cfg(feature = "postgres")]
+    pub(crate) fn new(view: appa_engine::transition::EngineView) -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(Some(std::sync::Arc::new(
+            view,
+        )))))
+    }
+
+    fn get(&self) -> Option<std::sync::Arc<appa_engine::transition::EngineView>> {
+        self.0
+            .lock()
+            .expect("the checkpoint view slot mutex is never poisoned")
+            .clone()
+    }
+
+    fn clear(&self) {
+        let _ = self
+            .0
+            .lock()
+            .expect("the checkpoint view slot mutex is never poisoned")
+            .take();
+    }
+}
+
 /// The records of one read, and the position they were read at.
 #[derive(Debug, Clone)]
 pub struct Log {
     data: std::sync::Arc<LogData>,
     lineage: Option<LogLineage>,
     reader: ReaderId,
+    checkpoint_basis: u64,
+    checkpoint_view: Option<CheckpointSlot>,
     #[cfg(feature = "postgres")]
     postgres_tip: Option<postgres::ReadTip>,
 }
@@ -471,7 +506,7 @@ pub struct HostActor {
 
 /// One host observation and the batch position it was appended at, so a reader can order it
 /// against the facts of the same read.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HostRecord {
     pub seq: u64,
     pub position: usize,
@@ -496,6 +531,26 @@ impl Log {
 
     pub fn reader(&self) -> ReaderId {
         self.reader
+    }
+
+    /// Durable batch basis of the most recent persisted checkpoint known for this family (`0` when
+    /// none has been loaded or written yet).
+    pub fn checkpoint_basis(&self) -> u64 {
+        self.checkpoint_basis
+    }
+
+    /// The checkpointed [`appa_engine::transition::EngineView`] loaded alongside a cold PostgreSQL
+    /// read, standing at [`Log::checkpoint_basis`].
+    pub fn checkpoint_view(&self) -> Option<std::sync::Arc<appa_engine::transition::EngineView>> {
+        self.checkpoint_view.as_ref().and_then(CheckpointSlot::get)
+    }
+
+    /// Release the cold-loaded checkpoint [`appa_engine::transition::EngineView`] once the caller's
+    /// in-memory view cache holds the folded view, avoiding duplicate retention in [`Log`] caches.
+    pub fn clear_checkpoint_view(&self) {
+        if let Some(slot) = &self.checkpoint_view {
+            slot.clear();
+        }
     }
 
     pub fn root(&self) -> &TrajectoryId {
@@ -903,6 +958,15 @@ pub enum PublishError {
     Postgres(#[from] postgres::PostgresError),
 }
 
+/// Result of committing a decided batch through [`Step::append_decided`].
+pub struct CommittedAppend {
+    pub encoded_bytes: usize,
+    /// Present when the commit reached the store's checkpoint interval: `based_on` advanced by
+    /// the committed batch so the caller can persist `(log, view)` into `openappa_view_checkpoints`
+    /// without re-reading the database.
+    pub checkpoint_log: Option<Log>,
+}
+
 /// One read-decide-append step on one root's log; see [`LogStore::step`]. An append ends the
 /// step; dropping it without one writes nothing. On PostgreSQL the step holds the family's row
 /// lock from its read to its append; on SQLite it relies on the compare-and-swap alone.
@@ -970,18 +1034,26 @@ impl Step<'_> {
         self.write(based_on, Batch::of(based_on, facts, observation)?, None)
     }
 
-    /// Commit a decided batch and return its encoded size for cache accounting.
+    /// Commit a decided batch and return its encoded size and optional checkpoint-ready [`Log`].
     pub fn append_decided(
         self,
         based_on: &Log,
         facts: &[Fact],
         observation: Option<&HostObservation>,
         hold: Option<&embedded::EmbeddedAppendHold<'_>>,
-    ) -> Result<usize, AppendError> {
+    ) -> Result<CommittedAppend, AppendError> {
+        let store = self.store;
         let batch = Batch::of(based_on, facts, observation)?;
-        let size = batch.bytes.len();
+        let encoded_bytes = batch.bytes.len();
+        let raw_for_checkpoint = store
+            .should_checkpoint(based_on, based_on.basis() + 1)
+            .then(|| batch.bytes.clone());
         self.write(based_on, batch, hold)?;
-        Ok(size)
+        let checkpoint_log = raw_for_checkpoint.and_then(|raw| store.advance_log_for_checkpoint(based_on, &raw));
+        Ok(CommittedAppend {
+            encoded_bytes,
+            checkpoint_log,
+        })
     }
 
     /// [`LogStore::append_host`] within this step.
@@ -1192,6 +1264,53 @@ impl LogStore {
             Store::Sqlite(_) => 32 * 1024 * 1024,
             #[cfg(feature = "postgres")]
             Store::Postgres(pg) => pg.log_cache_bytes(),
+        }
+    }
+
+    /// Override the number of committed batches between PostgreSQL view checkpoints (default 64).
+    /// No-op on SQLite.
+    pub fn set_checkpoint_interval(&self, interval: std::num::NonZeroU64) {
+        #[cfg(not(feature = "postgres"))]
+        let _ = interval;
+        match &self.store {
+            Store::Sqlite(_) => {}
+            #[cfg(feature = "postgres")]
+            Store::Postgres(pg) => pg.set_checkpoint_interval(interval),
+        }
+    }
+
+    /// Whether `target_basis` has advanced far enough past `based_on`'s last checkpoint to persist
+    /// a fresh PostgreSQL view checkpoint. Always `false` on SQLite.
+    pub fn should_checkpoint(&self, based_on: &Log, target_basis: u64) -> bool {
+        #[cfg(not(feature = "postgres"))]
+        let _ = (based_on, target_basis);
+        match &self.store {
+            Store::Sqlite(_) => false,
+            #[cfg(feature = "postgres")]
+            Store::Postgres(pg) => pg.should_checkpoint(based_on, target_basis),
+        }
+    }
+
+    /// Persist a compressed, body-detached, cipher-sealed `(log, view)` checkpoint in PostgreSQL.
+    /// Auxiliary cache operation: transient storage or pre-migration errors are logged and ignored
+    /// so an already-committed dispatch is never aborted. No-op on SQLite.
+    pub fn save_checkpoint(&self, log: &Log, view: &appa_engine::transition::EngineView) {
+        #[cfg(not(feature = "postgres"))]
+        let _ = (log, view);
+        match &self.store {
+            Store::Sqlite(_) => {}
+            #[cfg(feature = "postgres")]
+            Store::Postgres(pg) => pg.save_checkpoint(log, view),
+        }
+    }
+
+    fn advance_log_for_checkpoint(&self, based_on: &Log, batch_plaintext: &[u8]) -> Option<Log> {
+        #[cfg(not(feature = "postgres"))]
+        let _ = (based_on, batch_plaintext);
+        match &self.store {
+            Store::Sqlite(_) => None,
+            #[cfg(feature = "postgres")]
+            Store::Postgres(pg) => pg.advance_log_for_checkpoint(based_on, batch_plaintext),
         }
     }
 

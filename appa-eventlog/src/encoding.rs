@@ -315,6 +315,8 @@ pub(crate) fn open_log(root: &TrajectoryId, first: &[u8], policy_file: Vec<u8>) 
         data: std::sync::Arc::new(data),
         lineage: None,
         reader: crate::ReaderId::PLAIN,
+        checkpoint_basis: 0,
+        checkpoint_view: None,
         #[cfg(feature = "postgres")]
         postgres_tip: None,
     })
