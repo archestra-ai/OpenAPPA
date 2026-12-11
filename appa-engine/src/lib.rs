@@ -198,6 +198,7 @@ pub mod basis;
 pub mod branch;
 pub mod candidate;
 pub mod check;
+pub mod checkpoint;
 pub mod contract;
 pub mod engine;
 pub mod execute;

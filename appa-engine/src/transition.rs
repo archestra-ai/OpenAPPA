@@ -784,10 +784,10 @@ pub enum BatchRefusal {
 /// labels into that chain before its records fold ([`crate::label::TrustCrossing`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineView {
-    projection: Projection,
-    stamp: Option<PolicyRevision>,
-    chain: TrustChain,
-    family: TrajectoryId,
+    pub(crate) projection: Projection,
+    pub(crate) stamp: Option<PolicyRevision>,
+    pub(crate) chain: TrustChain,
+    pub(crate) family: TrajectoryId,
 }
 
 impl EngineView {
