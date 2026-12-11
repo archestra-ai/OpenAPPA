@@ -577,6 +577,33 @@ async fn postgres_stale_engine_version_and_pre_migration_schema_fall_back_cleanl
         "failed checkpoint write must advance attempt basis and wait for the next interval"
     );
 
+    // Also verify a cold `LogStore::log` read on a leased store inside a host-opened `BEGIN`
+    // transaction recovers via savepoint when `openappa_view_checkpoints` fails `SELECT`, leaving
+    // the surrounding host transaction healthy for subsequent SQL and `COMMIT`.
+    let leased_broken_store = open_pg_store(&rolling_url, 0);
+    let leased = leased_broken_store.lease().expect("leased store");
+    let pg_handle = leased.postgres().expect("leased postgres");
+    pg_handle
+        .with_client(|client| {
+            client.batch_execute("BEGIN")?;
+            Ok(())
+        })
+        .expect("host opens transaction on lease");
+    let replayed_in_host_tx = leased
+        .log(&rolling_root)
+        .expect("cold leased log read inside host BEGIN must recover via savepoint and replay events");
+    assert_eq!(replayed_in_host_tx.basis(), log_after_failed_write.basis());
+    let still_healthy: i32 = pg_handle
+        .with_client(|client| {
+            let value: i32 = client.query_one("SELECT 42", &[])?.get(0);
+            client.batch_execute("COMMIT")?;
+            Ok(value)
+        })
+        .expect("subsequent host SQL and COMMIT succeed on the same transaction");
+    assert_eq!(still_healthy, 42);
+    drop(leased);
+    drop(leased_broken_store);
+
     drop(broken_pod);
     drop(broken_store);
     drop(dropped_pod);

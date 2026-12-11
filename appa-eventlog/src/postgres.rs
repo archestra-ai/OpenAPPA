@@ -1694,15 +1694,10 @@ impl PostgresStore {
     fn log_on(&self, worker: &Worker, root: &TrajectoryId) -> Result<Log, ReadError> {
         let reader = self.cipher.reader();
         let cached = self.logs.get(reader, root.as_str());
-        self.read_from(worker, root, cached, false)
+        self.read_from(worker, root, cached)
     }
 
-    fn load_checkpoint(
-        &self,
-        worker: &Worker,
-        root: &TrajectoryId,
-        in_step_transaction: bool,
-    ) -> Result<Option<CachedLog>, ReadError> {
+    fn load_checkpoint(&self, worker: &Worker, root: &TrajectoryId) -> Result<Option<CachedLog>, ReadError> {
         struct RawCheckpointRow {
             basis: i64,
             version: String,
@@ -1730,9 +1725,27 @@ impl PostgresStore {
         let outcome = worker.run({
             let id = id.clone();
             move |state| {
-                if in_step_transaction {
-                    state.client.batch_execute("SAVEPOINT appa_checkpoint_load")?;
-                }
+                // Both `PostgresStep` and `LeasedPostgres::with_client` mark `state.host_sql`.
+                // When an explicit transaction block is active, guard the auxiliary checkpoint
+                // queries with a savepoint so a query failure does not leave the connection in
+                // SQLSTATE 25P02 (`in_failed_sql_transaction`). Outside a transaction block,
+                // PostgreSQL rejects `SAVEPOINT` with `25P01` (`no_active_sql_transaction`) and
+                // leaves autocommit recovery intact.
+                let has_savepoint = if state.host_sql {
+                    match state.client.batch_execute("SAVEPOINT appa_checkpoint_load") {
+                        Ok(()) => true,
+                        Err(pg_err)
+                            if pg_err.as_db_error().is_some_and(|db| {
+                                db.code() == &::postgres::error::SqlState::NO_ACTIVE_SQL_TRANSACTION
+                            }) =>
+                        {
+                            false
+                        }
+                        Err(pg_err) => return Err(PostgresError::from(pg_err)),
+                    }
+                } else {
+                    false
+                };
                 let queried = (|| -> Result<QueriedCheckpoint, ::postgres::Error> {
                     if !ready {
                         let exists: bool = state
@@ -1758,7 +1771,7 @@ impl PostgresStore {
                 })();
                 match queried {
                     Ok(result) => {
-                        if in_step_transaction {
+                        if has_savepoint {
                             state.client.batch_execute("RELEASE SAVEPOINT appa_checkpoint_load")?;
                         }
                         Ok(QueryOutcome::Queried(result))
@@ -1767,7 +1780,7 @@ impl PostgresStore {
                         let undefined_table = pg_err
                             .as_db_error()
                             .is_some_and(|db| db.code() == &::postgres::error::SqlState::UNDEFINED_TABLE);
-                        if in_step_transaction {
+                        if has_savepoint {
                             let _ = state.client.batch_execute(
                                 "ROLLBACK TO SAVEPOINT appa_checkpoint_load; RELEASE SAVEPOINT appa_checkpoint_load",
                             );
@@ -1971,17 +1984,11 @@ impl PostgresStore {
         }
     }
 
-    fn read_from(
-        &self,
-        worker: &Worker,
-        root: &TrajectoryId,
-        cached: Option<CachedLog>,
-        in_step_transaction: bool,
-    ) -> Result<Log, ReadError> {
+    fn read_from(&self, worker: &Worker, root: &TrajectoryId, cached: Option<CachedLog>) -> Result<Log, ReadError> {
         let reader = self.cipher.reader();
         let seed = match cached {
             Some(cached) => Some(cached),
-            None => self.load_checkpoint(worker, root, in_step_transaction)?,
+            None => self.load_checkpoint(worker, root)?,
         };
         match self.read_log(worker, root, seed)? {
             Some(log) => Ok(log),
@@ -2255,7 +2262,7 @@ impl PostgresStep<'_> {
                     last_batch_digest: tip.digest,
                 })
         });
-        self.store.read_from(self.worker(), &self.root, candidate, true)
+        self.store.read_from(self.worker(), &self.root, candidate)
     }
 
     pub(super) fn body(
