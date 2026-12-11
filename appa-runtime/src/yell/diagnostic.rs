@@ -1362,4 +1362,114 @@ mod tests {
             Some(&Value::from(raw.len() as u64))
         );
     }
+
+    /// The agent's text for a block no remedy lifts names no cause, so the report carries it:
+    /// the gaps as the engine found them, with each literal reader tokenized in either mode.
+    #[tokio::test]
+    async fn a_block_with_no_remedy_reports_its_cause() {
+        use appa_runtime_api::{OutcomeBody, ProposedCall, ToolOutcome};
+        const BOB: &str = "bob@corp.example";
+        const ALICE: &str = "alice@corp.example";
+        let dir = tempfile::tempdir().expect("a temp dir is creatable");
+        let path = dir.path().join("appa.toml");
+        std::fs::write(
+            &path,
+            format!(
+                r#"
+                [policy]
+                version = 2
+
+                [[policy.tool]]
+                name = "read_bob"
+                delta = {{ audience = ["{BOB}"] }}
+
+                [[policy.tool]]
+                name = "send"
+                parameters = {{ type = "object", properties = {{ to = {{ type = "string" }} }} }}
+                requires = {{ attention = ["blocked"], audience = {{ contains = ["$to"] }} }}
+                delta = {{}}
+
+                [externals]
+                timeout_ms = 1000
+                max_body_bytes = 4096
+                "#
+            ),
+        )
+        .expect("the fixture writes");
+        let runtime = Runtime::open(
+            Config::load(&path).expect("the fixture validates"),
+            dir.path().join("appa.db"),
+            None,
+        )
+        .expect("the deployment opens");
+        let root = TrajectoryId("cc:root".to_string());
+        let session = runtime.create_session(root.clone(), None).expect("a fresh id opens");
+        let call = |tool: &str, arguments: serde_json::Value| ProposedCall {
+            tool: tool.to_string(),
+            arguments: serde_json::value::to_raw_value(&arguments).expect("the arguments serialize"),
+            cwd: None,
+        };
+        let read = || call("read_bob", serde_json::json!({}));
+        session
+            .on_tool_call(read(), false)
+            .await
+            .expect("the narrowing is offered");
+        let quoted = runtime
+            .minted_offers(&root, &root)
+            .into_iter()
+            .next()
+            .expect("an offer");
+        let offer = runtime.resolve_in(&root, &quoted).expect("the quoted id resolves").0;
+        assert!(matches!(
+            session
+                .on_remedy(offer, crate::engine::RemedyArguments::default(), None, None)
+                .await,
+            Ok(crate::api::RemedyDecision::Authorized { .. })
+        ));
+        assert!(matches!(
+            session.on_tool_call(read(), false).await,
+            Ok(crate::api::ToolCallDecision::Allow { .. })
+        ));
+        session
+            .on_tool_result(
+                read(),
+                ToolOutcome::Success {
+                    body: OutcomeBody::Available("notes".to_string()),
+                },
+            )
+            .await
+            .expect("the result is admitted");
+        let send = call("send", serde_json::json!({ "to": ALICE }));
+        assert!(matches!(
+            session.on_tool_call(send, false).await,
+            Ok(crate::api::ToolCallDecision::Deny { ref offers, .. }) if offers.is_empty()
+        ));
+
+        for mode in [Mode::Baseline, Mode::Pseudonymized] {
+            let export = export(&runtime, &root, mode);
+            let causes: Vec<&Value> = export
+                .runtime_events
+                .iter()
+                .map(|entry| &entry.event)
+                .filter(|event| event["kind"] == "no_remedy")
+                .collect();
+            let [cause] = causes.as_slice() else {
+                panic!("one block had no remedy: {causes:?}");
+            };
+            let gaps = cause["gaps"].as_array().expect("the gaps are listed");
+            assert_eq!(gaps.len(), 2, "{cause}");
+            assert!(gaps.iter().any(|gap| gap.get("Attention").is_some()), "{cause}");
+            assert!(
+                gaps.iter()
+                    .any(|gap| gap.pointer("/Includes/recipients/Union/readers").is_some()),
+                "{cause}"
+            );
+            let document = serde_json::to_string(&export).expect("the export serializes");
+            for reader in [ALICE, BOB] {
+                assert!(!document.contains(reader), "{mode:?} carries {reader}: {cause}");
+            }
+        }
+        let projection = project(&runtime, &root, Mode::Pseudonymized, Budget::default());
+        assert!(projection.unclassified.is_empty(), "{:?}", projection.unclassified);
+    }
 }

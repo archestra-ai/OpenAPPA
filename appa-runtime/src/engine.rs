@@ -136,6 +136,9 @@ pub struct Feedback {
     pub review: Vec<PendingReview>,
     /// The fact a call was denied without, for the session to record.
     pub(crate) unobtained: Option<crate::events::Unobtained>,
+    /// The cause of a block no remedy lifts, for the session to record: the agent's text no
+    /// longer names it.
+    pub(crate) no_remedy: Option<crate::events::NoRemedy>,
 }
 
 /// One authority an offered plan consults, and the review as a person reads it — the
@@ -2486,6 +2489,12 @@ impl RuntimeEngine {
             display: Some(rendered.display),
             review,
             unobtained: None,
+            no_remedy: rendered.no_remedy.then(|| crate::events::NoRemedy {
+                tool: block.call.tool().as_str().to_string(),
+                gaps: block.block.raw.requirement_gaps.clone(),
+                narrowing: block.block.raw.narrowing.clone(),
+                unanswerable: block.block.unanswerable.clone(),
+            }),
         }
     }
 
@@ -4458,6 +4467,7 @@ impl UnresolvedAudience<'_> {
                     display: None,
                     review: Vec::new(),
                     unobtained: Some(fact),
+                    no_remedy: None,
                 }],
             }),
             UnresolvedAudience::Withheld(kind) => EngineDecision::deliver(Next::PresentToModel(
@@ -4683,6 +4693,7 @@ fn integrity_feedback(text: String) -> Feedback {
         display: None,
         review: Vec::new(),
         unobtained: None,
+        no_remedy: None,
     }
 }
 
@@ -4696,6 +4707,7 @@ fn deny_next(text: String, outcomes: Outcomes) -> Next {
             display: None,
             review: Vec::new(),
             unobtained: None,
+            no_remedy: None,
         }],
     }
 }
@@ -5909,6 +5921,8 @@ const NO_REMEDY_FEEDBACK: &str = "This session's policy does not allow this call
 struct RenderedBlock {
     text: String,
     display: RemedyDisplay,
+    /// Nothing the agent does lifts the block, so its text names no cause.
+    no_remedy: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -6160,6 +6174,7 @@ fn block_feedback_with_prior(
     RenderedBlock {
         text: lines.join("\n"),
         display,
+        no_remedy: no_continuation,
     }
 }
 

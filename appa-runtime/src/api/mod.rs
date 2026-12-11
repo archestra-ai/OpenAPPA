@@ -3307,6 +3307,21 @@ impl Runtime {
         }
     }
 
+    /// The causes of the blocks this family met with no remedy, oldest first: what the
+    /// agent's text no longer names.
+    #[cfg(feature = "daemon")]
+    pub(crate) fn no_remedy_causes(&self, root: &TrajectoryId) -> Vec<crate::events::NoRemedy> {
+        self.inner
+            .events(root)
+            .entries
+            .into_iter()
+            .filter_map(|entry| match entry.event {
+                crate::events::RuntimeEvent::NoRemedy(cause) => Some(cause),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// One trajectory's decisions, stripped for a report that leaves this machine.
     ///
     /// A read like [`Runtime::audit`]: it gates nothing and appends nothing. Unlike an audit

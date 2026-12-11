@@ -99,12 +99,27 @@ pub(crate) enum RuntimeEvent {
         operation: StoreOperation,
         class: appa_eventlog::StoreErrorClass,
     },
+    /// A call was blocked with no remedy. The agent's text names no cause, so this is where a
+    /// report finds it: the gaps the check found, the narrowing nothing settles, and the
+    /// built-in levels no membership source answers.
+    NoRemedy(NoRemedy),
     /// A call was refused unchecked: a fact its check needs was not obtained.
     Unobtained {
         #[serde(flatten)]
         fact: Unobtained,
         retry: appa_runtime_api::RetryHint,
     },
+}
+
+/// The cause of a block no remedy lifts, as the check and the planner found it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct NoRemedy {
+    pub(crate) tool: String,
+    pub(crate) gaps: Vec<appa_engine::check::Gap>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) narrowing: Option<appa_engine::check::Narrowing>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) unanswerable: Vec<appa_engine::label::ChainAudience>,
 }
 
 /// The fact a check could not obtain, by the source that owed it. Names are the policy's own;
@@ -408,6 +423,8 @@ impl RecordedEvent {
                     deployment, policy_key, ..
                 } => deployment.len() + policy_key.len(),
                 RuntimeEvent::StoreError { .. } => 0,
+                // Its readers come from the call's arguments, so it is measured, not counted.
+                RuntimeEvent::NoRemedy(cause) => serde_json::to_vec(cause).map_or(0, |bytes| bytes.len()),
                 RuntimeEvent::Unobtained { fact, .. } => match fact {
                     Unobtained::Annotator { name, .. }
                     | Unobtained::AudienceSource { name, .. }

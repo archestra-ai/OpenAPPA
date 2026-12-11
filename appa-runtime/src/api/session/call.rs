@@ -129,6 +129,10 @@ impl Session {
                             if let Some(fact) = entry.unobtained {
                                 self.inner.record(Some(&self.root), fact.event());
                             }
+                            if let Some(cause) = entry.no_remedy {
+                                self.inner
+                                    .record(Some(&self.root), crate::events::RuntimeEvent::NoRemedy(cause));
+                            }
                             Ok(ToolCallDecision::Deny {
                                 feedback: entry.text,
                                 outcomes: entry.outcomes,
@@ -646,6 +650,10 @@ impl Session {
                     tracing::debug!(trajectory = %self.trajectory.0, "call blocked");
                     if let Some(fact) = &entry.unobtained {
                         self.inner.record(Some(&self.root), fact.clone().event());
+                    }
+                    if let Some(cause) = &entry.no_remedy {
+                        self.inner
+                            .record(Some(&self.root), crate::events::RuntimeEvent::NoRemedy(cause.clone()));
                     }
                     Ok(ToolCallDecision::Deny {
                         feedback: entry.text.clone(),
