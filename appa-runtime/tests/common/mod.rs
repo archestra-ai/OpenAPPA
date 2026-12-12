@@ -439,14 +439,11 @@ pub async fn members_source() -> String {
     format!("{}/audience", serve(router).await)
 }
 
-/// The whole feedback for a block no action of the agent's can lift: the same text whatever
-/// caused it, naming no gap, mark, or policy key.
+/// The whole feedback for a block no action of the agent's can lift.
 pub fn no_remedy_feedback(tool: &str) -> String {
     format!(
-        "[appa] Blocked: {tool} cannot run.\n\nThis session's policy does not allow this call, and nothing available \
-         in this session can approve it. Do not retry it or reuse an earlier offer for it. Tell the user that the \
-         policy refused this part of the task and that only whoever administers the policy can change that. Finish \
-         any permitted work."
+        "[appa] Blocked: {tool} cannot run.\n\n{}",
+        appa_runtime::api::NO_REMEDY_FEEDBACK
     )
 }
 

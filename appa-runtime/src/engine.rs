@@ -134,11 +134,8 @@ pub struct Feedback {
     /// Every authority an offered plan would consult, with the review a person would read.
     /// The engine lists them all; the session keeps the ones whose backend is a person.
     pub review: Vec<PendingReview>,
-    /// The fact a call was denied without, for the session to record.
-    pub(crate) unobtained: Option<crate::events::Unobtained>,
-    /// The cause of a block no remedy lifts, for the session to record: the agent's text no
-    /// longer names it.
-    pub(crate) no_remedy: Option<crate::events::NoRemedy>,
+    /// What the session records beside the denial: a fact not obtained, or a block's cause.
+    pub(crate) recorded: Option<crate::events::RuntimeEvent>,
 }
 
 /// One authority an offered plan consults, and the review as a person reads it — the
@@ -2482,19 +2479,21 @@ impl RuntimeEngine {
             prior,
         );
         let review = self.pending_reviews(block, &offers);
+        let outcomes = block_outcomes(block);
         Feedback {
             text: rendered.text,
-            outcomes: block_outcomes(block),
+            recorded: matches!(outcomes, Outcomes::HardBlock).then(|| {
+                crate::events::RuntimeEvent::NoRemedy(crate::events::NoRemedy {
+                    tool: block.call.tool().as_str().to_string(),
+                    gaps: block.block.raw.requirement_gaps.clone(),
+                    narrowing: block.block.raw.narrowing.clone(),
+                    unanswerable: block.block.unanswerable.clone(),
+                })
+            }),
+            outcomes,
             offers: self.offered_remedies(block, offers.into_iter().map(|(offer, _)| offer).collect()),
             display: Some(rendered.display),
             review,
-            unobtained: None,
-            no_remedy: rendered.no_remedy.then(|| crate::events::NoRemedy {
-                tool: block.call.tool().as_str().to_string(),
-                gaps: block.block.raw.requirement_gaps.clone(),
-                narrowing: block.block.raw.narrowing.clone(),
-                unanswerable: block.block.unanswerable.clone(),
-            }),
         }
     }
 
@@ -4466,8 +4465,7 @@ impl UnresolvedAudience<'_> {
                     offers: Vec::new(),
                     display: None,
                     review: Vec::new(),
-                    unobtained: Some(fact),
-                    no_remedy: None,
+                    recorded: Some(fact.event()),
                 }],
             }),
             UnresolvedAudience::Withheld(kind) => EngineDecision::deliver(Next::PresentToModel(
@@ -4692,8 +4690,7 @@ fn integrity_feedback(text: String) -> Feedback {
         offers: Vec::new(),
         display: None,
         review: Vec::new(),
-        unobtained: None,
-        no_remedy: None,
+        recorded: None,
     }
 }
 
@@ -4706,8 +4703,7 @@ fn deny_next(text: String, outcomes: Outcomes) -> Next {
             offers: Vec::new(),
             display: None,
             review: Vec::new(),
-            unobtained: None,
-            no_remedy: None,
+            recorded: None,
         }],
     }
 }
@@ -5912,17 +5908,14 @@ fn display_plans(
         .collect()
 }
 
-/// What the agent reads for a block no action of its own can lift. It names no gap, mark,
-/// authority, or policy key: the operator finds those in the log.
-const NO_REMEDY_FEEDBACK: &str = "This session's policy does not allow this call, and nothing available in this \
-     session can approve it. Do not retry it or reuse an earlier offer for it. Tell the user that the policy refused \
-     this part of the task and that only whoever administers the policy can change that. Finish any permitted work.";
+/// The body of a block no action of the agent's can lift.
+pub const NO_REMEDY_FEEDBACK: &str = "The policy does not allow this call, and nothing in this session can approve \
+     it. Do not retry it or reuse an earlier offer. Tell the user that only the policy's administrator can change \
+     this, and continue with any permitted work.";
 
 struct RenderedBlock {
     text: String,
     display: RemedyDisplay,
-    /// Nothing the agent does lifts the block, so its text names no cause.
-    no_remedy: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -6103,11 +6096,7 @@ fn block_feedback_with_prior(
     // Name the call the way the model spelled it, never its arguments.
     let mut lines = Vec::new();
     if no_continuation {
-        // A planner that offers nothing has proven no action of the agent's can make this call
-        // pass: an agent-actionable gap (a `prior` effect a declared tool emits) always comes
-        // with its redispatch. The reasons are the policy's own vocabulary, which the agent can
-        // only misread as a fault, so they go to the operator's log instead of the agent.
-        tracing::info!(tool = %target, ?reasons, "a call was blocked with no remedy");
+        // An empty plan list proves no action of the agent's lifts the block, so it gets no reasons.
         reasons.clear();
         lines.push(format!("[appa] Blocked: {} cannot run.", terminal_safe(target)));
         lines.push(String::new());
@@ -6174,7 +6163,6 @@ fn block_feedback_with_prior(
     RenderedBlock {
         text: lines.join("\n"),
         display,
-        no_remedy: no_continuation,
     }
 }
 
@@ -7929,63 +7917,47 @@ mod tests {
         )
     }
 
-    /// A block nothing the agent does can lift reads the same whatever caused it: no reason
-    /// list, for the agent or for a person watching, and no remedy section.
+    /// A block nothing the agent does can lift names no reason, to the agent or a person watching.
     #[test]
     fn a_block_with_no_remedy_names_no_reason() {
         let policy = appa_policy::Config::from_toml_str("version = 2").expect("the policy compiles");
-        let causes = [
-            vec![Gap::Attention(MarkName::new("blocked"))],
-            vec![
-                Gap::Attention(MarkName::new("blocked")),
-                Gap::Prior(EffectKind::new("logged")),
-            ],
-            vec![Gap::TrustFloor {
-                required: Trust::new(2),
-                actual: Trust::new(0),
-            }],
-            vec![Gap::NoPrior(EffectKind::new("egress"))],
-        ];
-        for requirement_gaps in causes {
-            let planned = PlannedBlock {
-                unanswerable: vec![appa_engine::label::ChainAudience::Internal],
-                raw: RawBlock {
-                    requirement_gaps,
-                    narrowing: None,
-                },
-                plans: vec![],
-                fork_advice: Some(super::ForkAdvice::SameLabel),
-                narrowing_impact: None,
-            };
-            let rendered = block_feedback(
-                &planned,
-                &[],
-                policy.engine().registry(),
-                &ReturnBounds {
-                    label: appa_engine::label::Label::top(),
-                    lowest: Trust::new(0),
-                    lowest_self: None,
-                },
-                ToolNaming::AsAuthored,
-                "deploy",
-                None,
-                &EmbeddedPresentationOptions::default(),
-            );
-            assert_eq!(
-                rendered.text,
-                "[appa] Blocked: deploy cannot run.\n\nThis session's policy does not allow this call, and nothing \
-                 available in this session can approve it. Do not retry it or reuse an earlier offer for it. Tell \
-                 the user that the policy refused this part of the task and that only whoever administers the \
-                 policy can change that. Finish any permitted work."
-            );
-            assert_eq!(
-                rendered.display,
-                super::RemedyDisplay {
-                    reasons: Vec::new(),
-                    plans: Vec::new()
-                }
-            );
-        }
+        let planned = PlannedBlock {
+            unanswerable: vec![appa_engine::label::ChainAudience::Internal],
+            raw: RawBlock {
+                requirement_gaps: vec![Gap::Attention(MarkName::new("blocked"))],
+                narrowing: None,
+            },
+            plans: vec![],
+            fork_advice: Some(super::ForkAdvice::SameLabel),
+            narrowing_impact: None,
+        };
+        let rendered = block_feedback(
+            &planned,
+            &[],
+            policy.engine().registry(),
+            &ReturnBounds {
+                label: appa_engine::label::Label::top(),
+                lowest: Trust::new(0),
+                lowest_self: None,
+            },
+            ToolNaming::AsAuthored,
+            "deploy",
+            None,
+            &EmbeddedPresentationOptions::default(),
+        );
+        assert_eq!(
+            rendered.text,
+            "[appa] Blocked: deploy cannot run.\n\nThe policy does not allow this call, and nothing in this session \
+             can approve it. Do not retry it or reuse an earlier offer. Tell the user that only the policy's \
+             administrator can change this, and continue with any permitted work."
+        );
+        assert_eq!(
+            rendered.display,
+            super::RemedyDisplay {
+                reasons: Vec::new(),
+                plans: Vec::new()
+            }
+        );
     }
 
     #[test]
@@ -8019,7 +7991,7 @@ mod tests {
                     ],
                     narrowing: None,
                 },
-                // A block with no remedy names no reason at all, so a redispatch keeps it listed.
+                // A remedy keeps the reasons listed.
                 plans: vec![logging_first()],
                 fork_advice: None,
                 narrowing_impact: None,
@@ -8060,7 +8032,7 @@ mod tests {
                     requirement_gaps: vec![Gap::Includes { recipients }],
                     narrowing: None,
                 },
-                // A block with no remedy names no reason at all, so a redispatch keeps it listed.
+                // A remedy keeps the reasons listed.
                 plans: vec![logging_first()],
                 fork_advice: None,
                 narrowing_impact: None,

@@ -19,7 +19,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub use crate::engine::{
-    AuditEntry, AuditEvent, AuditLabel, DispatchOutcome, LabelSpelling, RemedyArguments, TrajectoryStatus,
+    AuditEntry, AuditEvent, AuditLabel, DispatchOutcome, LabelSpelling, NO_REMEDY_FEEDBACK, RemedyArguments,
+    TrajectoryStatus,
 };
 pub use crate::events::{ExternalOutcome, ExternalRole, NoAnswerClass};
 pub use crate::external::Diagnostics;
@@ -3307,8 +3308,7 @@ impl Runtime {
         }
     }
 
-    /// The causes of the blocks this family met with no remedy, oldest first: what the
-    /// agent's text no longer names.
+    /// The causes of this family's blocks with no remedy, oldest first.
     #[cfg(feature = "daemon")]
     pub(crate) fn no_remedy_causes(&self, root: &TrajectoryId) -> Vec<crate::events::NoRemedy> {
         self.inner

@@ -695,8 +695,7 @@ async fn propose(runtime: &Runtime, actor: &Actor, call: ProposedCall) -> Propos
     let earlier = runtime.no_remedy_causes(&actor.root).len();
     match hooks::handle(runtime, event).await {
         HookDecision::AllowCall { .. } => Proposed::Allowed(call),
-        // The agent's text for a block with no remedy names no cause; the policy author
-        // reading a mismatch needs it, so it is read back from what the runtime recorded.
+        // The text names no cause; the policy author reads it from the recorded block.
         HookDecision::DenyCall {
             feedback,
             offers,
@@ -1400,8 +1399,7 @@ mod tests {
         assert_ne!(first_root(), first_root());
     }
 
-    /// A block with no remedy tells the agent no cause, so the mismatch reads it back from the
-    /// recorded block: the policy author still sees which requirement refused the call.
+    /// A mismatch on a block with no remedy names the recorded cause.
     #[tokio::test]
     async fn an_unexpected_block_with_no_remedy_names_its_cause() {
         let dir = tempfile::tempdir().expect("a temp dir");

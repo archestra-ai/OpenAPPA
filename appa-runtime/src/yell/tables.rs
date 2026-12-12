@@ -1073,8 +1073,7 @@ static POLICY_PUBLISHED_EVENT: Table = Table {
     ],
 };
 
-/// A block's cause in the engine's own shapes: the gap table tokenizes marks and effects as
-/// the facts do, and a literal reader is tokenized in both modes.
+/// A block's cause, through the same gap and narrowing tables as the facts.
 static NO_REMEDY_EVENT: Table = Table {
     name: "RuntimeEvent::NoRemedy",
     entries: &[

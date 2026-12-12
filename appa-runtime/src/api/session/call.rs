@@ -126,12 +126,8 @@ impl Session {
                         Ok(Some(_)) => one().await,
                         Err(error) => Err(error),
                         Ok(None) => {
-                            if let Some(fact) = entry.unobtained {
-                                self.inner.record(Some(&self.root), fact.event());
-                            }
-                            if let Some(cause) = entry.no_remedy {
-                                self.inner
-                                    .record(Some(&self.root), crate::events::RuntimeEvent::NoRemedy(cause));
+                            if let Some(event) = entry.recorded {
+                                self.inner.record(Some(&self.root), event);
                             }
                             Ok(ToolCallDecision::Deny {
                                 feedback: entry.text,
@@ -648,12 +644,8 @@ impl Session {
                 }
                 ([], [entry]) => {
                     tracing::debug!(trajectory = %self.trajectory.0, "call blocked");
-                    if let Some(fact) = &entry.unobtained {
-                        self.inner.record(Some(&self.root), fact.clone().event());
-                    }
-                    if let Some(cause) = &entry.no_remedy {
-                        self.inner
-                            .record(Some(&self.root), crate::events::RuntimeEvent::NoRemedy(cause.clone()));
+                    if let Some(event) = &entry.recorded {
+                        self.inner.record(Some(&self.root), event.clone());
                     }
                     Ok(ToolCallDecision::Deny {
                         feedback: entry.text.clone(),

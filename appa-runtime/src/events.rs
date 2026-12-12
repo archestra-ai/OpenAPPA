@@ -55,7 +55,7 @@ const ELISION: &str = "…";
 /// Every variant is a closed shape. Nothing here holds a free-form message: a report built
 /// from these events is sent off the machine, and prose is how names, paths and addresses
 /// escape a projection that has otherwise classified every field.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum RuntimeEvent {
     /// A hook arrived and was answered.
@@ -99,9 +99,7 @@ pub(crate) enum RuntimeEvent {
         operation: StoreOperation,
         class: appa_eventlog::StoreErrorClass,
     },
-    /// A call was blocked with no remedy. The agent's text names no cause, so this is where a
-    /// report finds it: the gaps the check found, the narrowing nothing settles, and the
-    /// built-in levels no membership source answers.
+    /// A call was blocked with no remedy, and why.
     NoRemedy(NoRemedy),
     /// A call was refused unchecked: a fact its check needs was not obtained.
     Unobtained {
@@ -423,7 +421,7 @@ impl RecordedEvent {
                     deployment, policy_key, ..
                 } => deployment.len() + policy_key.len(),
                 RuntimeEvent::StoreError { .. } => 0,
-                // Its readers come from the call's arguments, so it is measured, not counted.
+                // Its readers come from the call's arguments: measured, not counted.
                 RuntimeEvent::NoRemedy(cause) => serde_json::to_vec(cause).map_or(0, |bytes| bytes.len()),
                 RuntimeEvent::Unobtained { fact, .. } => match fact {
                     Unobtained::Annotator { name, .. }
