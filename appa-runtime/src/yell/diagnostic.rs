@@ -1362,4 +1362,52 @@ mod tests {
             Some(&Value::from(raw.len() as u64))
         );
     }
+
+    /// A block with no remedy reports its cause, with each literal reader tokenized in either mode.
+    #[tokio::test]
+    async fn a_block_with_no_remedy_reports_its_cause() {
+        const POLICY: &str = r#"
+            [policy]
+            version = 2
+            [[policy.tool]]
+            name = "send"
+            requires = { audience = { contains = ["$to"] } }
+            delta = {}
+            [policy.deployment]
+            starting_label = { audience = ["bob@corp.example"] }
+        "#;
+        let dir = tempfile::tempdir().expect("a temp dir is creatable");
+        let path = dir.path().join("appa.toml");
+        std::fs::write(&path, POLICY).expect("the fixture writes");
+        let config = Config::load(&path).expect("the fixture validates");
+        let runtime = Runtime::open(config, dir.path().join("appa.db"), None).expect("the deployment opens");
+        let root = TrajectoryId("cc:root".to_string());
+        let session = runtime.create_session(root.clone(), None).expect("a fresh id opens");
+        let send = crate::api::ProposedCall {
+            tool: "send".to_string(),
+            arguments: crate::api::raw(serde_json::json!({ "to": "alice@corp.example" })),
+            cwd: None,
+        };
+        assert!(matches!(
+            session.on_tool_call(send, false).await,
+            Ok(crate::api::ToolCallDecision::Deny { ref offers, .. }) if offers.is_empty()
+        ));
+
+        for mode in [Mode::Baseline, Mode::Pseudonymized] {
+            let export = export(&runtime, &root, mode);
+            let cause = export
+                .runtime_events
+                .iter()
+                .find(|entry| entry.event["kind"] == "no_remedy")
+                .expect("the block's cause is reported");
+            assert!(
+                cause
+                    .event
+                    .pointer("/gaps/0/Includes/recipients/Union/readers/0")
+                    .is_some()
+            );
+            let document = serde_json::to_string(&export).expect("the export serializes");
+            assert!(!document.contains("@corp.example"), "{mode:?}: {document}");
+        }
+    }
 }

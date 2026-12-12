@@ -302,9 +302,11 @@ async fn the_file_tracker_battery_routes_file_tools_and_bash_to_the_tracker_and_
         else {
             panic!("{tool} is refused")
         };
-        assert!(
-            feedback.contains("requires attention: blocked") && !feedback.contains("execute_remedy_plan"),
-            "{tool}: {feedback}"
+        // The reserved `blocked` mark is the policy's own word: the agent reads a plain refusal.
+        assert_eq!(
+            feedback,
+            common::no_remedy_feedback(&format!("host/claude-code/{tool}")),
+            "{tool}"
         );
     }
     // Claude Code without `clappa`'s preload sends Bash without the three lists: nothing the

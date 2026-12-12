@@ -134,8 +134,8 @@ pub struct Feedback {
     /// Every authority an offered plan would consult, with the review a person would read.
     /// The engine lists them all; the session keeps the ones whose backend is a person.
     pub review: Vec<PendingReview>,
-    /// The fact a call was denied without, for the session to record.
-    pub(crate) unobtained: Option<crate::events::Unobtained>,
+    /// What the session records beside the denial: a fact not obtained, or a block's cause.
+    pub(crate) recorded: Option<crate::events::RuntimeEvent>,
 }
 
 /// One authority an offered plan consults, and the review as a person reads it — the
@@ -2479,13 +2479,21 @@ impl RuntimeEngine {
             prior,
         );
         let review = self.pending_reviews(block, &offers);
+        let outcomes = block_outcomes(block);
         Feedback {
             text: rendered.text,
-            outcomes: block_outcomes(block),
+            recorded: matches!(outcomes, Outcomes::HardBlock).then(|| {
+                crate::events::RuntimeEvent::NoRemedy(crate::events::NoRemedy {
+                    tool: block.call.tool().as_str().to_string(),
+                    gaps: block.block.raw.requirement_gaps.clone(),
+                    narrowing: block.block.raw.narrowing.clone(),
+                    unanswerable: block.block.unanswerable.clone(),
+                })
+            }),
+            outcomes,
             offers: self.offered_remedies(block, offers.into_iter().map(|(offer, _)| offer).collect()),
             display: Some(rendered.display),
             review,
-            unobtained: None,
         }
     }
 
@@ -4457,7 +4465,7 @@ impl UnresolvedAudience<'_> {
                     offers: Vec::new(),
                     display: None,
                     review: Vec::new(),
-                    unobtained: Some(fact),
+                    recorded: Some(fact.event()),
                 }],
             }),
             UnresolvedAudience::Withheld(kind) => EngineDecision::deliver(Next::PresentToModel(
@@ -4682,7 +4690,7 @@ fn integrity_feedback(text: String) -> Feedback {
         offers: Vec::new(),
         display: None,
         review: Vec::new(),
-        unobtained: None,
+        recorded: None,
     }
 }
 
@@ -4695,7 +4703,7 @@ fn deny_next(text: String, outcomes: Outcomes) -> Next {
             offers: Vec::new(),
             display: None,
             review: Vec::new(),
-            unobtained: None,
+            recorded: None,
         }],
     }
 }
@@ -5897,6 +5905,11 @@ fn display_plans(
         .collect()
 }
 
+/// The body of a block no action of the agent's can lift.
+pub const NO_REMEDY_FEEDBACK: &str = "The policy does not allow this call, and nothing in this session can approve \
+     it. Do not retry it or reuse an earlier offer. Tell the user that only the policy's administrator can change \
+     this, and continue with any permitted work.";
+
 struct RenderedBlock {
     text: String,
     display: RemedyDisplay,
@@ -6053,25 +6066,21 @@ fn block_feedback(
     }
 
     // Name the call the way the model spelled it, never its arguments.
-    let mut lines = vec![
-        if no_continuation {
-            format!("[appa] Blocked: {} cannot run.", terminal_safe(target))
-        } else {
-            format!("[appa] Blocked: {} cannot run yet.", terminal_safe(target))
-        },
-        String::new(),
-        "Why:".to_string(),
-    ];
-    lines.extend(reasons.iter().map(|reason| format!("  - {reason}")));
-
+    let mut lines = Vec::new();
     if no_continuation {
+        // An empty plan list proves no action of the agent's lifts the block, so it gets no reasons.
+        reasons.clear();
+        lines.push(format!("[appa] Blocked: {} cannot run.", terminal_safe(target)));
         lines.push(String::new());
-        lines.push(
-            "No remedy is offered for this call in the current state. Do not retry this flow or reuse an earlier \
-             offer for it. Tell the user that the policy refused this part of the task, and finish any permitted work."
-                .to_string(),
-        );
-    } else if !remedies.is_empty() {
+        lines.push(NO_REMEDY_FEEDBACK.to_string());
+    } else {
+        lines.push(format!("[appa] Blocked: {} cannot run yet.", terminal_safe(target)));
+        lines.push(String::new());
+        lines.push("Why:".to_string());
+        lines.extend(reasons.iter().map(|reason| format!("  - {reason}")));
+    }
+
+    if !remedies.is_empty() {
         lines.push(String::new());
         lines.push("Continue:".to_string());
         lines.extend(remedies);
@@ -7884,6 +7893,56 @@ mod tests {
         assert!(!render(None).contains("Report:"));
     }
 
+    fn logging_first() -> RemedyPlan {
+        RemedyPlan::Redispatch(
+            appa_engine::plan::RedispatchPlan::new(ToolName::new("log"), vec![Gap::Prior(EffectKind::new("logged"))])
+                .expect("a prior gap is one of the redispatch shapes"),
+        )
+    }
+
+    /// A block nothing the agent does can lift names no reason, to the agent or a person watching.
+    #[test]
+    fn a_block_with_no_remedy_names_no_reason() {
+        let policy = appa_policy::Config::from_toml_str("version = 2").expect("the policy compiles");
+        let planned = PlannedBlock {
+            unanswerable: vec![appa_engine::label::ChainAudience::Internal],
+            raw: RawBlock {
+                requirement_gaps: vec![Gap::Attention(MarkName::new("blocked"))],
+                narrowing: None,
+            },
+            plans: vec![],
+            fork_advice: Some(super::ForkAdvice::SameLabel),
+            narrowing_impact: None,
+        };
+        let rendered = block_feedback(
+            &planned,
+            &[],
+            policy.engine().registry(),
+            &ReturnBounds {
+                label: appa_engine::label::Label::top(),
+                lowest: Trust::new(0),
+                lowest_self: None,
+            },
+            ToolNaming::AsAuthored,
+            "deploy",
+            None,
+            &EmbeddedPresentationOptions::default(),
+        );
+        assert_eq!(
+            rendered.text,
+            "[appa] Blocked: deploy cannot run.\n\nThe policy does not allow this call, and nothing in this session \
+             can approve it. Do not retry it or reuse an earlier offer. Tell the user that only the policy's \
+             administrator can change this, and continue with any permitted work."
+        );
+        assert_eq!(
+            rendered.display,
+            super::RemedyDisplay {
+                reasons: Vec::new(),
+                plans: Vec::new()
+            }
+        );
+    }
+
     #[test]
     fn block_explains_when_fresh_review_cannot_cover_public_audience_expansion() {
         let feedback = |audience_reviewable: bool| {
@@ -7911,10 +7970,12 @@ mod tests {
                             recipients: DeclaredAudience::Public,
                         },
                         Gap::Attention(MarkName::new("hitl")),
+                        Gap::Prior(EffectKind::new("logged")),
                     ],
                     narrowing: None,
                 },
-                plans: vec![],
+                // A remedy keeps the reasons listed.
+                plans: vec![logging_first()],
                 fork_advice: None,
                 narrowing_impact: None,
             };
@@ -7955,7 +8016,8 @@ mod tests {
                     requirement_gaps: vec![Gap::Includes { recipients }],
                     narrowing: None,
                 },
-                plans: vec![],
+                // A remedy keeps the reasons listed.
+                plans: vec![logging_first()],
                 fork_advice: None,
                 narrowing_impact: None,
             };
@@ -7974,10 +8036,10 @@ mod tests {
                 &EmbeddedPresentationOptions::default(),
                 PriorGuidance::default(),
             )
-            .text
-            .lines()
-            .filter(|line| line.starts_with("  - "))
-            .map(str::to_string)
+            .display
+            .reasons
+            .iter()
+            .map(|reason| format!("  - {reason}"))
             .collect::<Vec<_>>()
         };
         let readers = |ids: &[&str]| DeclaredAudience::restricted(ids.iter().map(|id| ReaderId::new(*id)));

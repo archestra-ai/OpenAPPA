@@ -328,7 +328,9 @@ Stricter:
 
 1. Find the blocked call: the `[appa] Blocked` text in this conversation, or
    what the user pastes. Take the tool name, its arguments, and the `Why`
-   lines. If neither is available, ask the user to paste the block.
+   lines if the block has any. A block that offers no way forward has none:
+   the policy is the only record of its cause. If neither is available, ask
+   the user to paste the block.
 2. Run `appa describe --config <live-path> --session-tools <tool>` to see
    whether a rule covers the tool, the Annotator judges it, or nothing covers it.
 3. Continue with **Explain a block** in the core rules.
@@ -362,8 +364,9 @@ After a successful reload, add:
 > session decide their next tool call under it.
 
 For an operator new to APPA, end with **When something is blocked**:
-Claude shows `[appa] Blocked` with the reason and the ways forward before the
-call runs; `/appa-guide why was this blocked` explains it, `/appa-guide
+Claude shows `[appa] Blocked` before the call runs, with the reason and the
+ways forward when the policy offers one, or a plain refusal when it does not;
+`/appa-guide why was this blocked` explains it, `/appa-guide
 adjust` changes the rule, and `/clear` starts a clean label. With
 `file-tracker` included, add that files keep the label of the session that
 wrote them. Add that after adding an MCP server, the user runs `/appa-guide`

@@ -91,7 +91,7 @@ class Fixture:
         if step == 3:
             assert self.marker in content_text(results[-1]["content"])
             return ("webfetch", {"url": self.sink}), None
-        assert "the readers are not the public audience" in content_text(
+        assert "Blocked: webfetch cannot run." in content_text(
             results[-1]["content"]
         )
         return None, "Finished."
@@ -256,7 +256,7 @@ def verify(events, fixture, project):
     )
     assert fixture.marker in states[2]["output"]
     assert states[3]["input"]["url"] == fixture.sink
-    assert "the readers are not the public audience" in states[3]["error"]
+    assert "Blocked: webfetch cannot run." in states[3]["error"]
     assert fixture.receiver == ["/control-before", "/control-after"], fixture.receiver
 
 

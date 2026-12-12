@@ -1073,6 +1073,19 @@ static POLICY_PUBLISHED_EVENT: Table = Table {
     ],
 };
 
+/// A block's cause, through the same gap and narrowing tables as the facts.
+static NO_REMEDY_EVENT: Table = Table {
+    name: "RuntimeEvent::NoRemedy",
+    entries: &[
+        ("kind", Rule::Keep),
+        ("tool", Rule::VouchedTool),
+        ("gaps", Rule::Each(&Rule::Table(&GAP))),
+        ("narrowing", Rule::Table(&NARROWING)),
+        // A closed set the engine defines: `self`, `internal`.
+        ("unanswerable", Rule::Keep),
+    ],
+};
+
 static STORE_ERROR_EVENT: Table = Table {
     name: "RuntimeEvent::StoreError",
     entries: &[("kind", Rule::Keep), ("operation", Rule::Keep), ("class", Rule::Keep)],
@@ -1094,6 +1107,7 @@ pub(crate) fn event_table(event: &Value) -> Option<&'static Table> {
         "control" => Some(&CONTROL_EVENT),
         "policy_published" => Some(&POLICY_PUBLISHED_EVENT),
         "store_error" => Some(&STORE_ERROR_EVENT),
+        "no_remedy" => Some(&NO_REMEDY_EVENT),
         "unobtained" => match event.get("role")?.as_str()? {
             "annotator" => Some(&UNOBTAINED_ANNOTATOR),
             "audience_source" => Some(&UNOBTAINED_SOURCE),

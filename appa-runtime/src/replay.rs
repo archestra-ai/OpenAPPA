@@ -692,8 +692,26 @@ async fn propose(runtime: &Runtime, actor: &Actor, call: ProposedCall) -> Propos
         ruling: None,
         declares: None,
     };
+    let earlier = runtime.no_remedy_causes(&actor.root).len();
     match hooks::handle(runtime, event).await {
         HookDecision::AllowCall { .. } => Proposed::Allowed(call),
+        // The text names no cause; the policy author reads it from the recorded block.
+        HookDecision::DenyCall {
+            feedback,
+            offers,
+            outcomes: Some(Outcomes::HardBlock),
+            ..
+        } => {
+            let causes = runtime.no_remedy_causes(&actor.root);
+            let feedback = match causes.get(earlier..) {
+                Some([.., cause]) => format!(
+                    "{feedback}\ncause: {}",
+                    serde_json::to_string(cause).expect("a block's cause serializes")
+                ),
+                _ => feedback,
+            };
+            Proposed::Denied { feedback, offers }
+        }
         // A fact the check could not obtain leaves the step unjudged, never a deny.
         HookDecision::DenyCall {
             feedback,
@@ -1379,6 +1397,34 @@ mod tests {
                 .expect("the child prints its root")
         };
         assert_ne!(first_root(), first_root());
+    }
+
+    /// A mismatch on a block with no remedy names the recorded cause.
+    #[tokio::test]
+    async fn an_unexpected_block_with_no_remedy_names_its_cause() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let runtime = runtime(
+            &dir,
+            "[[policy.tool]]\nname = \"mcp/files/read\"\nrequires = { attention = [\"blocked\"] }\ndelta = {}\n",
+        );
+        let trace = parsed("mcp/files/read {}\nexpect allow\n").expect("the trace parses");
+        let root = trace.root();
+        let report = run_trace(&runtime, &trace, root).await;
+        let StepOutcome::Mismatch {
+            feedback: Some(feedback),
+            ..
+        } = &report.steps[0].outcome
+        else {
+            panic!("the block mismatches: {:?}", report.steps[0].outcome);
+        };
+        let cause = feedback
+            .lines()
+            .find_map(|line| line.strip_prefix("cause: "))
+            .expect("the mismatch names the cause");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(cause).expect("the cause is JSON"),
+            serde_json::json!({ "tool": "mcp/files/read", "gaps": [{ "Attention": "blocked" }] })
+        );
     }
 
     /// An allow that the step did not expect is the mismatch, decided before any result: the

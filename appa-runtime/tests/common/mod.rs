@@ -439,6 +439,14 @@ pub async fn members_source() -> String {
     format!("{}/audience", serve(router).await)
 }
 
+/// The whole feedback for a block no action of the agent's can lift.
+pub fn no_remedy_feedback(tool: &str) -> String {
+    format!(
+        "[appa] Blocked: {tool} cannot run.\n\n{}",
+        appa_runtime::api::NO_REMEDY_FEEDBACK
+    )
+}
+
 pub fn audit_len(runtime: &Runtime) -> usize {
     runtime.audit(&root()).expect("the audit reads").len()
 }
