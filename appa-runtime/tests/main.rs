@@ -46,6 +46,7 @@ mod kagent_fixture_wire;
 mod kagent_returns;
 mod launchdarkly_policy;
 mod linear_policy;
+mod logbrew_policy;
 mod marketplace;
 // Drives the server stack: without `daemon` there is nothing to drive.
 #[cfg(feature = "daemon")]
