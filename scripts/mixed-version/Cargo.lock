@@ -19,7 +19,6 @@ dependencies = [
  "serde_json_canonicalizer",
  "sha2",
  "thiserror",
- "tracing",
 ]
 
 [[package]]

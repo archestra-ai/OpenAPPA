@@ -191,13 +191,6 @@ impl Scope {
         self.tags.is_empty() || self.tags.iter().any(|t| call_tags.contains(t))
     }
 
-    /// Does this scope cover every value `other` covers? Unscoped covers every
-    /// scope; otherwise coverage is tag-set superset — a scoped component never covers an
-    /// unscoped one.
-    pub fn covers_scope(&self, other: &Scope) -> bool {
-        self.tags.is_empty() || (!other.tags.is_empty() && other.tags.iter().all(|t| self.tags.contains(t)))
-    }
-
     pub fn is_unscoped(&self) -> bool {
         self.tags.is_empty()
     }
