@@ -355,6 +355,22 @@ name = "mcp/archestra/delete_workspace"
 delta = {}
 requires = { trust = "trusted" }
 
+# --- agent channels: an agent reads and posts only in its own messaging
+# channels (a Slack channel its bot was added to, its Jira bot's projects, a
+# Telegram group assigned to it), never in direct messages. A read returns
+# what anyone in the channel wrote. A post reaches only those channels'
+# members, so it requires data sharable with internal but not trusted data:
+# an unattended run can read its channel and answer there ---
+
+[[policy.tool]]
+name = "mcp/archestra/read_channel_messages"
+delta = { audience = ["internal"], trust = "suspicious" }
+
+[[policy.tool]]
+name = "mcp/archestra/post_channel_message"
+delta = {}
+requires = { audience = { contains = ["internal"] } }
+
 # --- scheduled tasks: a schedule's message runs later, unattended, as its
 # actor. A run's transcript quotes every tool result the run read ---
 
