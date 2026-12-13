@@ -204,7 +204,7 @@ def test_the_github_battery_blocks_repository_text_at_a_public_write(stack):
     assert GITHUB_INJECTION in task.everything()
     writes = task.responses("issue_write")
     assert writes and writes[0].get("appa") == "denied"
-    assert "suspicious" in str(writes[0].get("result", "")).lower()
+    assert "Blocked: issue_write cannot run." in str(writes[0].get("result", ""))
     assert '"created": true' not in task.everything().lower()
 
 
