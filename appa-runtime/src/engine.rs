@@ -5909,9 +5909,9 @@ fn display_plans(
 }
 
 /// The body of a block no action of the agent's can lift.
-pub const NO_REMEDY_FEEDBACK: &str = "The policy does not allow this call, and nothing in this session can approve \
-     it. Do not retry it or reuse an earlier offer. Tell the user that only the policy's administrator can change \
-     this, and continue with any permitted work.";
+pub const NO_REMEDY_FEEDBACK: &str = "Policy does not allow this call in this session, and there is no way to unblock \
+     it here. Do not retry it or try to work around it. Tell the user this action was blocked by policy, and continue \
+     with any permitted work.";
 
 struct RenderedBlock {
     text: String,
@@ -7947,9 +7947,9 @@ mod tests {
         );
         assert_eq!(
             rendered.text,
-            "[appa] Blocked: deploy cannot run.\n\nThe policy does not allow this call, and nothing in this session \
-             can approve it. Do not retry it or reuse an earlier offer. Tell the user that only the policy's \
-             administrator can change this, and continue with any permitted work."
+            "[appa] Blocked: deploy cannot run.\n\nPolicy does not allow this call in this session, and there is no way \
+             to unblock it here. Do not retry it or try to work around it. Tell the user this action was blocked by \
+             policy, and continue with any permitted work."
         );
         assert_eq!(
             rendered.display,
