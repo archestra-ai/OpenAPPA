@@ -1,5 +1,5 @@
 use crate::common;
-use common::{actor, last_offer, no_remedy_feedback, propose, ran, raw, root};
+use common::{actor, last_offer, propose, ran, raw, root};
 
 use std::sync::Arc;
 
@@ -207,11 +207,11 @@ async fn without_a_principal_an_unsourced_self_denies_as_a_policy_gap() {
     assert_eq!(start(&runtime, None).await, HookDecision::Ack);
     narrow_to_self(&runtime).await;
 
-    let HookDecision::DenyCall { feedback, offers, .. } = propose(&runtime, send(ALICE)).await else {
+    let HookDecision::DenyCall { offers, outcomes, .. } = propose(&runtime, send(ALICE)).await else {
         panic!("the send is denied");
     };
-    assert_eq!(feedback, no_remedy_feedback("send"));
     assert!(offers.is_empty());
+    assert_eq!(outcomes, Some(Outcomes::HardBlock));
 }
 
 #[tokio::test]

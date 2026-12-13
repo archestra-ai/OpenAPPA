@@ -5906,7 +5906,7 @@ fn display_plans(
 }
 
 /// The body of a block no action of the agent's can lift.
-pub const NO_REMEDY_FEEDBACK: &str = "Policy does not allow this call in this session, and there is no way to unblock \
+pub(crate) const NO_REMEDY_FEEDBACK: &str = "Policy does not allow this call in this session, and there is no way to unblock \
      it here. Do not retry it or try to work around it. Tell the user this action was blocked by policy, and continue \
      with any permitted work.";
 

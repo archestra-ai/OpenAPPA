@@ -15,7 +15,7 @@ use appa_eventlog::{Backend, LogStore};
 use appa_runtime::api::{AuditEntry, AuditEvent, RemedyOutcome, Runtime};
 use appa_runtime::config::{Config, HostDefaults};
 use appa_runtime::hooks;
-use appa_runtime_api::{Actor, HookDecision, HookEvent, ProposedCall, RetryHint, TrajectoryId};
+use appa_runtime_api::{Actor, HookDecision, HookEvent, Outcomes, ProposedCall, RetryHint, TrajectoryId};
 use axum::Router;
 use axum::extract::State;
 use axum::routing::post;
@@ -224,7 +224,10 @@ async fn batch_consults_overlap_and_one_failed_answer_only_refuses_its_call() {
     assert!(
         matches!(
             &decisions[1].decision,
-            HookDecision::DenyCall { feedback, .. } if feedback.contains("annotator classifier gave no answer")
+            HookDecision::DenyCall {
+                outcomes: Some(Outcomes::MissingFact(_)),
+                ..
+            }
         ),
         "{decisions:?}"
     );

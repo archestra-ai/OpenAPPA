@@ -496,20 +496,22 @@ async fn delegation_guidance_leads_to_a_floor_that_admits_the_private_read_befor
     replay(&incompatible, &events[..1]).await;
     let (status, answer) = call(&incompatible, &as_root(read.clone())).await;
     assert_eq!(status, 200);
-    let guidance = answer["hookSpecificOutput"]["permissionDecisionReason"]
-        .as_str()
-        .expect("the root's narrowing block carries delegation guidance");
-    assert!(
-        guidance.contains("floor"),
-        "the guidance points at a return floor: {guidance}"
+    assert_eq!(
+        answer["hookSpecificOutput"]["permissionDecision"], "deny",
+        "the root's read is held for its narrowing: {answer}"
     );
 
-    let HookDecision::DenyCall { feedback, .. } = hooks::handle(&incompatible, parsed(&spawn)).await else {
+    let HookDecision::DenyCall {
+        offers: declarations, ..
+    } = hooks::handle(&incompatible, parsed(&spawn)).await
+    else {
         panic!("the spawn asks for its return declaration");
     };
     assert!(
-        feedback.contains("label: {}, return_schema: {type: \"object\", ...}"),
-        "the attestation route keeps this session's audience unless lowered: {feedback}"
+        declarations
+            .iter()
+            .any(|offer| offer.returns == Some(sanitized("attest-schema"))),
+        "the spawn offers the attestation route: {declarations:?}"
     );
 
     declare_spawn(&incompatible, &spawn, sanitized("attest-schema"), attested_at(None)).await;
@@ -531,7 +533,6 @@ async fn delegation_guidance_leads_to_a_floor_that_admits_the_private_read_befor
         offers(reason).is_empty(),
         "attestation does not unbind the public audience floor: {reason}"
     );
-    assert!(reason.contains("delegate"), "delegation remains available: {reason}");
 
     let compatible = make_runtime();
     replay(&compatible, &events[..1]).await;

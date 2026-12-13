@@ -4,8 +4,8 @@
 use crate::common;
 
 use appa_runtime::api::{AuditEvent, RemedyOutcome, Runtime};
-use appa_runtime_api::{HookDecision, ProposedCall};
-use common::{actor, battery_runtime, no_remedy_feedback, offer_of, propose, ran, raw, root, serve};
+use appa_runtime_api::{HookDecision, Outcomes, ProposedCall};
+use common::{actor, battery_runtime, offer_of, propose, ran, raw, root, serve};
 use std::sync::Arc;
 
 fn call(tool: &str, args: serde_json::Value) -> ProposedCall {
@@ -32,8 +32,8 @@ fn structured_write(tool: &str) -> ProposedCall {
 /// The offer must not ask a reviewer: this helper runs only what needs no review.
 async fn accept_and_run(runtime: &Arc<Runtime>, call: ProposedCall) {
     let decision = propose(runtime, call.clone()).await;
-    if let HookDecision::DenyCall { feedback, .. } = &decision {
-        assert!(!feedback.contains("approval"), "{}: {feedback}", call.tool);
+    if let HookDecision::DenyCall { review, .. } = &decision {
+        assert!(review.is_empty(), "{}: {review:?}", call.tool);
         assert!(matches!(
             runtime.execute_remedy(&actor(), offer_of(&decision)).await,
             RemedyOutcome::Authorized { .. }
@@ -295,9 +295,9 @@ async fn a_new_api_key_is_reviewed_and_its_secret_stays_out_of_memory() {
     ran(&runtime, create).await;
 
     let write = call("write", serde_json::json!({ "text": "The CI key belongs to Alice." }));
-    let HookDecision::DenyCall { feedback, offers, .. } = propose(&runtime, write).await else {
+    let HookDecision::DenyCall { offers, outcomes, .. } = propose(&runtime, write).await else {
         panic!("a write after a new key must be denied");
     };
-    assert_eq!(feedback, no_remedy_feedback("mcp/xmemory/write"));
     assert!(offers.is_empty(), "{offers:?}");
+    assert_eq!(outcomes, Some(Outcomes::HardBlock));
 }

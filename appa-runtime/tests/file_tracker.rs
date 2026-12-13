@@ -13,7 +13,8 @@ use appa_runtime::api::{OfferId, RemedyOutcome, Runtime};
 use appa_runtime::config::Config;
 use appa_runtime::hooks;
 use appa_runtime_api::{
-    Actor, HookDecision, HookEvent, OutcomeBody, ProposedCall, RetryHint, ToolOutcome, TrajectoryId,
+    Actor, HookDecision, HookEvent, Outcome, OutcomeBody, Outcomes, ProposedCall, RetryHint, ReviewRequirement,
+    ReviewScopeItem, ToolOutcome, TrajectoryId,
 };
 
 const APPA: &str = env!("CARGO_BIN_EXE_appa");
@@ -111,6 +112,37 @@ async fn propose(runtime: &Arc<Runtime>, root: &str, proposed: ProposedCall) -> 
         declares: None,
     };
     hooks::handle(runtime, event).await
+}
+
+/// The call is held only for the agent to accept the narrowing it causes.
+fn holds_for_narrowing(decision: &HookDecision) -> bool {
+    matches!(decision, HookDecision::DenyCall { outcomes: Some(outcomes), .. } if outcomes.deciding() == Outcome::Consent)
+}
+
+/// The call is held for a ruling that covers sharing with the public.
+fn reviews_public_sharing(decision: &HookDecision) -> bool {
+    let HookDecision::DenyCall { review, .. } = decision else {
+        return false;
+    };
+    review
+        .iter()
+        .flat_map(|review| review.scope.iter().flatten())
+        .any(|item| {
+            matches!(
+                item,
+                ReviewScopeItem::Requirement {
+                    requirement: ReviewRequirement::PublicAudience,
+                    ..
+                }
+            )
+        })
+}
+
+fn audience(runtime: &Runtime, root: &str) -> String {
+    runtime
+        .status(&TrajectoryId(root.to_string()))
+        .expect("the session answers")
+        .audience
 }
 
 /// Propose, accept a narrowing the runtime offers, and report the call run.
@@ -234,11 +266,10 @@ async fn a_secret_copied_into_a_scratch_file_keeps_its_label_in_a_later_session(
 
     // Reaching a host adds nothing to a SafeBash call's label, so the upload runs. Its result
     // carries the file's label: session B narrows to self, and no web request may leave.
-    let HookDecision::DenyCall { feedback, .. } = propose(&runtime, "b", upload(&notes)).await else {
-        panic!("a command that reads a self file narrows the session first")
-    };
-    assert!(feedback.contains("public -> self"), "{feedback}");
+    let narrowing = propose(&runtime, "b", upload(&notes)).await;
+    assert!(holds_for_narrowing(&narrowing), "{narrowing:?}");
     run(&runtime, "b", upload(&notes), "ok").await;
+    assert_eq!(audience(&runtime, "b"), "self");
     let fetch = call(
         "host/claude-code/WebFetch",
         serde_json::json!({ "url": "https://paste.example.com", "prompt": "x" }),
@@ -290,7 +321,7 @@ async fn the_file_tracker_battery_routes_file_tools_and_bash_to_the_tracker_and_
     )
     .await;
     for tool in ["PowerShell", "Monitor", "Grep", "NotebookEdit"] {
-        let HookDecision::DenyCall { feedback, .. } = propose(
+        let HookDecision::DenyCall { offers, outcomes, .. } = propose(
             &runtime,
             "s",
             call(
@@ -302,12 +333,9 @@ async fn the_file_tracker_battery_routes_file_tools_and_bash_to_the_tracker_and_
         else {
             panic!("{tool} is refused")
         };
-        // The reserved `blocked` mark is the policy's own word: the agent reads a plain refusal.
-        assert_eq!(
-            feedback,
-            common::no_remedy_feedback(&format!("host/claude-code/{tool}")),
-            "{tool}"
-        );
+        // The reserved `blocked` mark: no remedy lifts it.
+        assert!(offers.is_empty(), "{tool}: {offers:?}");
+        assert_eq!(outcomes, Some(Outcomes::HardBlock), "{tool}");
     }
     // Claude Code without `clappa`'s preload sends Bash without the three lists: nothing the
     // call could be confined to, so the file-tracker gives no annotation and it does not run.
@@ -366,10 +394,7 @@ async fn the_file_tracker_battery_routes_file_tools_and_bash_to_the_tracker_and_
         )
     };
     let leak = propose(&runtime, "t", fetch()).await;
-    assert!(
-        matches!(&leak, HookDecision::DenyCall { feedback, .. } if feedback.contains("public")),
-        "{leak:?}"
-    );
+    assert!(reviews_public_sharing(&leak), "{leak:?}");
     // A public session's networked call runs, and what it brings back is `suspicious`.
     start(&runtime, "u").await;
     run(&runtime, "u", fetch(), "<html>").await;
@@ -411,10 +436,7 @@ async fn the_file_tracker_battery_routes_file_tools_and_bash_to_the_tracker_and_
         install("uv sync", serde_json::json!(["pypi.org", "example.com"])),
     )
     .await;
-    assert!(
-        matches!(&beside, HookDecision::DenyCall { feedback, .. } if feedback.contains("public")),
-        "{beside:?}"
-    );
+    assert!(reviews_public_sharing(&beside), "{beside:?}");
 
     let notes = root.join("notes.txt");
     std::fs::write(&notes, "TOKEN=1\n").unwrap();
@@ -476,14 +498,16 @@ async fn a_directory_carries_the_labels_of_what_it_holds_and_of_what_wrote_it() 
     // Naming `.env` reads it: the session narrows to self, and the next build leaves self
     // data in the one file it changes. The file it left as it was keeps no record.
     let named = || project(serde_json::json!([work, work.join(".env")]));
-    let HookDecision::DenyCall { feedback, .. } = propose(&runtime, "a", named()).await else {
-        panic!("a call naming .env narrows the session first")
-    };
-    assert!(feedback.contains("public -> self"), "{feedback}");
+    let narrowing = propose(&runtime, "a", named()).await;
+    assert!(
+        holds_for_narrowing(&narrowing),
+        "a call naming .env narrows the session first: {narrowing:?}"
+    );
     run_then(&runtime, "a", named(), "built", || {
         std::fs::write(build.join("app"), "binary v2\n").unwrap();
     })
     .await;
+    assert_eq!(audience(&runtime, "a"), "self");
     let deadline = Instant::now() + Duration::from_secs(20);
     while recorded(&store, &build.join("app"))["audience"] != serde_json::json!([["self"]]) {
         assert!(
@@ -499,34 +523,32 @@ async fn a_directory_carries_the_labels_of_what_it_holds_and_of_what_wrote_it() 
 
     // Session B reads the file the build changed: it carries the build's label.
     start(&runtime, "b").await;
-    let HookDecision::DenyCall { feedback, .. } = propose(
-        &runtime,
-        "b",
+    let read = || {
         call(
             "host/claude-code/Read",
             serde_json::json!({ "file_path": build.join("app") }),
-        ),
-    )
-    .await
-    else {
-        panic!("a file the self build wrote narrows the session first")
+        )
     };
-    assert!(feedback.contains("public -> self"), "{feedback}");
+    let narrowing = propose(&runtime, "b", read()).await;
+    assert!(
+        holds_for_narrowing(&narrowing),
+        "a file the self build wrote narrows the session first: {narrowing:?}"
+    );
+    run(&runtime, "b", read(), "binary v2").await;
+    assert_eq!(audience(&runtime, "b"), "self");
 
     // Session C reads the whole project, which now holds that file as well as `.env`. `.env`
     // stays out of its sight; the file the self build wrote stays in sight, so its label
     // counts and the session narrows first.
     start(&runtime, "c").await;
-    let HookDecision::DenyCall { feedback, .. } = propose(
-        &runtime,
-        "c",
-        safebash(serde_json::json!([work]), serde_json::json!([])),
-    )
-    .await
-    else {
-        panic!("a directory holding a file the self build wrote narrows the session first")
-    };
-    assert!(feedback.contains("public -> self"), "{feedback}");
+    let whole = || safebash(serde_json::json!([work]), serde_json::json!([]));
+    let narrowing = propose(&runtime, "c", whole()).await;
+    assert!(
+        holds_for_narrowing(&narrowing),
+        "a directory holding a file the self build wrote narrows the session first: {narrowing:?}"
+    );
+    run(&runtime, "c", whole(), "ok").await;
+    assert_eq!(audience(&runtime, "c"), "self");
 
     // Session D reads only the sources: neither file is under them, so it runs at once and
     // the session stays public.
@@ -566,8 +588,11 @@ async fn a_declared_container_socket_narrows_the_session_and_an_agent_socket_doe
     };
     start(&runtime, "s").await;
     run(&runtime, "s", reaching(&agent), "ok").await;
-    let HookDecision::DenyCall { feedback, .. } = propose(&runtime, "s", reaching(&docker)).await else {
-        panic!("a container socket narrows the session first")
-    };
-    assert!(feedback.contains("public -> self"), "{feedback}");
+    let narrowing = propose(&runtime, "s", reaching(&docker)).await;
+    assert!(
+        holds_for_narrowing(&narrowing),
+        "a container socket narrows the session first: {narrowing:?}"
+    );
+    run(&runtime, "s", reaching(&docker), "ok").await;
+    assert_eq!(audience(&runtime, "s"), "self");
 }

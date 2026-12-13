@@ -137,12 +137,6 @@ async fn narrowed_and_blocked(dir: &tempfile::TempDir, policy: &str, raw_body: &
         sanitizer.description.as_deref(),
         Some("Remove email addresses before sending.")
     );
-    assert!(
-        presentation
-            .feedback
-            .contains("Use sanitizer redactor to rewrite the arguments for send")
-    );
-    assert!(!presentation.feedback.contains("Apply the offered remedy"));
     let hop = OfferId(
         presentation
             .offers

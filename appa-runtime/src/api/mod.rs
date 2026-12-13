@@ -19,8 +19,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub use crate::engine::{
-    AuditEntry, AuditEvent, AuditLabel, DispatchOutcome, LabelSpelling, NO_REMEDY_FEEDBACK, RemedyArguments,
-    TrajectoryStatus,
+    AuditEntry, AuditEvent, AuditLabel, DispatchOutcome, LabelSpelling, RemedyArguments, TrajectoryStatus,
 };
 pub use crate::events::{ExternalOutcome, ExternalRole, NoAnswerClass};
 pub use crate::external::Diagnostics;
