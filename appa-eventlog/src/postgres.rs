@@ -2217,26 +2217,6 @@ impl PostgresStore {
         })?
         .into()
     }
-
-    pub(super) fn append_holding_read(
-        &self,
-        root: &TrajectoryId,
-        basis: u64,
-        batch: crate::Batch<'_>,
-        hold: &crate::embedded::EmbeddedAppendHold<'_>,
-    ) -> Result<(), AppendError> {
-        let batch = Batch::new(root, basis, batch, Some(HeldRead::new(hold)), &self.cipher)?;
-        let cipher = self.cipher.clone();
-        self.query(move |client| {
-            let mut transaction = read_committed(client)?;
-            let written = batch.write(&mut transaction, &cipher)?;
-            if written == Written::Done {
-                transaction.commit()?;
-            }
-            Ok(written)
-        })?
-        .into()
-    }
 }
 
 impl PostgresStep<'_> {

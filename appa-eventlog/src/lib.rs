@@ -674,13 +674,7 @@ impl Log {
         })
     }
 
-    /// The batch identity a denied call was decided under, so its repeat is answered from
-    /// the record. The latest record wins: a call id denied again after the state moved
-    /// names the denial that still stands.
-    pub fn denied_call_batch(&self, trajectory: &TrajectoryId, call_id: &str) -> Option<&str> {
-        self.denied_call_position(trajectory, call_id).map(|(batch, _)| batch)
-    }
-
+    /// The latest denial of this call, identified by its batch and position within it.
     pub fn denied_call_position(&self, trajectory: &TrajectoryId, call_id: &str) -> Option<(&str, usize)> {
         self.data
             .host
@@ -1079,17 +1073,6 @@ impl Step<'_> {
             }),
         };
         self.write(based_on, batch, None)
-    }
-
-    /// [`LogStore::append_holding_embedded_read`] within this step.
-    pub fn append_holding_embedded_read(
-        self,
-        based_on: &Log,
-        facts: &[Fact],
-        observation: Option<&HostObservation>,
-        hold: &embedded::EmbeddedAppendHold<'_>,
-    ) -> Result<(), AppendError> {
-        self.write(based_on, Batch::of(based_on, facts, observation)?, Some(hold))
     }
 
     fn write(
@@ -1829,29 +1812,6 @@ impl LogStore {
             Store::Sqlite(sqlite) => sqlite.release_embedded_read(root.as_str(), id, call_id, generation),
             #[cfg(feature = "postgres")]
             Store::Postgres(pg) => pg.release_embedded_read(root.as_str(), id, call_id, generation),
-        }
-    }
-
-    /// Append a batch only while this read owns its ticket. A batch that opens a dispatch or
-    /// admits a value binds the ticket in the same transaction, so a release cannot put the row
-    /// back in the inbox after the log has consumed the message. A stamped batch is fenced as
-    /// [`LogStore::append`] fences it.
-    pub fn append_holding_embedded_read(
-        &self,
-        based_on: &Log,
-        facts: &[Fact],
-        observation: Option<&HostObservation>,
-        hold: &embedded::EmbeddedAppendHold<'_>,
-    ) -> Result<(), AppendError> {
-        let batch = Batch::of(based_on, facts, observation)?;
-        match &self.store {
-            Store::Sqlite(sqlite) => {
-                sqlite
-                    .appender()
-                    .append_holding_read(based_on.root(), based_on.basis(), &batch, hold)
-            }
-            #[cfg(feature = "postgres")]
-            Store::Postgres(pg) => pg.append_holding_read(based_on.root(), based_on.basis(), batch, hold),
         }
     }
 

@@ -165,7 +165,6 @@ dependencies = [
  "tokio",
  "toml",
  "toml_edit",
- "tower",
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
@@ -251,7 +250,6 @@ dependencies = [
  "serde_json_canonicalizer",
  "sha2",
  "thiserror",
- "tracing",
 ]
 
 [[package]]
