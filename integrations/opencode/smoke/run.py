@@ -27,6 +27,8 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 PLUGIN = REPO / "marketplace/plugins/opencode"
 REMEDY = "appa_execute_remedy_plan"
+# An offer id as blocking feedback quotes it; a block no remedy lifts quotes none.
+OFFER_ID = r'offer_id: "([a-f0-9]+)"'
 
 
 def content_text(value):
@@ -80,8 +82,7 @@ class Fixture:
         if step == 1:
             denial = content_text(results[-1]["content"])
             assert self.marker not in denial, "Private bytes appeared in initial denial"
-            assert "public -> internal" in denial, denial
-            offers = re.findall(r'offer_id: "([a-f0-9]+)"', denial)
+            offers = re.findall(OFFER_ID, denial)
             assert offers, "No real remedy offer"
             self.offer = offers[0]
             return (REMEDY, {"offer_id": self.offer}), None
@@ -91,8 +92,8 @@ class Fixture:
         if step == 3:
             assert self.marker in content_text(results[-1]["content"])
             return ("webfetch", {"url": self.sink}), None
-        assert "Blocked: webfetch cannot run." in content_text(
-            results[-1]["content"]
+        assert not re.findall(OFFER_ID, content_text(results[-1]["content"])), (
+            "No remedy lifts the public webfetch"
         )
         return None, "Finished."
 
@@ -222,7 +223,7 @@ def get(url, headers=None):
         return response.read()
 
 
-def verify(events, fixture, project):
+def verify(events, fixture, project, runtime_url):
     assert not fixture.errors, fixture.errors
     assert len(fixture.requests) == 5, "Journey did not finish"
     assert not any(e["type"] == "error" for e in events), events
@@ -245,7 +246,6 @@ def verify(events, fixture, project):
         "completed",
         "error",
     ], states
-    assert "public -> internal" in states[0]["error"]
     assert fixture.marker not in states[0]["error"]
     assert states[1]["input"]["offer_id"] == fixture.offer
     assert "Authorized" in states[1]["output"]
@@ -256,7 +256,11 @@ def verify(events, fixture, project):
     )
     assert fixture.marker in states[2]["output"]
     assert states[3]["input"]["url"] == fixture.sink
-    assert "Blocked: webfetch cannot run." in states[3]["error"]
+    assert not re.findall(OFFER_ID, states[3]["error"]), states[3]["error"]
+    # The accepted read narrowed the root; that label is what refuses the public webfetch.
+    root = urlencode({"trajectory": f"opencode:{events[0]['sessionID']}"})
+    label = json.loads(get(f"{runtime_url}/status?{root}"))
+    assert label["audience"] == "internal", label
     assert fixture.receiver == ["/control-before", "/control-after"], fixture.receiver
 
 
@@ -458,7 +462,7 @@ def run(output):
                     json.loads(line)
                     for line in (output / "journey.jsonl").read_text().splitlines()
                 ]
-                verify(events, fixture, project)
+                verify(events, fixture, project, runtime_url)
     finally:
         server.shutdown()
         server.server_close()

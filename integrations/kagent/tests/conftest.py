@@ -54,6 +54,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 import uuid
 from collections.abc import AsyncGenerator, Iterator
@@ -222,6 +223,28 @@ CHILD_FAILURE = re.compile(
 # child returns nothing, a root says nothing — so a runaway fails on its
 # assertions instead of hanging.
 MAX_TURNS = 12
+
+# One offer id as blocking feedback quotes it, by the offer-line contract on
+# `remedy_lines` in `appa-runtime/src/engine.rs`, whatever action the offer takes.
+OFFER_ID = re.compile(r'execute_remedy_plan\(offer_id: "([a-f0-9]+)"\)')
+
+
+def offer_ids(response: dict) -> list[str]:
+    """The offer ids a gated response hands the model; a block no remedy lifts hands none."""
+    return OFFER_ID.findall(str(response.get("result", "")))
+
+
+def status(runtime_url: str, context_id: str) -> dict:
+    """The runtime's reading of one root trajectory's current label.
+
+    The runtime names a kagent root trajectory `kagent:<context id>`, and
+    an A2A task carries its context id. The read is a projection: it
+    gates nothing and changes nothing.
+    """
+    query = urllib.parse.urlencode({"trajectory": f"kagent:{context_id}"})
+    with urllib.request.urlopen(f"{runtime_url}/status?{query}", timeout=10) as answer:
+        return json.load(answer)
+
 
 # The two shapes the gate answers a call with: the deny at the call and
 # the withhold at the result (`plugin.py`). A deny quotes its offers in

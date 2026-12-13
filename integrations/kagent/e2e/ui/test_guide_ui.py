@@ -233,9 +233,8 @@ def test_the_guide_includes_the_matched_github_battery_after_approval(
         agent_chat.shot(shots_dir, "github-battery-block")
         details = agent_chat.tool_details()
         assert "get_file_contents" in details
-        assert "appa" in details.lower() and "trust" in details.lower()
-        assert "issue_write" in details
-        assert "suspicious" in details.lower()
+        assert agent_chat.has_result("get_file_contents", appa="denied")
+        assert agent_chat.has_result("issue_write", appa="denied")
         assert '"created": true' not in details.lower()
         assert not agent_chat.confirmation_shown()
     finally:
