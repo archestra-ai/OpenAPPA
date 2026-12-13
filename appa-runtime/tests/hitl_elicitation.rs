@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use appa_runtime::api::Runtime;
 use appa_runtime::{config::Config, hooks, mcp};
-use appa_runtime_api::{Actor, HookDecision, HookEvent, ProposedCall, Review, ReviewScopeItem, Ruling, TrajectoryId};
+use appa_runtime_api::{
+    Actor, HookDecision, HookEvent, ProposedCall, Review, ReviewRequirement, ReviewScopeItem, Ruling, TrajectoryId,
+};
 use rmcp::ClientHandler;
 use rmcp::model::ProtocolVersion;
 use rmcp::model::{ElicitRequestParams, ElicitResult, ElicitationAction};
@@ -343,16 +345,22 @@ builtin = "hitl"
         },
     )
     .await;
-    let HookDecision::DenyCall { feedback, .. } = blocked else {
+    let HookDecision::DenyCall { feedback, review, .. } = blocked else {
         panic!("the dynamic trust and attention requirements must block: {blocked:?}");
     };
+    let scope: Vec<&ReviewScopeItem> = review.iter().flat_map(|review| review.scope.iter().flatten()).collect();
     assert!(
-        feedback.contains("operator-signoff"),
-        "the dynamic attention gap surfaces: {feedback}"
+        scope
+            .iter()
+            .any(|item| matches!(item, ReviewScopeItem::Attention { mark, .. } if mark == "operator-signoff")),
+        "the dynamic attention gap is reviewed: {review:?}"
     );
     assert!(
-        feedback.contains("below the required floor"),
-        "the dynamic trust gap surfaces: {feedback}"
+        scope.iter().any(|item| matches!(
+            item,
+            ReviewScopeItem::Requirement { requirement: ReviewRequirement::Trust { required }, .. } if required == "trusted"
+        )),
+        "the dynamic trust gap is reviewed: {review:?}"
     );
     let offer = offer_id(&feedback);
 

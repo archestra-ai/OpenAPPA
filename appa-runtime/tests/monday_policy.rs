@@ -4,7 +4,7 @@ use crate::common;
 use appa_package::{BatteryTarget, MANIFEST_FILE, Package, Role};
 use appa_runtime::api::{AuditEvent, RemedyOutcome, Runtime};
 use appa_runtime::config::Config;
-use appa_runtime_api::{HookDecision, ProposedCall};
+use appa_runtime_api::{HookDecision, Outcome, ProposedCall};
 use axum::{Router, routing::post};
 use common::{actor, loaded_session_runtime, propose, ran, raw, repo_root, root, serve, unsanitized_offer_of};
 use std::sync::Arc;
@@ -151,7 +151,8 @@ async fn accept_read(runtime: &Arc<Runtime>, read: ProposedCall) {
 async fn review_write(runtime: &Arc<Runtime>, write: ProposedCall) {
     let decision = propose(runtime, write.clone()).await;
     assert!(
-        matches!(&decision, HookDecision::DenyCall { feedback, .. } if feedback.contains("monday-review")),
+        // The `monday-review` attention mark: a gap the root's authority may waive.
+        matches!(&decision, HookDecision::DenyCall { outcomes: Some(outcomes), .. } if outcomes.deciding() == Outcome::WaivableGap),
         "{decision:?}"
     );
     assert!(matches!(

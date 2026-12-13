@@ -21,7 +21,7 @@ Continue:
     execute_remedy_plan(offer_id: "…")
 ```
 
-The agent can accept the label change or execute an alternative remedy plan, such as a sanitizer. The [showcase sessions](chart/files/showcase-sessions.json) record the full feedback for each scenario.
+The agent can accept the label change or execute an alternative remedy plan, such as a sanitizer. A call that no remedy can permit gets a plain refusal instead, with no `Why:` or `Continue:` section; the runtime log records its cause. The [showcase sessions](chart/files/showcase-sessions.json) record the full feedback for each scenario.
 
 ## Scenario 1: Confidential read and sanitization
 

@@ -180,11 +180,17 @@ async fn narrowed_under(dir: &tempfile::TempDir, policy: &str, audience_url: &st
         HookDecision::Ack
     );
     let blocked = propose(&runtime, read_hr()).await;
-    let HookDecision::DenyCall { feedback, .. } = blocked else {
+    let HookDecision::DenyCall {
+        feedback,
+        offers,
+        outcomes,
+        ..
+    } = blocked
+    else {
         panic!("the narrowing read is offered for acceptance, got {blocked:?}");
     };
-    assert!(feedback.contains("Continue:"), "{feedback}");
-    assert!(!feedback.contains("No remedy is offered"), "{feedback}");
+    assert!(!offers.is_empty());
+    assert_eq!(outcomes.map(|outcomes| outcomes.deciding()), Some(Outcome::Consent));
     assert!(matches!(
         runtime.execute_remedy(&actor(), last_offer(&feedback)).await,
         RemedyOutcome::Authorized { .. }
@@ -699,17 +705,11 @@ max_body_bytes = 4096
     let before = audit_len(&runtime);
 
     for _ in 0..2 {
-        let HookDecision::DenyCall {
-            feedback,
-            offers,
-            outcomes,
-            ..
-        } = propose(&runtime, send_internal()).await
-        else {
+        let HookDecision::DenyCall { offers, outcomes, .. } = propose(&runtime, send_internal()).await else {
             panic!("the call is denied");
         };
-        // The feedback points at the key the operator must fill, not at a retry.
-        assert!(feedback.contains("[policy.audience] internal"), "{feedback}");
+        // The missing `[policy.audience] internal` key is the operator's to fill: nothing the
+        // agent can do lifts the block.
         assert!(offers.is_empty());
         assert_eq!(
             outcomes,
@@ -743,7 +743,7 @@ async fn public_and_literal_arguments_never_consult_the_source() {
 }
 
 #[tokio::test]
-async fn a_refusal_without_a_continuation_explains_how_to_finish() {
+async fn a_refusal_without_a_continuation_is_a_hard_block_that_leaves_permitted_work() {
     let (url, _) = serve_source().await;
     // A requirement gap alone, and the same gap with a narrowing. Neither can be
     // cleared by delegating to a child that inherits this session's label.
@@ -757,27 +757,12 @@ async fn a_refusal_without_a_continuation_explains_how_to_finish() {
             "{policy}\n[[policy.tool]]\nname = \"trusted_work\"\nrequires = {{ trust = \"trusted\" }}\ndelta = {{}}\n"
         );
         let runtime = narrowed_under(&dir, &policy, &url).await;
-        let HookDecision::DenyCall { feedback, offers, .. } = propose(&runtime, send("public")).await else {
+        let HookDecision::DenyCall { offers, outcomes, .. } = propose(&runtime, send("public")).await else {
             panic!("public is outside the private read's audience");
         };
+        // No narrowing to accept and no delegation: the same hard block either way.
         assert!(offers.is_empty());
-        assert!(feedback.starts_with("[appa] Blocked: send cannot run."), "{feedback}");
-        for guidance in [
-            "No remedy is offered for this call in the current state.",
-            "Do not retry this flow or reuse an earlier offer for it.",
-            "Tell the user that the policy refused this part of the task, and finish any permitted work.",
-        ] {
-            assert!(feedback.contains(guidance), "{feedback}");
-        }
-        for misleading in [
-            "cannot run yet",
-            "Accepting the narrowing",
-            "After accepting",
-            "Continue:",
-            "delegate",
-        ] {
-            assert!(!feedback.contains(misleading), "{feedback}");
-        }
+        assert_eq!(outcomes, Some(Outcomes::HardBlock));
         // The refusal does not stop permitted work in the same trajectory.
         assert_eq!(
             propose(&runtime, read_hr()).await,
