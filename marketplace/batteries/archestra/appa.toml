@@ -918,6 +918,14 @@ name = "mcp/archestra/get_llm_proxy_token_usage"
 delta = { audience = ["internal"] }
 
 [[policy.tool]]
+name = "mcp/archestra/get_team_statistics"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/get_llm_usage"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
 name = "mcp/archestra/create_limit"
 delta = {}
 requires = { trust = "trusted" }
