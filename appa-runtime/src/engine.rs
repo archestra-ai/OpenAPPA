@@ -7927,6 +7927,7 @@ mod tests {
             "deploy",
             None,
             &EmbeddedPresentationOptions::default(),
+            PriorGuidance::default(),
         );
         assert_eq!(
             rendered.text,
