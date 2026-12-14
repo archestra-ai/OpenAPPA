@@ -455,15 +455,16 @@ async fn a_mismatch_stops_its_file_and_the_other_files_still_run() {
     ];
     let reports = run(&runtime, &traces).await;
     assert_eq!(reports[0].steps.len(), 2, "the file stopped at the mismatch");
-    assert!(matches!(
-        &reports[0].steps[1].outcome,
+    assert_eq!(
+        reports[0].steps[1].outcome,
         StepOutcome::Mismatch {
             got: Got::Allowed,
             want: Expect::Deny,
             feedback: None,
             cause: None,
+            reasons: Vec::new(),
         }
-    ));
+    );
     assert_eq!(reports[1].verdict(), Verdict::Ok);
     let (text, summary) = rendered(&reports);
     assert_eq!(

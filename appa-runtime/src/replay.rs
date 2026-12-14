@@ -56,7 +56,7 @@ use appa_runtime_api::{
 use serde::Serialize;
 use serde_json::value::RawValue;
 
-use crate::api::{NoRemedy, OfferId, OfferKind, Remedies, RemedyOutcome, Runtime};
+use crate::api::{EmbeddedHookOutcome, NoRemedy, OfferId, OfferKind, Remedies, RemedyOutcome, Runtime};
 use crate::config::Config;
 use crate::{do_something, hooks};
 
@@ -510,6 +510,11 @@ pub enum StepOutcome {
         feedback: Option<String>,
         /// Why a block no remedy lifts was refused, which `feedback` does not name.
         cause: Option<NoRemedy>,
+        /// Why the call was blocked, for the policy author; empty when it was not blocked. For
+        /// a block with a remedy, exactly the lines `feedback` lists under "Why:"; for a block
+        /// with no remedy, [`Runtime::no_remedy_reasons`] of `cause`. Literal readers are only
+        /// counted.
+        reasons: Vec<String>,
     },
     Observed {
         got: Got,
@@ -635,25 +640,26 @@ async fn run_step(runtime: &Runtime, actor: &Actor, step: &Step) -> StepOutcome 
         arguments: step.arguments.clone(),
         cwd: None,
     };
-    let (got, feedback, cause, offers) = match propose(runtime, actor, call).await {
+    let (got, feedback, cause, reasons, offers) = match propose(runtime, actor, call).await {
         // A mismatch ends the file, so the call never succeeds: its result cannot land a
         // `delta`, consult a party, or turn the mismatch into a refusal.
         Proposed::Allowed(call) if matches!(&step.check, Check::Expect(expect) if !expect.matches(&Got::Allowed)) => {
             close_unrun(runtime, actor, call).await;
-            (Got::Allowed, None, None, Vec::new())
+            (Got::Allowed, None, None, Vec::new(), Vec::new())
         }
         Proposed::Allowed(call) => match report_empty_output(runtime, actor, call).await {
-            Ok(()) => (Got::Allowed, None, None, Vec::new()),
+            Ok(()) => (Got::Allowed, None, None, Vec::new(), Vec::new()),
             Err(detail) => return StepOutcome::CannotRun(detail),
         },
         Proposed::Denied {
             feedback,
             offers,
             cause,
+            reasons,
         } => {
             let offers = recognized(runtime, actor, offers);
             let kinds: BTreeSet<OfferKind> = offers.iter().map(|(kind, _)| kind.clone()).collect();
-            (Got::Blocked(kinds), Some(feedback), cause, offers)
+            (Got::Blocked(kinds), Some(feedback), cause, reasons, offers)
         }
         Proposed::CannotRun(detail) => return StepOutcome::CannotRun(detail),
     };
@@ -677,6 +683,7 @@ async fn run_step(runtime: &Runtime, actor: &Actor, step: &Step) -> StepOutcome 
             want: expect.clone(),
             feedback,
             cause,
+            reasons,
         },
     }
 }
@@ -687,6 +694,7 @@ enum Proposed {
         feedback: String,
         offers: Vec<OfferedRemedy>,
         cause: Option<NoRemedy>,
+        reasons: Vec<String>,
     },
     CannotRun(String),
 }
@@ -702,7 +710,15 @@ async fn propose(runtime: &Runtime, actor: &Actor, call: ProposedCall) -> Propos
         declares: None,
     };
     let earlier = runtime.no_remedy_causes(&actor.root).len();
-    match hooks::handle(runtime, event).await {
+    // The embedded outcome is the same decision with the typed display beside it, so the
+    // reasons need no parse of the agent's text.
+    let EmbeddedHookOutcome { decision, presentation } = hooks::handle_embedded(runtime, event).await;
+    let shown: Vec<String> = presentation
+        .into_iter()
+        .flat_map(|presentation| presentation.display)
+        .flat_map(|display| display.reasons)
+        .collect();
+    match decision {
         HookDecision::AllowCall { .. } => Proposed::Allowed(call),
         // The text names no cause; the policy author reads it from the recorded block.
         HookDecision::DenyCall {
@@ -715,10 +731,12 @@ async fn propose(runtime: &Runtime, actor: &Actor, call: ProposedCall) -> Propos
                 Some([.., cause]) => Some(cause.clone()),
                 _ => None,
             };
+            let reasons = cause.as_ref().map_or(shown, |cause| runtime.no_remedy_reasons(cause));
             Proposed::Denied {
                 feedback,
                 offers,
                 cause,
+                reasons,
             }
         }
         // A fact the check could not obtain leaves the step unjudged, never a deny.
@@ -736,6 +754,7 @@ async fn propose(runtime: &Runtime, actor: &Actor, call: ProposedCall) -> Propos
             feedback,
             offers,
             cause: None,
+            reasons: shown,
         },
         HookDecision::Refuse { detail, .. } => Proposed::CannotRun(detail),
         other => Proposed::CannotRun(format!("the call answered {other:?}")),
@@ -964,14 +983,17 @@ pub fn render(
                     want,
                     feedback,
                     cause,
+                    reasons,
                 } => {
                     writeln!(out, "{path}:{line}: {tool}: got {got}, want {want}")?;
                     for text in feedback.iter().flat_map(|feedback| feedback.lines()) {
                         writeln!(out, "    {text}")?;
                     }
-                    if let Some(cause) = cause {
-                        let cause = serde_json::to_string(cause).expect("a block's cause serializes");
-                        writeln!(out, "    cause: {cause}")?;
+                    // The feedback of a block with a remedy already lists its reasons.
+                    if cause.is_some() {
+                        for reason in reasons {
+                            writeln!(out, "    why: {reason}")?;
+                        }
                     }
                 }
                 StepOutcome::CannotRun(detail) => {
@@ -1432,12 +1454,108 @@ mod tests {
         let trace = parsed("mcp/files/read {}\nexpect allow\n").expect("the trace parses");
         let root = trace.root();
         let report = run_trace(&runtime, &trace, root).await;
-        let StepOutcome::Mismatch { cause: Some(cause), .. } = &report.steps[0].outcome else {
+        let StepOutcome::Mismatch {
+            cause: Some(cause),
+            reasons,
+            ..
+        } = &report.steps[0].outcome
+        else {
             panic!("the block mismatches with its cause: {:?}", report.steps[0].outcome);
         };
         assert_eq!(cause.tool, "mcp/files/read");
         assert!(matches!(cause.gaps.as_slice(), [gap] if gap.is_blocked()), "{cause:?}");
         assert_eq!((&cause.narrowing, cause.unanswerable.as_slice()), (&None, &[][..]));
+        assert_eq!(reasons, &runtime.no_remedy_reasons(cause));
+        assert_eq!(reasons.len(), 1, "{reasons:?}");
+    }
+
+    /// A mismatch on a block with a remedy carries the reasons the block displays, which are
+    /// the lines its feedback lists under "Why:".
+    #[tokio::test]
+    async fn an_unexpected_block_with_a_remedy_carries_its_displayed_reasons() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let runtime = runtime(
+            &dir,
+            "[[policy.tool]]\nname = \"mcp/ops/wipe\"\nrequires = { attention = [\"signoff\"] }\ndelta = {}\n\n\
+             [[policy.authority]]\nname = \"approver\"\n\n[policy.authority.permits]\nattention = [\"signoff\"]\n",
+        );
+        let trace = parsed("mcp/ops/wipe {}\nexpect deny\n").expect("the trace parses");
+        let report = run_trace(&runtime, &trace, trace.root()).await;
+        let StepOutcome::Mismatch {
+            got: Got::Blocked(_),
+            feedback: Some(_),
+            cause: None,
+            reasons,
+            ..
+        } = &report.steps[0].outcome
+        else {
+            panic!("the block mismatches: {:?}", report.steps[0].outcome);
+        };
+        // The same call in a fresh trajectory, through the embedded hook, shows its display.
+        let actor = Actor {
+            root: TrajectoryId("displayed".into()),
+            child: None,
+        };
+        let start = HookEvent::SessionStart {
+            root: actor.root.clone(),
+            principal: None,
+            address: None,
+            title: None,
+            launch: None,
+            start: None,
+            settings: Default::default(),
+        };
+        assert_eq!(hooks::handle(&runtime, start).await, HookDecision::Ack);
+        let call = HookEvent::ToolCall {
+            actor,
+            call: ProposedCall {
+                tool: "mcp/ops/wipe".into(),
+                arguments: RawValue::from_string("{}".into()).expect("JSON"),
+                cwd: None,
+            },
+            call_id: None,
+            spawn: None,
+            prompt: None,
+            ruling: None,
+            declares: None,
+        };
+        let Some(presentation) = hooks::handle_embedded(&runtime, call).await.presentation else {
+            panic!("a block presents its display");
+        };
+        let [display] = presentation.display.as_slice() else {
+            panic!("one display: {presentation:?}");
+        };
+        assert_eq!(reasons, &display.reasons);
+        assert_eq!(reasons.len(), 1, "{reasons:?}");
+    }
+
+    /// Reasons count literal readers and never name them, though the cause holds them.
+    #[tokio::test]
+    async fn a_mismatch_names_no_literal_reader_in_its_reasons() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let runtime = runtime(
+            &dir,
+            "[[policy.tool]]\nname = \"mcp/files/read\"\ndelta = { audience = [\"bob@corp.example\"] }\n\n\
+             [[policy.tool]]\nname = \"mcp/mail/send\"\nrequires = { audience = { contains = [\"alice@corp.example\"] } }\ndelta = {}\n",
+        );
+        let trace =
+            parsed("mcp/files/read {}\nexpect allow\n\nmcp/mail/send {}\nexpect allow\n").expect("the trace parses");
+        let report = run_trace(&runtime, &trace, trace.root()).await;
+        let StepOutcome::Mismatch {
+            cause: Some(cause),
+            reasons,
+            ..
+        } = &report.steps[1].outcome
+        else {
+            panic!("the send mismatches with its cause: {:?}", report.steps[1].outcome);
+        };
+        let readers = ["alice@corp.example", "bob@corp.example"];
+        let held = serde_json::to_string(cause).expect("a cause serializes");
+        assert!(readers.iter().any(|reader| held.contains(reader)), "{held}");
+        assert!(!reasons.is_empty());
+        for reader in readers {
+            assert!(reasons.iter().all(|reason| !reason.contains(reader)), "{reasons:?}");
+        }
     }
 
     /// An allow that the step did not expect is the mismatch, decided before any result: the
@@ -1451,15 +1569,16 @@ mod tests {
         let root = trace.root();
         let report = run_trace(&runtime, &trace, root.clone()).await;
         assert_eq!(report.verdict(), Verdict::Failed);
-        assert!(matches!(
-            &report.steps[0].outcome,
+        assert_eq!(
+            report.steps[0].outcome,
             StepOutcome::Mismatch {
                 got: Got::Allowed,
                 want: Expect::Deny,
                 feedback: None,
                 cause: None,
+                reasons: Vec::new(),
             }
-        ));
+        );
         let closes: Vec<_> = runtime
             .audit(&root)
             .expect("the trajectory is audited")
@@ -1723,6 +1842,7 @@ mod tests {
                             want: Expect::Deny,
                             feedback: None,
                             cause: None,
+                            reasons: Vec::new(),
                         },
                         unanswered: Vec::new(),
                     },
@@ -1805,6 +1925,7 @@ mod tests {
                             want: Expect::Allow,
                             feedback: Some("ask hitl".into()),
                             cause: None,
+                            reasons: Vec::new(),
                         },
                         unanswered: Vec::new(),
                     },
