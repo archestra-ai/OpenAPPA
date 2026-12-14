@@ -482,6 +482,33 @@ async fn a_settlement_a_round_commits_is_its_answer() {
     assert_eq!(settlements(a), 1);
 }
 
+/// A shape error is actionable only if this trajectory can ask for attestation.
+#[tokio::test]
+async fn a_declaration_ahead_checks_the_current_routes_before_the_shape() {
+    let replicas = replicas_serving(Revision::Plain);
+    let runtime = &replicas.a;
+    let malformed = RemedyArguments {
+        return_schema: Some(serde_json::json!({"type": "boolean"})),
+        ..bare()
+    };
+    let refusal = |outcome| match outcome {
+        RemedyOutcome::Refused { reason } => reason.detail().into_owned(),
+        other => panic!("a bad declaration must be refused: {other:?}"),
+    };
+    let unavailable = refusal(declare(runtime, "r1", malformed.clone()).await);
+    assert!(unavailable.contains("attest-schema"), "{unavailable}");
+    assert!(unavailable.contains("label"), "{unavailable}");
+    assert_eq!(unavailable, refusal(declare(runtime, "r2", schema_bound()).await));
+
+    replicas.reload(Revision::Attesting(1));
+    let invalid = refusal(declare(runtime, "r3", malformed.clone()).await);
+    assert!(invalid.contains("closed object"), "{invalid}");
+    narrow(runtime).await;
+    assert_eq!(unavailable, refusal(declare(runtime, "r4", malformed).await));
+    assert_eq!(declarations(runtime), 0);
+    assert!(blocked(&spawn(runtime, Some("toolu-x")).await));
+}
+
 fn schema_bound() -> RemedyArguments {
     RemedyArguments {
         label: Some(LabelSpelling::default()),

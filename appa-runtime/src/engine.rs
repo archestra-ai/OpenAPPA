@@ -402,6 +402,30 @@ pub use appa_eventlog::DeclaredArguments as RemedyArguments;
 
 pub use appa_eventlog::LabelSpelling;
 
+/// Before the spawn the planner supplies the possible routes. At the spawn use
+/// the actual block, which also accounts for the kind of spawn and its plans.
+pub(crate) enum DeclarationSite<'a> {
+    Ahead,
+    Spawn(&'a [OfferedRemedy]),
+}
+
+/// An advance declaration stands at this label. A spawn must also find a live
+/// declaration-only offer for this exact route.
+pub(crate) struct CheckedDeclaration {
+    pub label: Label,
+    pub route: OfferedReturn,
+}
+
+fn offered_return(route: &ReturnRoute) -> OfferedReturn {
+    match route {
+        ReturnRoute::Raw => OfferedReturn::AsSpoken,
+        ReturnRoute::Sanitized(name) => OfferedReturn::Sanitized {
+            sanitizer: name.as_str().to_string(),
+        },
+        ReturnRoute::Void => OfferedReturn::Void,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Next {
     Done,
@@ -2113,15 +2137,7 @@ impl RuntimeEngine {
                             _ => None,
                         })
                     });
-                let returns = plan.and_then(|plan| {
-                    plan.return_step().map(|route| match route {
-                        ReturnRoute::Raw => OfferedReturn::AsSpoken,
-                        ReturnRoute::Sanitized(name) => OfferedReturn::Sanitized {
-                            sanitizer: name.as_str().to_string(),
-                        },
-                        ReturnRoute::Void => OfferedReturn::Void,
-                    })
-                });
+                let returns = plan.and_then(|plan| plan.return_step().map(offered_return));
                 let input_sanitizer = plan.and_then(|plan| {
                     plan.hop().map(|sanitizer| OfferedInputSanitizer {
                         name: sanitizer.as_str().to_string(),
@@ -2624,15 +2640,15 @@ impl RuntimeEngine {
         }
     }
 
-    /// A return declaration made ahead of the spawn: the bare floor, or the attestation when
-    /// `return_schema` is passed, checked as the spawn's own declaration would be at this
-    /// trajectory's label. Answers the label it was checked at, which the declaration stands at.
-    pub(crate) fn declare_ahead(
+    /// Check the requested route before compiling its arguments. A shape error
+    /// only helps the caller when a well-formed shape could actually be used.
+    pub(crate) fn check_declaration(
         &self,
         view: &EngineView,
         trajectory: &TrajectoryId,
         arguments: &RemedyArguments,
-    ) -> Result<Label, String> {
+        site: DeclarationSite<'_>,
+    ) -> Result<CheckedDeclaration, String> {
         if !self.engine.registry().profile().context_control() {
             return Err("this deployment does not control subagent context, so no return is declared".to_string());
         }
@@ -2645,11 +2661,36 @@ impl RuntimeEngine {
             )),
             None => ReturnRoute::Raw,
         };
+        let requested = offered_return(&route);
+        if matches!(route, ReturnRoute::Sanitized(_)) {
+            match site {
+                DeclarationSite::Ahead if !self.engine.return_routes_ahead(&views).contains(&route) => {
+                    return Err(
+                        "`return_schema` cannot be enforced here because `attest-schema` is unavailable. \
+                         If an unattested answer is acceptable, omit the schema and pass `label: {}` \
+                         to keep the current label as the floor."
+                            .to_string(),
+                    );
+                }
+                DeclarationSite::Spawn(offers)
+                    if !offers.iter().any(|offer| offer.returns.as_ref() == Some(&requested)) =>
+                {
+                    return Err(
+                        "No plan for this call offers `attest-schema`. The available plans cannot enforce `return_schema`"
+                            .to_string(),
+                    );
+                }
+                _ => {}
+            }
+        }
         let policy = self.return_policy_of_route(&views, route, arguments)?;
         self.engine
             .check_return_declaration(view, trajectory, &policy)
             .map_err(|refusal| format!("this return declaration does not stand: {refusal}"))?;
-        Ok(views.current_label())
+        Ok(CheckedDeclaration {
+            label: views.current_label(),
+            route: requested,
+        })
     }
 
     /// The trajectory's label now, or `None` before it opens.

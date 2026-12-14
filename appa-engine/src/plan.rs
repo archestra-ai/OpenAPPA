@@ -1469,7 +1469,7 @@ fn redeclared_floor(registry: &Registry, views: &Views, floor: &Floor, narrowed:
 /// offered route is one the declaration then refuses. A fan-out spawn is not offered the
 /// attestation: it holds only for a child started while the parent is trusted, which the
 /// declaration checks once and a fan-out's later children need not meet.
-fn return_options(
+pub(crate) fn return_options(
     registry: &Registry,
     current: &Label,
     floor: Option<&Floor>,
