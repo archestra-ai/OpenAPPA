@@ -352,6 +352,7 @@ max_body_bytes = 4096
     );
     ran(&runtime, read_secret()).await;
     let before = audit_len(&runtime);
+    let decided_before = decisions(&dir).len();
 
     for _ in 0..2 {
         let HookDecision::DenyCall { feedback, offers, .. } = propose(&runtime, send_internal()).await else {
@@ -362,6 +363,39 @@ max_body_bytes = 4096
         assert!(offers.is_empty());
         assert_eq!(audit_len(&runtime), before);
     }
+    // A failed check is decided and recorded, never an unrecorded denial: each decision blocks
+    // the send and releases nothing.
+    let decided = decisions(&dir).split_off(decided_before);
+    assert!(!decided.is_empty(), "the blocked send is recorded");
+    assert!(
+        decided
+            .iter()
+            .all(|(tools, released)| *tools == ["send_internal"] && *released == 0),
+        "{decided:?}"
+    );
+}
+
+/// Every batch decision the family's log records: the tools it decided and how many it released.
+fn decisions(dir: &tempfile::TempDir) -> Vec<(Vec<String>, usize)> {
+    let store = appa_eventlog::LogStore::open(appa_eventlog::Backend::Sqlite {
+        path: dir.path().join("appa.db"),
+    })
+    .expect("the family's store reopens");
+    let log = store
+        .log(&appa_eventlog::TrajectoryId::new(root().0))
+        .expect("the family's log reads");
+    log.facts()
+        .iter()
+        .filter_map(|fact| match fact {
+            appa_engine::fact::Fact::ProposalBatchDecided {
+                proposals, released, ..
+            } => Some((
+                proposals.iter().map(|call| call.tool().as_str().to_string()).collect(),
+                released.len(),
+            )),
+            _ => None,
+        })
+        .collect()
 }
 
 #[tokio::test]
