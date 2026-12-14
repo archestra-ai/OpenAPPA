@@ -7,8 +7,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::common;
-use common::missing_fact;
+use common::{missing_fact, no_remedy_cause};
 
+use appa_engine::check::Gap;
 use appa_runtime::api::{OfferId, RemedyOutcome, Runtime};
 use appa_runtime::config::Config;
 use appa_runtime::hooks;
@@ -336,6 +337,9 @@ async fn the_file_tracker_battery_routes_file_tools_and_bash_to_the_tracker_and_
         // The reserved `blocked` mark: no remedy lifts it.
         assert!(offers.is_empty(), "{tool}: {offers:?}");
         assert_eq!(outcomes, Some(Outcomes::HardBlock), "{tool}");
+        let cause = no_remedy_cause(&runtime, &TrajectoryId("s".to_string()));
+        assert_eq!(cause.tool, format!("host/claude-code/{tool}"));
+        assert!(cause.gaps.iter().any(Gap::is_blocked), "{tool}: {cause:?}");
     }
     // Claude Code without `clappa`'s preload sends Bash without the three lists: nothing the
     // call could be confined to, so the file-tracker gives no annotation and it does not run.

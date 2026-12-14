@@ -490,7 +490,7 @@ async fn a_subagent_below_its_floor_is_refused_and_the_self_floor_admits_its_rea
         "an undeclared spawn is blocked"
     );
 
-    let (_, answer) = private_read_under("suspicious", "public").await;
+    let (below, answer) = private_read_under("suspicious", "public").await;
     assert_eq!(answer["hookSpecificOutput"]["permissionDecision"], "deny", "{answer}");
     let reason = answer["hookSpecificOutput"]["permissionDecisionReason"]
         .as_str()
@@ -499,6 +499,12 @@ async fn a_subagent_below_its_floor_is_refused_and_the_self_floor_admits_its_rea
         offers(reason).is_empty(),
         "a child cannot accept a narrowing below its declared floor: {reason}"
     );
+    // The narrowing alone refuses the read: no requirement of the call is missed.
+    let cause = below
+        .no_remedy_causes(&actor_of(&spawn).root)
+        .pop()
+        .expect("the refused read records its cause");
+    assert!(cause.gaps.is_empty() && cause.narrowing.is_some(), "{cause:?}");
 
     // The `self` floor holds the narrowing, so the runtime accepts it at the block.
     let (_, answer) = private_read_under("suspicious", "self").await;
