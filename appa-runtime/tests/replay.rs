@@ -461,6 +461,7 @@ async fn a_mismatch_stops_its_file_and_the_other_files_still_run() {
             got: Got::Allowed,
             want: Expect::Deny,
             feedback: None,
+            cause: None,
         }
     ));
     assert_eq!(reports[1].verdict(), Verdict::Ok);

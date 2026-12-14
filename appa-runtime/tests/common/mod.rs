@@ -11,7 +11,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use appa_runtime::api::{OfferId, Runtime};
+use appa_engine::check::Gap;
+use appa_engine::label::DeclaredAudience;
+use appa_runtime::api::{NoRemedy, OfferId, Runtime};
 use appa_runtime::config::Config;
 use appa_runtime::hooks;
 use appa_runtime_api::{
@@ -437,6 +439,22 @@ pub async fn members_source() -> String {
         }),
     );
     format!("{}/audience", serve(router).await)
+}
+
+/// The cause the runtime recorded for `root`'s latest block with no remedy.
+pub fn no_remedy_cause(runtime: &Runtime, root: &TrajectoryId) -> NoRemedy {
+    runtime
+        .no_remedy_causes(root)
+        .pop()
+        .expect("a block with no remedy records its cause")
+}
+
+/// The gap of a call whose readers do not include `audience`, spelled as a policy lists it.
+pub fn includes(audience: &[&str]) -> Gap {
+    let entries: Vec<String> = audience.iter().map(|entry| entry.to_string()).collect();
+    Gap::Includes {
+        recipients: DeclaredAudience::parse_entries(&entries).expect("the audience parses"),
+    }
 }
 
 pub fn audit_len(runtime: &Runtime) -> usize {

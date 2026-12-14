@@ -5,7 +5,7 @@ use crate::common;
 
 use appa_runtime::api::{AuditEvent, RemedyOutcome, Runtime};
 use appa_runtime_api::{HookDecision, Outcomes, ProposedCall};
-use common::{actor, battery_runtime, offer_of, propose, ran, raw, root, serve};
+use common::{actor, battery_runtime, includes, no_remedy_cause, offer_of, propose, ran, raw, root, serve};
 use std::sync::Arc;
 
 fn call(tool: &str, args: serde_json::Value) -> ProposedCall {
@@ -300,4 +300,5 @@ async fn a_new_api_key_is_reviewed_and_its_secret_stays_out_of_memory() {
     };
     assert!(offers.is_empty(), "{offers:?}");
     assert_eq!(outcomes, Some(Outcomes::HardBlock));
+    assert_eq!(no_remedy_cause(&runtime, &root()).gaps, vec![includes(&["internal"])]);
 }

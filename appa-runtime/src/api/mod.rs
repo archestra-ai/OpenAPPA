@@ -21,7 +21,7 @@ use std::sync::Arc;
 pub use crate::engine::{
     AuditEntry, AuditEvent, AuditLabel, DispatchOutcome, LabelSpelling, RemedyArguments, TrajectoryStatus,
 };
-pub use crate::events::{ExternalOutcome, ExternalRole, NoAnswerClass};
+pub use crate::events::{ExternalOutcome, ExternalRole, NoAnswerClass, NoRemedy};
 pub use crate::external::Diagnostics;
 pub use crate::transcriber::{ConsultBackend, ConsultContext, ConsultRecord, ConsultTranscriber};
 pub use appa_engine::value::ImportSource;
@@ -2070,6 +2070,15 @@ impl Inner {
             .record(root, event);
     }
 
+    /// See [`crate::events::EventLog::no_remedy_causes`].
+    fn no_remedy_causes(&self, root: &TrajectoryId) -> Vec<NoRemedy> {
+        self.shared
+            .events
+            .lock()
+            .expect("the event mutex is never poisoned: no panic runs while it is held")
+            .no_remedy_causes(root)
+    }
+
     /// See [`crate::events::EventLog::events`].
     #[cfg(feature = "daemon")]
     pub(crate) fn events(&self, root: &TrajectoryId) -> crate::events::Events {
@@ -3307,18 +3316,11 @@ impl Runtime {
         }
     }
 
-    /// The causes of this family's blocks with no remedy, oldest first.
-    #[cfg(feature = "daemon")]
-    pub(crate) fn no_remedy_causes(&self, root: &TrajectoryId) -> Vec<crate::events::NoRemedy> {
-        self.inner
-            .events(root)
-            .entries
-            .into_iter()
-            .filter_map(|entry| match entry.event {
-                crate::events::RuntimeEvent::NoRemedy(cause) => Some(cause),
-                _ => None,
-            })
-            .collect()
+    /// The causes of this family's blocks with no remedy, oldest first, as far as the bounded
+    /// in-process event account still holds them. For the host and the policy author: a cause
+    /// can name literal readers, and the model must not receive it.
+    pub fn no_remedy_causes(&self, root: &TrajectoryId) -> Vec<NoRemedy> {
+        self.inner.no_remedy_causes(root)
     }
 
     /// One trajectory's decisions, stripped for a report that leaves this machine.

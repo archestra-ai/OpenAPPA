@@ -109,15 +109,18 @@ pub(crate) enum RuntimeEvent {
     },
 }
 
-/// The cause of a block no remedy lifts, as the check and the planner found it.
+/// The cause of a block no remedy lifts, as the check and the planner found it. The agent's
+/// feedback never names it: a host or a policy author reads it. An `Includes` gap and a
+/// narrowing's labels can name literal readers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct NoRemedy {
-    pub(crate) tool: String,
-    pub(crate) gaps: Vec<appa_engine::check::Gap>,
+pub struct NoRemedy {
+    pub tool: String,
+    pub gaps: Vec<appa_engine::check::Gap>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) narrowing: Option<appa_engine::check::Narrowing>,
+    pub narrowing: Option<appa_engine::check::Narrowing>,
+    /// The built-in audience levels no membership source answers.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(crate) unanswerable: Vec<appa_engine::label::ChainAudience>,
+    pub unanswerable: Vec<appa_engine::label::ChainAudience>,
 }
 
 /// The fact a check could not obtain, by the source that owed it. Names are the policy's own;
@@ -503,6 +506,21 @@ impl EventLog {
             None => self.deployment.push(entry),
         }
         self.enforce_byte_budget();
+    }
+
+    /// The causes of `root`'s blocks with no remedy that the bounded account still holds,
+    /// oldest first.
+    pub(crate) fn no_remedy_causes(&self, root: &TrajectoryId) -> Vec<NoRemedy> {
+        self.roots.get(&root.0).map_or_else(Vec::new, |events| {
+            events
+                .entries
+                .iter()
+                .filter_map(|entry| match &entry.event {
+                    RuntimeEvent::NoRemedy(cause) => Some(cause.clone()),
+                    _ => None,
+                })
+                .collect()
+        })
     }
 
     fn evict_coldest_roots(&mut self) {

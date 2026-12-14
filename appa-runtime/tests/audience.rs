@@ -1,7 +1,9 @@
 use crate::common;
-use common::{actor, audit_len, last_offer, propose, ran, raw, root, serve};
+use common::{actor, audit_len, includes, last_offer, no_remedy_cause, propose, ran, raw, root, serve};
 
 use std::sync::{Arc, Mutex};
+
+use appa_engine::label::ChainAudience;
 
 use appa_runtime::api::{ProbeError, Remedies, RemedyOutcome, Runtime};
 use appa_runtime::{config::Config, hooks};
@@ -716,6 +718,11 @@ max_body_bytes = 4096
             Some(Outcomes::HardBlock),
             "a failed check no authority permits, not a missing fact or an integrity fault"
         );
+        let cause = no_remedy_cause(&runtime, &root());
+        assert_eq!(cause.gaps, vec![includes(&["internal"])]);
+        // Neither level the comparison reads, the session's `self` nor the required
+        // `internal`, has a source.
+        assert_eq!(cause.unanswerable, vec![ChainAudience::Self_, ChainAudience::Internal]);
         assert_eq!(audit_len(&runtime), before);
     }
 }
@@ -763,6 +770,9 @@ async fn a_refusal_without_a_continuation_is_a_hard_block_that_leaves_permitted_
         // No narrowing to accept and no delegation: the same hard block either way.
         assert!(offers.is_empty());
         assert_eq!(outcomes, Some(Outcomes::HardBlock));
+        let cause = no_remedy_cause(&runtime, &root());
+        assert_eq!(cause.gaps, vec![includes(&["public"])]);
+        assert_eq!(cause.narrowing.is_some(), delta != "{}", "{cause:?}");
         // The refusal does not stop permitted work in the same trajectory.
         assert_eq!(
             propose(&runtime, read_hr()).await,

@@ -1,9 +1,10 @@
 use crate::common;
-use common::{actor, last_offer, propose, ran, raw, root};
+use common::{actor, includes, last_offer, no_remedy_cause, propose, ran, raw, root};
 
 use std::sync::Arc;
 
 use appa_engine::fact::Fact;
+use appa_engine::label::ChainAudience;
 use appa_engine::names::AuthorityName;
 use appa_engine::plan::RemedyStep;
 use appa_eventlog::{Backend, LogStore};
@@ -212,6 +213,9 @@ async fn without_a_principal_an_unsourced_self_denies_as_a_policy_gap() {
     };
     assert!(offers.is_empty());
     assert_eq!(outcomes, Some(Outcomes::HardBlock));
+    let cause = no_remedy_cause(&runtime, &root());
+    assert_eq!(cause.gaps, vec![includes(&[ALICE])]);
+    assert_eq!(cause.unanswerable, vec![ChainAudience::Self_]);
 }
 
 #[tokio::test]
