@@ -18,7 +18,7 @@ use serde::ser::SerializeStruct as _;
 use serde::{Deserialize, Serialize};
 
 use appa_engine::authority::{Authority, ContextHint, DeclaredTransition, Sanitizer};
-use appa_engine::check::{Gap, Narrowing};
+use appa_engine::check::Gap;
 use appa_engine::contract::AnnotationContext;
 use appa_engine::label::{Clause, DeclaredAudience, Trust};
 use appa_engine::names::ContextProviderName;
@@ -292,44 +292,11 @@ pub struct AuthorityArtifact {
     pub tool: String,
     pub arguments: serde_json::Value,
     pub requirements: Vec<Requirement>,
-    /// What approving also does to this session, for the human review only: the wire
-    /// artifact names what the ruling covers, not what the offer accepts beside it.
-    #[serde(skip)]
-    pub(crate) narrows: Option<ReviewedNarrowing>,
-}
-
-/// What a review tells the person about the rest of the conversation when approving also
-/// accepts a narrowing.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ReviewedNarrowing {
-    /// Judged when the call was blocked, each tool spelled as the person knows it.
-    Judged {
-        blocked: Vec<String>,
-        sign_off: Vec<String>,
-        recipient_checked: Vec<String>,
-        per_call: bool,
-    },
-    /// Read while the offer executes, where the narrowing is known but its impact is not.
-    Unjudged,
-}
-
-impl ReviewedNarrowing {
-    pub(crate) fn unjudged(narrowing: Option<&Narrowing>) -> Option<Self> {
-        narrowing
-            .filter(|narrowing| narrowing.from != narrowing.to)
-            .map(|_| Self::Unjudged)
-    }
 }
 
 impl AuthorityArtifact {
-    pub(crate) fn of(
-        call: &ResolvedCall,
-        requirement: &RequiredRuling,
-        narrows: Option<&ReviewedNarrowing>,
-        chain: &TrustChain,
-    ) -> AuthorityArtifact {
+    pub(crate) fn of(call: &ResolvedCall, requirement: &RequiredRuling, chain: &TrustChain) -> AuthorityArtifact {
         AuthorityArtifact {
-            narrows: narrows.cloned(),
             tool: call.tool().as_str().to_string(),
             arguments: call.arguments().clone(),
             requirements: requirement
@@ -1520,7 +1487,6 @@ mod tests {
                     requirements: vec![Requirement::Trust {
                         required: "trusted".to_string(),
                     }],
-                    narrows: None,
                 },
             },
         };

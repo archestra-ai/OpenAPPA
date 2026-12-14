@@ -334,3 +334,6 @@ mod declares_tests;
 /// loses its append, and no connection is held past its step.
 #[cfg(all(test, feature = "postgres"))]
 mod postgres_family_writers;
+
+#[cfg(all(test, feature = "postgres"))]
+mod postgres_view_checkpoints;

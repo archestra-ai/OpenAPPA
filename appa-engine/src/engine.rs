@@ -642,7 +642,6 @@ impl Engine {
                 None => Ok(OfferConsult::Authorities {
                     call: self.offer_call(&views, recorded),
                     required: recorded.plan.required.clone(),
-                    narrowing: recorded.plan.narrowing().cloned(),
                 }),
             },
             // No stage stands on a return: it crosses at the child's stop or is refused there.
@@ -695,22 +694,6 @@ impl Engine {
             .view(dispatch.trajectory())
             .batch_of_dispatch(dispatch)
             .cloned()
-    }
-
-    /// Does the block this batch's denial surfaced still stand at its recorded basis? Only
-    /// while it does is a repeat of the denied call answered from the record; once the state
-    /// has moved — a remedy executed, a sibling admitted — the repeat is a fresh proposal.
-    pub fn denial_stands(&self, view: &EngineView, batch: &ProposalBatchId) -> bool {
-        let family = view.projection().view(view.family());
-        let Some(decided) = family.decided_batch(batch) else {
-            return false;
-        };
-        let views = view.projection().view(&decided.trajectory);
-        let composing = ComposingBatch {
-            trajectory: &decided.trajectory,
-            id: batch,
-        };
-        (0..decided.proposals.len()).any(|position| views.pending_block(&composing.subject(position)).is_some())
     }
 
     /// Would `policy` stand as this trajectory's return declaration now? The checks a declaration
@@ -1400,10 +1383,7 @@ impl ActEvidence {
 /// missing ones come back as the runtime's ask. Planning under partial answers would silently
 /// drop plans; the ask keeps the menu complete and the consultation deterministic.
 fn require_atoms(act: &ActEvidence, atoms: impl IntoIterator<Item = SymbolicAtom>) -> Result<(), TransitionError> {
-    let mut needed: Vec<SymbolicAtom> = atoms
-        .into_iter()
-        .filter(|atom| !act.expansions.answered(atom))
-        .collect();
+    let mut needed: Vec<SymbolicAtom> = atoms.into_iter().filter(|atom| !act.expansions.settled(atom)).collect();
     if needed.is_empty() {
         return Ok(());
     }

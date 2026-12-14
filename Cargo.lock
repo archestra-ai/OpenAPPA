@@ -165,7 +165,6 @@ dependencies = [
  "tokio",
  "toml",
  "toml_edit",
- "tower",
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
@@ -251,7 +250,6 @@ dependencies = [
  "serde_json_canonicalizer",
  "sha2",
  "thiserror",
- "tracing",
 ]
 
 [[package]]
@@ -262,6 +260,7 @@ dependencies = [
  "appa-policy",
  "appa-runtime-api",
  "base64 0.23.1",
+ "flate2",
  "native-tls",
  "percent-encoding",
  "postgres",

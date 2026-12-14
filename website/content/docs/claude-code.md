@@ -65,7 +65,7 @@ Create a public GitHub issue from the action items in my private meeting recordi
 
 Claude can read the meeting, but that read narrows who may receive the resulting data. When Claude attempts the public GitHub write, OpenAPPA checks the accumulated label against the destination boundary and blocks the flow before the tool executes.
 
-The refusal names the policy conflict and provides available remedies (such as routing through a configured sanitizer or requesting authorized human review).
+The refusal names the policy conflict and provides available remedies (such as routing through a configured sanitizer or requesting authorized human review). A call that no remedy can permit gets a plain refusal that names no policy internals. The runtime log records its cause.
 
 In a `clappa` session, the sanitizers of every installed battery are active by default. The default config binds each one to the local `claude` CLI. A read that would lower the session's trust, or narrow its audience, then also offers the sanitizer's rewrite of the result, so the session can keep its label. To turn off a sanitizer, delete its `[externals.sanitizers."<name>"]` binding from the config that `appa plugin install claude-code` wrote.
 

@@ -75,11 +75,15 @@ async fn an_unbound_sanitizer_is_never_offered() {
         serde_json::json!({ "action": "list", "statuses": ["triggered"] }),
     );
     let blocked = propose(&runtime, read).await;
-    let HookDecision::DenyCall { feedback, offers, .. } = &blocked else {
+    let HookDecision::DenyCall { offers, outcomes, .. } = &blocked else {
         panic!("an incident read narrows the trajectory, got {blocked:?}");
     };
-    assert_eq!(offers.len(), 1, "the narrowing alone: {feedback}");
-    assert!(!feedback.contains("sanitizer pagerduty."), "{feedback}");
+    assert_eq!(offers.len(), 1, "the narrowing alone: {offers:?}");
+    assert_eq!(
+        outcomes.map(|outcomes| outcomes.held().collect::<Vec<_>>()),
+        Some(vec![Outcome::Consent]),
+        "no sanitizer is offered"
+    );
 }
 
 /// An incident read narrows the trajectory to internal unless one of the battery's
@@ -115,11 +119,9 @@ async fn a_read_is_internal_and_suspicious() {
         outcomes.held().collect::<Vec<_>>(),
         vec![Outcome::AgentChoice, Outcome::Consent]
     );
+    // Offers carry no typed output sanitizer, so the policy's own names are the evidence.
     for sanitizer in ["pagerduty.strip-instructions", "pagerduty.redact-for-public"] {
-        assert!(
-            feedback.contains(&format!("Use sanitizer {sanitizer}'s result")),
-            "{sanitizer} is offered: {feedback}"
-        );
+        assert!(feedback.contains(sanitizer), "{sanitizer} is offered: {feedback}");
     }
     assert!(matches!(
         runtime.execute_remedy(&actor(), unsanitized_offer_of(&blocked)).await,

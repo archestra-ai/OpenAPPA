@@ -263,6 +263,8 @@ const TABLE: &[Class] = &[
             ("inspect_guardrails_server", r#"{"id": "s"}"#),
             ("get_mcp_server_logs", r#"{"id": "s"}"#),
             ("list_llm_sessions", r#"{"limit": 10}"#),
+            ("get_team_statistics", r#"{"timeframe": "7d"}"#),
+            ("get_llm_usage", r#"{"groupBy": ["teamId", "model"]}"#),
         ],
     },
     // Text strangers can write.

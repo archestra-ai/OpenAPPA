@@ -94,8 +94,7 @@ use crate::api::{
 pub(crate) use crate::api::{OfferId, ProposedCall, SpawnBinding, ToolOutcome, TrajectoryId};
 use crate::consult::{
     AnnotationAnswer, AnnotationDeclaration, AnswerDelta, AuthorityAnswer, AuthorityArtifact, AuthorityDeclaration,
-    ContextArtifact, HistoryEntry, ReviewedNarrowing, SanitizerArtifact, SanitizerDeclaration, SanitizerPoint,
-    ToolNameAuthor,
+    ContextArtifact, HistoryEntry, SanitizerArtifact, SanitizerDeclaration, SanitizerPoint, ToolNameAuthor,
 };
 use crate::events::Unobtained;
 pub(crate) use appa_engine::engine::DeferredReturn;
@@ -135,8 +134,8 @@ pub struct Feedback {
     /// Every authority an offered plan would consult, with the review a person would read.
     /// The engine lists them all; the session keeps the ones whose backend is a person.
     pub review: Vec<PendingReview>,
-    /// The fact a call was denied without, for the session to record.
-    pub(crate) unobtained: Option<crate::events::Unobtained>,
+    /// What the session records beside the denial: a fact not obtained, or a block's cause.
+    pub(crate) recorded: Option<crate::events::RuntimeEvent>,
 }
 
 /// One authority an offered plan consults, and the review as a person reads it — the
@@ -947,7 +946,9 @@ impl<'a> PolicyEngine<'a> {
         let earlier: Vec<&Engine> = self.earlier.iter().map(|engine| &engine.engine).collect();
         let deciding = self.engine();
         let Some(views) = &self.views else {
-            return deciding.validated(log, &earlier);
+            return deciding
+                .extended_from_checkpoint(log, &earlier)
+                .map_or_else(|| deciding.validated(log, &earlier), Ok);
         };
         // A status read may cross a rank that a later revision restores. Cache the view
         // at the last durable stamp, and cross it to the deciding revision only for this read.
@@ -965,6 +966,30 @@ impl<'a> PolicyEngine<'a> {
                 .or_else(|_| deciding.validated(log, &earlier));
         }
         deciding.rebuild_view(log, &earlier, views)
+    }
+
+    /// The family's working view at its last durable batch stamp `log.stamp()`, suitable for
+    /// persisting into `openappa_view_checkpoints` without prematurely crossing to an uncommitted
+    /// deciding revision or trust chain.
+    pub(crate) fn durable_view(&self, log: &Log, current_view: &EngineView) -> Option<EngineView> {
+        if self.engine().engine.revision() == log.stamp()
+            && current_view.position() == log.basis()
+            && current_view.stamp() == log.stamp()
+        {
+            return Some(current_view.clone());
+        }
+        let last = log.stamp()?;
+        let durable = self
+            .earlier
+            .iter()
+            .find(|engine| engine.engine.revision() == Some(last))?;
+        let earlier: Vec<&Engine> = self.earlier.iter().map(|engine| &engine.engine).collect();
+        self.views
+            .as_ref()
+            .and_then(|views| views.advanced(&durable.engine, log, &earlier))
+            .or_else(|| durable.extended_from_checkpoint(log, &earlier))
+            .or_else(|| durable.validated(log, &earlier).ok())
+            .filter(|view| view.position() == log.basis() && view.stamp() == log.stamp())
     }
 
     /// Fold only the batch that committed. Detach exactly the bodies a store read would detach.
@@ -1138,6 +1163,9 @@ impl HeldViews {
             };
             held.bytes += byte_size;
             held.views.insert(key, fresh);
+            // Once `HeldViews` holds the family's folded view, release any cold checkpoint view
+            // still attached to the shared `LogCache` entry so the view is not retained twice.
+            log.clear_checkpoint_view();
         }
         while held.bytes > self.budget {
             let Some(oldest) = held.order.pop_front() else {
@@ -1284,14 +1312,39 @@ impl RuntimeEngine {
                 );
                 view
             }
-            None => {
-                #[cfg(test)]
-                views.full_replays.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.validated(log, earlier)?
-            }
+            None => match self.extended_from_checkpoint(log, earlier) {
+                Some(view) => {
+                    #[cfg(all(test, debug_assertions))]
+                    assert_eq!(
+                        view,
+                        self.validated(log, earlier)
+                            .expect("a whole replay accepts every log a checkpoint advance accepts"),
+                        "a checkpoint-hydrated view equals the view a replay of the whole log builds"
+                    );
+                    view
+                }
+                None => {
+                    #[cfg(test)]
+                    views.full_replays.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.validated(log, earlier)?
+                }
+            },
         };
         views.keep(log, &view, &[], 0);
         Ok(view)
+    }
+
+    pub(crate) fn extended_from_checkpoint(&self, log: &Log, earlier: &[&Engine]) -> Option<EngineView> {
+        let checkpoint = log.checkpoint_view()?;
+        if checkpoint.family() != log.root() || checkpoint.position() > log.basis() {
+            return None;
+        }
+        let tail = log.stamped_after(checkpoint.position())?;
+        let base_view = match std::sync::Arc::try_unwrap(checkpoint) {
+            Ok(owned) => owned,
+            Err(shared) => (*shared).clone(),
+        };
+        self.engine.extend(base_view, &tail, earlier).ok()
     }
 
     /// Where this trajectory stands in the log:
@@ -2414,7 +2467,7 @@ impl RuntimeEngine {
             seen_output_sanitizer: views
                 .has_prior_offer_matching(current_block, |plan| plan.sanitizer().is_some() && plan.hop().is_none()),
         };
-        let rendered = block_feedback_with_prior(
+        let rendered = block_feedback(
             &block.block,
             &offers,
             registry,
@@ -2426,13 +2479,21 @@ impl RuntimeEngine {
             prior,
         );
         let review = self.pending_reviews(block, &offers);
+        let outcomes = block_outcomes(block);
         Feedback {
             text: rendered.text,
-            outcomes: block_outcomes(block),
+            recorded: matches!(outcomes, Outcomes::HardBlock).then(|| {
+                crate::events::RuntimeEvent::NoRemedy(crate::events::NoRemedy {
+                    tool: block.call.tool().as_str().to_string(),
+                    gaps: block.block.raw.requirement_gaps.clone(),
+                    narrowing: block.block.raw.narrowing.clone(),
+                    unanswerable: block.block.unanswerable.clone(),
+                })
+            }),
+            outcomes,
             offers: self.offered_remedies(block, offers.into_iter().map(|(offer, _)| offer).collect()),
             display: Some(rendered.display),
             review,
-            unobtained: None,
         }
     }
 
@@ -2492,8 +2553,7 @@ impl RuntimeEngine {
             let Some((offer, _)) = offers.iter().find(|(_, planned)| *planned == plan.id) else {
                 continue;
             };
-            let narrows = reviewed_narrowing(plan, block.block.narrowing_impact.as_ref(), self.naming);
-            reviews.extend(self.reviews_of(offer, &block.call, &plan.required, narrows.as_ref()));
+            reviews.extend(self.reviews_of(offer, &block.call, &plan.required));
         }
         reviews
     }
@@ -2511,34 +2571,19 @@ impl RuntimeEngine {
             return Vec::new();
         };
         match self.engine.offer_consults(view, trajectory, &engine_offer) {
-            Ok(OfferConsult::Authorities {
-                call,
-                required,
-                narrowing,
-            }) => self.reviews_of(
-                offer,
-                &call,
-                &required,
-                ReviewedNarrowing::unjudged(narrowing.as_ref()).as_ref(),
-            ),
+            Ok(OfferConsult::Authorities { call, required }) => self.reviews_of(offer, &call, &required),
             _ => Vec::new(),
         }
     }
 
-    fn reviews_of(
-        &self,
-        offer: &OfferId,
-        call: &ResolvedCall,
-        required: &[RequiredRuling],
-        narrows: Option<&ReviewedNarrowing>,
-    ) -> Vec<PendingReview> {
+    fn reviews_of(&self, offer: &OfferId, call: &ResolvedCall, required: &[RequiredRuling]) -> Vec<PendingReview> {
         let registry = self.engine.registry();
         let chain = registry.trust_chain();
         required
             .iter()
             .filter_map(|requirement| {
                 let declaration = AuthorityDeclaration::of(registry.authority(&requirement.authority)?, chain);
-                let artifact = AuthorityArtifact::of(call, requirement, narrows, chain);
+                let artifact = AuthorityArtifact::of(call, requirement, chain);
                 Some(PendingReview {
                     offer: offer.clone(),
                     authority: requirement.authority.as_str().to_string(),
@@ -2716,17 +2761,15 @@ impl RuntimeEngine {
                 }),
                 Err(next) => return Ok(*next),
             },
-            OfferConsult::Authorities {
-                call,
-                required,
-                narrowing,
-            } => match self.offer_authorities(&views, &engine_offer, &call, &required, narrowing.as_ref(), evidence) {
-                AuthorityOutcome::Outcome(outcome) => outcome,
-                AuthorityOutcome::Consult(requests) => {
-                    return Ok(EngineDecision::deliver(Next::ResolveExternal(requests)));
+            OfferConsult::Authorities { call, required } => {
+                match self.offer_authorities(&views, &engine_offer, &call, &required, evidence) {
+                    AuthorityOutcome::Outcome(outcome) => outcome,
+                    AuthorityOutcome::Consult(requests) => {
+                        return Ok(EngineDecision::deliver(Next::ResolveExternal(requests)));
+                    }
+                    AuthorityOutcome::NoAnswer(feedback) => return Ok(no_answer(feedback, None)),
                 }
-                AuthorityOutcome::NoAnswer(feedback) => return Ok(no_answer(feedback, None)),
-            },
+            }
         };
         let denied_by = match &outcome {
             OfferOutcome::Denied { authority } => Some(authority.clone()),
@@ -2824,12 +2867,10 @@ impl RuntimeEngine {
         offer: &EngineOfferId,
         call: &ResolvedCall,
         required: &[RequiredRuling],
-        narrowing: Option<&appa_engine::check::Narrowing>,
         evidence: &[ExternalEvidence],
     ) -> AuthorityOutcome {
         let registry = self.engine.registry();
         let chain = registry.trust_chain();
-        let narrows = ReviewedNarrowing::unjudged(narrowing);
         let mut approvals = Vec::new();
         let mut requests = Vec::new();
         let mut abstained = None;
@@ -2843,7 +2884,7 @@ impl RuntimeEngine {
                     requests.push(ExternalRequest::Authority {
                         authority: name,
                         declaration: AuthorityDeclaration::of(registered, chain),
-                        artifact: AuthorityArtifact::of(call, requirement, narrows.as_ref(), chain),
+                        artifact: AuthorityArtifact::of(call, requirement, chain),
                         review: AuthorityReview {
                             tool: call.tool().clone(),
                             trajectory_label: views.current_label(),
@@ -4424,7 +4465,7 @@ impl UnresolvedAudience<'_> {
                     offers: Vec::new(),
                     display: None,
                     review: Vec::new(),
-                    unobtained: Some(fact),
+                    recorded: Some(fact.event()),
                 }],
             }),
             UnresolvedAudience::Withheld(kind) => EngineDecision::deliver(Next::PresentToModel(
@@ -4649,7 +4690,7 @@ fn integrity_feedback(text: String) -> Feedback {
         offers: Vec::new(),
         display: None,
         review: Vec::new(),
-        unobtained: None,
+        recorded: None,
     }
 }
 
@@ -4662,7 +4703,7 @@ fn deny_next(text: String, outcomes: Outcomes) -> Next {
             offers: Vec::new(),
             display: None,
             review: Vec::new(),
-            unobtained: None,
+            recorded: None,
         }],
     }
 }
@@ -5609,14 +5650,14 @@ fn return_description(route: &ReturnRoute) -> String {
     }
 }
 
-fn sanitizer_hint(registry: Option<&Registry>, sanitizer: &appa_engine::names::SanitizerName) -> Option<String> {
+fn sanitizer_hint(registry: &Registry, sanitizer: &appa_engine::names::SanitizerName) -> Option<String> {
     registry
-        .and_then(|registry| registry.sanitizer(sanitizer))
+        .sanitizer(sanitizer)
         .and_then(|sanitizer| sanitizer.hint.as_ref())
         .map(|hint| terminal_safe(hint.as_str()))
 }
 
-fn remedy_action(plan: &ExecutableRemedyPlan, registry: Option<&Registry>, target: &str) -> String {
+fn remedy_action(plan: &ExecutableRemedyPlan, registry: &Registry, target: &str) -> String {
     let needs_approval = !plan.required.is_empty();
     if let Some(sanitizer) = plan.hop() {
         let mut action = format!(
@@ -5647,7 +5688,7 @@ fn remedy_action(plan: &ExecutableRemedyPlan, registry: Option<&Registry>, targe
                 format!("{lead} sanitizer {}'s result", terminal_safe(sanitizer.as_str()))
             }
             (needs_approval, Some(narrowing), None) => {
-                let chain = registry.map(Registry::trust_chain);
+                let chain = registry.trust_chain();
                 match (needs_approval, SessionNarrowing::of(narrowing, chain)) {
                     (true, Some(change)) => {
                         format!("Submit this call for approval; once approved, {change} for the rest of this session")
@@ -5666,18 +5707,15 @@ fn remedy_action(plan: &ExecutableRemedyPlan, registry: Option<&Registry>, targe
 /// Where accepting a narrowing moves this session's label, by the names the reasons use. The
 /// move is permanent: labels only narrow, so a plan offering it binds more than its one call.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum SessionNarrowing {
+enum SessionNarrowing {
     Trust(String),
     Audience(String),
     Both { trust: String, audience: String },
 }
 
 impl SessionNarrowing {
-    pub(crate) fn of(narrowing: &appa_engine::check::Narrowing, chain: Option<&TrustChain>) -> Option<Self> {
-        let trust = (narrowing.from.trust != narrowing.to.trust).then(|| match chain {
-            Some(chain) => trust_feedback(narrowing.to.trust, chain),
-            None => format!("rank {}", narrowing.to.trust.rank()),
-        });
+    fn of(narrowing: &appa_engine::check::Narrowing, chain: &TrustChain) -> Option<Self> {
+        let trust = (narrowing.from.trust != narrowing.to.trust).then(|| trust_feedback(narrowing.to.trust, chain));
         let audience =
             (narrowing.from.audience != narrowing.to.audience).then(|| audience_count(&narrowing.to.audience));
         match (trust, audience) {
@@ -5704,28 +5742,7 @@ impl std::fmt::Display for SessionNarrowing {
     }
 }
 
-/// What one plan's review says about the narrowing. The impact is the block's, so a plan that
-/// clears the narrowing without accepting it, such as an output sanitizer, takes none of it.
-fn reviewed_narrowing(
-    plan: &ExecutableRemedyPlan,
-    impact: Option<&appa_engine::plan::NarrowingImpact>,
-    naming: ToolNaming,
-) -> Option<ReviewedNarrowing> {
-    let spell = |tools: &[ToolName]| {
-        tools
-            .iter()
-            .map(|tool| terminal_safe(&naming.model_spelling(tool.as_str())))
-            .collect()
-    };
-    plan.narrowing().and(impact).map(|impact| ReviewedNarrowing::Judged {
-        blocked: spell(&impact.blocked),
-        sign_off: spell(&impact.sign_off),
-        recipient_checked: spell(&impact.recipient_checked),
-        per_call: !impact.per_call.is_empty(),
-    })
-}
-
-fn remedy_description(plan: &ExecutableRemedyPlan, registry: Option<&Registry>, target: &str) -> String {
+fn remedy_description(plan: &ExecutableRemedyPlan, registry: &Registry, target: &str) -> String {
     match plan.return_step() {
         Some(route) => return_description(route),
         None => remedy_action(plan, registry, target),
@@ -5745,7 +5762,7 @@ fn remedy_instruction(
     id: &OfferId,
     spelling: &ReturnSpelling,
     control: &str,
-    registry: Option<&Registry>,
+    registry: &Registry,
     target: &str,
     include_display_plan: bool,
 ) -> String {
@@ -5784,7 +5801,7 @@ fn remedy_instruction(
 }
 
 struct RemedyRenderContext<'a> {
-    registry: Option<&'a Registry>,
+    registry: &'a Registry,
     target: &'a str,
     presentation: &'a EmbeddedPresentationOptions,
 }
@@ -5865,7 +5882,7 @@ fn display_plans(
     planned: &PlannedBlock,
     offers: &[(OfferId, PlanId)],
     reasons: &[String],
-    registry: Option<&Registry>,
+    registry: &Registry,
     target: &str,
 ) -> Vec<RemedyDisplayPlan> {
     planned
@@ -5888,6 +5905,11 @@ fn display_plans(
         .collect()
 }
 
+/// The body of a block no action of the agent's can lift.
+pub(crate) const NO_REMEDY_FEEDBACK: &str = "Policy does not allow this call in this session, and there is no way to unblock \
+     it here. Do not retry it or try to work around it. Tell the user this action was blocked by policy, and continue \
+     with any permitted work.";
+
 struct RenderedBlock {
     text: String,
     display: RemedyDisplay,
@@ -5900,33 +5922,57 @@ struct PriorGuidance {
     seen_output_sanitizer: bool,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-#[allow(clippy::too_many_arguments)]
-fn block_feedback(
-    planned: &PlannedBlock,
-    offers: &[(OfferId, PlanId)],
+/// The reasons a block's cause gives: the gaps, the unanswerable levels and the narrowing. The
+/// "Why:" list opens with them, and [`crate::api::Runtime::no_remedy_reasons`] renders a recorded
+/// cause with them, so the two can never disagree. Literal readers are only counted.
+pub(crate) fn cause_reasons(
+    gaps: &[appa_engine::check::Gap],
+    unanswerable: &[ChainAudience],
+    narrowing: Option<&appa_engine::check::Narrowing>,
     registry: &Registry,
-    bounds: &ReturnBounds,
-    naming: ToolNaming,
-    target: &str,
-    spawn: Option<appa_engine::transition::SpawnKind>,
-    presentation: &EmbeddedPresentationOptions,
-) -> RenderedBlock {
-    block_feedback_with_prior(
-        planned,
-        offers,
-        registry,
-        bounds,
-        naming,
-        target,
-        spawn,
-        presentation,
-        PriorGuidance::default(),
-    )
+) -> Vec<String> {
+    let chain = registry.trust_chain();
+    let mut reasons = Vec::new();
+    for gap in gaps {
+        reasons.push(terminal_safe(&gap_text(gap, chain)));
+    }
+    // Name the cause an operator can fix: a level with no membership source in this session.
+    reasons.extend(unanswerable.iter().map(|level| unconfigured_audience(*level)));
+    let public_expansion_required = gaps.iter().any(|gap| {
+        matches!(
+            gap,
+            appa_engine::check::Gap::Includes {
+                recipients: DeclaredAudience::Public
+            }
+        )
+    });
+    let fresh_review_available = gaps.iter().any(|gap| match gap {
+        appa_engine::check::Gap::Attention(mark) => registry
+            .authorities()
+            .iter()
+            .any(|authority| authority.mandate.attends.covers(mark)),
+        _ => false,
+    });
+    let public_expansion_reviewable = registry.authorities().iter().any(|authority| {
+        matches!(
+            authority.mandate.reader_ceiling.as_ref(),
+            Some(DeclaredAudience::Public)
+        )
+    });
+    if public_expansion_required && fresh_review_available && !public_expansion_reviewable {
+        reasons.push(
+            "Fresh review is configured for this call, but no authority can review the required expansion to the public audience."
+                .to_string(),
+        );
+    }
+    if let Some(narrowing) = narrowing {
+        reasons.extend(narrowing_feedback(narrowing, chain));
+    }
+    reasons
 }
 
 #[allow(clippy::too_many_arguments)]
-fn block_feedback_with_prior(
+fn block_feedback(
     planned: &PlannedBlock,
     offers: &[(OfferId, PlanId)],
     registry: &Registry,
@@ -5950,7 +5996,7 @@ fn block_feedback_with_prior(
         chain,
         naming,
         RemedyRenderContext {
-            registry: Some(registry),
+            registry,
             target,
             presentation,
         },
@@ -5959,40 +6005,12 @@ fn block_feedback_with_prior(
         && matches!(planned.fork_advice, Some(ForkAdvice::Narrowing { .. }))
         && planned.raw.requirement_gaps.is_empty();
     let no_continuation = remedies.is_empty() && !delegation_available;
-    let mut reasons = Vec::new();
-    for gap in &planned.raw.requirement_gaps {
-        reasons.push(terminal_safe(&gap_text(gap, chain)));
-    }
-    let public_expansion_required = planned.raw.requirement_gaps.iter().any(|gap| {
-        matches!(
-            gap,
-            appa_engine::check::Gap::Includes {
-                recipients: DeclaredAudience::Public
-            }
-        )
-    });
-    let fresh_review_available = planned.raw.requirement_gaps.iter().any(|gap| match gap {
-        appa_engine::check::Gap::Attention(mark) => registry
-            .authorities()
-            .iter()
-            .any(|authority| authority.mandate.attends.covers(mark)),
-        _ => false,
-    });
-    let public_expansion_reviewable = registry.authorities().iter().any(|authority| {
-        matches!(
-            authority.mandate.reader_ceiling.as_ref(),
-            Some(DeclaredAudience::Public)
-        )
-    });
-    if public_expansion_required && fresh_review_available && !public_expansion_reviewable {
-        reasons.push(
-            "Fresh review is configured for this call, but no authority can review the required expansion to the public audience."
-                .to_string(),
-        );
-    }
-    if let Some(narrowing) = &planned.raw.narrowing {
-        reasons.extend(narrowing_feedback(narrowing, chain));
-    }
+    let mut reasons = cause_reasons(
+        &planned.raw.requirement_gaps,
+        &planned.unanswerable,
+        planned.raw.narrowing.as_ref(),
+        registry,
+    );
     if !remedies.is_empty()
         && let Some(impact) = &planned.narrowing_impact
     {
@@ -6022,6 +6040,12 @@ fn block_feedback_with_prior(
         }
         if !impact.per_call.is_empty() {
             reasons.push("Per-call tools (e.g. shell) may also need sign-off.".to_string());
+        }
+        for level in &impact.unanswerable {
+            reasons.push(format!(
+                "Accepting is one-way: no membership source answers the built-in audience {level} in this \
+                 session, so after accepting, calls that name readers are blocked."
+            ));
         }
     }
     let has_return_decl = planned.plans.iter().any(|plan| match plan {
@@ -6061,25 +6085,21 @@ fn block_feedback_with_prior(
     }
 
     // Name the call the way the model spelled it, never its arguments.
-    let mut lines = vec![
-        if no_continuation {
-            format!("[appa] Blocked: {} cannot run.", terminal_safe(target))
-        } else {
-            format!("[appa] Blocked: {} cannot run yet.", terminal_safe(target))
-        },
-        String::new(),
-        "Why:".to_string(),
-    ];
-    lines.extend(reasons.iter().map(|reason| format!("  - {reason}")));
-
+    let mut lines = Vec::new();
     if no_continuation {
+        // An empty plan list proves no action of the agent's lifts the block, so it gets no reasons.
+        reasons.clear();
+        lines.push(format!("[appa] Blocked: {} cannot run.", terminal_safe(target)));
         lines.push(String::new());
-        lines.push(
-            "No remedy is offered for this call in the current state. Do not retry this flow or reuse an earlier \
-             offer for it. Tell the user that the policy refused this part of the task, and finish any permitted work."
-                .to_string(),
-        );
-    } else if !remedies.is_empty() {
+        lines.push(NO_REMEDY_FEEDBACK.to_string());
+    } else {
+        lines.push(format!("[appa] Blocked: {} cannot run yet.", terminal_safe(target)));
+        lines.push(String::new());
+        lines.push("Why:".to_string());
+        lines.extend(reasons.iter().map(|reason| format!("  - {reason}")));
+    }
+
+    if !remedies.is_empty() {
         lines.push(String::new());
         lines.push("Continue:".to_string());
         lines.extend(remedies);
@@ -6102,7 +6122,7 @@ fn block_feedback_with_prior(
             );
         }
     }
-    let plans = display_plans(planned, offers, &reasons, Some(registry), target);
+    let plans = display_plans(planned, offers, &reasons, registry, target);
     let display = RemedyDisplay { reasons, plans };
     if !no_continuation
         && presentation.supports_delegation
@@ -6254,9 +6274,9 @@ mod tests {
 
     use super::{
         AnnotationNeed, BARE_CONTROL_TOOL, EngineEvent, EngineRefusal, EngineView, ExternalEvidence, ExternalRequest,
-        Next, NoAnswer, OfferId, OfferNonce, Presentation, ProposedCall, Resolution, RetryHint, ReturnBounds,
-        RuntimeEngine, SanitizerSubject, TrajectoryId, audience_wire, block_feedback, remedy_instruction, remedy_lines,
-        terminal_safe, unobtained,
+        Next, NoAnswer, OfferId, OfferNonce, Presentation, PriorGuidance, ProposedCall, Resolution, RetryHint,
+        ReturnBounds, RuntimeEngine, SanitizerSubject, TrajectoryId, audience_wire, block_feedback, remedy_instruction,
+        remedy_lines, terminal_safe, unobtained,
     };
     use crate::api::{EmbeddedPresentationOptions, ToolNaming, ToolOutcome};
     use crate::consult::{AnnotationAnswer, AnswerDelta, HistoryEntry, SanitizerPoint, ToolNameAuthor};
@@ -6322,6 +6342,7 @@ mod tests {
         use appa_engine::label::Label;
 
         let below = |steps: Vec<RemedyStep>| PlannedBlock {
+            unanswerable: Vec::new(),
             raw: RawBlock {
                 requirement_gaps: vec![],
                 narrowing: Some(Narrowing {
@@ -6381,6 +6402,7 @@ mod tests {
                 "read",
                 None,
                 &EmbeddedPresentationOptions::default(),
+                PriorGuidance::default(),
             )
             .text;
             let advice = super::fork_advice_text(&advice, chain, false, sanitizer_offered);
@@ -6453,6 +6475,7 @@ mod tests {
                 // The note serves a model that cannot delegate as much as one that can.
                 for supports_delegation in [false, true] {
                     let planned = PlannedBlock {
+                        unanswerable: Vec::new(),
                         raw: RawBlock {
                             requirement_gaps: vec![],
                             narrowing: Some(narrowing.clone()),
@@ -6485,6 +6508,7 @@ mod tests {
                             supports_delegation,
                             ..EmbeddedPresentationOptions::default()
                         },
+                        PriorGuidance::default(),
                     )
                     .text;
                     assert_eq!(
@@ -6500,7 +6524,7 @@ mod tests {
 
     #[test]
     fn subsequent_blocks_in_a_trajectory_omit_repeated_static_guidance() {
-        use super::{FloorStanding, PriorGuidance, block_feedback_with_prior};
+        use super::FloorStanding;
         use appa_engine::check::Narrowing;
         use appa_engine::label::Label;
 
@@ -6509,6 +6533,7 @@ mod tests {
             to: Label::new(Trust::new(2), restricted(&["alice"])),
         };
         let planned = PlannedBlock {
+            unanswerable: Vec::new(),
             raw: RawBlock {
                 requirement_gaps: vec![],
                 narrowing: Some(narrowing.clone()),
@@ -6542,7 +6567,7 @@ mod tests {
             lowest: Trust::new(0),
             lowest_self: None,
         };
-        let first = block_feedback_with_prior(
+        let first = block_feedback(
             &planned,
             &offers,
             policy.engine().registry(),
@@ -6554,7 +6579,7 @@ mod tests {
             PriorGuidance::default(),
         )
         .text;
-        let repeat = block_feedback_with_prior(
+        let repeat = block_feedback(
             &planned,
             &offers,
             policy.engine().registry(),
@@ -7068,6 +7093,7 @@ mod tests {
 
     #[test]
     fn remedies_pair_each_plan_with_its_own_offer() {
+        let policy = appa_policy::Config::from_toml_str("version = 2").expect("the policy compiles");
         let plan = |id: u32| ExecutableRemedyPlan {
             id: PlanId::new(id),
             steps: vec![RemedyStep::Authorize(appa_engine::names::AuthorityName::new(format!(
@@ -7076,6 +7102,7 @@ mod tests {
             required: vec![],
         };
         let planned = PlannedBlock {
+            unanswerable: Vec::new(),
             raw: appa_engine::check::RawBlock {
                 requirement_gaps: vec![],
                 narrowing: None,
@@ -7106,7 +7133,7 @@ mod tests {
                 &TrustChain::new(Vec::new()),
                 ToolNaming::AsAuthored,
                 super::RemedyRenderContext {
-                    registry: None,
+                    registry: policy.engine().registry(),
                     target: "tool",
                     presentation: &EmbeddedPresentationOptions::default(),
                 },
@@ -7117,7 +7144,7 @@ mod tests {
                     &offers[1].0,
                     &spelling,
                     BARE_CONTROL_TOOL,
-                    None,
+                    policy.engine().registry(),
                     "tool",
                     false
                 ),
@@ -7126,7 +7153,7 @@ mod tests {
                     &offers[0].0,
                     &spelling,
                     BARE_CONTROL_TOOL,
-                    None,
+                    policy.engine().registry(),
                     "tool",
                     false
                 ),
@@ -7164,7 +7191,7 @@ mod tests {
                 ranks: None,
             },
             BARE_CONTROL_TOOL,
-            Some(policy.engine().registry()),
+            policy.engine().registry(),
             "shell",
             false,
         );
@@ -7179,12 +7206,14 @@ mod tests {
     /// identity the contract is keyed on.
     #[test]
     fn a_redispatch_line_names_the_tool_the_host_dispatches() {
+        let policy = appa_policy::Config::from_toml_str("version = 2").expect("the policy compiles");
         let redispatch = appa_engine::plan::RedispatchPlan::new(
             appa_engine::value::ToolName::new("host/claude-code/Bash"),
             vec![Gap::Prior(EffectKind::new("reviewed"))],
         )
         .expect("a prior gap is one of the redispatch shapes");
         let planned = PlannedBlock {
+            unanswerable: Vec::new(),
             raw: RawBlock {
                 requirement_gaps: vec![],
                 narrowing: None,
@@ -7207,7 +7236,7 @@ mod tests {
                 &TrustChain::new(Vec::new()),
                 naming,
                 super::RemedyRenderContext {
-                    registry: None,
+                    registry: policy.engine().registry(),
                     target: "tool",
                     presentation: &EmbeddedPresentationOptions::default(),
                 },
@@ -7230,6 +7259,7 @@ mod tests {
     /// bare name it serves the tool under.
     #[test]
     fn remedy_feedback_names_the_control_tool_the_host_dispatches() {
+        let policy = appa_policy::Config::from_toml_str("version = 2").expect("the policy compiles");
         let claude_code = ToolNaming::Canonical {
             adapter: appa_adapter_claude_code::adapter(),
         };
@@ -7242,6 +7272,7 @@ mod tests {
             required: vec![],
         };
         let planned = PlannedBlock {
+            unanswerable: Vec::new(),
             raw: RawBlock {
                 requirement_gaps: vec![],
                 narrowing: None,
@@ -7265,7 +7296,7 @@ mod tests {
                 &TrustChain::new(Vec::new()),
                 naming,
                 super::RemedyRenderContext {
-                    registry: None,
+                    registry: policy.engine().registry(),
                     target: "tool",
                     presentation: &EmbeddedPresentationOptions::default(),
                 },
@@ -7396,6 +7427,7 @@ mod tests {
 
     #[test]
     fn a_declaration_renders_a_ready_call_and_a_gap_plan_says_it_asks_for_approval() {
+        let policy = appa_policy::Config::from_toml_str("version = 2").expect("the policy compiles");
         let spelling = super::ReturnSpelling::of(
             &suspicious_trusted(),
             &ReturnBounds {
@@ -7414,7 +7446,7 @@ mod tests {
                 &OfferId("0123456789abcdef".to_string()),
                 &spelling,
                 "approve_remedy",
-                None,
+                policy.engine().registry(),
                 "subagent",
                 display,
             )
@@ -7484,6 +7516,7 @@ mod tests {
         for (to, change) in cases {
             for (include_display_plan, required) in [(false, false), (false, true), (true, false), (true, true)] {
                 let planned = PlannedBlock {
+                    unanswerable: Vec::new(),
                     raw: RawBlock {
                         requirement_gaps: vec![],
                         narrowing: Some(Narrowing {
@@ -7528,6 +7561,7 @@ mod tests {
                     "send_mail",
                     None,
                     &options,
+                    PriorGuidance::default(),
                 );
                 let label = if required {
                     format!("Submit this call for approval; once approved, {change} for the rest of this session")
@@ -7572,6 +7606,7 @@ mod tests {
             })
         };
         let planned = PlannedBlock {
+            unanswerable: Vec::new(),
             raw: RawBlock {
                 requirement_gaps: vec![],
                 narrowing: Some(narrowing.clone()),
@@ -7613,6 +7648,7 @@ mod tests {
             "send_mail",
             None,
             &EmbeddedPresentationOptions::default(),
+            PriorGuidance::default(),
         )
         .text;
 
@@ -7677,45 +7713,6 @@ mod tests {
     }
 
     #[test]
-    fn only_a_plan_accepting_the_narrowing_reviews_its_impact_in_the_hosts_spelling() {
-        use crate::consult::ReviewedNarrowing;
-        use appa_engine::check::Narrowing;
-        use appa_engine::label::Label;
-        use appa_engine::plan::NarrowingImpact;
-
-        let plan = |step| ExecutableRemedyPlan {
-            id: PlanId::new(1),
-            steps: vec![step],
-            required: vec![],
-        };
-        let accepts = plan(RemedyStep::Accept(Narrowing {
-            from: Label::new(Trust::new(2), Audience::public()),
-            to: Label::new(Trust::new(0), Audience::public()),
-        }));
-        let sanitizes = plan(RemedyStep::Sanitize(SanitizerName::new("strip")));
-        let impact = NarrowingImpact {
-            sign_off: vec![ToolName::new("host/claude-code/Bash")],
-            blocked: vec![ToolName::new("send\nmail")],
-            recipient_checked: vec![],
-            per_call: vec![ToolName::new("*")],
-        };
-        let naming = ToolNaming::Canonical {
-            adapter: appa_adapter_claude_code::adapter(),
-        };
-        assert_eq!(
-            super::reviewed_narrowing(&accepts, Some(&impact), naming),
-            Some(ReviewedNarrowing::Judged {
-                blocked: vec!["send\u{FFFD}mail".to_string()],
-                sign_off: vec!["Bash".to_string()],
-                recipient_checked: vec![],
-                per_call: true,
-            })
-        );
-        assert_eq!(super::reviewed_narrowing(&sanitizes, Some(&impact), naming), None);
-        assert_eq!(super::reviewed_narrowing(&accepts, None, naming), None);
-    }
-
-    #[test]
     fn a_narrowing_impact_adds_a_reason_per_part() {
         use appa_engine::check::Narrowing;
         use appa_engine::label::{Audience, Label};
@@ -7724,6 +7721,7 @@ mod tests {
         let policy = appa_policy::Config::from_toml_str("version = 2").expect("the policy compiles");
         let reasons = |narrowing_impact| {
             let planned = PlannedBlock {
+                unanswerable: Vec::new(),
                 raw: RawBlock {
                     requirement_gaps: vec![],
                     narrowing: Some(Narrowing {
@@ -7761,6 +7759,7 @@ mod tests {
                 "send_mail",
                 None,
                 &options,
+                PriorGuidance::default(),
             )
             .display
             .reasons
@@ -7774,6 +7773,7 @@ mod tests {
         };
         let impact_with = |sign_off: &[&str], blocked: &[&str], recipient_checked: &[&str], per_call: &[&str]| {
             Some(NarrowingImpact {
+                unanswerable: Vec::new(),
                 sign_off: names(sign_off),
                 blocked: names(blocked),
                 recipient_checked: names(recipient_checked),
@@ -7819,6 +7819,7 @@ mod tests {
             yell_tool: None,
         };
         let planned = PlannedBlock {
+            unanswerable: Vec::new(),
             raw: RawBlock {
                 requirement_gaps: vec![],
                 narrowing: None,
@@ -7848,6 +7849,7 @@ mod tests {
             "tool",
             None,
             &options,
+            PriorGuidance::default(),
         );
         assert!(feedback.text.contains("approve_remedy(offer_id"));
         assert!(feedback.text.contains("plan: \"Submit for approval\""));
@@ -7868,6 +7870,7 @@ mod tests {
     #[test]
     fn a_host_reporting_tool_ends_the_block_with_a_report_section() {
         let planned = PlannedBlock {
+            unanswerable: Vec::new(),
             raw: RawBlock {
                 requirement_gaps: vec![],
                 narrowing: None,
@@ -7894,6 +7897,7 @@ mod tests {
                     yell_tool: yell_tool.map(str::to_string),
                     ..EmbeddedPresentationOptions::default()
                 },
+                PriorGuidance::default(),
             )
             .text
         };
@@ -7906,6 +7910,156 @@ mod tests {
             "the Report section comes last and names the host's spelling: {reporting}"
         );
         assert!(!render(None).contains("Report:"));
+    }
+
+    fn logging_first() -> RemedyPlan {
+        RemedyPlan::Redispatch(
+            appa_engine::plan::RedispatchPlan::new(ToolName::new("log"), vec![Gap::Prior(EffectKind::new("logged"))])
+                .expect("a prior gap is one of the redispatch shapes"),
+        )
+    }
+
+    /// A block nothing the agent does can lift names no reason, to the agent or a person watching.
+    #[test]
+    fn a_block_with_no_remedy_names_no_reason() {
+        let policy = appa_policy::Config::from_toml_str("version = 2").expect("the policy compiles");
+        let planned = PlannedBlock {
+            unanswerable: vec![appa_engine::label::ChainAudience::Internal],
+            raw: RawBlock {
+                requirement_gaps: vec![Gap::Attention(MarkName::new("blocked"))],
+                narrowing: None,
+            },
+            plans: vec![],
+            fork_advice: Some(super::ForkAdvice::SameLabel),
+            narrowing_impact: None,
+        };
+        let rendered = block_feedback(
+            &planned,
+            &[],
+            policy.engine().registry(),
+            &ReturnBounds {
+                label: appa_engine::label::Label::top(),
+                lowest: Trust::new(0),
+                lowest_self: None,
+            },
+            ToolNaming::AsAuthored,
+            "deploy",
+            None,
+            &EmbeddedPresentationOptions::default(),
+            PriorGuidance::default(),
+        );
+        assert_eq!(
+            rendered.text,
+            "[appa] Blocked: deploy cannot run.\n\nPolicy does not allow this call in this session, and there is no way \
+             to unblock it here. Do not retry it or try to work around it. Tell the user this action was blocked by \
+             policy, and continue with any permitted work."
+        );
+        assert_eq!(
+            rendered.display,
+            super::RemedyDisplay {
+                reasons: Vec::new(),
+                plans: Vec::new()
+            }
+        );
+    }
+
+    const TRUST_CHAIN: &str = "version = 2\ntrust_chain = [\"untrusted\", \"vendor\", \"internal\"]\n";
+
+    /// The runtime serving [`TRUST_CHAIN`], kept beside the directory its store lives in.
+    fn chained_runtime() -> (tempfile::TempDir, crate::api::Runtime) {
+        let config = crate::config::Config::hosted(
+            &format!("[policy]\n{TRUST_CHAIN}"),
+            crate::config::HostDefaults::new(std::time::Duration::from_secs(30), 65_536),
+            |_| None,
+        )
+        .expect("the hosted document validates");
+        let dir = tempfile::tempdir().expect("a temp dir is creatable");
+        let runtime = crate::api::Runtime::open(config, dir.path().join("appa.db"), None).expect("the runtime opens");
+        (dir, runtime)
+    }
+
+    /// A recorded cause renders to exactly the reasons the same block lists under "Why:" when a
+    /// remedy exists, for every gap kind, a narrowing and an unanswerable level.
+    #[test]
+    fn a_no_remedy_cause_gives_the_reasons_a_remedied_block_lists() {
+        use appa_engine::label::{ChainAudience, Label};
+        let policy = appa_policy::Config::from_toml_str(TRUST_CHAIN).expect("the policy compiles");
+        let (_dir, runtime) = chained_runtime();
+        let cause = crate::api::NoRemedy {
+            tool: "deploy".to_string(),
+            gaps: vec![
+                Gap::Attention(MarkName::new("blocked")),
+                Gap::TrustFloor {
+                    required: Trust::new(2),
+                    actual: Trust::new(0),
+                },
+                Gap::Includes {
+                    recipients: DeclaredAudience::restricted([ReaderId::new("alice")]),
+                },
+                Gap::Prior(EffectKind::new("logged")),
+                Gap::NoPrior(EffectKind::new("sent")),
+            ],
+            narrowing: Some(appa_engine::check::Narrowing {
+                from: Label::new(Trust::new(2), Audience::public()),
+                to: Label::new(Trust::new(1), restricted(&["alice", "bob"])),
+            }),
+            unanswerable: vec![ChainAudience::Internal],
+        };
+        let planned = PlannedBlock {
+            unanswerable: cause.unanswerable.clone(),
+            raw: RawBlock {
+                requirement_gaps: cause.gaps.clone(),
+                narrowing: cause.narrowing.clone(),
+            },
+            plans: vec![logging_first()],
+            fork_advice: None,
+            narrowing_impact: None,
+        };
+        let remedied = block_feedback(
+            &planned,
+            &[],
+            policy.engine().registry(),
+            &ReturnBounds {
+                label: Label::top(),
+                lowest: Trust::new(0),
+                lowest_self: None,
+            },
+            ToolNaming::AsAuthored,
+            "deploy",
+            None,
+            &EmbeddedPresentationOptions::default(),
+            PriorGuidance::default(),
+        );
+
+        let reasons = runtime.no_remedy_reasons(&cause);
+        assert_eq!(reasons, remedied.display.reasons);
+        // One line per gap, the level, and the narrowing's trust and audience change.
+        assert_eq!(reasons.len(), 8, "{reasons:?}");
+    }
+
+    /// Literal readers in a gap or a narrowing are counted, never named.
+    #[test]
+    fn a_no_remedy_cause_names_no_literal_reader() {
+        use appa_engine::label::Label;
+        let (_dir, runtime) = chained_runtime();
+        let readers = ["alice@corp.example", "bob@corp.example"];
+        let cause = crate::api::NoRemedy {
+            tool: "send_mail".to_string(),
+            gaps: vec![Gap::Includes {
+                recipients: DeclaredAudience::restricted(readers.map(ReaderId::new)),
+            }],
+            narrowing: Some(appa_engine::check::Narrowing {
+                from: Label::new(Trust::new(2), restricted(&readers)),
+                to: Label::new(Trust::new(2), restricted(&readers[..1])),
+            }),
+            unanswerable: Vec::new(),
+        };
+
+        let reasons = runtime.no_remedy_reasons(&cause);
+        assert_eq!(reasons.len(), 2, "{reasons:?}");
+        for reader in readers {
+            assert!(reasons.iter().all(|reason| !reason.contains(reader)), "{reasons:?}");
+        }
     }
 
     #[test]
@@ -7928,16 +8082,19 @@ mod tests {
             ))
             .expect("the authority policy compiles");
             let planned = PlannedBlock {
+                unanswerable: Vec::new(),
                 raw: RawBlock {
                     requirement_gaps: vec![
                         Gap::Includes {
                             recipients: DeclaredAudience::Public,
                         },
                         Gap::Attention(MarkName::new("hitl")),
+                        Gap::Prior(EffectKind::new("logged")),
                     ],
                     narrowing: None,
                 },
-                plans: vec![],
+                // A remedy keeps the reasons listed.
+                plans: vec![logging_first()],
                 fork_advice: None,
                 narrowing_impact: None,
             };
@@ -7954,6 +8111,7 @@ mod tests {
                 "tool",
                 None,
                 &EmbeddedPresentationOptions::default(),
+                PriorGuidance::default(),
             )
         };
         let diagnostic = "Fresh review is configured for this call, but no authority can review the required expansion to the public audience.";
@@ -7972,11 +8130,13 @@ mod tests {
         let policy = appa_policy::Config::from_toml_str("version = 2").expect("the policy compiles");
         let reasons = |recipients: DeclaredAudience| {
             let planned = PlannedBlock {
+                unanswerable: Vec::new(),
                 raw: RawBlock {
                     requirement_gaps: vec![Gap::Includes { recipients }],
                     narrowing: None,
                 },
-                plans: vec![],
+                // A remedy keeps the reasons listed.
+                plans: vec![logging_first()],
                 fork_advice: None,
                 narrowing_impact: None,
             };
@@ -7993,11 +8153,12 @@ mod tests {
                 "tool",
                 None,
                 &EmbeddedPresentationOptions::default(),
+                PriorGuidance::default(),
             )
-            .text
-            .lines()
-            .filter(|line| line.starts_with("  - "))
-            .map(str::to_string)
+            .display
+            .reasons
+            .iter()
+            .map(|reason| format!("  - {reason}"))
             .collect::<Vec<_>>()
         };
         let readers = |ids: &[&str]| DeclaredAudience::restricted(ids.iter().map(|id| ReaderId::new(*id)));

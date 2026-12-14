@@ -512,16 +512,12 @@ pub enum ReviewScopeItem {
         requirement: ReviewRequirement,
         text: String,
     },
-    Narrowing {
-        narrowing: ReviewNarrowing,
-        text: String,
-    },
 }
 
 impl ReviewScopeItem {
     pub fn text(&self) -> &str {
         match self {
-            Self::Attention { text, .. } | Self::Requirement { text, .. } | Self::Narrowing { text, .. } => text,
+            Self::Attention { text, .. } | Self::Requirement { text, .. } => text,
         }
     }
 }
@@ -535,24 +531,6 @@ pub enum ReviewRequirement {
     Audience { readers: Vec<String> },
     Effect { excludes: String },
     Prior { contains: String },
-}
-
-/// What approving also does to the rest of the conversation.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ReviewNarrowing {
-    Blocked {
-        tools: Vec<String>,
-    },
-    SignOff {
-        tools: Vec<String>,
-    },
-    RecipientChecked {
-        tools: Vec<String>,
-    },
-    PerCall,
-    /// The narrowing is known but its impact on each tool is not.
-    Unjudged,
 }
 
 /// What a stop (a turn end or a child's end) does with a call still open

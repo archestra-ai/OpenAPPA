@@ -21,7 +21,7 @@ use std::sync::Arc;
 pub use crate::engine::{
     AuditEntry, AuditEvent, AuditLabel, DispatchOutcome, LabelSpelling, RemedyArguments, TrajectoryStatus,
 };
-pub use crate::events::{ExternalOutcome, ExternalRole, NoAnswerClass};
+pub use crate::events::{ExternalOutcome, ExternalRole, NoAnswerClass, NoRemedy};
 pub use crate::external::Diagnostics;
 pub use crate::transcriber::{ConsultBackend, ConsultContext, ConsultRecord, ConsultTranscriber};
 pub use appa_engine::value::ImportSource;
@@ -1761,6 +1761,21 @@ impl Runtime {
         })
     }
 
+    /// Override the number of committed batches between PostgreSQL view checkpoints (default 64).
+    /// Shared across every leased and encrypted view of this runtime's underlying PostgreSQL store.
+    pub fn set_checkpoint_interval(&self, interval: std::num::NonZeroU64) {
+        self.inner.store.set_checkpoint_interval(interval);
+    }
+
+    #[cfg(all(test, feature = "postgres"))]
+    pub(crate) fn full_replays(&self) -> usize {
+        self.inner
+            .shared
+            .views
+            .full_replays
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// This view with every consult its sessions make handed to `transcriber`, once the
     /// consult's outcome is known. Deployment probes and [`Runtime::on`] views of it
     /// transcribe nothing.
@@ -2053,6 +2068,15 @@ impl Inner {
             .lock()
             .expect("the event mutex is never poisoned: no panic runs while it is held")
             .record(root, event);
+    }
+
+    /// See [`crate::events::EventLog::no_remedy_causes`].
+    fn no_remedy_causes(&self, root: &TrajectoryId) -> Vec<NoRemedy> {
+        self.shared
+            .events
+            .lock()
+            .expect("the event mutex is never poisoned: no panic runs while it is held")
+            .no_remedy_causes(root)
     }
 
     /// See [`crate::events::EventLog::events`].
@@ -3290,6 +3314,25 @@ impl Runtime {
                 }
             }
         }
+    }
+
+    /// The causes of this family's blocks with no remedy, oldest first, as far as the bounded
+    /// in-process event account still holds them. For the host and the policy author: a cause
+    /// can name literal readers, and the model must not receive it.
+    pub fn no_remedy_causes(&self, root: &TrajectoryId) -> Vec<NoRemedy> {
+        self.inner.no_remedy_causes(root)
+    }
+
+    /// The reasons `cause` gives, as the "Why:" list of a block with a remedy would list them:
+    /// trust ranks named by the serving policy's trust chain, literal readers only counted. For
+    /// the host and the policy author; the model never receives them.
+    pub fn no_remedy_reasons(&self, cause: &NoRemedy) -> Vec<String> {
+        crate::engine::cause_reasons(
+            &cause.gaps,
+            &cause.unanswerable,
+            cause.narrowing.as_ref(),
+            self.inner.deployment().resident.registry(),
+        )
     }
 
     /// One trajectory's decisions, stripped for a report that leaves this machine.

@@ -464,7 +464,7 @@ pub enum ImportSource {
 
 /// The position of a detached body in its family log: the batch sequence number and the
 /// fact's 0-based index within that batch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct BodyAt {
     pub seq: u64,
     pub fact: u32,
@@ -570,6 +570,14 @@ impl ValueBody {
 
     pub fn detach(&mut self, at: BodyAt) {
         self.bytes = BodyBytes::Detached(at);
+    }
+
+    pub(crate) fn from_detached(at: BodyAt, len: u64, digest: RawResultDigest) -> Self {
+        ValueBody {
+            digest,
+            len,
+            bytes: BodyBytes::Detached(at),
+        }
     }
 
     pub fn attach(&self, text: std::sync::Arc<str>) -> Result<ValueBody, BodyMismatch> {

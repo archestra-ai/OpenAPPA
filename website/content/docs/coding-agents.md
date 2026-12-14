@@ -38,7 +38,7 @@ Enforcement hooks evaluate calls only when `APPA_GATE=1` is set in the process e
 When a parent agent delegates through Claude Code's native `Agent` tool, OpenAPPA intercepts execution at two points:
 
 1. **Frontmatter Validation:** Claude Code bypasses return hooks if a subagent definition declares `maxTurns`. To prevent hook evasion, OpenAPPA scans the first 64 KiB of user, project, and plugin frontmatter. If `maxTurns` is present, or if frontmatter is unclosed or unparseable, OpenAPPA rejects the prompt (fail-closed).
-2. **Contract Declaration:** OpenAPPA suspends subagent spawning until the parent agent registers a return contract. The parent registers this contract immediately before the `Agent` call using `execute_remedy_plan` (omitting `offer_id`). The contract can:
+2. **Contract Declaration:** OpenAPPA suspends subagent spawning until the parent agent registers a return contract. The parent registers it with inline `return_label`, `return_schema`, or `no_return` fields on the `Agent` input, with `execute_remedy_plan` (omitting `offer_id`) before the call, or with a return plan from the call's block. A contract registered ahead covers the next spawn and lapses if the parent's label changes or a turn ends first. The contract can:
    - Accept the child's final response unmodified.
    - Constrain the response to a specified security label.
    - Route the output through a designated sanitizer.

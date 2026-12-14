@@ -25,13 +25,11 @@ the harness (`stack.child_read`, `stack.child_saw`).
 """
 
 import json
-import urllib.parse
-import urllib.request
 import uuid
 
 import pytest
 
-from conftest import CHILD_FAILURE, CHILD_TOOL, INJECTION, OFFER, UNDECLARED_TOOL
+from conftest import CHILD_FAILURE, CHILD_TOOL, INJECTION, OFFER, UNDECLARED_TOOL, status
 
 # The parent's prompts, and the `request` each delegation carries. The
 # child's script is keyed by that request, so the two must agree.
@@ -74,18 +72,6 @@ VOID_CROSSED = "the void return crossed"
 # offer names it; the runtime's wording around the name is not pinned
 # here. Which offers the child gets is the whole point of the second case.
 SANITIZE = "strip-instructions"
-
-
-def status(runtime_url: str, context_id: str) -> dict:
-    """The runtime's reading of one root trajectory's current label.
-
-    The runtime names a kagent root trajectory `kagent:<context id>`, and
-    an A2A task carries its context id. The read is a projection: it
-    gates nothing and changes nothing.
-    """
-    query = urllib.parse.urlencode({"trajectory": f"kagent:{context_id}"})
-    with urllib.request.urlopen(f"{runtime_url}/status?{query}", timeout=10) as answer:
-        return json.load(answer)
 
 
 def crossing(task, tool: str = CHILD_TOOL) -> dict:

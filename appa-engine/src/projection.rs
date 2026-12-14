@@ -19,11 +19,11 @@ use crate::value::{
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct AdmittedValue {
-    trajectory: TrajectoryId,
-    label: Label,
-    provenance: Provenance,
-    body: Option<crate::value::ValueBody>,
+pub(crate) struct AdmittedValue {
+    pub(crate) trajectory: TrajectoryId,
+    pub(crate) label: Label,
+    pub(crate) provenance: Provenance,
+    pub(crate) body: Option<crate::value::ValueBody>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,7 +32,7 @@ pub(crate) struct PreparedFork {
     pub(crate) snapshot: ForkSnapshot,
     pub(crate) return_policy: ReturnPolicy,
     pub(crate) kind: crate::transition::SpawnKind,
-    denials: BTreeMap<CanonicalDigest, BTreeSet<AuthorityName>>,
+    pub(crate) denials: BTreeMap<CanonicalDigest, BTreeSet<AuthorityName>>,
 }
 
 impl AdmittedValue {
@@ -70,8 +70,8 @@ impl PreparedFork {
 
 static MISSING_SOURCE: std::sync::LazyLock<Label> = std::sync::LazyLock::new(Label::bottom);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CloseKind {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum CloseKind {
     Success,
     SuccessAbandoned,
     Failure,
@@ -133,7 +133,7 @@ pub(crate) struct RecordedCandidate {
     pub(crate) generation: crate::basis::SubjectGeneration,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum OfferEnd {
     Accepted,
     Denied(crate::names::AuthorityName),
@@ -183,10 +183,10 @@ impl PreparedApproval {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ReturnedChild {
-    id: ChildReturnId,
-    value: LabeledValue,
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ReturnedChild {
+    pub(crate) id: ChildReturnId,
+    pub(crate) value: LabeledValue,
 }
 
 /// A deferred return: the label its value froze under, which stands for the life of the log,
@@ -273,56 +273,56 @@ impl Deferral {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Projection {
     /// How many batches the family log held when this was folded.
-    position: u64,
-    values: Vector<AdmittedValue>,
-    local: OrdMap<TrajectoryId, Vector<ValueId>>,
+    pub(crate) position: u64,
+    pub(crate) values: Vector<AdmittedValue>,
+    pub(crate) local: OrdMap<TrajectoryId, Vector<ValueId>>,
     /// The meet of every label in `local`, met with only terms the trajectory's live fold also
     /// holds: its opened base, the inherited sources that resolved, and its current resumed
     /// seed. The meet is associative, commutative and idempotent, so the fold stays exact, and
     /// the narrow terms keep clauses they subsume from accumulating.
-    local_label: OrdMap<TrajectoryId, Label>,
-    effects: Vector<EffectKind>,
-    open: OrdSet<DispatchId>,
-    reservations: OrdMap<DispatchId, EffectSet>,
+    pub(crate) local_label: OrdMap<TrajectoryId, Label>,
+    pub(crate) effects: Vector<EffectKind>,
+    pub(crate) open: OrdSet<DispatchId>,
+    pub(crate) reservations: OrdMap<DispatchId, EffectSet>,
     /// The kinds the parent family's unsettled reservations held when this root opened as a
     /// fork of one of its trajectories; empty for any other root. No call of this family can
     /// settle them, so they stand for the family's whole life and answer `no_prior(k)` alone.
-    origin_reservations: EffectSet,
-    closed: OrdMap<DispatchId, CloseKind>,
-    occurrences: OrdMap<(TrajectoryId, CanonicalDigest), u32>,
-    dispatch_calls: OrdMap<DispatchId, ResolvedCall>,
-    receiving_bounds: OrdMap<DispatchId, Label>,
+    pub(crate) origin_reservations: EffectSet,
+    pub(crate) closed: OrdMap<DispatchId, CloseKind>,
+    pub(crate) occurrences: OrdMap<(TrajectoryId, CanonicalDigest), u32>,
+    pub(crate) dispatch_calls: OrdMap<DispatchId, ResolvedCall>,
+    pub(crate) receiving_bounds: OrdMap<DispatchId, Label>,
     /// The label each dispatch that took a staged derivation sent: the derivation's
     /// substituted label, pinned as the dispatch took it.
-    sent_labels: OrdMap<DispatchId, Label>,
+    pub(crate) sent_labels: OrdMap<DispatchId, Label>,
     /// What each dispatch's release pinned.
-    pinned_releases: OrdMap<DispatchId, PinnedRelease>,
-    dispatch_evidence: OrdMap<DispatchId, AudienceEvidence>,
-    subject_dispatches: OrdMap<crate::basis::SubjectKey, DispatchId>,
-    observations: OrdMap<DispatchId, ObservedResult>,
-    prepared: OrdMap<ForkId, PreparedFork>,
-    bound: OrdMap<ForkId, TrajectoryId>,
-    fork_of: OrdMap<TrajectoryId, ForkId>,
-    child_returns: Vector<ReturnedChild>,
+    pub(crate) pinned_releases: OrdMap<DispatchId, PinnedRelease>,
+    pub(crate) dispatch_evidence: OrdMap<DispatchId, AudienceEvidence>,
+    pub(crate) subject_dispatches: OrdMap<crate::basis::SubjectKey, DispatchId>,
+    pub(crate) observations: OrdMap<DispatchId, ObservedResult>,
+    pub(crate) prepared: OrdMap<ForkId, PreparedFork>,
+    pub(crate) bound: OrdMap<ForkId, TrajectoryId>,
+    pub(crate) fork_of: OrdMap<TrajectoryId, ForkId>,
+    pub(crate) child_returns: Vector<ReturnedChild>,
     /// Values returned per child so far: the occurrence its next crossing mints.
-    returns_by: OrdMap<TrajectoryId, u32>,
+    pub(crate) returns_by: OrdMap<TrajectoryId, u32>,
     /// Children addressed again since their latest return: what such a child says next is a
     /// new crossing, whatever its bytes, because it may answer a different errand at a
     /// different label.
-    resumed_since_return: OrdSet<TrajectoryId>,
+    pub(crate) resumed_since_return: OrdSet<TrajectoryId>,
     /// The label each resumed child last inherited from its parent, folded beside its fork seed.
-    resumed: OrdMap<TrajectoryId, Label>,
-    ended: OrdSet<TrajectoryId>,
+    pub(crate) resumed: OrdMap<TrajectoryId, Label>,
+    pub(crate) ended: OrdSet<TrajectoryId>,
     /// Every deferred return, by the occurrence it froze at.
-    deferrals: OrdMap<ChildReturnId, Deferral>,
-    bound_sanitizers: OrdMap<DispatchId, SanitizerName>,
-    withheld_outputs: OrdSet<DispatchId>,
+    pub(crate) deferrals: OrdMap<ChildReturnId, Deferral>,
+    pub(crate) bound_sanitizers: OrdMap<DispatchId, SanitizerName>,
+    pub(crate) withheld_outputs: OrdSet<DispatchId>,
     /// Dispatches whose result a value was admitted for.
-    admitted_results: OrdSet<DispatchId>,
+    pub(crate) admitted_results: OrdSet<DispatchId>,
     /// The live derived candidate of each subject that has one. A successful hop
     /// replaces its subject's entry, so this holds the candidate the next stage plans from — never
     /// a chain, which the engine deliberately does not precompute.
-    candidates: OrdMap<SubjectKey, RecordedCandidate>,
+    pub(crate) candidates: OrdMap<SubjectKey, RecordedCandidate>,
     /// Denied authorities per trajectory scope, keyed by rendered call (the
     /// denial-exclusion consultation). The engine scopes the exclusion "in the trajectory" and is
     /// silent on forks; the settled reading implemented here — a child snapshots its parent's
@@ -332,18 +332,18 @@ pub struct Projection {
     /// copies its parent's accumulated set, so a log with `D` denials and `F` forks can retain
     /// `D×F` entries. Denials are rare governance events and the planner consults one trajectory
     /// at a time, so the flat copy stays the boring choice over an ancestry-cutoff walk.
-    denials: OrdMap<TrajectoryId, BTreeMap<CanonicalDigest, BTreeSet<AuthorityName>>>,
-    opening: Option<(TrajectoryId, Label)>,
-    principal: Option<crate::label::ReaderId>,
-    auto_apply: appa_runtime_api::AutoApply,
-    decided: OrdMap<crate::transition::ProposalBatchId, DecidedBatch>,
-    admissions: OrdMap<crate::transition::ProposalBatchId, Vec<ValueId>>,
-    offers: OrdMap<crate::value::OfferId, RecordedOffer>,
-    approvals: OrdMap<crate::value::OfferId, PreparedApproval>,
+    pub(crate) denials: OrdMap<TrajectoryId, BTreeMap<CanonicalDigest, BTreeSet<AuthorityName>>>,
+    pub(crate) opening: Option<(TrajectoryId, Label)>,
+    pub(crate) principal: Option<crate::label::ReaderId>,
+    pub(crate) auto_apply: appa_runtime_api::AutoApply,
+    pub(crate) decided: OrdMap<crate::transition::ProposalBatchId, DecidedBatch>,
+    pub(crate) admissions: OrdMap<crate::transition::ProposalBatchId, Vec<ValueId>>,
+    pub(crate) offers: OrdMap<crate::value::OfferId, RecordedOffer>,
+    pub(crate) approvals: OrdMap<crate::value::OfferId, PreparedApproval>,
     /// The approvals not yet spent: a spend is the one advance an approval's subject ever
     /// takes, so a spent approval is never current again and scans skip it.
-    unspent: OrdSet<crate::value::OfferId>,
-    versions: crate::basis::Versions,
+    pub(crate) unspent: OrdSet<crate::value::OfferId>,
+    pub(crate) versions: crate::basis::Versions,
 }
 
 /// What a dispatch's release pinned, as this view reads it under its current trust chain: the

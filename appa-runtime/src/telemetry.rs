@@ -149,6 +149,8 @@ pub(crate) fn runtime_event(root: Option<&appa_runtime_api::TrajectoryId>, event
                 "appa.policy.id" = format!("{deployment}@{revision}"), "appa.policy.deployment" = deployment,
                 "appa.policy.revision" = revision }, "policy revision published");
         }
+        // Its gaps carry audience sets and policy names, which telemetry never exports.
+        RuntimeEvent::NoRemedy(_) => {}
         RuntimeEvent::Unobtained { fact, retry } => {
             let fact = serde_json::to_value(fact).expect("closed diagnostic enums serialize");
             let field = |key: &str| fact.get(key).map(spelling).unwrap_or_default();

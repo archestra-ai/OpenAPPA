@@ -1043,6 +1043,13 @@ impl Session {
             };
 
             let Some(facts) = decision.append.as_ref() else {
+                drop(step);
+                if self.inner.store.should_checkpoint(&log, log.basis())
+                    && self.inner.store.checkpoints_ready_for_write(&log, log.basis())
+                    && let Some(durable) = policy.durable_view(&log, &view)
+                {
+                    self.inner.store.save_checkpoint(&log, &durable);
+                }
                 if let (Some(took), Some(_)) = (opening.took, opening.spawn) {
                     let ahead = AheadState::fold(log.host_records());
                     *took.lock().expect("the slot's lock is never poisoned") =
@@ -1150,8 +1157,13 @@ impl Session {
                 bind: binds_read,
             });
             match step.append_decided(&log, facts, host_record.as_ref(), held_read.as_ref()) {
-                Ok(size) => {
-                    let advanced = policy.committed(&log, view, facts, size);
+                Ok(committed) => {
+                    let advanced = policy.committed(&log, view, facts, committed.encoded_bytes);
+                    if let (Some(checkpoint_log), Some(advanced_view)) =
+                        (committed.checkpoint_log.as_ref(), advanced.as_ref())
+                    {
+                        self.inner.store.save_checkpoint(checkpoint_log, advanced_view);
+                    }
                     crate::api::embedded::observe_commit(&self.root, log.basis() + 1, || {
                         let label = advanced.as_ref()?.views(&self.root)?.current_label();
                         policy.engine().render_label(&label)

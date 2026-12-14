@@ -710,6 +710,29 @@ impl Expansions {
         })
     }
 
+    /// An inclusion short of `needed`. One no source or principal can ever answer is never
+    /// established, so it fails on either side: reading the level as empty instead would let
+    /// every requirement that names it hold.
+    pub(crate) fn undecided(&self, needed: MembershipNeeded) -> Evaluation {
+        match self.unanswerable(&needed) {
+            true => Evaluation::Fails,
+            false => Evaluation::Needs(needed),
+        }
+    }
+
+    /// The chain levels no source and no principal can ever answer under this policy.
+    pub(crate) fn unmapped(&self) -> &BTreeSet<ChainAudience> {
+        &self.unmapped
+    }
+
+    /// Is the atom answered, or one no operation can ever answer? A gate asks for neither.
+    pub(crate) fn settled(&self, atom: &SymbolicAtom) -> bool {
+        match atom {
+            SymbolicAtom::Chain(level) if self.unmapped.contains(level) => true,
+            _ => self.answered(atom),
+        }
+    }
+
     /// The reader set a group or chain atom denotes, where the operation answered it.
     pub(crate) fn members(&self, atom: &SymbolicAtom) -> Option<&BTreeSet<ReaderId>> {
         self.reads.borrow_mut().insert(atom.clone());
@@ -935,13 +958,15 @@ impl Audience {
         {
             return Evaluation::Holds;
         }
+        // The members are read in the order the asks were always made, so a stored act's pins
+        // stay requested on replay.
         let wanted = match recipients.members(context) {
             Ok(wanted) => wanted,
-            Err(needed) => return Evaluation::Needs(needed),
+            Err(needed) => return context.expansions.undecided(needed),
         };
         match self.exact_members(context) {
             Ok(held) => Evaluation::of_exact(wanted.is_subset(&held)),
-            Err(needed) => Evaluation::Needs(needed),
+            Err(needed) => context.expansions.undecided(needed),
         }
     }
 

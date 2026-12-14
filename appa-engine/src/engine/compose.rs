@@ -225,7 +225,7 @@ pub(crate) fn compose_batch<'a>(
                 needed.extend(
                     approval_atoms(registry, prepared)
                         .into_iter()
-                        .filter(|atom| !under.expansions.answered(atom)),
+                        .filter(|atom| !under.expansions.settled(atom)),
                 );
             }
             per_call.push((under, spends));

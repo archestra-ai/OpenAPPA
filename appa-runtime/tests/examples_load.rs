@@ -21,7 +21,7 @@ use appa_runtime::config::Config;
 #[cfg(unix)]
 use appa_runtime::hooks;
 #[cfg(unix)]
-use appa_runtime_api::{HookDecision, HookEvent, OutcomeBody, ProposedCall, ToolOutcome};
+use appa_runtime_api::{HookDecision, HookEvent, Outcome, OutcomeBody, ProposedCall, ToolOutcome};
 
 /// The policies a package directory ships, by the suffix every one of them
 /// carries. The package's own `appa-package.toml` manifest is not a policy.
@@ -598,9 +598,9 @@ async fn the_coding_battery_judges_relative_credentials_and_offers_review_for_pu
     ] {
         let blocked = propose(&runtime, call("host/claude-code/Bash", "command", command)).await;
         let HookDecision::DenyCall {
-            feedback,
             offers,
             review,
+            outcomes,
             ..
         } = blocked
         else {
@@ -609,12 +609,13 @@ async fn the_coding_battery_judges_relative_credentials_and_offers_review_for_pu
         assert_eq!(
             offers.len(),
             2,
-            "`{command}` offers the narrowing and the masker: {feedback}"
+            "`{command}` offers the narrowing and the masker: {offers:?}"
         );
         assert!(review.is_empty(), "`{command}` consults no person");
-        assert!(
-            feedback.contains("sanitizer coding.strip-secrets"),
-            "`{command}` offers the masker: {feedback}"
+        assert_eq!(
+            outcomes.map(|outcomes| outcomes.held().collect::<Vec<_>>()),
+            Some(vec![Outcome::AgentChoice, Outcome::Consent]),
+            "`{command}` offers the masker beside the narrowing"
         );
     }
 
@@ -707,10 +708,6 @@ async fn the_coding_battery_judges_relative_credentials_and_offers_review_for_pu
         (3, vec!["redact-for-public"]),
         "the default authority can review the audience expansion, beside accepting the page's trust or \
          stripping its instructions, or the model sanitizer can rewrite the call for `public`: {feedback}"
-    );
-    assert!(
-        feedback.contains("sanitizer coding.strip-instructions's result"),
-        "the default root confines WebFetch, so the page's instructions can be stripped: {feedback}"
     );
     assert_eq!(review.len(), 2, "two offers are backed by the default human authority");
     assert!(review[0].text.contains("page.html"), "the review shows the exact call");
@@ -883,11 +880,21 @@ command = ["appa", "file-tracker", "record"]
 
     let read = call("host/claude-code/Bash", "command", "cat ~/.bashrc");
     let blocked = propose(&runtime, read.clone()).await;
-    let HookDecision::DenyCall { feedback, offers, .. } = blocked else {
+    let HookDecision::DenyCall {
+        feedback,
+        offers,
+        outcomes,
+        ..
+    } = blocked
+    else {
         panic!("an annotated `self` command is blocked with the narrowing offered, got {blocked:?}");
     };
-    assert_eq!(offers.len(), 1, "only the narrowing is offered: {feedback}");
-    assert!(!feedback.contains("redact-secrets"), "no masker is offered: {feedback}");
+    assert_eq!(offers.len(), 1, "only the narrowing is offered: {offers:?}");
+    assert_eq!(
+        outcomes.map(|outcomes| outcomes.held().collect::<Vec<_>>()),
+        Some(vec![Outcome::Consent]),
+        "no masker is offered"
+    );
     assert!(matches!(
         runtime.execute_remedy(&actor(), last_offer(&feedback)).await,
         RemedyOutcome::Authorized { .. }
@@ -987,12 +994,13 @@ async fn the_coding_battery_covers_grep_write_and_edit_of_the_requesters_secrets
     // instruction-stripping sanitizer over the confined page; the session accepts the drop.
     let page = call("host/claude-code/WebFetch", "url", "https://docs.example/page");
     let drop = propose(&runtime, page.clone()).await;
-    let HookDecision::DenyCall { feedback, .. } = &drop else {
+    let HookDecision::DenyCall { outcomes, .. } = &drop else {
         panic!("a web page is offered as a narrowing, got {drop:?}");
     };
-    assert!(
-        feedback.contains("sanitizer coding.strip-instructions's result"),
-        "{feedback}"
+    assert_eq!(
+        outcomes.map(|outcomes| outcomes.held().collect::<Vec<_>>()),
+        Some(vec![Outcome::AgentChoice, Outcome::Consent]),
+        "the sanitizer is offered beside the drop"
     );
     assert!(matches!(
         runtime.execute_remedy(&actor(), unsanitized_offer_of(&drop)).await,

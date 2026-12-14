@@ -77,7 +77,8 @@ builtin = "claude-code"
     )
     .await;
     let offered = |decision: &HookDecision, sanitizer: &str| match decision {
-        HookDecision::DenyCall { feedback, .. } => feedback.contains(&format!("Use sanitizer {sanitizer}'s result")),
+        // Offers carry no typed output sanitizer, so the policy's own name is the evidence.
+        HookDecision::DenyCall { feedback, .. } => feedback.contains(sanitizer),
         other => panic!("the call narrows the trajectory, got {other:?}"),
     };
 

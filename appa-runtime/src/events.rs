@@ -55,7 +55,7 @@ const ELISION: &str = "…";
 /// Every variant is a closed shape. Nothing here holds a free-form message: a report built
 /// from these events is sent off the machine, and prose is how names, paths and addresses
 /// escape a projection that has otherwise classified every field.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum RuntimeEvent {
     /// A hook arrived and was answered.
@@ -99,12 +99,28 @@ pub(crate) enum RuntimeEvent {
         operation: StoreOperation,
         class: appa_eventlog::StoreErrorClass,
     },
+    /// A call was blocked with no remedy, and why.
+    NoRemedy(NoRemedy),
     /// A call was refused unchecked: a fact its check needs was not obtained.
     Unobtained {
         #[serde(flatten)]
         fact: Unobtained,
         retry: appa_runtime_api::RetryHint,
     },
+}
+
+/// The cause of a block no remedy lifts, as the check and the planner found it. The agent's
+/// feedback never names it: a host or a policy author reads it. An `Includes` gap and a
+/// narrowing's labels can name literal readers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NoRemedy {
+    pub tool: String,
+    pub gaps: Vec<appa_engine::check::Gap>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub narrowing: Option<appa_engine::check::Narrowing>,
+    /// The built-in audience levels no membership source answers.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unanswerable: Vec<appa_engine::label::ChainAudience>,
 }
 
 /// The fact a check could not obtain, by the source that owed it. Names are the policy's own;
@@ -408,6 +424,8 @@ impl RecordedEvent {
                     deployment, policy_key, ..
                 } => deployment.len() + policy_key.len(),
                 RuntimeEvent::StoreError { .. } => 0,
+                // Its readers come from the call's arguments: measured, not counted.
+                RuntimeEvent::NoRemedy(cause) => serde_json::to_vec(cause).map_or(0, |bytes| bytes.len()),
                 RuntimeEvent::Unobtained { fact, .. } => match fact {
                     Unobtained::Annotator { name, .. }
                     | Unobtained::AudienceSource { name, .. }
@@ -488,6 +506,21 @@ impl EventLog {
             None => self.deployment.push(entry),
         }
         self.enforce_byte_budget();
+    }
+
+    /// The causes of `root`'s blocks with no remedy that the bounded account still holds,
+    /// oldest first.
+    pub(crate) fn no_remedy_causes(&self, root: &TrajectoryId) -> Vec<NoRemedy> {
+        self.roots.get(&root.0).map_or_else(Vec::new, |events| {
+            events
+                .entries
+                .iter()
+                .filter_map(|entry| match &entry.event {
+                    RuntimeEvent::NoRemedy(cause) => Some(cause.clone()),
+                    _ => None,
+                })
+                .collect()
+        })
     }
 
     fn evict_coldest_roots(&mut self) {

@@ -1718,7 +1718,7 @@ fn open_calls_of(answered: Option<Vec<String>>) -> OpenCalls {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ReviewNarrowing, ReviewRequirement};
+    use crate::ReviewRequirement;
 
     fn raw(json: &str) -> Box<RawValue> {
         RawValue::from_string(json.to_string()).expect("the fixture is JSON")
@@ -1944,47 +1944,6 @@ mod tests {
                     text: "t".to_string(),
                 },
                 serde_json::json!({"kind": "requirement", "requirement": {"type": "prior", "contains": "reviewed"}, "text": "t"}),
-            ),
-            (
-                ReviewScopeItem::Narrowing {
-                    narrowing: ReviewNarrowing::Blocked {
-                        tools: vec!["a".to_string()],
-                    },
-                    text: "t".to_string(),
-                },
-                serde_json::json!({"kind": "narrowing", "narrowing": {"type": "blocked", "tools": ["a"]}, "text": "t"}),
-            ),
-            (
-                ReviewScopeItem::Narrowing {
-                    narrowing: ReviewNarrowing::SignOff {
-                        tools: vec!["a".to_string()],
-                    },
-                    text: "t".to_string(),
-                },
-                serde_json::json!({"kind": "narrowing", "narrowing": {"type": "sign_off", "tools": ["a"]}, "text": "t"}),
-            ),
-            (
-                ReviewScopeItem::Narrowing {
-                    narrowing: ReviewNarrowing::RecipientChecked {
-                        tools: vec!["a".to_string()],
-                    },
-                    text: "t".to_string(),
-                },
-                serde_json::json!({"kind": "narrowing", "narrowing": {"type": "recipient_checked", "tools": ["a"]}, "text": "t"}),
-            ),
-            (
-                ReviewScopeItem::Narrowing {
-                    narrowing: ReviewNarrowing::PerCall,
-                    text: "t".to_string(),
-                },
-                serde_json::json!({"kind": "narrowing", "narrowing": {"type": "per_call"}, "text": "t"}),
-            ),
-            (
-                ReviewScopeItem::Narrowing {
-                    narrowing: ReviewNarrowing::Unjudged,
-                    text: "t".to_string(),
-                },
-                serde_json::json!({"kind": "narrowing", "narrowing": {"type": "unjudged"}, "text": "t"}),
             ),
         ];
         for (item, expected) in cases {

@@ -278,8 +278,6 @@ pub enum OfferConsult {
     Authorities {
         call: ResolvedCall,
         required: Vec<crate::plan::RequiredRuling>,
-        /// The narrowing approving this offer also accepts, so a reviewer can be told.
-        narrowing: Option<crate::check::Narrowing>,
     },
     /// An input-substitution hop: the sanitizer rewrites the arguments of the call this offer
     /// stands on. The runtime derives the sanitizer's input from the call, and annotates the
@@ -784,10 +782,10 @@ pub enum BatchRefusal {
 /// labels into that chain before its records fold ([`crate::label::TrustCrossing`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineView {
-    projection: Projection,
-    stamp: Option<PolicyRevision>,
-    chain: TrustChain,
-    family: TrajectoryId,
+    pub(crate) projection: Projection,
+    pub(crate) stamp: Option<PolicyRevision>,
+    pub(crate) chain: TrustChain,
+    pub(crate) family: TrajectoryId,
 }
 
 impl EngineView {

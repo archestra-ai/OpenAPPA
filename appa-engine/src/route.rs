@@ -511,7 +511,7 @@ impl<'a> Search<'a> {
             // advisory menu instead of refusing the search.
             let mut unanswered: Vec<SymbolicAtom> = plan::block_atoms(self.registry, &context.contract, &eval)
                 .into_iter()
-                .filter(|atom| !self.context.expansions.answered(atom))
+                .filter(|atom| !self.context.expansions.settled(atom))
                 .collect();
             if !unanswered.is_empty() {
                 unanswered.sort();

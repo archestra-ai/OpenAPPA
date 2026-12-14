@@ -152,10 +152,6 @@ async fn a_spawn_blocked_only_for_its_return_declares_without_review_and_is_stee
         "every plan declares the return: {offers:?}"
     );
     assert!(!feedback.contains('<'), "no call carries a placeholder: {feedback}");
-    assert!(
-        feedback.contains("Next time, declare right before the subagent call: execute_remedy_plan(label: {trust: \""),
-        "the block steers toward declaring ahead, with a ready call: {feedback}"
-    );
     let offer = offers
         .iter()
         .find(|offer| offer.returns == Some(OfferedReturn::AsSpoken))
@@ -264,16 +260,12 @@ async fn a_declaration_ahead_lapses_when_a_read_narrows_the_session_and_the_bloc
     let root = actor_of(&spawn).root;
     assert_eq!(runtime.status(&root).expect("the root answers").trust, "suspicious");
 
-    let HookDecision::DenyCall { feedback, .. } = hooks::handle(&runtime, parsed(&spawn)).await else {
+    let HookDecision::DenyCall { offers, .. } = hooks::handle(&runtime, parsed(&spawn)).await else {
         panic!("a lapsed declaration leaves the spawn blocked");
     };
     assert!(
-        feedback.starts_with("[appa] The return you declared ahead lapsed"),
-        "the block says the declaration lapsed: {feedback}"
-    );
-    assert!(
-        feedback.contains("changed this session's label. Apply a plan below."),
-        "the lapse points at the declaration plans the block offers at the new label: {feedback}"
+        !offers.is_empty() && offers.iter().all(|offer| offer.returns.is_some()),
+        "the block offers declaration plans at the new label: {offers:?}"
     );
 }
 
@@ -297,12 +289,12 @@ async fn a_declaration_ahead_does_not_outlive_its_turn() {
     let (status, answer) = claude_hook(&runtime, &stop(&events)).await;
     assert_eq!(status, 200, "{answer}");
 
-    let HookDecision::DenyCall { feedback, .. } = hooks::handle(&runtime, parsed(&spawn)).await else {
-        panic!("a spawn in the next turn needs its own declaration");
-    };
     assert!(
-        feedback.starts_with("[appa] Blocked:"),
-        "the earlier turn's declaration left no notice: {feedback}"
+        matches!(
+            hooks::handle(&runtime, parsed(&spawn)).await,
+            HookDecision::DenyCall { .. }
+        ),
+        "a spawn in the next turn needs its own declaration"
     );
 }
 
@@ -343,16 +335,10 @@ async fn a_declaration_ahead_that_no_offer_fits_is_dropped_and_the_block_says_so
     assert!(matches!(ahead, RemedyOutcome::Returned { .. }), "{ahead:?}");
     let mut retried = spawn.clone();
     retried["tool_use_id"] = serde_json::json!("toolu_test_retried_spawn");
-    let HookDecision::DenyCall { feedback, offers, .. } = hooks::handle(&runtime, parsed(&retried)).await else {
+    let HookDecision::DenyCall { offers, .. } = hooks::handle(&runtime, parsed(&retried)).await else {
         panic!("the review still blocks the spawn");
     };
     assert!(!offers.is_empty(), "the review is offered");
-    assert!(
-        feedback.starts_with(
-            "[appa] The return you declared ahead does not fit this call, so it was not applied. Apply a plan below."
-        ),
-        "the block says the declaration was not applied: {feedback}"
-    );
 }
 
 fn prompt(events: &[serde_json::Value]) -> serde_json::Value {
@@ -406,12 +392,12 @@ async fn a_lower_trust_floor_declared_ahead_lets_a_subagent_whose_trust_drops_re
     let runtime = deployment("delta = { trust = \"suspicious\" }");
     let events = events();
     let spawn = hook(&events, "PreToolUse", "Agent", false);
-    let HookDecision::DenyCall { feedback, .. } = hooks::handle(&runtime, parsed(&spawn)).await else {
-        panic!("an undeclared spawn is blocked");
-    };
     assert!(
-        feedback.contains("execute_remedy_plan(label: {trust: \"suspicious\", audience: [\"public\"]})"),
-        "the block names the lower-trust floor as a ready call: {feedback}"
+        matches!(
+            hooks::handle(&runtime, parsed(&spawn)).await,
+            HookDecision::DenyCall { .. }
+        ),
+        "an undeclared spawn is blocked"
     );
 
     control_hook(
@@ -457,9 +443,6 @@ async fn a_lower_trust_floor_declared_ahead_lets_a_subagent_whose_trust_drops_re
     );
 }
 
-/// The floor at the lowest trust and audience `self`, spelled as the spawn block offers it.
-const SELF_FLOOR: &str = "{trust: \"suspicious\", audience: [\"self\"]}";
-
 /// A subagent's private read, declared ahead under `trust` and `audience`: its runtime and the
 /// read's hook answer.
 async fn private_read_under(trust: &str, audience: &str) -> (Runtime, serde_json::Value) {
@@ -492,35 +475,38 @@ async fn private_read_under(trust: &str, audience: &str) -> (Runtime, serde_json
     (runtime, answer)
 }
 
-/// A subagent that reads private data, such as an internal site. The spawn block offers the
-/// floor at audience `self`. A subagent declared under `public` cannot take the read and names
-/// that floor for its parent; declared under it, the subagent takes the read.
+/// A subagent that reads private data, such as an internal site. A subagent declared under
+/// `public` cannot take the read and is offered nothing it could accept itself; declared under
+/// audience `self`, the subagent takes the read.
 #[tokio::test]
-async fn a_subagent_below_its_floor_names_the_floor_that_admits_its_read() {
+async fn a_subagent_below_its_floor_is_refused_and_the_self_floor_admits_its_read() {
     let runtime = deployment("delta = { trust = \"suspicious\", audience = [\"self\"] }");
     let spawn = hook(&events(), "PreToolUse", "Agent", false);
-    let HookDecision::DenyCall { feedback, .. } = hooks::handle(&runtime, parsed(&spawn)).await else {
-        panic!("an undeclared spawn is blocked");
-    };
     assert!(
-        feedback.contains(&format!("execute_remedy_plan(label: {SELF_FLOOR})")),
-        "the block offers the audience-lowered floor as a ready call: {feedback}"
+        matches!(
+            hooks::handle(&runtime, parsed(&spawn)).await,
+            HookDecision::DenyCall { .. }
+        ),
+        "an undeclared spawn is blocked"
     );
 
-    let (_, answer) = private_read_under("suspicious", "public").await;
+    let (below, answer) = private_read_under("suspicious", "public").await;
+    assert_eq!(answer["hookSpecificOutput"]["permissionDecision"], "deny", "{answer}");
     let reason = answer["hookSpecificOutput"]["permissionDecisionReason"]
         .as_str()
         .expect("the read below the floor is blocked");
     assert!(
-        reason.contains(SELF_FLOOR),
-        "the block names the floor the parent should declare: {reason}"
-    );
-    assert!(
         offers(reason).is_empty(),
-        "the named floor is advice to relay, not an offer: {reason}"
+        "a child cannot accept a narrowing below its declared floor: {reason}"
     );
+    // The narrowing alone refuses the read: no requirement of the call is missed.
+    let cause = below
+        .no_remedy_causes(&actor_of(&spawn).root)
+        .pop()
+        .expect("the refused read records its cause");
+    assert!(cause.gaps.is_empty() && cause.narrowing.is_some(), "{cause:?}");
 
-    // The named floor holds the narrowing, so the runtime accepts it at the block.
+    // The `self` floor holds the narrowing, so the runtime accepts it at the block.
     let (_, answer) = private_read_under("suspicious", "self").await;
     assert_ne!(answer["hookSpecificOutput"]["permissionDecision"], "deny", "{answer}");
 }
@@ -543,20 +529,12 @@ async fn a_fan_out_spawn_drops_a_declaration_ahead_and_declares_at_its_block() {
     let declared = declare_ahead(&runtime, &actor_of(&workflow), ahead(this_label())).await;
     assert!(matches!(declared, RemedyOutcome::Returned { .. }), "{declared:?}");
 
-    let HookDecision::DenyCall { feedback, offers, .. } = hooks::handle(&runtime, parsed(&workflow)).await else {
+    let HookDecision::DenyCall { offers, .. } = hooks::handle(&runtime, parsed(&workflow)).await else {
         panic!("the fan-out spawn declares at its block");
     };
-    assert!(!offers.is_empty(), "its declarations are offered");
     assert!(
-        feedback.starts_with(
-            "[appa] A return declared ahead covers a single subagent call, so it was not applied. A call that \
-             starts several subagents declares at its block. Apply a plan below."
-        ),
-        "the block says why the declaration was not applied: {feedback}"
-    );
-    assert!(
-        !feedback.contains("Next time, declare right before"),
-        "a fan-out spawn is not steered to declare ahead: {feedback}"
+        !offers.is_empty() && offers.iter().all(|offer| offer.returns.is_some()),
+        "its declarations are offered: {offers:?}"
     );
 
     // The dropped declaration does not reach a later single spawn.
@@ -568,10 +546,13 @@ async fn a_fan_out_spawn_drops_a_declaration_ahead_and_declares_at_its_block() {
         "prompt": "Say hello.",
         "subagent_type": "general-purpose",
     });
-    let HookDecision::DenyCall { feedback, .. } = hooks::handle(&runtime, parsed(&single)).await else {
-        panic!("the single spawn needs its own declaration");
-    };
-    assert!(feedback.starts_with("[appa] Blocked:"), "{feedback}");
+    assert!(
+        matches!(
+            hooks::handle(&runtime, parsed(&single)).await,
+            HookDecision::DenyCall { .. }
+        ),
+        "the single spawn needs its own declaration"
+    );
 }
 
 /// `event`'s tool call carrying the return its host declares for it.

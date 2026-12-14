@@ -176,9 +176,9 @@ impl BasisAdvance {
 /// whole [`BasisAdvance`], so a component cannot move without something declaring or implying it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Versions {
-    family: FamilyVersion,
-    flows: imbl::OrdMap<TrajectoryId, FlowVersion>,
-    generations: imbl::OrdMap<SubjectKey, SubjectGeneration>,
+    pub(crate) family: FamilyVersion,
+    pub(crate) flows: imbl::OrdMap<TrajectoryId, FlowVersion>,
+    pub(crate) generations: imbl::OrdMap<SubjectKey, SubjectGeneration>,
 }
 
 impl Versions {
