@@ -159,6 +159,15 @@ impl Leaf {
 
 /// The labels in the policy's own spelling, refused where the mandate does not admit them.
 pub(crate) fn annotation(labels: &Labels, declaration: &AnnotationDeclaration) -> Result<serde_json::Value, String> {
+    let mut answer = label_fields(labels, declaration)?;
+    answer["requires"]["history"] = serde_json::json!([]);
+    answer["requires"]["attention"] = serde_json::json!([]);
+    answer["emits"] = serde_json::json!([]);
+    Ok(answer)
+}
+
+/// The four labels shared by examples, criteria and a complete annotation.
+fn label_fields(labels: &Labels, declaration: &AnnotationDeclaration) -> Result<serde_json::Value, String> {
     let (Some(lowest), Some(highest)) = (declaration.trust_ranks.first(), declaration.trust_ranks.last()) else {
         return Err("jev needs a lowest and a highest trust rank".to_string());
     };
@@ -183,8 +192,6 @@ pub(crate) fn annotation(labels: &Labels, declaration: &AnnotationDeclaration) -
         ResultTrust::Trusted => {}
     }
     let mut requires = serde_json::Map::new();
-    requires.insert("history".to_string(), serde_json::json!([]));
-    requires.insert("attention".to_string(), serde_json::json!([]));
     match labels.required_audience {
         RequiredAudience::None => {}
         RequiredAudience::Public => {
@@ -200,7 +207,7 @@ pub(crate) fn annotation(labels: &Labels, declaration: &AnnotationDeclaration) -
     if labels.requires_trusted {
         requires.insert("trust".to_string(), serde_json::json!(highest));
     }
-    Ok(serde_json::json!({"delta": delta, "requires": requires, "emits": []}))
+    Ok(serde_json::json!({"delta": delta, "requires": requires}))
 }
 
 /// What decides the four leaves, whichever annotator asks; the call rules hold for every leaf.
@@ -895,7 +902,7 @@ fn annotated_examples(
 ) -> impl Iterator<Item = (&'static Example, serde_json::Value)> {
     EXAMPLES
         .iter()
-        .filter_map(|example| Some((example, annotation(&example.labels(), declaration).ok()?)))
+        .filter_map(|example| Some((example, label_fields(&example.labels(), declaration).ok()?)))
 }
 
 /// One leaf under a declaration: its rule, then each surviving criterion with its name in the
@@ -985,7 +992,7 @@ fn leaf_criteria(declaration: &AnnotationDeclaration) -> Vec<LeafCriteria> {
             criteria: criteria
                 .into_iter()
                 .filter_map(|(labels, criterion)| {
-                    let answer = annotation(&labels, declaration).ok()?;
+                    let answer = label_fields(&labels, declaration).ok()?;
                     Some((question.name(&labels), answer[part].get(leaf).cloned(), criterion))
                 })
                 .collect(),
@@ -1033,9 +1040,9 @@ pub(crate) fn for_model(declaration: &AnnotationDeclaration) -> String {
     if !examples.is_empty() {
         parts.push(format!(
             concat!(
-                "Worked examples show the defaults before any deployer overrides. They omit `null` fields ",
-                "for brevity. Decide `forwards`, `emits`, `requires.history` and `requires.attention` ",
-                "independently for the proposed call.\n{}"
+                "Worked examples show the defaults before any deployer overrides. They omit `null` ",
+                "fields and empty lists. Decide `forwards`, `emits`, `requires.history` and ",
+                "`requires.attention` independently for the proposed call.\n{}"
             ),
             examples.join("\n")
         ));
@@ -1067,11 +1074,19 @@ mod tests {
     }
 
     #[test]
-    fn every_example_decodes_as_an_answer_under_the_declaration_it_was_rendered_for() {
+    fn every_example_matches_the_labels_of_its_complete_annotation() {
         let declaration = declaration(&["tainted", "vetted", "signed"], &["self", "internal", "@eng"]);
         let annotated = annotated_examples(&declaration).collect::<Vec<_>>();
         assert_eq!(annotated.len(), EXAMPLES.len());
-        for (example, answer) in annotated {
+        for (example, mut fields) in annotated {
+            let answer = annotation(&example.labels(), &declaration).expect("an example in the mandate");
+            assert!(fields.get("emits").is_none());
+            assert!(fields["requires"].get("attention").is_none());
+            assert!(fields["requires"].get("history").is_none());
+            fields["emits"] = serde_json::json!([]);
+            fields["requires"]["attention"] = serde_json::json!([]);
+            fields["requires"]["history"] = serde_json::json!([]);
+            assert_eq!(fields, answer, "{}", example.call);
             let decoded = AnnotationAnswer::from_wire(&answer, &declaration)
                 .unwrap_or_else(|detail| panic!("{} renders {answer}, which does not decode: {detail}", example.call));
             let expected_delta_trust = match example.delta_trust {
