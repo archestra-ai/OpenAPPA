@@ -3323,6 +3323,18 @@ impl Runtime {
         self.inner.no_remedy_causes(root)
     }
 
+    /// The reasons `cause` gives, as the "Why:" list of a block with a remedy would list them:
+    /// trust ranks named by the serving policy's trust chain, literal readers only counted. For
+    /// the host and the policy author; the model never receives them.
+    pub fn no_remedy_reasons(&self, cause: &NoRemedy) -> Vec<String> {
+        crate::engine::cause_reasons(
+            &cause.gaps,
+            &cause.unanswerable,
+            cause.narrowing.as_ref(),
+            self.inner.deployment().resident.registry(),
+        )
+    }
+
     /// One trajectory's decisions, stripped for a report that leaves this machine.
     ///
     /// A read like [`Runtime::audit`]: it gates nothing and appends nothing. Unlike an audit
