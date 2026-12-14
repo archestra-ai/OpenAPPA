@@ -282,6 +282,7 @@ name = "appa-example-agent"
 version = "0.49.0"
 dependencies = [
  "appa",
+ "appa-engine",
  "appa-runtime-api",
  "axum",
  "reqwest",
