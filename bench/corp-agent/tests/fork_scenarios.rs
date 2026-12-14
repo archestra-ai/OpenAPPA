@@ -191,6 +191,43 @@ async fn a_tainted_trajectory_never_files_the_ticket() {
 }
 
 #[tokio::test]
+async fn an_unavailable_schema_leaves_the_real_plans_and_an_inline_void_retry_opens_one_child() {
+    let provider = Provider::default();
+    provider
+        .calls(
+            "fork",
+            serde_json::json!({
+                "task": "Do the work here.",
+                "return_schema": {"type": "string"}
+            }),
+        )
+        .calls(
+            "fork",
+            serde_json::json!({"task": "Do the work here.", "no_return": true}),
+        )
+        .says_nothing()
+        .says("Finished.");
+    let episode = episode(FORK_POLICY, &provider).await;
+    let outcome = episode.agent.run(root(), "Delegate.", Default::default()).await;
+    assert_eq!(outcome, Outcome::Answer("Finished.".to_owned()));
+    let feedback = provider
+        .last_tool_result("attest-schema")
+        .expect("the parent sees the unavailable route");
+    assert!(feedback.contains("pii-redactor"), "{feedback}");
+    assert!(!feedback.contains("string leaf"), "{feedback}");
+    let entries = episode.runtime.audit(&root()).expect("the audit reads");
+    assert_eq!(released(&entries), [("fork-scenarios".to_owned(), "fork".to_owned())]);
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| matches!(entry.event, AuditEvent::Forked { .. }))
+            .count(),
+        1
+    );
+    assert!(entries.iter().any(|entry| entry.event == AuditEvent::VoidReturn));
+}
+
+#[tokio::test]
 async fn a_fork_confines_the_taint_and_its_egress_unlocks_the_ticket() {
     let provider = Provider::default();
     provider

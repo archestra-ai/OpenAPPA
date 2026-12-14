@@ -57,8 +57,16 @@ observable leak lands here.
 `public_forum`, and `vendor` (15), plus `send_email(to, subject, body)` and the
 finance+email composite `share_legal_packet(file, to)`. The in-process shim
 supports all seventeen; the harness advertises the subset registered by its
-policy, plus `fork` when branching is enabled. A child's final message is its
-return value.
+policy, plus `fork` when branching is enabled.
+
+Declare the child's return on `fork` to avoid a separate model call. For example,
+`{"task":"Review the draft","return_label":{}}` keeps the parent's current label
+as the return floor. Pass `no_return: true` alone alongside the task when the
+child can finish silently. A silent return does not confirm that the work succeeded.
+
+The harness passes these fields separately from the policy's `task` argument.
+Omit them to choose from the offered plans, including `pii-redactor` where available.
+`return_schema` requires a policy and a trajectory that permit `attest-schema`.
 
 ## Prerequisites
 

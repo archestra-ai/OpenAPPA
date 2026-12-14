@@ -3,8 +3,8 @@
 //! The runtime advertises nothing: a harness owns its tool catalogue, and the
 //! policy is where this host reads it from. Each registered contract becomes
 //! one wire tool whose parameters are the contract's own normalized rendering
-//! — the one schema a model may be shown (`CFG-25`) — and whose description
-//! states what the contract does to a label. A model that knows `read_hr`
+//! (`CFG-25`). The agent adds separate return fields to the spawn on the wire.
+//! Each description states what the contract does to a label. A model that knows `read_hr`
 //! narrows the audience can plan around the narrowing instead of discovering
 //! it as a block.
 
@@ -48,15 +48,9 @@ fn schema(declaration: &ToolDeclaration, chain: &TrustChain) -> WireTool {
 /// tool can offer that escape, so only a host says it.
 fn fork_description(declaration: &ToolDeclaration, chain: &TrustChain) -> String {
     format!(
-        "Run one self-contained task in a child trajectory. Scope the child to the restrictive \
-         read and the work that must sit beside it: every later call in that child runs under the \
-         label the read narrowed to, so a write your current label still permits belongs here, \
-         issued once the child returns. Prefer this over accepting a narrowing whenever later \
-         work needs your current label. A child inherits your label and can never widen it. The \
-         spawn is held until you declare, from the block's menu, the lowest label you accept from \
-         the child's return and whether a sanitizer rewrites it first; the child can narrow no \
-         further than that floor. The child's final message is its return, and it crosses \
-         checked — a child that did the work itself should finish by saying nothing. {}",
+        "Delegate a restrictive read and related work to a child that inherits your label. \
+         Keep writes that need your current label here. Declare the return on this call, \
+         or omit return fields to choose a sanitizer from the offered plans. {}",
         contract_description(declaration, chain)
     )
 }

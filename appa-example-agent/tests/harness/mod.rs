@@ -311,7 +311,16 @@ pub fn runtime(dir: &tempfile::TempDir, policy: &str, externals: &str) -> Runtim
 }
 
 pub fn tool(name: &str) -> WireTool {
-    WireTool::new(name, format!("the {name} tool"), serde_json::json!({"type": "object"}))
+    let parameters = match name {
+        "delegate" => serde_json::json!({
+            "type": "object",
+            "properties": {"task": {"type": "string"}},
+            "required": ["task"],
+            "additionalProperties": false,
+        }),
+        _ => serde_json::json!({"type": "object"}),
+    };
+    WireTool::new(name, format!("the {name} tool"), parameters)
 }
 
 std::thread_local! {
