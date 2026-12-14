@@ -5922,6 +5922,55 @@ struct PriorGuidance {
     seen_output_sanitizer: bool,
 }
 
+/// The reasons a block's cause gives: the gaps, the unanswerable levels and the narrowing. The
+/// "Why:" list opens with them, and [`crate::api::Runtime::no_remedy_reasons`] renders a recorded
+/// cause with them, so the two can never disagree. Literal readers are only counted.
+pub(crate) fn cause_reasons(
+    gaps: &[appa_engine::check::Gap],
+    unanswerable: &[ChainAudience],
+    narrowing: Option<&appa_engine::check::Narrowing>,
+    registry: &Registry,
+) -> Vec<String> {
+    let chain = registry.trust_chain();
+    let mut reasons = Vec::new();
+    for gap in gaps {
+        reasons.push(terminal_safe(&gap_text(gap, chain)));
+    }
+    // Name the cause an operator can fix: a level with no membership source in this session.
+    reasons.extend(unanswerable.iter().map(|level| unconfigured_audience(*level)));
+    let public_expansion_required = gaps.iter().any(|gap| {
+        matches!(
+            gap,
+            appa_engine::check::Gap::Includes {
+                recipients: DeclaredAudience::Public
+            }
+        )
+    });
+    let fresh_review_available = gaps.iter().any(|gap| match gap {
+        appa_engine::check::Gap::Attention(mark) => registry
+            .authorities()
+            .iter()
+            .any(|authority| authority.mandate.attends.covers(mark)),
+        _ => false,
+    });
+    let public_expansion_reviewable = registry.authorities().iter().any(|authority| {
+        matches!(
+            authority.mandate.reader_ceiling.as_ref(),
+            Some(DeclaredAudience::Public)
+        )
+    });
+    if public_expansion_required && fresh_review_available && !public_expansion_reviewable {
+        reasons.push(
+            "Fresh review is configured for this call, but no authority can review the required expansion to the public audience."
+                .to_string(),
+        );
+    }
+    if let Some(narrowing) = narrowing {
+        reasons.extend(narrowing_feedback(narrowing, chain));
+    }
+    reasons
+}
+
 #[allow(clippy::too_many_arguments)]
 fn block_feedback(
     planned: &PlannedBlock,
@@ -5956,42 +6005,12 @@ fn block_feedback(
         && matches!(planned.fork_advice, Some(ForkAdvice::Narrowing { .. }))
         && planned.raw.requirement_gaps.is_empty();
     let no_continuation = remedies.is_empty() && !delegation_available;
-    let mut reasons = Vec::new();
-    for gap in &planned.raw.requirement_gaps {
-        reasons.push(terminal_safe(&gap_text(gap, chain)));
-    }
-    // Name the cause an operator can fix: a level with no membership source in this session.
-    reasons.extend(planned.unanswerable.iter().map(|level| unconfigured_audience(*level)));
-    let public_expansion_required = planned.raw.requirement_gaps.iter().any(|gap| {
-        matches!(
-            gap,
-            appa_engine::check::Gap::Includes {
-                recipients: DeclaredAudience::Public
-            }
-        )
-    });
-    let fresh_review_available = planned.raw.requirement_gaps.iter().any(|gap| match gap {
-        appa_engine::check::Gap::Attention(mark) => registry
-            .authorities()
-            .iter()
-            .any(|authority| authority.mandate.attends.covers(mark)),
-        _ => false,
-    });
-    let public_expansion_reviewable = registry.authorities().iter().any(|authority| {
-        matches!(
-            authority.mandate.reader_ceiling.as_ref(),
-            Some(DeclaredAudience::Public)
-        )
-    });
-    if public_expansion_required && fresh_review_available && !public_expansion_reviewable {
-        reasons.push(
-            "Fresh review is configured for this call, but no authority can review the required expansion to the public audience."
-                .to_string(),
-        );
-    }
-    if let Some(narrowing) = &planned.raw.narrowing {
-        reasons.extend(narrowing_feedback(narrowing, chain));
-    }
+    let mut reasons = cause_reasons(
+        &planned.raw.requirement_gaps,
+        &planned.unanswerable,
+        planned.raw.narrowing.as_ref(),
+        registry,
+    );
     if !remedies.is_empty()
         && let Some(impact) = &planned.narrowing_impact
     {
@@ -7942,6 +7961,105 @@ mod tests {
                 plans: Vec::new()
             }
         );
+    }
+
+    const TRUST_CHAIN: &str = "version = 2\ntrust_chain = [\"untrusted\", \"vendor\", \"internal\"]\n";
+
+    /// The runtime serving [`TRUST_CHAIN`], kept beside the directory its store lives in.
+    fn chained_runtime() -> (tempfile::TempDir, crate::api::Runtime) {
+        let config = crate::config::Config::hosted(
+            &format!("[policy]\n{TRUST_CHAIN}"),
+            crate::config::HostDefaults::new(std::time::Duration::from_secs(30), 65_536),
+            |_| None,
+        )
+        .expect("the hosted document validates");
+        let dir = tempfile::tempdir().expect("a temp dir is creatable");
+        let runtime = crate::api::Runtime::open(config, dir.path().join("appa.db"), None).expect("the runtime opens");
+        (dir, runtime)
+    }
+
+    /// A recorded cause renders to exactly the reasons the same block lists under "Why:" when a
+    /// remedy exists, for every gap kind, a narrowing and an unanswerable level.
+    #[test]
+    fn a_no_remedy_cause_gives_the_reasons_a_remedied_block_lists() {
+        use appa_engine::label::{ChainAudience, Label};
+        let policy = appa_policy::Config::from_toml_str(TRUST_CHAIN).expect("the policy compiles");
+        let (_dir, runtime) = chained_runtime();
+        let cause = crate::api::NoRemedy {
+            tool: "deploy".to_string(),
+            gaps: vec![
+                Gap::Attention(MarkName::new("blocked")),
+                Gap::TrustFloor {
+                    required: Trust::new(2),
+                    actual: Trust::new(0),
+                },
+                Gap::Includes {
+                    recipients: DeclaredAudience::restricted([ReaderId::new("alice")]),
+                },
+                Gap::Prior(EffectKind::new("logged")),
+                Gap::NoPrior(EffectKind::new("sent")),
+            ],
+            narrowing: Some(appa_engine::check::Narrowing {
+                from: Label::new(Trust::new(2), Audience::public()),
+                to: Label::new(Trust::new(1), restricted(&["alice", "bob"])),
+            }),
+            unanswerable: vec![ChainAudience::Internal],
+        };
+        let planned = PlannedBlock {
+            unanswerable: cause.unanswerable.clone(),
+            raw: RawBlock {
+                requirement_gaps: cause.gaps.clone(),
+                narrowing: cause.narrowing.clone(),
+            },
+            plans: vec![logging_first()],
+            fork_advice: None,
+            narrowing_impact: None,
+        };
+        let remedied = block_feedback(
+            &planned,
+            &[],
+            policy.engine().registry(),
+            &ReturnBounds {
+                label: Label::top(),
+                lowest: Trust::new(0),
+                lowest_self: None,
+            },
+            ToolNaming::AsAuthored,
+            "deploy",
+            None,
+            &EmbeddedPresentationOptions::default(),
+            PriorGuidance::default(),
+        );
+
+        let reasons = runtime.no_remedy_reasons(&cause);
+        assert_eq!(reasons, remedied.display.reasons);
+        // One line per gap, the level, and the narrowing's trust and audience change.
+        assert_eq!(reasons.len(), 8, "{reasons:?}");
+    }
+
+    /// Literal readers in a gap or a narrowing are counted, never named.
+    #[test]
+    fn a_no_remedy_cause_names_no_literal_reader() {
+        use appa_engine::label::Label;
+        let (_dir, runtime) = chained_runtime();
+        let readers = ["alice@corp.example", "bob@corp.example"];
+        let cause = crate::api::NoRemedy {
+            tool: "send_mail".to_string(),
+            gaps: vec![Gap::Includes {
+                recipients: DeclaredAudience::restricted(readers.map(ReaderId::new)),
+            }],
+            narrowing: Some(appa_engine::check::Narrowing {
+                from: Label::new(Trust::new(2), restricted(&readers)),
+                to: Label::new(Trust::new(2), restricted(&readers[..1])),
+            }),
+            unanswerable: Vec::new(),
+        };
+
+        let reasons = runtime.no_remedy_reasons(&cause);
+        assert_eq!(reasons.len(), 2, "{reasons:?}");
+        for reader in readers {
+            assert!(reasons.iter().all(|reason| !reason.contains(reader)), "{reasons:?}");
+        }
     }
 
     #[test]
