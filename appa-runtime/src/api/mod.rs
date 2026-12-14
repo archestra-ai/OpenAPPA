@@ -3990,15 +3990,20 @@ impl Runtime {
                     (standing.actor, attempt, Some(spent))
                 }
             };
-            let label = context
+            let checked = context
                 .engine()
-                .declare_ahead(context.view, acting_trajectory(&actor), arguments)
+                .check_declaration(
+                    context.view,
+                    acting_trajectory(&actor),
+                    arguments,
+                    crate::engine::DeclarationSite::Ahead,
+                )
                 .map_err(|detail| RemedyOutcome::from(EventError::RemedyArguments { detail }))?;
             let declaration = HostObservation::AheadDeclared {
                 actor: host_actor(&actor),
                 attempt,
                 arguments: arguments.clone(),
-                label: StoredLabel::named(&label, context.engine().registry().trust_chain()),
+                label: StoredLabel::named(&checked.label, context.engine().registry().trust_chain()),
                 spends,
             };
             Ok((Some(declaration), declared_ahead(arguments.no_return)))

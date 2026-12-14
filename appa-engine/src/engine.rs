@@ -696,6 +696,17 @@ impl Engine {
             .cloned()
     }
 
+    /// The routes a single spawn could offer here, before a caller supplies a return
+    /// floor or a schema. The spawn's actual plans still decide what it can apply.
+    pub fn return_routes_ahead(&self, views: &Views) -> Vec<crate::fact::ReturnRoute> {
+        plan::return_options(
+            &self.registry,
+            &views.current_label(),
+            plan::floor_of(&self.registry, views).as_ref(),
+            crate::transition::SpawnKind::Single,
+        )
+    }
+
     /// Would `policy` stand as this trajectory's return declaration now? The checks a declaration
     /// at the spawn passes, at the trajectory's current label. A runtime holds a declaration made
     /// ahead of the spawn by them and applies it through the spawn's own declaration offer.

@@ -176,6 +176,8 @@ pub(super) enum Fit {
     Ended,
     /// No offer of the block declares the route the arguments ask for.
     Unfit,
+    /// The caller can correct the declaration or choose a different offer.
+    Invalid(String),
 }
 
 /// A judged host write's failure: the deriver's own refusal, or the store's.
@@ -452,41 +454,40 @@ impl Decided<'_> {
         if ahead.cleared(trajectory, declared) {
             return Ok(Judgment::Settled(AheadOutcome::Ended));
         }
-        // Arguments the committing policy no longer accepts would be refused by every
-        // application round.
-        if self
-            .engine()
-            .declare_ahead(self.view, trajectory, &declared.arguments)
-            .is_err()
-        {
-            return Ok(Judgment::Settled(AheadOutcome::Unfit));
-        }
         Ok(match self.fitting_offer(claim.offers, &declared.arguments) {
             Fit::Live(offer) => Judgment::Apply {
                 offer,
                 arguments: declared.arguments.clone(),
             },
             Fit::Stale => Judgment::Stale,
-            Fit::Ended | Fit::Unfit => Judgment::Settled(AheadOutcome::Unfit),
+            Fit::Ended | Fit::Unfit | Fit::Invalid(_) => Judgment::Settled(AheadOutcome::Unfit),
         })
     }
 
-    /// The block's declaration offer for the route `arguments` ask for: `attest-schema` with a
-    /// schema, as spoken without one. Only an offer that declares and asks no authority fits.
+    /// A declaration made ahead must still pass the committing policy, just like
+    /// one carried by the spawn. Neither may fall back to another return route.
     pub(super) fn fitting_offer(&self, offers: &[appa_runtime_api::OfferedRemedy], arguments: &RemedyArguments) -> Fit {
+        match self.engine().check_declaration(
+            self.view,
+            &self.session.trajectory,
+            arguments,
+            crate::engine::DeclarationSite::Spawn(offers),
+        ) {
+            Ok(checked) => self.offer_for_route(offers, &checked.route),
+            Err(detail) => Fit::Invalid(detail),
+        }
+    }
+
+    /// Only an offer that declares and asks no authority fits.
+    pub(super) fn offer_for_route(
+        &self,
+        offers: &[appa_runtime_api::OfferedRemedy],
+        route: &appa_runtime_api::OfferedReturn,
+    ) -> Fit {
         let trajectory = &self.session.trajectory;
-        let route = if arguments.no_return {
-            appa_runtime_api::OfferedReturn::Void
-        } else if arguments.return_schema.is_some() {
-            appa_runtime_api::OfferedReturn::Sanitized {
-                sanitizer: appa_engine::names::SanitizerName::ATTEST_SCHEMA.to_string(),
-            }
-        } else {
-            appa_runtime_api::OfferedReturn::AsSpoken
-        };
         let fitting: Vec<(OfferId, crate::api::OfferStanding)> = offers
             .iter()
-            .filter(|offer| offer.returns.as_ref() == Some(&route))
+            .filter(|offer| offer.returns.as_ref() == Some(route))
             .filter_map(|offer| crate::engine::resolve_rendered(self.log, &OfferId(offer.id.clone())))
             .filter(|offer| self.engine().offer_declares_only(self.view, trajectory, offer))
             .map(|offer| {

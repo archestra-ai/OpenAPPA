@@ -792,13 +792,13 @@ fn the_attestation_is_offered_only_where_the_parent_covers_its_rank() {
     let e = open_engine(returning_registry(vec![lifting_sanitizer("attest-schema")]));
     let attest = ReturnRoute::Sanitized(SanitizerName::new(SanitizerName::ATTEST_SCHEMA));
     let routes = |log: &[Fact]| {
+        let view = viewing(&e, log);
         let blocked = e
-            .handle(
-                &viewing(&e, log),
-                spawn_batch("marked", Some(crate::transition::SpawnMark::at(0))),
-            )
+            .handle(&view, spawn_batch("marked", Some(crate::transition::SpawnMark::at(0))))
             .expect("a marked spawn blocks");
-        return_steps(&appended_facts(blocked))
+        let offered = return_steps(&appended_facts(blocked));
+        assert_eq!(e.return_routes_ahead(&view.views(&traj()).unwrap()), offered);
+        offered
     };
     let mut log = vec![opened(&e)];
     assert!(
