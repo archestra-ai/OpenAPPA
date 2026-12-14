@@ -515,7 +515,7 @@ async fn two_deliveries_of_one_declaring_spawn_release_it_once() {
     }
 }
 
-/// The block a declaration no plan fits stands as the undeclared call's, with the notice.
+/// A refused schema does not change the block's offers or authorize another route.
 #[tokio::test]
 async fn a_declaration_no_plan_fits_adds_its_notice_to_the_undeclared_block() {
     let Deployed { runtime, .. } = deployed(false);
@@ -531,20 +531,61 @@ async fn a_declaration_no_plan_fits_adds_its_notice_to_the_undeclared_block() {
     let decision = declaring(&runtime, call("fetch", 1), "toolu-x", attested())
         .await
         .expect("the spawn is judged");
+    let ToolCallDecision::Deny { feedback: refused, .. } = &decision else {
+        panic!("no attestation route was offered");
+    };
+    let (notice, rest) = refused.split_once("\n\n").expect("notice before the block");
+    assert!(notice.contains("attest-schema"), "{notice}");
+    assert!(notice.contains("return_schema"), "{notice}");
+    assert!(notice.ends_with(super::call::APPLY_BELOW), "{notice}");
+    assert_eq!(rest, feedback);
     assert_eq!(
         decision,
         ToolCallDecision::Deny {
-            feedback: format!(
-                "{}{}\n\n{feedback}",
-                super::call::UNFIT_DECLARED,
-                super::call::APPLY_BELOW
-            ),
+            feedback: refused.clone(),
             offers,
             display,
             review,
         }
     );
     assert_eq!(approvals(&runtime), 0);
+}
+
+#[tokio::test]
+async fn inline_shape_errors_only_reach_the_model_when_attestation_is_offered() {
+    // Only a single spawn carries a declaration inline on this line: no fan-out case.
+    for enabled in [false, true] {
+        let Deployed { runtime, .. } = deployed(enabled);
+        let malformed = RemedyArguments {
+            return_schema: Some(serde_json::json!({"type": "boolean"})),
+            ..as_spoken()
+        };
+        let ToolCallDecision::Deny { feedback, offers, .. } = session(&runtime)
+            .on_spawn_declaring(
+                call("fetch", 1),
+                Some("call".to_string()),
+                Some(PromptKey("prompt".to_string())),
+                DeclaredReturn::Arguments(malformed),
+            )
+            .await
+            .expect("the spawn is judged")
+        else {
+            panic!("a bad shape cannot release a spawn");
+        };
+        let offered = offers.iter().any(|offer| {
+            matches!(
+                &offer.returns,
+                Some(appa_runtime_api::OfferedReturn::Sanitized { sanitizer }) if sanitizer == "attest-schema"
+            )
+        });
+        assert_eq!(offered, enabled);
+        let notice = feedback.lines().next().expect("a notice");
+        assert_eq!(notice.contains("closed object"), offered, "{notice}");
+        assert_eq!(notice.contains("attest-schema"), !offered, "{notice}");
+        assert_eq!(approvals(&runtime), 0);
+        assert_eq!(forks(&runtime), 0);
+        assert_eq!(dispatches(&runtime), 0);
+    }
 }
 
 #[tokio::test]

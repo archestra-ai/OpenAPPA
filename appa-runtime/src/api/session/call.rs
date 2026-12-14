@@ -234,21 +234,21 @@ impl Session {
             }
             let fit = self.with_view(|context| {
                 Ok(match declares {
-                    // Arguments the policy does not accept here are refused by every application.
-                    DeclaredReturn::Arguments(arguments) => {
-                        match context
-                            .engine()
-                            .declare_ahead(context.view, &self.trajectory, arguments)
-                        {
-                            Err(_) => Fit::Unfit,
-                            Ok(_) => context.fitting_offer(offers, arguments),
-                        }
-                    }
+                    DeclaredReturn::Arguments(arguments) => context.fitting_offer(offers, arguments),
                     // A deferred return rides the plan that takes the return as spoken.
-                    DeclaredReturn::Deferred => context.fitting_offer(offers, &RemedyArguments::default()),
+                    DeclaredReturn::Deferred => {
+                        context.offer_for_route(offers, &appa_runtime_api::OfferedReturn::AsSpoken)
+                    }
                 })
             })?;
             let live = match fit {
+                Fit::Invalid(detail) => {
+                    let detail = crate::engine::terminal_safe(&detail);
+                    return Ok(noted(
+                        &decision,
+                        &format!("[appa] Return declaration refused. {detail}."),
+                    ));
+                }
                 Fit::Unfit => return Ok(noted(&decision, UNFIT_DECLARED)),
                 Fit::Stale | Fit::Ended => None,
                 Fit::Live(offer) => Some(offer),
