@@ -56,10 +56,10 @@ async function startRuntime(config = `${directory}/appa.toml`, env: Record<strin
   await ready(async () => { if (!(await fetch(`http://127.0.0.1:${runtimePort}/health`)).ok) throw new Error() }, runtime, `${directory}/appa.log`)
 }
 
-async function startServer(setupConfig?: string) {
+async function startServer(setupConfig?: string, dataDirectory = `${directory}/data`) {
   server = Bun.spawn([resolve(import.meta.dir, 'node_modules/.bin/opencode'), 'serve', '--hostname', '127.0.0.1', '--port', String(serverPort)],
   { cwd: directory, env: { ...process.env, HOME: `${directory}/home`, XDG_CONFIG_HOME: `${directory}/config`,
-    XDG_DATA_HOME: `${directory}/data`, XDG_CACHE_HOME: `${directory}/cache`, XDG_STATE_HOME: `${directory}/state`,
+    XDG_DATA_HOME: dataDirectory, XDG_CACHE_HOME: `${directory}/cache`, XDG_STATE_HOME: `${directory}/state`,
     APPA_OPENCODE_RUNTIME_URL: proxy.url.toString(),
     APPA_OPENCODE_SETUP_CONFIG: setupConfig,
     APPA_OPENCODE_SETUP_GUIDE: setupConfig ? setupGuide : undefined,
@@ -311,7 +311,9 @@ test('cold prompts wait for the real remedy executor; unavailable discovery has 
     appaCatalogGate = new Promise<void>(resolve => { release = resolve })
     appaCatalogSeen = false
     try {
-      await startServer()
+      // OpenCode persists MCP tool catalogs across restarts. A cold-start test
+      // needs fresh host storage so discovery cannot reuse the earlier catalog.
+      await startServer(undefined, `${directory}/cold-${expire}`)
       const session = await client.session.create({ location: { directory } })
       const prior = requests.length
       const submitted = client.session.prompt({ sessionID: session.id, text: 'delegate:private cold-start' })
@@ -346,6 +348,8 @@ test('cold prompts wait for the real remedy executor; unavailable discovery has 
     } finally {
       release()
       appaCatalogGate = undefined
+      server.kill(); await server.exited
+      await startServer()
     }
   }
 }, 45_000)
