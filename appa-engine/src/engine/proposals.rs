@@ -509,7 +509,7 @@ impl Engine {
                         views,
                         call,
                         CallRole::of(batch.spawn, position),
-                        batch.occurrence.as_ref(),
+                        views.call_occurrence(&subject),
                         &crate::basis::BasisAdvance::default(),
                         &under,
                     )?

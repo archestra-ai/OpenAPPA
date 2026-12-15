@@ -212,12 +212,14 @@ pub(crate) fn compose_batch<'a>(
             };
             // A standing approval is spent, at exactly the stage it was judged at and under its
             // own pins: whether it stands never depends on fresh answers for the keys it pinned,
-            // so none are asked. A declaration that does not release its marked spawn alone
-            // leaves nothing to clear plainly. Only where nothing is spent is the call judged
-            // plainly, under the act's own evidence, which no approval's pins reach.
-            let chosen = match &spend {
-                Some(spend) => spend.release(registry, &contract, &views, call, role)?,
-                None => {
+            // so none are asked. A marked spawn releases only by a spend, never plainly, so where
+            // none releases it is refused unread and its block is judged within its frame. Only
+            // an ordinary call with nothing spent is judged plainly, under the act's own evidence,
+            // which no approval's pins reach.
+            let chosen = match (&spend, role) {
+                (Some(spend), _) => spend.release(registry, &contract, &views, call, role)?,
+                (None, CallRole::MarkedSpawn(_)) => None,
+                (None, CallRole::Ordinary) => {
                     let context = membership_context(registry, act);
                     let clears = |stage: &CallStage| {
                         check::evaluate(&contract, &views, call, stage, role, &context)

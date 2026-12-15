@@ -1576,7 +1576,7 @@ fn team_gapped_spawn_engine() -> Engine {
         "team",
     )))];
     let mut cfg = returning_registry(vec![]);
-    cfg.tools = declared(vec![spawn]);
+    cfg.tools = declared(vec![spawn, plain_tool("note")]);
     cfg.audience = slack_groups(&["team"]);
     cfg.authorities = vec![crate::authority::Authority {
         except: Vec::new(),
@@ -1715,6 +1715,83 @@ fn a_repeated_framed_retry_answers_with_its_pending_offer_and_asks_nothing() {
         ([], [blocked]) => assert_eq!(blocked.offers, offers),
         other => panic!("the repeat answers with the block, got {other:?}"),
     }
+}
+
+/// A marked spawn cannot clear plainly, so beside a sibling it is refused without a plain check:
+/// nothing asks for the group its declaration pins, the sibling releases on its own, and the
+/// spawn's block is planned within the declaration's frame.
+#[test]
+fn a_declared_spawn_beside_a_sibling_asks_nothing_its_declaration_pins() {
+    let e = team_gapped_spawn_engine();
+    let log = declared_under_partner(&e);
+    let pair = EngineEvent::Proposals(ProposalBatch {
+        occurrence: None,
+        id: crate::transition::ProposalBatchId::new("with-note"),
+        trajectory: traj(),
+        provider_results: Vec::new(),
+        proposals: vec![raw(&call("spawn", json!({}))), raw(&call("note", json!({})))],
+        spawn: Some(crate::transition::SpawnMark::at(0)),
+        offer_nonce: nonce(),
+        evidence: Vec::new(),
+        audience: Default::default(),
+    });
+    let decided = e
+        .handle(&viewing(&e, &log), pair)
+        .expect("the pair decides without asking for the pinned group");
+    let ([released], [blocked]) = answered(&decided) else {
+        panic!("the note releases and the spawn blocks, got {:?}", answered(&decided))
+    };
+    assert_eq!(released.call.tool().as_str(), "note");
+    assert!(!blocked.offers.is_empty(), "the spawn's gap is planned");
+}
+
+/// A repeat reads the frame of the occurrence the decision recorded, not the one it carries.
+#[test]
+fn a_repeat_is_framed_by_the_occurrence_its_decision_recorded() {
+    let e = team_gapped_spawn_engine();
+    let occurrence = crate::value::CallOccurrence::new("turn-1");
+    let at = |id: &str, audience, occurrence: Option<crate::value::CallOccurrence>| match marked_under(id, audience) {
+        EngineEvent::Proposals(batch) => EngineEvent::Proposals(ProposalBatch { occurrence, ..batch }),
+        _ => unreachable!("a marked spawn is a proposal batch"),
+    };
+    let log = vec![opened(&e)];
+    let blocked = appended_facts(
+        e.handle(
+            &viewing(&e, &log),
+            at("team-1", team_answered("partner"), Some(occurrence.clone())),
+        )
+        .expect("the spawn decides under its answer"),
+    );
+    let (offer, _) = opened_offers(&blocked)
+        .into_iter()
+        .find(|(_, plan)| plan.return_step() == Some(&crate::fact::ReturnRoute::Raw))
+        .expect("the bare declaration is offered");
+    let log = [log, blocked].concat();
+    let declared = appended_facts(
+        e.handle(
+            &viewing(&e, &log),
+            EngineEvent::ExecuteOffer(OfferExecution {
+                occurrence: Some(occurrence.clone()),
+                initiator: appa_runtime_api::Initiator::Agent,
+                trajectory: traj(),
+                offer,
+                outcome: OfferOutcome::Approved(Vec::new()),
+                return_policy: Some(floor_policy(&e, &log)),
+                offer_nonce: nonce(),
+                audience: crate::audience::AudienceEvidence::default(),
+            }),
+        )
+        .expect("the declaration is approved for the occurrence"),
+    );
+    let log = [log, declared].concat();
+    let retried = e
+        .handle(&viewing(&e, &log), at("team-2", Default::default(), Some(occurrence)))
+        .expect("the occurrence's retry is framed");
+    let log = [log, appended_facts(retried)].concat();
+    let repeated = e
+        .handle(&viewing(&e, &log), at("team-2", Default::default(), None))
+        .expect("the repeat is framed by the recorded occurrence");
+    assert!(matches!(answered(&repeated), ([], [blocked]) if !blocked.offers.is_empty()));
 }
 
 /// Beside an unmarked sibling the marked spawn is still framed by its declaration: its gap is
