@@ -510,7 +510,18 @@ impl Engine {
         advance: &crate::basis::BasisAdvance,
     ) -> Option<Cow<'v, AudienceEvidence>> {
         match views.recorded_frame(subject) {
-            Some(recorded) => Some(Cow::Owned(recorded)),
+            // A later revision may no longer route a selector the record pinned: no caller can
+            // change that record, so its key is simply open again.
+            Some(mut recorded) => {
+                let audience = self.registry.audience();
+                recorded
+                    .sources
+                    .retain(|claims| audience.route_selector(&claims.provider, &claims.selector).is_ok());
+                recorded
+                    .lookups
+                    .retain(|lookup| audience.providers().contains(&lookup.provider));
+                Some(Cow::Owned(recorded))
+            }
             None => plan::standing_declaration(role, views, call, occurrence, advance)
                 .map(|declaration| Cow::Borrowed(&declaration.evidence)),
         }

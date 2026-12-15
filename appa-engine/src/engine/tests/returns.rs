@@ -1700,6 +1700,65 @@ fn a_standing_declaration_plans_the_spawns_remaining_gap_beside_an_agreeing_answ
     released_within_the_declarations_frame(team_answered("partner"));
 }
 
+/// A later revision that no longer routes the selector a gap offer pinned reads that record
+/// without it: the key is open again, and the spawn, no longer needing `@team`, is left only its
+/// return, on a repeat of its batch and in its recovery routes.
+#[test]
+fn a_recorded_frame_drops_the_pins_a_later_revision_no_longer_routes() {
+    let first = team_gapped_spawn_engine();
+    let log = declared_under_partner(&first);
+    let retried = appended_facts(
+        first
+            .handle(&viewing(&first, &log), marked_under("team-2", Default::default()))
+            .expect("the retry plans the gap under the declaration's pins"),
+    );
+    assert!(
+        !opened_offers(&retried).is_empty(),
+        "the gap offer records the declaration's roster"
+    );
+    let log = [log, retried].concat();
+
+    let mut cfg = team_gapped_config();
+    cfg.audience = Default::default();
+    cfg.tools = declared(vec![plain_tool("spawn"), plain_tool("note")]);
+    let second = open_engine_at(cfg, team_starting_label()).at(
+        crate::profile::DeploymentName::new("default"),
+        crate::profile::PolicyRevision::new(2),
+    );
+    let view = second
+        .replay(
+            &traj(),
+            &[StampedBatch {
+                revision: Some(crate::profile::PolicyRevision::FIRST),
+                facts: &log,
+            }],
+            &[&first],
+        )
+        .expect("the log replays under the later revision");
+
+    let repeated = second
+        .handle(&view, marked_under("team-2", Default::default()))
+        .expect("the repeat reads its record without the retired selector");
+    assert!(repeated.append.is_none(), "the repeat asks nothing");
+    assert!(
+        matches!(answered(&repeated), ([], [blocked]) if blocked.block.raw.requirement_gaps.is_empty()),
+        "only the return remains, no gap the retired selector answered"
+    );
+    let routes = second
+        .recovery_routes(
+            &view,
+            &crate::basis::SubjectKey::Call {
+                trajectory: traj(),
+                batch: crate::transition::ProposalBatchId::new("team-2"),
+                position: 0,
+            },
+            &Default::default(),
+            crate::route::RouteDepth::ONE,
+        )
+        .expect("recovery reads the record without the retired selector");
+    assert!(!routes.is_empty());
+}
+
 /// A repeat of the framed retry answers as the first run did: under the declaration's pins,
 /// asking nothing, with the gap offer still pending.
 #[test]
