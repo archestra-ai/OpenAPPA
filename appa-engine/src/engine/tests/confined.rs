@@ -613,11 +613,11 @@ fn a_file_basis_that_is_not_a_read_does_not_decode() {
     let edited = include_str!("fixtures/held_read_before_recorders.json").replace(r#""Read":"#, r#""Edit":"#);
     assert!(serde_json::from_str::<Vec<Fact>>(&edited).is_err());
 }
-
 /// A log that bound a file read's sanitizer, or derived its first hop, from the tool's
-/// declared output alone dropped the file's audience; replay refuses both records.
+/// declared output alone dropped the file's audience. What a derivation contributes is the
+/// deriving act's judgment, so both records read as recorded.
 #[test]
-fn a_file_derivation_recorded_without_the_files_label_is_refused() {
+fn a_file_derivation_reads_with_the_label_it_recorded() {
     let e = file_redacting_engine();
     let declared_only = Label::new(TRUSTED, Audience::public());
     let (log, dispatch) = released_file_fetch(&e, &insider_file());
@@ -627,27 +627,25 @@ fn a_file_derivation_recorded_without_the_files_label_is_refused() {
             *contribution = declared_only.clone();
         }
     }
-    assert_eq!(e.validate_replay(&forged), Err(TransitionRefusal::UnbackedApproval));
+    assert_eq!(e.validate_replay(&forged), Ok(()));
 
     let (log, derived) = redacted_result(&e, log, &dispatch);
     let mut facts = appended_facts(derived);
-    let at = facts
-        .iter()
-        .position(|fact| matches!(fact, Fact::CandidateDerived { .. }))
-        .expect("the derivation records its candidate");
-    facts.truncate(at + 1);
-    if let Some(Fact::CandidateDerived {
-        derived: DerivedCandidate::Result { value, residual, .. },
-        ..
-    }) = facts.last_mut()
-    {
-        value.label = declared_only.clone();
-        *residual = None;
+    for fact in facts.iter_mut() {
+        match fact {
+            Fact::CandidateDerived {
+                derived: DerivedCandidate::Result { value, .. },
+                ..
+            }
+            | Fact::ValueAdmitted {
+                value,
+                provenance: Provenance::ToolResult { .. },
+                ..
+            } => value.label = declared_only.clone(),
+            _ => {}
+        }
     }
-    assert_eq!(
-        e.validate_replay(&[log, facts].concat()),
-        Err(TransitionRefusal::ForgedLabel)
-    );
+    assert_eq!(e.validate_replay(&[log, facts].concat()), Ok(()));
 }
 
 fn confined_of(follow_up: &FollowUp) -> &Confined {

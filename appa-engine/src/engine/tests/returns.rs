@@ -1746,8 +1746,10 @@ fn a_pending_offer_the_bundled_planner_recorded_shows_its_own_plan() {
     assert_eq!(shown, bundled, "each pending offer shows the plan it recorded");
 }
 
+/// A bundled menu recorded for a proposal marked to defer reads as recorded: which plans the
+/// block offered was the blocking act's judgment.
 #[test]
-fn a_bundled_menu_is_not_backed_for_a_proposal_that_carries_the_deferral() {
+fn a_bundled_menu_reads_as_recorded_for_a_proposal_that_carries_the_deferral() {
     let e = gapped_spawn_engine();
     let mut log: Vec<Fact> = serde_json::from_str(include_str!("fixtures/bundled-spawn-log.json"))
         .expect("a log recorded at the base commit decodes");
@@ -1764,5 +1766,5 @@ fn a_bundled_menu_is_not_backed_for_a_proposal_that_carries_the_deferral() {
         panic!("the bundled block decides a batch");
     };
     *spawn = Some(crate::transition::SpawnMark::deferred(0));
-    assert_eq!(e.validate_replay(&log), Err(TransitionRefusal::UnbackedOffer));
+    assert_eq!(e.validate_replay(&log), Ok(()));
 }

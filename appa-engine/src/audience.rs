@@ -998,13 +998,13 @@ impl AudienceRegistry {
     }
 }
 
-/// One act's operation-scope ledger, live and at replay alike: the union of the evidence
-/// the act's records pin, the pins of the records the act continues, and the atoms the
-/// act's decision read — its contexts' asks plus the deterministic gate atoms it answered
-/// before deciding. Settled when the act closes: every pinned entry is an inherited pin or
-/// answers a collected ask ([`AudienceRegistry::only_requested`]), so a live act cannot
-/// pre-load evidence and a log cannot smuggle evidence no operation requested.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// One act's operation-scope ledger: the union of the evidence the act's records pin, the pins
+/// of the records the act continues, and the atoms the act's decision read — its contexts'
+/// asks plus the deterministic gate atoms it answered before deciding. Settled when the act
+/// closes: every pinned entry is an inherited pin or answers a collected ask
+/// ([`AudienceRegistry::only_requested`]), so an act cannot pre-load evidence no operation
+/// requested.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ActLedger {
     evidence: AudienceEvidence,
     inherited: AudienceEvidence,
@@ -1023,13 +1023,6 @@ impl ActLedger {
     /// The evidence the act's records pin so far.
     pub(crate) fn evidence(&self) -> &AudienceEvidence {
         &self.evidence
-    }
-
-    /// Union one more record's pinned evidence in: the records of one act pin one answer
-    /// per key.
-    pub(crate) fn pin(&mut self, evidence: &AudienceEvidence) -> Result<(), EvidenceRefusal> {
-        self.evidence = evidence.inheriting(&self.evidence)?;
-        Ok(())
     }
 
     /// Count `pins` — entries a record this act continues already pinned — as inherited.
@@ -1182,7 +1175,7 @@ mod tests {
 
         proptest! {
             #[test]
-            fn settlement_is_the_same_live_and_record_by_record(
+            fn settlement_admits_exactly_the_inherited_or_requested_pins(
                 pins in prop::collection::btree_set(0usize..6, 0..5),
                 inherited in prop::collection::btree_set(0usize..6, 0..4),
                 reads in prop::collection::btree_set(0usize..4, 0..4),
@@ -1191,22 +1184,7 @@ mod tests {
                 let registry = registry(corp_config());
                 let mut live = ActLedger::of(evidence(pins.clone()), evidence(inherited.clone()));
                 live.read(reads.iter().map(|index| atom(*index).0));
-
-                let mut replay = ActLedger::default();
-                for pin in pins.iter().rev() {
-                    replay.pin(&evidence([*pin])).expect("one act pins one answer per key");
-                }
-                for pin in inherited.iter().rev() {
-                    replay.inherit(&evidence([*pin])).expect("one chain pins one answer per key");
-                }
-                for read in reads.iter().rev() {
-                    replay.read([atom(*read).0]);
-                }
-                // The verdict is the invariant; which unrequested entry a refusal names
-                // first follows pin order, which record-by-record replay reverses.
                 let live = live.settle(&registry, principal.as_ref());
-                let replay = replay.settle(&registry, principal.as_ref());
-                prop_assert_eq!(live.is_ok(), replay.is_ok());
                 // The justification oracle below reads what each atom requests without a
                 // principal; under one, `self` requests nothing.
                 prop_assume!(principal.is_none());

@@ -5,7 +5,10 @@
 //! [`appa_engine::engine::Engine::replay`] then admits every engine fact, under
 //! the revision that decided it, through the engine's one sequential
 //! transition validator, so a log whose records could not have followed one
-//! another never reaches a decision.
+//! another never reaches a decision. The validator reads what each record says
+//! was decided and does not decide it again: a release an earlier build
+//! recorded stays released, and only the proposals after it are this build's
+//! to judge.
 //!
 //! The durable log is authoritative and every event reads it. Each engine
 //! keeps a view derived from that log for each of a bounded number of
@@ -561,11 +564,9 @@ impl From<&TransitionRefusal> for ReplayRefusalClass {
             TransitionRefusal::Unopened => ReplayRefusalClass("unopened"),
             TransitionRefusal::NoRevision => ReplayRefusalClass("no_revision"),
             TransitionRefusal::ForeignRevision => ReplayRefusalClass("foreign_revision"),
-            TransitionRefusal::UnrequestedEvidence { .. } => ReplayRefusalClass("unrequested_evidence"),
             TransitionRefusal::Opening(opening) => opening.into(),
             TransitionRefusal::ForeignTrajectory => ReplayRefusalClass("foreign_trajectory"),
             TransitionRefusal::UnknownTool(..) => ReplayRefusalClass("unknown_tool"),
-            TransitionRefusal::InvalidPayload(..) => ReplayRefusalClass("invalid_payload"),
             TransitionRefusal::DigestMismatch => ReplayRefusalClass("digest_mismatch"),
             TransitionRefusal::DispatchReopened => ReplayRefusalClass("dispatch_reopened"),
             TransitionRefusal::WrongOccurrence => ReplayRefusalClass("wrong_occurrence"),
@@ -583,8 +584,6 @@ impl From<&TransitionRefusal> for ReplayRefusalClass {
             TransitionRefusal::UndeclaredImport => ReplayRefusalClass("undeclared_import"),
             TransitionRefusal::ImportedBody => ReplayRefusalClass("imported_body"),
             TransitionRefusal::ForgedEvidence => ReplayRefusalClass("forged_evidence"),
-            TransitionRefusal::ForeignEvidence(evidence) => evidence.into(),
-            TransitionRefusal::UnansweredDecision { .. } => ReplayRefusalClass("unanswered_decision"),
             TransitionRefusal::RepeatAdmission => ReplayRefusalClass("repeat_admission"),
             TransitionRefusal::UnknownDispatch => ReplayRefusalClass("unknown_dispatch"),
             TransitionRefusal::ForeignDispatch => ReplayRefusalClass("foreign_dispatch"),
@@ -598,16 +597,12 @@ impl From<&TransitionRefusal> for ReplayRefusalClass {
             TransitionRefusal::SpawnFailed => ReplayRefusalClass("spawn_failed"),
             TransitionRefusal::BatchIdentityConflict => ReplayRefusalClass("batch_identity_conflict"),
             TransitionRefusal::UnbackedDecision => ReplayRefusalClass("unbacked_decision"),
-            TransitionRefusal::MisdecidedBatch => ReplayRefusalClass("misdecided_batch"),
             TransitionRefusal::UnbackedReturnPolicy => ReplayRefusalClass("unbacked_return_policy"),
-            TransitionRefusal::ReturnShapeViolation => ReplayRefusalClass("return_shape_violation"),
-            TransitionRefusal::ReturnBelowFloor => ReplayRefusalClass("return_below_floor"),
             TransitionRefusal::ReturnVoid => ReplayRefusalClass("return_void"),
             TransitionRefusal::BranchEnded => ReplayRefusalClass("branch_ended"),
             TransitionRefusal::NotForked => ReplayRefusalClass("not_forked"),
             TransitionRefusal::WrongReturnIdentity => ReplayRefusalClass("wrong_return_identity"),
             TransitionRefusal::ReturnNotDeferred => ReplayRefusalClass("return_not_deferred"),
-            TransitionRefusal::DeferralUnneeded => ReplayRefusalClass("deferral_unneeded"),
             TransitionRefusal::NoDeferredReturn => ReplayRefusalClass("no_deferred_return"),
             TransitionRefusal::ReturnRecordMismatch => ReplayRefusalClass("return_record_mismatch"),
             TransitionRefusal::AcceptanceMismatch => ReplayRefusalClass("acceptance_mismatch"),
@@ -625,7 +620,6 @@ impl From<&TransitionRefusal> for ReplayRefusalClass {
             TransitionRefusal::ForeignOffer => ReplayRefusalClass("foreign_offer"),
             TransitionRefusal::UnbackedOffer => ReplayRefusalClass("unbacked_offer"),
             TransitionRefusal::ForgedBasis => ReplayRefusalClass("forged_basis"),
-            TransitionRefusal::IncompleteMenu => ReplayRefusalClass("incomplete_menu"),
             TransitionRefusal::PlanReoffered => ReplayRefusalClass("plan_reoffered"),
             TransitionRefusal::SplitBlock => ReplayRefusalClass("split_block"),
             TransitionRefusal::BlockReused => ReplayRefusalClass("block_reused"),
@@ -639,7 +633,6 @@ impl From<&TransitionRefusal> for ReplayRefusalClass {
             TransitionRefusal::UnknownApproval => ReplayRefusalClass("unknown_approval"),
             TransitionRefusal::UnknownCandidate => ReplayRefusalClass("unknown_candidate"),
             TransitionRefusal::StaleSpend => ReplayRefusalClass("stale_spend"),
-            TransitionRefusal::BodyDetached(_) => ReplayRefusalClass("body_detached"),
         }
     }
 }
@@ -663,46 +656,6 @@ impl From<&appa_engine::transition::OpeningTransitionRefusal> for ReplayRefusalC
             }
             appa_engine::transition::OpeningTransitionRefusal::ForkPrincipalMismatch => {
                 ReplayRefusalClass("opening_fork_principal_mismatch")
-            }
-        }
-    }
-}
-
-impl From<&appa_engine::audience::EvidenceRefusal> for ReplayRefusalClass {
-    fn from(refusal: &appa_engine::audience::EvidenceRefusal) -> Self {
-        match refusal {
-            appa_engine::audience::EvidenceRefusal::DuplicateSelector { .. } => {
-                ReplayRefusalClass("evidence_duplicate_selector")
-            }
-            appa_engine::audience::EvidenceRefusal::DuplicateLookup { .. } => {
-                ReplayRefusalClass("evidence_duplicate_lookup")
-            }
-            appa_engine::audience::EvidenceRefusal::MalformedMember { .. } => {
-                ReplayRefusalClass("evidence_malformed_member")
-            }
-            appa_engine::audience::EvidenceRefusal::ForeignLookup { .. } => {
-                ReplayRefusalClass("evidence_foreign_lookup")
-            }
-            appa_engine::audience::EvidenceRefusal::MalformedPrincipal { .. } => {
-                ReplayRefusalClass("evidence_malformed_principal")
-            }
-            appa_engine::audience::EvidenceRefusal::DuplicateMember { .. } => {
-                ReplayRefusalClass("evidence_duplicate_member")
-            }
-            appa_engine::audience::EvidenceRefusal::UnresolvedRoster { .. } => {
-                ReplayRefusalClass("evidence_unresolved_roster")
-            }
-            appa_engine::audience::EvidenceRefusal::UnroutableSelector { .. } => {
-                ReplayRefusalClass("evidence_unroutable_selector")
-            }
-            appa_engine::audience::EvidenceRefusal::UnroutableLookup { .. } => {
-                ReplayRefusalClass("evidence_unroutable_lookup")
-            }
-            appa_engine::audience::EvidenceRefusal::UnrequestedEvidence { .. } => {
-                ReplayRefusalClass("evidence_unrequested_evidence")
-            }
-            appa_engine::audience::EvidenceRefusal::ContradictedPin { .. } => {
-                ReplayRefusalClass("evidence_contradicted_pin")
             }
         }
     }

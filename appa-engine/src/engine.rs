@@ -202,8 +202,10 @@ impl Engine {
 
     /// Build the working view over a family log whose every batch this engine's revision decided,
     /// standing at `position` batches: every record passes the one transition validator before
-    /// anything reads it, so no caller decides against an untrusted stream. A log whose batches
-    /// carry other revisions is built by [`Engine::replay`].
+    /// anything reads it, so no caller decides against an untrusted stream. The validator checks
+    /// that the records form a legal sequence and takes what each says was decided as decided: a
+    /// release stays released whatever this build would decide now. A log whose batches carry
+    /// other revisions is built by [`Engine::replay`].
     pub fn view(
         &self,
         family: &TrajectoryId,
@@ -217,7 +219,7 @@ impl Engine {
         Ok(EngineView::validated(sequence.finish()?, self, family.clone()))
     }
 
-    /// Build the working view over a persisted family log, each batch judged under the engine
+    /// Build the working view over a persisted family log, each batch read under the engine
     /// that decided it: a batch stamped at this engine's revision by this engine, one stamped
     /// earlier by the engine of its revision in `earlier`. A batch that holds engine records and
     /// names no revision is refused. An earlier engine only validates: replay consults nothing,
@@ -1332,9 +1334,8 @@ impl ActEvidence {
         }
     }
 
-    /// Assemble from parts a caller validated together: the transition validator recomputes
-    /// `expansions` from `evidence` before building this. The validator keeps its own
-    /// per-act ledger, so no inherited pins are carried here.
+    /// Assemble from parts a caller validated together: `expansions` recomputed from
+    /// `evidence`. No inherited pins are carried here.
     pub(crate) fn validated(
         evidence: AudienceEvidence,
         expansions: Expansions,
@@ -1351,11 +1352,6 @@ impl ActEvidence {
     /// The act's pinned answers merged with `fresh`, read without snapshotting them first.
     fn inheriting(&self, fresh: &AudienceEvidence) -> Result<AudienceEvidence, crate::audience::EvidenceRefusal> {
         self.ledger.borrow().evidence().inheriting(fresh)
-    }
-
-    /// The context's answers and ask log, for the validator's per-act ledger.
-    pub(crate) fn expansions(&self) -> &Expansions {
-        &self.expansions
     }
 
     /// Count `pins` — entries a record this act continues already pinned — as inherited, so

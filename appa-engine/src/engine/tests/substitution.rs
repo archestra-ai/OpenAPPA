@@ -101,7 +101,7 @@ fn a_marked_spawn_is_offered_no_input_hop_while_its_identical_sibling_is() {
     }
     let mut with_hop = log.clone();
     with_hop.push(forged);
-    assert_eq!(e.validate_replay(&with_hop), Err(TransitionRefusal::UnbackedOffer));
+    assert_eq!(e.validate_replay(&with_hop), Err(TransitionRefusal::PlanReoffered));
 }
 
 #[test]
@@ -181,8 +181,10 @@ fn a_substitution_that_clears_the_last_gap_approves_the_call_the_model_then_prop
     );
 }
 
+/// A candidate records the annotation its hop derived it under, and reads as recorded; the
+/// opening that takes it must still carry the call its decision released.
 #[test]
-fn a_forged_answer_neither_persists_on_a_candidate_nor_releases_one() {
+fn a_recorded_answer_persists_on_a_candidate_and_an_opening_restates_its_decision() {
     let e = substituting_engine(TRUSTED);
     let proposal = call("post", json!({ "body": "ssn 123" }));
     let log = internal_log(&e);
@@ -206,13 +208,9 @@ fn a_forged_answer_neither_persists_on_a_candidate_nor_releases_one() {
     };
     let substituted = call.clone();
     *call = call.clone().with_annotation(Some(answer()));
-    assert_eq!(
-        e.validate_replay(&forged),
-        Err(crate::transition::TransitionRefusal::ForgedEvidence),
-        "a static declaration is its own annotation: a pinned candidate under it is forged"
-    );
+    assert_eq!(e.validate_replay(&forged), Ok(()));
 
-    // The opening the taking proposal earns is held to the same rule.
+    // The opening the taking proposal earns names the call its decision released.
     let log = [log.clone(), taken(&e, &log, "b2", &substituted)].concat();
     assert_eq!(e.validate_replay(&log), Ok(()));
     let mut forged = log.clone();
@@ -838,14 +836,12 @@ fn with_pinned_held(mut hopped: Vec<Fact>) -> Vec<Fact> {
 }
 
 #[test]
-fn a_same_declaration_rewrite_carrying_a_held_is_refused() {
+fn a_same_declaration_rewrite_carrying_a_held_reads_as_recorded() {
     let e = substituting_engine(TRUSTED);
     let (log, hopped) = redacted_hop(&e, &call("post", json!({ "body": "ssn 123" })));
     assert_eq!(e.validate_replay(&[log.clone(), hopped.clone()].concat()), Ok(()));
-    assert_eq!(
-        e.validate_replay(&[log, with_pinned_held(hopped)].concat()),
-        Err(TransitionRefusal::ForgedLabel)
-    );
+    // What the rewrite carries was the hop's judgment: the derivation reads as recorded.
+    assert_eq!(e.validate_replay(&[log, with_pinned_held(hopped)].concat()), Ok(()));
 }
 
 #[test]
@@ -865,8 +861,9 @@ fn a_rewrite_that_selects_another_declaration_may_carry_a_held() {
             _ => None,
         })
         .expect("the hop derives a call candidate");
-    assert!(
-        !e.registry.selects_alike(&derived, &proposal),
+    assert_ne!(
+        e.registry.selected(&derived),
+        e.registry.selected(&proposal),
         "the rewrite selects the other declaration"
     );
     assert_eq!(e.validate_replay(&[log.clone(), hopped.clone()].concat()), Ok(()));
@@ -1016,10 +1013,10 @@ fn a_hop_an_earlier_planner_offered_a_blocked_call_replays_and_is_offered_no_mor
 }
 
 /// The same recorded hop, under a revision whose blocked call also needs `@board`'s members,
-/// which nothing in the log answers. The `blocked` mark closes the check without them, but an
-/// earlier planner planned only a check it answered in full, so the offer replays as unbacked.
+/// which nothing in the log answers. The current planner would not offer the hop, but the
+/// offer was the earlier planner's judgment: the log replays as recorded.
 #[test]
-fn a_hop_offered_beside_an_unanswered_comparison_does_not_replay() {
+fn a_hop_offered_beside_an_unanswered_comparison_replays_as_recorded() {
     let mut config = substituting_config();
     for tool in &mut config.tools {
         if let crate::contract::ToolDeclaration::Declared(annotation) = tool
@@ -1041,5 +1038,5 @@ fn a_hop_offered_beside_an_unanswered_comparison_does_not_replay() {
     );
     let recorded: Vec<Fact> = serde_json::from_str(include_str!("fixtures/hard-block-hop-log.json"))
         .expect("a log recorded at the base commit decodes");
-    assert_eq!(e.validate_replay(&recorded), Err(TransitionRefusal::UnbackedOffer));
+    assert_eq!(e.validate_replay(&recorded), Ok(()));
 }

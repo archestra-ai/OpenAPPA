@@ -371,15 +371,6 @@ impl ReleaseTerms {
         }
     }
 
-    /// Whether these are the terms `contract` releases a call under. A log written before a
-    /// release pinned `forwards` records none, and the label that release publishes reads the
-    /// `forwards` its record holds, so such a record answers for its delta and tags.
-    pub(crate) fn release(&self, contract: &crate::contract::ToolAnnotation) -> bool {
-        self.delta == contract.delta
-            && self.tags == contract.tags
-            && (self.forwards.is_none() || self.forwards == contract.forwards)
-    }
-
     /// These terms under the chain `crossing` arrives at. Both deltas label values, so a rank
     /// the arriving chain lacks drops to its lowest; audience atoms and tags name no rank.
     pub(crate) fn cross(&mut self, crossing: &crate::label::TrustCrossing) {

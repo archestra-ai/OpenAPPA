@@ -84,15 +84,9 @@ pub(crate) fn opened_dispatch(
 
 pub(crate) struct SiblingRelease {
     pub(crate) dispatch: DispatchId,
-    pub(crate) consumes: Option<crate::value::OfferId>,
-    /// The staged derivation this release took, by the subject that staged it.
-    pub(crate) takes: Option<crate::basis::SubjectKey>,
     /// The kind of fork a marked spawn's release prepares, at `ForkId::of(&dispatch)`.
     pub(crate) prepares_fork: Option<crate::transition::SpawnKind>,
     pub(crate) facts: Vec<Fact>,
-    /// The pinned audience evidence this release's check read under: the act's, behind the
-    /// spent approval's where one is consumed.
-    pub(crate) evidence: AudienceEvidence,
 }
 
 /// Which batch a composition is running: the trajectory it belongs to, and the batch's own id.
@@ -373,16 +367,13 @@ pub(crate) fn compose_batch<'a>(
             } else {
                 None
             };
-            if let Some(subject) = &takes {
-                taken.insert(subject.clone());
+            if let Some(subject) = takes {
+                taken.insert(subject);
             }
             SiblingRelease {
                 dispatch,
-                consumes,
-                takes: takes.clone(),
                 prepares_fork,
                 facts,
-                evidence: under.pinned().clone(),
             }
         };
         if position + 1 < proposals.len() || refused {

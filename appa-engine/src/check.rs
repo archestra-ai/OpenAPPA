@@ -168,28 +168,6 @@ pub(crate) fn evaluate_static(
     )
 }
 
-/// Whether the check decides this call under `context` with every undecided comparison asked:
-/// the check a hard block's planning gate stood behind before a `blocked` mark closed it.
-pub(crate) fn decides_asking(
-    annotation: &ToolAnnotation,
-    views: &Views,
-    call: &ResolvedCall,
-    stage: &CallStage,
-    context: &MembershipContext<'_>,
-) -> bool {
-    evaluate_state_under(
-        annotation,
-        &views.current_label(),
-        &|kind| views.has_effect(kind),
-        &|kind| views.has_reservation(kind),
-        CallReads::Resolved(call),
-        stage,
-        context,
-        Undecided::Asked,
-    )
-    .is_ok()
-}
-
 /// Evaluate one call against the branch views. Pure: a function of the annotation, the views,
 /// the resolved arguments, and the membership context. The block carries every slot at once:
 /// the gaps and the narrowing. `Err` is the membership ask — the union of every atom the

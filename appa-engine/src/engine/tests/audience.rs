@@ -404,9 +404,11 @@ fn evidence_is_scoped_to_the_asked_atoms_and_the_registered_sources() {
             &viewing(&e, &log),
             evidenced_batch("b3", vec![send_to("@team")], surplus),
         ),
-        Err(TransitionError::Invalid(TransitionRefusal::UnrequestedEvidence {
-            entry: "source slack:user-group/nobody".to_string()
-        }))
+        Err(TransitionError::ForeignEvidence(
+            crate::audience::EvidenceRefusal::UnrequestedEvidence {
+                entry: "source slack:user-group/nobody".to_string()
+            }
+        ))
     );
     let exact = source_evidence(vec![user_group(
         "team",
@@ -419,7 +421,7 @@ fn evidence_is_scoped_to_the_asked_atoms_and_the_registered_sources() {
 }
 
 #[test]
-fn replay_refuses_pinned_evidence_no_operation_requested() {
+fn replay_keeps_the_evidence_a_recorded_decision_pinned() {
     let e = audience_engine(
         vec![],
         Label::new(TRUSTED, Audience::restricted([corp_reader("alice")])),
@@ -434,8 +436,8 @@ fn replay_refuses_pinned_evidence_no_operation_requested() {
         .expect("the asked answers decide");
     let mut facts = appended_facts(decision);
     assert_eq!(e.validate_replay(&[log.clone(), facts.clone()].concat()), Ok(()));
-    // Tamper: a routable-but-unrequested answer smuggled consistently into every pinned
-    // evidence field of the act, so only the operation-scope audit can catch it.
+    // A decision whose records pin an answer the current build would not ask for: which
+    // answers the act consumed was that act's judgment, so the log reads with them.
     for fact in &mut facts {
         match fact {
             Fact::ProposalBatchDecided { evidence, .. } | Fact::DispatchOpened { evidence, .. } => {
@@ -444,12 +446,14 @@ fn replay_refuses_pinned_evidence_no_operation_requested() {
             _ => {}
         }
     }
-    assert_eq!(
-        e.validate_replay(&[log, facts].concat()),
-        Err(TransitionRefusal::UnrequestedEvidence {
-            entry: "source slack:user-group/nobody".to_string()
-        })
-    );
+    let log = [log, facts].concat();
+    assert_eq!(e.validate_replay(&log), Ok(()));
+    let view = viewing(&e, &log);
+    let decided = view
+        .views(&traj())
+        .and_then(|views| views.decided_batch(&ProposalBatchId::new("b1")).cloned())
+        .expect("the decision folds");
+    assert!(decided.evidence.sources.contains(&user_group("nobody", vec![])));
 }
 
 #[test]
@@ -498,7 +502,7 @@ fn audience_evidence_is_batch_payload() {
 }
 
 #[test]
-fn replay_refuses_tampered_audience_evidence() {
+fn replay_refuses_audience_evidence_its_records_disagree_on() {
     let e = audience_engine(
         vec![],
         Label::new(TRUSTED, Audience::restricted([corp_reader("alice")])),
@@ -535,7 +539,7 @@ fn replay_refuses_tampered_audience_evidence() {
         }),
         Err(TransitionRefusal::ForgedEvidence)
     );
-    // A decision recorded under answers that cannot back it is refused.
+    // An opening that drops an answer its decision pinned disagrees with that decision.
     assert_eq!(
         tampered(&|fact| {
             if let Fact::ProposalBatchDecided { evidence, .. } = fact {
@@ -545,26 +549,24 @@ fn replay_refuses_tampered_audience_evidence() {
                 )]);
             }
         }),
-        Err(TransitionRefusal::MisdecidedBatch),
-        "the recorded release does not follow from the substituted answer"
+        Err(TransitionRefusal::ForgedEvidence)
     );
+    // Whether the pinned answers back the release was the deciding act's judgment: a decision
+    // that pins fewer answers than the current build would ask for still reads.
     assert_eq!(
         tampered(&|fact| {
             if let Fact::ProposalBatchDecided { evidence, .. } = fact {
                 *evidence = crate::audience::AudienceEvidence::default();
             }
         }),
-        Err(TransitionRefusal::UnansweredDecision {
-            needed: vec![group_atom("team")]
-        }),
-        "a decision over an unanswered symbolic audience claims answers it does not pin"
+        Ok(())
     );
 }
 
 /// A symbolic audience an annotation produces is the act's membership question, exactly
 /// as a declaration writing it: the check asks for the atoms, decides under the pinned
-/// answers, and replay reads the pin — a record without the answers, or with answers the
-/// decision does not follow from, is refused.
+/// answers, and replay reads the recorded release whatever the pin says; the next act is
+/// judged under its own answers.
 #[test]
 fn a_produced_symbolic_audience_reads_membership_per_act_and_replays_from_the_pin() {
     let notify = plain_tool("notify");
@@ -616,33 +618,42 @@ fn a_produced_symbolic_audience_reads_membership_per_act_and_replays_from_the_pi
     );
     assert_eq!(e.validate_replay(&[log.clone(), facts.clone()].concat()), Ok(()));
 
-    let tampered = |mutate: &dyn Fn(&mut Fact)| {
+    // Replay reads the recorded release, never a source: a membership the directory would
+    // report today does not rewrite the recorded decision.
+    let rewritten = |evidence: crate::audience::AudienceEvidence| {
         let mut facts = facts.clone();
         for fact in &mut facts {
-            mutate(fact);
+            if let Fact::ProposalBatchDecided { evidence: pinned, .. } | Fact::DispatchOpened { evidence: pinned, .. } =
+                fact
+            {
+                *pinned = evidence.clone();
+            }
         }
-        e.validate_replay(&[log.clone(), facts].concat())
+        [log.clone(), facts].concat()
     };
+    let bob = rewritten(team(vec![slack_member("slack:UB", Some("bob@corp.com"))]));
+    assert_eq!(e.validate_replay(&bob), Ok(()));
+    assert_eq!(e.validate_replay(&rewritten(Default::default())), Ok(()));
     assert_eq!(
-        tampered(&|fact| {
-            if let Fact::ProposalBatchDecided { evidence, .. } = fact {
-                *evidence = crate::audience::AudienceEvidence::default();
-            }
-        }),
-        Err(TransitionRefusal::UnansweredDecision {
-            needed: vec![group_atom("team")]
-        }),
-        "replay reads the pin, never a source: without it the decision is unanswered"
+        viewing(&e, &bob)
+            .views(&traj())
+            .and_then(|views| views.decided_batch(&ProposalBatchId::new("b1")).cloned())
+            .map(|decided| decided.released.len()),
+        Some(1),
+        "the recorded release stands"
     );
-    assert_eq!(
-        tampered(&|fact| {
-            if let Fact::ProposalBatchDecided { evidence, .. } = fact {
-                *evidence = team(vec![slack_member("slack:UB", Some("bob@corp.com"))]);
-            }
-        }),
-        Err(TransitionRefusal::MisdecidedBatch),
-        "a membership the directory would report today does not rewrite the recorded decision"
-    );
+    // A later decision under bob's answer is judged by the current check, and blocks.
+    let later = e
+        .handle(
+            &viewing(&e, &bob),
+            evidenced_batch(
+                "b2",
+                vec![requiring.clone()],
+                team(vec![slack_member("slack:UB", Some("bob@corp.com"))]),
+            ),
+        )
+        .expect("the later batch decides");
+    assert!(answered(&later).0.is_empty());
 }
 
 /// A produced delta that narrows to a symbolic audience narrows symbolically: no `requires`
@@ -745,10 +756,11 @@ fn a_call_approval_extends_the_offered_calls_pins() {
     );
 }
 
-/// A record pinning evidence the act could not have consumed names why: a selector
-/// answered twice is the duplicate, not an unspecified forgery.
+/// Whether a record's pinned evidence was admissible was the recording act's judgment: a pin
+/// the current build would refuse — a selector answered twice — still reads, and only a new
+/// act that reads it is judged.
 #[test]
-fn replay_names_the_refusal_of_a_duplicated_pin() {
+fn replay_reads_a_pin_the_current_build_would_refuse() {
     let officer = crate::authority::Authority {
         except: Vec::new(),
         name: AuthorityName::new("officer"),
@@ -781,15 +793,7 @@ fn replay_names_the_refusal_of_a_duplicated_pin() {
             evidence.sources.push(again);
         }
     }
-    assert_eq!(
-        e.validate_replay(&[opening, blocked].concat()),
-        Err(TransitionRefusal::ForeignEvidence(
-            crate::audience::EvidenceRefusal::DuplicateSelector {
-                provider: "slack".to_string(),
-                selector: "user-group/wide".to_string(),
-            }
-        ))
-    );
+    assert_eq!(e.validate_replay(&[opening, blocked].concat()), Ok(()));
 }
 
 fn wide_as_reported() -> Vec<ReaderId> {
@@ -1616,11 +1620,12 @@ mod symbolic_audiences {
         serde_json::from_str(&wire).expect("facts deserialize")
     }
 
-    /// A derivation record names its sanitizer and the transition it applied is the
-    /// registry's: the same policy replays the record from its wire form, and a policy
-    /// whose sanitizer transitions differ is another policy, refused as a whole.
+    /// A derivation record names its sanitizer, and the transition it applied is the
+    /// registry's: a policy whose sanitizer transitions differ is another policy identity, so
+    /// another revision. The record reads from its wire form with the label it carries, under
+    /// either: which transition applied was the deriving act's judgment.
     #[test]
-    fn a_sanitizers_transition_is_policy_identity_not_a_records_claim() {
+    fn a_sanitizers_transition_is_policy_identity_and_its_record_reads_as_recorded() {
         let identity = |cfg: &RegistryConfig| {
             let profile = crate::profile::DeploymentProfile::declare(crate::profile::covering_declaration(cfg))
                 .expect("the covering declaration declares");
@@ -1642,11 +1647,7 @@ mod symbolic_audiences {
             }
         )));
         assert_eq!(e.validate_replay(&log), Ok(()));
-        assert_ne!(
-            open_engine(to_alice).validate_replay(&log),
-            Ok(()),
-            "a changed transition is another policy"
-        );
+        assert_eq!(open_engine(to_alice).validate_replay(&log), Ok(()));
     }
 
     fn child_report_with(
@@ -2273,11 +2274,10 @@ fn a_blocked_call_reads_no_mandate_live_or_on_replay() {
     assert_eq!(e.validate_replay(&[opening, gathered].concat()), Ok(()));
 }
 
-/// An earlier planner reached a blocked call's mandate gate only once the check's own
-/// comparisons were answered: here the `board` one beside the outsider recipient's gap. Pins
-/// of the mandate without that answer were never asked.
+/// Which pins a blocked call's act asked for is that act's judgment: a decision recorded with
+/// the mandate's pins, with or without the check's own `board` answer, reads.
 #[test]
-fn a_blocked_calls_mandate_pins_replay_only_behind_an_answered_check() {
+fn a_blocked_calls_mandate_pins_replay_as_recorded() {
     let officer = crate::authority::Authority {
         except: Vec::new(),
         name: AuthorityName::new("officer"),
@@ -2328,12 +2328,47 @@ fn a_blocked_calls_mandate_pins_replay_only_behind_an_answered_check() {
     };
 
     let team = user_group("team", wide_as_reported());
-    assert_eq!(
-        pinned(vec![team.clone()]),
-        Err(TransitionRefusal::UnrequestedEvidence {
-            entry: "source slack:user-group/team".to_string()
-        })
-    );
+    assert_eq!(pinned(vec![team.clone()]), Ok(()));
     let board = user_group("board", vec![corp_reader("alice")]);
     assert_eq!(pinned(vec![team, board]), Ok(()));
+}
+
+/// A log the engine wrote before an unsourced `internal` stopped answering as the session
+/// principal: it released `share_org` on that answer. The family resumes with the release as
+/// recorded and its dispatch open, while the next proposal of the same call is this build's to
+/// judge, and blocks.
+#[test]
+fn a_release_an_earlier_build_recorded_stays_released_and_the_next_proposal_is_judged_now() {
+    let mut share = plain_tool("share_org");
+    share.requires.label.audience = vec![AudienceRequirement::Includes(RecipientSpec::Static(chain_audience(
+        crate::label::ChainAudience::Internal,
+    )))];
+    let e = open_engine_at(
+        test_config(vec![share]),
+        Label::new(TRUSTED, Audience::restricted([corp_reader("alice")])),
+    );
+    let recorded: Vec<Fact> = serde_json::from_str(include_str!("fixtures/unsourced-internal-release-log.json"))
+        .expect("a log recorded before the fix decodes");
+    let released = recorded
+        .iter()
+        .find_map(|fact| match fact {
+            Fact::ProposalBatchDecided { released, .. } => released.first().cloned(),
+            _ => None,
+        })
+        .expect("the earlier build released the call");
+    assert_eq!(e.validate_replay(&recorded), Ok(()));
+    let view = viewing(&e, &recorded);
+    assert!(view.views(&traj()).is_some_and(|views| views.is_open(&released)));
+
+    let next = e
+        .handle(&view, batch("b2", vec![], vec![raw(&call("share_org", json!({})))]))
+        .expect("the next batch decides");
+    assert!(matches!(answered(&next), ([], [_])), "this build blocks the call");
+    let decided = appended_facts(next);
+    assert!(decided.iter().any(|fact| matches!(
+        fact,
+        Fact::ProposalBatchDecided { batch, released, .. }
+            if batch == &crate::transition::ProposalBatchId::new("b2") && released.is_empty()
+    )));
+    assert_eq!(e.validate_replay(&[recorded, decided].concat()), Ok(()));
 }

@@ -52,6 +52,9 @@ APPA runs in production deployments, so an upgrade must not break them:
   build must still decode the records an earlier build wrote, so an
   in-flight trajectory survives an upgrade. Families below an explicit
   cutoff (such as `LegacyFamily`) are refused, not shimmed.
+- Reading a log does not decide its records again: a fixed decision rule
+  applies to new proposals only. A fix that must retire families an
+  older build decided declares a cutoff for them.
 
 ## Policy & Algebra: IFC Monoids First
 

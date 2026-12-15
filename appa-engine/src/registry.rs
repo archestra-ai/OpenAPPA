@@ -2025,13 +2025,6 @@ impl Registry {
         self.select_tool(call.tool(), call.arguments()).map(|(id, _)| id)
     }
 
-    /// Whether this registry selects one declaration for both calls.
-    pub(crate) fn selects_alike(&self, one: &crate::value::ResolvedCall, other: &crate::value::ResolvedCall) -> bool {
-        let selected =
-            |call: &crate::value::ResolvedCall| self.select_tool(call.tool(), call.arguments()).map(|(id, _)| id);
-        selected(one).is_some_and(|id| Some(id) == selected(other))
-    }
-
     /// Whether a proposal naming this tool has a checkable declaration: written exactly, or
     /// covered by the wildcard. A provider-run tool or a name nothing covers has none.
     pub(crate) fn contains_tool(&self, name: &ToolName) -> bool {

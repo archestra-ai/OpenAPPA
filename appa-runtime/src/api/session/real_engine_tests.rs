@@ -1334,7 +1334,7 @@ async fn a_corrupt_batch_row_is_refused_before_any_decision() {
 }
 
 #[tokio::test]
-async fn tampered_audience_evidence_refuses_the_log() {
+async fn audience_evidence_its_records_disagree_on_refuses_the_log() {
     let source = {
         use axum::routing::post;
         let app = axum::Router::new().route(
@@ -1398,12 +1398,17 @@ starting_label = { audience = ["alice@corp.example"] }
         persisted.contains("alice@corp.example"),
         "the decision pins the claims it read: {persisted}"
     );
-    // Rewrite the member only where the evidence pins it, so the labels the decision
-    // recorded still name Alice and only the evidence check can refuse the log.
+    // Rewrite the member only in the evidence the decision pins, so the opening it released
+    // persists answers its decision never read: the records disagree with each other.
     let mut tampered: serde_json::Value = serde_json::from_str(&persisted).expect("the batch parses");
     let mut rewritten = 0;
     for fact in tampered.as_array_mut().expect("the batch is a list of facts") {
-        for record in fact.as_object_mut().into_iter().flat_map(|fact| fact.values_mut()) {
+        for record in fact
+            .as_object_mut()
+            .into_iter()
+            .flat_map(|fact| fact.iter_mut())
+            .filter_map(|(kind, record)| (kind == "ProposalBatchDecided").then_some(record))
+        {
             let sources = record
                 .pointer_mut("/evidence/sources")
                 .and_then(serde_json::Value::as_array_mut);
@@ -1421,7 +1426,7 @@ starting_label = { audience = ["alice@corp.example"] }
     let tampered = serde_json::to_string(&tampered).expect("the tampered batch serializes");
     assert!(
         tampered.contains("alice@corp.example"),
-        "the recorded labels still name Alice: {tampered}"
+        "the opening still pins Alice: {tampered}"
     );
     runtime.store().corrupt_batch(&root(), 1, tampered.as_bytes());
     assert!(matches!(
