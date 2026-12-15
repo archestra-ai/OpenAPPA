@@ -296,10 +296,8 @@ fn a_deferred_return_that_crosses_at_the_stop_is_held_to_the_inherited_floor() {
             facts: &restamped,
         },
     ];
-    assert_eq!(
-        second.replay(&traj(), &batches, &[&first]).err(),
-        Some(ReplayRefusal::Transition(TransitionRefusal::ReturnBelowFloor))
-    );
+    // The floor is the deciding act's to hold: a crossing the log records reads as recorded.
+    assert!(second.replay(&traj(), &batches, &[&first]).is_ok());
 }
 
 #[test]

@@ -215,8 +215,8 @@ impl ReturnShape {
         }
     }
 
-    /// The normalized schema rendering — what `ForkPrepared` persists and replay re-derives
-    /// (the fork record stores the full normalized shape, not a caller claim).
+    /// The normalized schema rendering — what `ForkPrepared` persists (the fork record stores
+    /// the full normalized shape, not a caller claim).
     pub fn normalized(&self) -> Value {
         render_object(&self.root)
     }

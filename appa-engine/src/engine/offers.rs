@@ -625,7 +625,26 @@ impl Engine {
             return Err(TransitionError::ForeignOccurrence);
         }
         let role = views.call_role(&recorded.subject);
-        if views.approval_pending(call, declares_only, role.deferral(), execution.occurrence.as_ref()) {
+        let stands = |offer: &crate::value::OfferId, standing: &crate::projection::PreparedApproval| {
+            compose::stands_under_its_pins(
+                &self.registry,
+                views,
+                contract,
+                call,
+                offer,
+                standing,
+                &|subject, at| views.basis_for(subject).subject == at,
+                act,
+            )
+            .map(|standing| matches!(standing, compose::Standing::Stands(_)))
+        };
+        if views.approval_pending(
+            call,
+            declares_only,
+            role.deferral(),
+            execution.occurrence.as_ref(),
+            stands,
+        )? {
             return Err(TransitionError::ApprovalPending);
         }
         // A marked spawn's plan declares the child's return policy the parent now supplies; a

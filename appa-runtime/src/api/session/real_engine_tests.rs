@@ -1333,8 +1333,28 @@ async fn a_corrupt_batch_row_is_refused_before_any_decision() {
     ));
 }
 
+fn is_decision(fact: &appa_engine::fact::Fact) -> bool {
+    matches!(fact, appa_engine::fact::Fact::ProposalBatchDecided { .. })
+}
+
+fn is_opening(fact: &appa_engine::fact::Fact) -> bool {
+    matches!(fact, appa_engine::fact::Fact::DispatchOpened { .. })
+}
+
+/// The source members the records `record` picks pin, in order.
+fn pinned_members(facts: &[appa_engine::fact::Fact], record: fn(&appa_engine::fact::Fact) -> bool) -> Vec<String> {
+    facts
+        .iter()
+        .filter(|fact| record(fact))
+        .filter_map(appa_engine::fact::Fact::pinned_evidence)
+        .flat_map(|evidence| evidence.sources.iter())
+        .flat_map(|claims| claims.members.readers().into_iter().flat_map(|readers| readers.iter()))
+        .map(|reader| reader.as_str().to_string())
+        .collect()
+}
+
 #[tokio::test]
-async fn tampered_audience_evidence_refuses_the_log() {
+async fn audience_evidence_its_records_disagree_on_refuses_the_log() {
     let source = {
         use axum::routing::post;
         let app = axum::Router::new().route(
@@ -1388,41 +1408,30 @@ starting_label = { audience = ["alice@corp.example"] }
         session.on_tool_call(send.clone(), false).await,
         Ok(ToolCallDecision::Allow { .. })
     ));
-    let released: Vec<_> = runtime
+    let mut released: Vec<_> = runtime
         .log_facts(&root())
         .into_iter()
         .skip_while(|fact| matches!(fact, appa_engine::fact::Fact::TrajectoryOpened(_)))
         .collect();
-    let persisted = serde_json::to_string(&released).expect("the batch serializes");
-    assert!(
-        persisted.contains("alice@corp.example"),
-        "the decision pins the claims it read: {persisted}"
-    );
-    // Rewrite the member only where the evidence pins it, so the labels the decision
-    // recorded still name Alice and only the evidence check can refuse the log.
-    let mut tampered: serde_json::Value = serde_json::from_str(&persisted).expect("the batch parses");
-    let mut rewritten = 0;
-    for fact in tampered.as_array_mut().expect("the batch is a list of facts") {
-        for record in fact.as_object_mut().into_iter().flat_map(|fact| fact.values_mut()) {
-            let sources = record
-                .pointer_mut("/evidence/sources")
-                .and_then(serde_json::Value::as_array_mut);
-            for source in sources.into_iter().flatten() {
-                for member in source["members"].as_array_mut().into_iter().flatten() {
-                    if member == "alice@corp.example" {
-                        *member = serde_json::json!("mallory@evil.example");
-                        rewritten += 1;
-                    }
-                }
+    let alice = vec!["alice@corp.example".to_string()];
+    // The decision pins the claims it read, and the opening it released persists them.
+    assert_eq!(pinned_members(&released, is_decision), alice);
+    assert_eq!(pinned_members(&released, is_opening), alice);
+    // Rewrite the member only in the evidence the decision pins, so the opening it released
+    // persists answers its decision never read: the records disagree with each other.
+    for fact in &mut released {
+        if let appa_engine::fact::Fact::ProposalBatchDecided { evidence, .. } = fact {
+            for roster in evidence.rosters_mut() {
+                *roster = vec![appa_engine::label::ReaderId::new("mallory@evil.example")].into();
             }
         }
     }
-    assert!(rewritten > 0, "the evidence pins Alice's membership: {persisted}");
-    let tampered = serde_json::to_string(&tampered).expect("the tampered batch serializes");
-    assert!(
-        tampered.contains("alice@corp.example"),
-        "the recorded labels still name Alice: {tampered}"
+    assert_eq!(
+        pinned_members(&released, is_decision),
+        ["mallory@evil.example".to_string()]
     );
+    assert_eq!(pinned_members(&released, is_opening), alice);
+    let tampered = serde_json::to_string(&released).expect("the tampered batch serializes");
     runtime.store().corrupt_batch(&root(), 1, tampered.as_bytes());
     assert!(matches!(
         session.on_tool_call(send, false).await,

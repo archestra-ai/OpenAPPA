@@ -69,7 +69,7 @@ fn a_release_that_declares_no_advance_cannot_spend_its_approval() {
         .collect();
     assert_eq!(
         e.validate_replay(&[opening, undeclared].concat()),
-        Err(TransitionRefusal::MisdecidedBatch)
+        Err(TransitionRefusal::UndeclaredAdvance)
     );
 }
 
@@ -128,7 +128,7 @@ fn an_output_sanitizer_plan_binds_its_sanitizer_when_the_approval_releases() {
 }
 
 #[test]
-fn a_sibling_offer_is_held_to_the_same_menu_as_the_offer_that_derived_it() {
+fn a_sibling_offer_is_held_to_the_call_and_basis_of_its_surfacing() {
     let e = two_officer_engine();
     let opening = vec![opened(&e)];
     let batch =
@@ -147,13 +147,14 @@ fn a_sibling_offer_is_held_to_the_same_menu_as_the_offer_that_derived_it() {
         mutate(&mut facts[sibling]);
         e.validate_replay(&[opening.clone(), facts].concat())
     };
+    // Which plans a block offers is the surfacing act's decision: the record carries it.
     assert_eq!(
         rewritten(&|fact| {
             if let Fact::OfferOpened { plan, .. } = fact {
                 plan.required.clear();
             }
         }),
-        Err(TransitionRefusal::UnbackedOffer)
+        Ok(())
     );
     assert_eq!(
         rewritten(&|fact| {
@@ -174,7 +175,7 @@ fn a_sibling_offer_is_held_to_the_same_menu_as_the_offer_that_derived_it() {
 }
 
 #[test]
-fn a_surfacing_offers_its_whole_menu_exactly_once_under_one_block() {
+fn a_surfacing_offers_each_plan_once_under_one_block() {
     let e = two_officer_engine();
     let opening = vec![opened(&e)];
     let batch =
@@ -188,13 +189,11 @@ fn a_surfacing_offers_its_whole_menu_exactly_once_under_one_block() {
     assert_eq!(offers.len(), 2, "two officers, two plans, two offers");
     assert_eq!(e.validate_replay(&[opening.clone(), batch.clone()].concat()), Ok(()));
 
+    // The menu is the record's: a block that offered fewer plans reads with those.
     for at in &offers {
         let mut facts = batch.clone();
         facts.remove(*at);
-        assert_eq!(
-            e.validate_replay(&[opening.clone(), facts].concat()),
-            Err(TransitionRefusal::IncompleteMenu)
-        );
+        assert_eq!(e.validate_replay(&[opening.clone(), facts].concat()), Ok(()));
     }
     let mut doubled = batch.clone();
     let mut again = batch[offers[1]].clone();
@@ -258,7 +257,7 @@ fn a_surfacing_offers_its_whole_menu_exactly_once_under_one_block() {
 }
 
 #[test]
-fn sibling_blocks_of_one_batch_are_each_held_to_their_own_menu() {
+fn sibling_blocks_of_one_batch_are_each_recorded_together() {
     let e = two_officer_engine();
     let opening = vec![opened(&e)];
     let view = e.view(&traj(), opening.clone(), 1).expect("the log replays");
@@ -299,9 +298,10 @@ fn sibling_blocks_of_one_batch_are_each_held_to_their_own_menu() {
     let replay = |offers: Vec<Fact>| e.validate_replay(&[opening.clone(), head.to_vec(), offers].concat());
     assert_eq!(replay(vec![a1.clone(), a2.clone(), b1.clone(), b2.clone()]), Ok(()));
     assert_eq!(replay(vec![b1.clone(), b2.clone(), a1.clone(), a2.clone()]), Ok(()));
+    // One block's offers are recorded together: a block surfaced again after another is reused.
     assert_eq!(
         replay(vec![a1.clone(), b1.clone(), b2.clone(), a2.clone()]),
-        Err(TransitionRefusal::IncompleteMenu)
+        Err(TransitionRefusal::BlockReused)
     );
     let mut a3 = a2.clone();
     if let Fact::OfferOpened { offer, block, .. } = &mut a3 {
@@ -1253,8 +1253,10 @@ fn a_repeated_block_answers_with_the_offers_it_already_opened() {
     assert_eq!(offers_of(&repeat), opened);
 }
 
+/// Which plan an offer carries was the blocking act's judgment and reads as recorded; the
+/// basis it names and opening it once are the log's own consistency.
 #[test]
-fn a_forged_offer_record_is_refused() {
+fn an_offer_record_reads_its_plan_and_is_held_to_its_basis() {
     let e = engine(vec![crm_tool()]);
     let opening = vec![opened(&e)];
     let batch = appended_facts(blocked_batch(&e, &opening, "b1", nonce()));
@@ -1275,7 +1277,7 @@ fn a_forged_offer_record_is_refused() {
                 plan.steps.clear();
             }
         }),
-        Err(TransitionRefusal::UnbackedOffer)
+        Ok(())
     );
     assert_eq!(
         rewritten(&|fact| {

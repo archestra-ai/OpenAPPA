@@ -5,15 +5,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::audience::AudienceEvidence;
-use crate::candidate::{CallStage, ConfinedFrom, DerivedCandidate, SanitizerLineage};
-use crate::check::{CheckOutcome, Gap, Narrowing};
-use crate::contract::ToolAnnotation;
+use crate::candidate::{ConfinedFrom, DerivedCandidate, SanitizerLineage};
+use crate::check::{Gap, Narrowing};
 use crate::engine::Engine;
 use crate::execute::AuthorityEvidence;
 use crate::fact::{
     BoundaryKind, CloseOutcome, EffectSet, Fact, ReturnDerivation, ReturnPolicy, ReturnSanitizer, TrajectoryOpening,
 };
-use crate::label::{Expansions, Label, MembershipContext};
+use crate::label::Label;
 use crate::names::{AuthorityName, SanitizerName};
 use crate::plan::PlannedBlock;
 use crate::profile::PolicyRevision;
@@ -670,12 +669,6 @@ impl From<crate::label::MembershipNeeded> for TransitionError {
     }
 }
 
-impl From<crate::label::MembershipNeeded> for TransitionRefusal {
-    fn from(needed: crate::label::MembershipNeeded) -> TransitionRefusal {
-        TransitionRefusal::UnansweredDecision { needed: needed.needed }
-    }
-}
-
 /// One engine interaction's outcome: the sealed batch to append against its basis
 /// revision, and the one typed follow-up package. The runtime appends the whole batch
 /// before it performs any follow-up item.
@@ -722,8 +715,8 @@ impl ValidatedFactBatch {
         self.basis
     }
 
-    /// The policy revision that decided this batch, and that a replay judges it under; `None`
-    /// for a batch holding no record.
+    /// The policy revision that decided this batch, and whose registry a replay reads it under;
+    /// `None` for a batch holding no record.
     pub fn revision(&self) -> Option<PolicyRevision> {
         self.revision
     }
@@ -974,14 +967,13 @@ pub enum OpeningTransitionRefusal {
 /// Why the transition validator refused a record. One vocabulary for both directions: a
 /// candidate batch the engine has just built and a persisted log being replayed pass the same
 /// rules, so a refusal always says the same thing — this record cannot follow the ones before it.
+/// None says a recorded decision would be decided otherwise now: that is not the validator's to ask.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum TransitionRefusal {
     #[error("the family log does not open with its TrajectoryOpened record")]
     Unopened,
     #[error("the engine decides at no policy revision of a deployment")]
     NoRevision,
-    #[error("evidence entry {entry} is neither an inherited pin nor requested by its act")]
-    UnrequestedEvidence { entry: String },
     #[error("the family log's opening record cannot be trusted: {0}")]
     Opening(#[from] OpeningTransitionRefusal),
     #[error("a record names a trajectory this family has not opened")]
@@ -990,8 +982,6 @@ pub enum TransitionRefusal {
     ForeignRevision,
     #[error("dispatched call names unregistered tool {0}")]
     UnknownTool(String),
-    #[error("dispatched call payload fails its registered schema: {0}")]
-    InvalidPayload(crate::params::ArgumentError),
     #[error("dispatched call digest does not match its persisted tool and arguments")]
     DigestMismatch,
     #[error("a dispatch identity opens twice")]
@@ -1026,13 +1016,6 @@ pub enum TransitionRefusal {
     ImportedBody,
     #[error("a record persists audience evidence or an annotation other than what its operation consumed")]
     ForgedEvidence,
-    #[error("a record pins audience evidence its operation could not have consumed: {0}")]
-    ForeignEvidence(#[from] crate::audience::EvidenceRefusal),
-    #[error(
-        "a record claims a decision its pinned evidence cannot answer: {}",
-        needed.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
-    )]
-    UnansweredDecision { needed: Vec<crate::label::SymbolicAtom> },
     #[error("a second value is admitted for one dispatch or child return")]
     RepeatAdmission,
     #[error("admitted value names a dispatch not opened earlier in the log")]
@@ -1059,14 +1042,8 @@ pub enum TransitionRefusal {
     BatchIdentityConflict,
     #[error("a decision record claims a release its log never opened")]
     UnbackedDecision,
-    #[error("a decision released a call the check refuses, or refused one it allows")]
-    MisdecidedBatch,
     #[error("an approval's return policy is not one its plan declares, or a fork's is not the one its release spent")]
     UnbackedReturnPolicy,
-    #[error("a crossing on an attested fork carries a body its stored return shape does not admit")]
-    ReturnShapeViolation,
-    #[error("a return record stands below the floor the parent set for its child")]
-    ReturnBelowFloor,
     #[error("a return record crosses a fork whose parent declared no return")]
     ReturnVoid,
     #[error("a return or fork record names a branch that has already ended")]
@@ -1077,8 +1054,6 @@ pub enum TransitionRefusal {
     WrongReturnIdentity,
     #[error("a return is deferred under a fork whose parent did not declare a deferred return")]
     ReturnNotDeferred,
-    #[error("a deferred return would not narrow its parent: it crosses at the stop")]
-    DeferralUnneeded,
     #[error("a record settles a deferred return that is not pending")]
     NoDeferredReturn,
     #[error("a return lifecycle record is not one this state produces")]
@@ -1111,12 +1086,10 @@ pub enum TransitionRefusal {
     OfferReopened,
     #[error("the offer does not belong to the decision that surfaced it")]
     ForeignOffer,
-    #[error("the offer's plan is not one its block offers")]
+    #[error("the offer is not one its act surfaces: another act, call or subject, or none that takes offers")]
     UnbackedOffer,
     #[error("the recorded policy basis is not the one its subject stands at")]
     ForgedBasis,
-    #[error("a block's offers do not cover every plan its menu carries")]
-    IncompleteMenu,
     #[error("a block offers one of its plans twice")]
     PlanReoffered,
     #[error("the offers of one surfacing name more than one block")]
@@ -1131,7 +1104,7 @@ pub enum TransitionRefusal {
     OfferEnded,
     #[error("the approval does not realize the plan its offer bound")]
     UnbackedApproval,
-    #[error("this offer already prepared its call approval, or this call already has one")]
+    #[error("this offer already prepared its call approval")]
     ApprovalRepeated,
     #[error("an accepted offer's batch does not carry the record its plan promised")]
     UndischargedAcceptance,
@@ -1143,29 +1116,37 @@ pub enum TransitionRefusal {
     UnknownCandidate,
     #[error("the record spends an offer or approval that is no longer current")]
     StaleSpend,
-    #[error("the record requires inline body text that is detached: {0}")]
-    BodyDetached(#[from] crate::value::BodyDetached),
 }
 
 struct PendingRelease {
     dispatch: DispatchId,
-    subject: crate::basis::SubjectKey,
-    call: ResolvedCall,
-    prepares_fork: Option<SpawnKind>,
-    evidence: AudienceEvidence,
+    /// The decision that released it, whose proposal its opening names.
+    batch: ProposalBatchId,
     next: ReleasePart,
-    /// Where the sequence goes once a taken candidate is recorded.
-    after_take: ReleasePart,
 }
 
+/// Where a recorded release stands in the records that open it: an optional take of a staged
+/// derivation, then an optional approval spend with the remedy it lands, then the opening, then
+/// a marked spawn's fork preparation.
 #[derive(Clone, PartialEq, Eq)]
 enum ReleasePart {
-    /// The staged derivation this release takes, recorded before anything else it owes.
-    Take(crate::basis::SubjectKey),
-    Consumption(crate::value::OfferId),
+    Released,
+    /// The candidate is taken; a take bound to an approval owes that approval's spend.
+    Taken(Option<BoundTake>),
     Remedy(crate::value::OfferId),
-    Opening,
-    Fork,
+    /// The marked spawn's fork, of the kind its mark names, under the return policy its spent
+    /// approval declared.
+    Fork {
+        kind: SpawnKind,
+        policy: ReturnPolicy,
+    },
+}
+
+/// A take whose subject one offer acceptance has moved since the candidate landed: the spend
+/// that follows must be of an approval bound to that candidate ([`Views::bound_to`]).
+#[derive(Clone, PartialEq, Eq)]
+struct BoundTake {
+    subject: crate::basis::SubjectKey,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1182,7 +1163,6 @@ struct Remedy {
     reviewed: Vec<crate::execute::AuthorityReview>,
     acceptance: Option<Narrowing>,
     output: Option<crate::plan::OutputRemedy>,
-    contribution: Option<Label>,
     evidence: Option<AudienceEvidence>,
 }
 
@@ -1201,6 +1181,12 @@ impl Remedy {
 /// state the records before them built, and folds each admitted record into that state through
 /// [`Projection::fold`] — the same fold a held view advances by, so validation and projection can
 /// never describe different logs.
+///
+/// It checks that the log is a legal sequence of records: each record follows the ones before
+/// it, names what they opened, and discharges what they owe. It does not decide again what a
+/// record says was decided — a release, a block's menu, a label, the effects, the audience
+/// evidence an act pinned — so a log an earlier build wrote reads with the decisions that build
+/// made, and the current build judges only what is proposed after it.
 pub(crate) struct Sequence<'a> {
     engine: &'a Engine,
     family: TrajectoryId,
@@ -1217,14 +1203,14 @@ pub(crate) struct Sequence<'a> {
     accepted: BTreeMap<ChildReturnId, crate::value::LabeledValue>,
     /// The return policy each marked spawn's spent approval declared, owed to the fork its
     /// release prepares next.
-    spawn_policies: BTreeMap<DispatchId, ReturnPolicy>,
-    menu: Option<MenuDebt>,
+    surfacing: Option<Surfacing>,
     declared: Option<Declaration>,
     admitting: Option<ProposalBatchId>,
     deciding: Option<ProposalBatchId>,
     owing: Option<Owed>,
-    /// Interior mutability because contributions come from `&self` validation helpers.
-    audit: std::cell::RefCell<crate::audience::ActLedger>,
+    /// The first proposal position of the deciding batch an opening may name next: its
+    /// releases open in proposal order.
+    releasing: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1255,35 +1241,12 @@ fn effect_advance(moved: bool) -> crate::basis::BasisAdvance {
     }
 }
 
-fn annotation_or_unknown<'r>(
-    registry: &'r crate::registry::Registry,
-    call: &'r ResolvedCall,
-) -> Result<std::borrow::Cow<'r, ToolAnnotation>, TransitionRefusal> {
-    registry
-        .annotation_of(call)
-        .ok_or_else(|| TransitionRefusal::UnknownTool(call.tool().as_str().to_string()))
-}
-
-fn sanitized_label(derived: Result<Option<Label>, crate::label::MembershipNeeded>) -> Result<Label, TransitionRefusal> {
-    match derived {
-        Ok(Some(label)) => Ok(label),
-        Ok(None) => Err(TransitionRefusal::SanitizerUnapplicable),
-        Err(needed) => Err(needed.into()),
-    }
-}
-
-fn settled(menu: Option<MenuDebt>) -> Result<(), TransitionRefusal> {
-    match menu {
-        Some(debt) if debt.offered.len() != debt.menu.len() => Err(TransitionRefusal::IncompleteMenu),
-        _ => Ok(()),
-    }
-}
-
-struct MenuDebt {
+/// The offers one block surfaces, recorded together: one block, one call, one set of pinned
+/// answers, each plan once.
+struct Surfacing {
     subject: crate::basis::SubjectKey,
     block: crate::value::BlockId,
     call: crate::value::CanonicalDigest,
-    menu: Vec<crate::plan::ExecutableRemedyPlan>,
     offered: BTreeSet<crate::plan::PlanId>,
     evidence: AudienceEvidence,
 }
@@ -1309,19 +1272,18 @@ impl<'a> Sequence<'a> {
             candidate_accepted: BTreeMap::new(),
             crossed: BTreeMap::new(),
             accepted: BTreeMap::new(),
-            spawn_policies: BTreeMap::new(),
             declared: None,
             admitting: None,
             deciding: None,
-            menu: None,
+            surfacing: None,
             owing: None,
-            audit: std::cell::RefCell::default(),
+            releasing: 0,
         }
     }
 
     /// A validator standing where `view` stands, for admitting the candidate records of one
     /// decision. The view's own records passed these rules already, so the state is resumed
-    /// rather than re-judged.
+    /// rather than read again.
     pub(crate) fn resuming(engine: &'a Engine, view: &EngineView) -> Sequence<'a> {
         Sequence {
             engine,
@@ -1333,13 +1295,12 @@ impl<'a> Sequence<'a> {
             candidate_accepted: BTreeMap::new(),
             crossed: BTreeMap::new(),
             accepted: BTreeMap::new(),
-            spawn_policies: BTreeMap::new(),
             declared: None,
             admitting: None,
             deciding: None,
-            menu: None,
+            surfacing: None,
             owing: None,
-            audit: std::cell::RefCell::default(),
+            releasing: 0,
         }
     }
 
@@ -1348,7 +1309,7 @@ impl<'a> Sequence<'a> {
         let discharges_approval = self.discharge_owed(fact)?;
         let released = self.obliged(fact)?;
         if !matches!(fact, Fact::OfferOpened { .. }) {
-            settled(self.menu.take())?;
+            self.surfacing = None;
         }
         let implied = self.implied_advance(fact);
         match fact {
@@ -1426,34 +1387,21 @@ impl<'a> Sequence<'a> {
                 proposals,
                 spawn,
                 released,
-                evidence,
-                occurrence,
-            } => self.decided(
-                trajectory,
-                batch,
-                proposals,
-                *spawn,
-                released,
-                evidence,
-                occurrence.as_ref(),
-            )?,
+                ..
+            } => self.decided(trajectory, batch, proposals, *spawn, released)?,
             Fact::DispatchOpened {
                 trajectory,
                 dispatch,
                 tool,
                 arguments,
-                proposed_label,
-                receiving,
-                proposed_effects,
                 annotation,
                 held,
                 evidence,
-                terms,
+                receiving,
                 ..
             } => {
                 let call = crate::projection::opened_call(tool, arguments, annotation, held);
-                self.opened(trajectory, dispatch, &call, released, evidence)?;
-                self.dispatch_opened_contract(trajectory, &call, proposed_label, receiving, proposed_effects, terms)?;
+                self.opened(trajectory, dispatch, &call, released, evidence, receiving)?;
             }
             Fact::DispatchSucceeded {
                 trajectory,
@@ -1477,8 +1425,8 @@ impl<'a> Sequence<'a> {
                 sanitizer,
                 derived,
                 lineage,
-                evidence,
-            } => self.candidate_derived(trajectory, subject, sanitizer, derived, lineage, evidence)?,
+                ..
+            } => self.candidate_derived(trajectory, subject, sanitizer, derived, lineage)?,
             Fact::CandidateAccepted {
                 trajectory,
                 subject,
@@ -1511,11 +1459,11 @@ impl<'a> Sequence<'a> {
                 dispatch,
                 plan,
                 sanitizer,
-                contribution,
                 evidence,
+                ..
             } => {
                 self.pending_dispatch(trajectory, dispatch)?;
-                self.output_sanitizer_bound(dispatch, plan, sanitizer, contribution, evidence)?;
+                self.output_sanitizer_bound(dispatch, plan, sanitizer, evidence)?;
             }
             Fact::OutputWithheld {
                 trajectory,
@@ -1535,9 +1483,9 @@ impl<'a> Sequence<'a> {
                 id,
                 value,
                 derivation,
-                evidence,
+                ..
             } => {
-                self.child_return(trajectory, id, value, derivation, evidence)?;
+                self.child_return(trajectory, id, value, derivation)?;
                 self.crossed.insert(id.clone(), Crossing::Recorded);
             }
             Fact::ForkPrepared {
@@ -1623,62 +1571,33 @@ impl<'a> Sequence<'a> {
         trajectory: &TrajectoryId,
         subject: &crate::basis::SubjectKey,
     ) -> Result<(), TransitionRefusal> {
-        let recorded = self
+        self.may_take(trajectory, subject)
+    }
+
+    /// Whether the open decision may take `subject`'s staged candidate ([`Views::takeable`]):
+    /// `None` where its subject stood still since it landed, a [`BoundTake`] the following
+    /// spend must back where one move has, and stale otherwise.
+    fn take_standing(
+        &self,
+        trajectory: &TrajectoryId,
+        subject: &crate::basis::SubjectKey,
+    ) -> Result<Option<BoundTake>, TransitionRefusal> {
+        let staged = self
             .projection
             .view(trajectory)
             .recorded_candidate(subject)
             .ok_or(TransitionRefusal::UnknownCandidate)?
             .generation;
-        self.may_take(trajectory, subject, recorded)
-    }
-
-    fn dispatch_opened_contract(
-        &self,
-        trajectory: &TrajectoryId,
-        call: &ResolvedCall,
-        proposed_label: &Label,
-        receiving: &Label,
-        proposed_effects: &EffectSet,
-        terms: &crate::fact::ReleaseTerms,
-    ) -> Result<(), TransitionRefusal> {
-        let tool = call.tool();
-        // The declaration this revision selects for the call's tool and arguments.
-        let entry = self
-            .engine
-            .registry()
-            .declaration(call)
-            .ok_or_else(|| TransitionRefusal::UnknownTool(tool.as_str().to_string()))?;
-        // The record stores a pin only where an Annotator produced one; a static
-        // declaration's annotation is the registry's own, so a record that carries
-        // a pin for it — or none for an Annotator-routed tool — is forged. The
-        // pin's own binding — its annotator, and the digest of the exact call it
-        // judged — is validate_annotation's to hold.
-        let checked: std::borrow::Cow<'_, ToolAnnotation> = match (call.annotation(), entry.declared()) {
-            (None, Some(compiled)) => std::borrow::Cow::Borrowed(compiled),
-            (Some(pinned), None) => std::borrow::Cow::Owned(pinned.tool_annotation(entry, tool)),
-            _ => return Err(TransitionRefusal::ForgedEvidence),
-        };
-        if crate::check::validate_annotation(self.engine.registry(), entry, call).is_err() {
-            return Err(TransitionRefusal::ForgedEvidence);
+        match (
+            self.stands(trajectory, subject, staged),
+            self.stands(trajectory, subject, staged.next()),
+        ) {
+            (true, _) => Ok(None),
+            (false, true) => Ok(Some(BoundTake {
+                subject: subject.clone(),
+            })),
+            (false, false) => Err(TransitionRefusal::StaleSpend),
         }
-        let checked = match checked.bound_to(call.arguments()) {
-            Ok(Some(bound)) => std::borrow::Cow::Owned(bound),
-            Ok(None) => checked,
-            Err(_) => return Err(TransitionRefusal::ForgedLabel),
-        };
-        let views = self.projection.view(trajectory);
-        if proposed_effects != &checked.emits {
-            return Err(TransitionRefusal::EffectsMismatch);
-        }
-        let current = views.current_label();
-        if proposed_label != &current.combine(&call.output_label(&checked)) || receiving != &current {
-            return Err(TransitionRefusal::ForgedLabel);
-        }
-        // The terms a release pins are the contract it was checked under.
-        if !terms.release(&checked) {
-            return Err(TransitionRefusal::ForgedLabel);
-        }
-        Ok(())
     }
 
     fn dispatch_succeeded(
@@ -1688,11 +1607,11 @@ impl<'a> Sequence<'a> {
         effects: &EffectSet,
     ) -> Result<(), TransitionRefusal> {
         self.declaring(&crate::basis::DecidedAct::Outcome(dispatch.clone()))?;
-        let contract = self.open_dispatch_contract(trajectory, dispatch)?;
+        let release = self.open_pinned_release(trajectory, dispatch)?;
         if self.projection.view(trajectory).is_succeeded(dispatch) {
             return Err(TransitionRefusal::RepeatCheckpoint);
         }
-        if effects != contract.emits() {
+        if effects != &release.emits {
             return Err(TransitionRefusal::EffectsMismatch);
         }
         Ok(())
@@ -1705,7 +1624,7 @@ impl<'a> Sequence<'a> {
         outcome: &CloseOutcome,
     ) -> Result<(), TransitionRefusal> {
         self.closing_act(dispatch)?;
-        let contract = self.open_dispatch_contract(trajectory, dispatch)?;
+        let release = self.open_pinned_release(trajectory, dispatch)?;
         let views = self.projection.view(trajectory);
         let checkpointed = views.is_succeeded(dispatch);
         match (outcome, checkpointed) {
@@ -1723,7 +1642,7 @@ impl<'a> Sequence<'a> {
             (CloseOutcome::Success { effects }, true) if effects != &EffectSet::default() => {
                 Err(TransitionRefusal::EffectsMismatch)
             }
-            (CloseOutcome::Success { effects }, false) if effects != contract.emits() => {
+            (CloseOutcome::Success { effects }, false) if effects != &release.emits => {
                 Err(TransitionRefusal::EffectsMismatch)
             }
             _ => Ok(()),
@@ -1737,9 +1656,6 @@ impl<'a> Sequence<'a> {
         plan: &crate::plan::PlanId,
         evidence: Option<&AudienceEvidence>,
     ) -> Result<&mut Remedy, TransitionRefusal> {
-        if let Some(evidence) = evidence {
-            self.recorded_expansions(evidence)?;
-        }
         let remedy = self.remedies.entry(dispatch.clone()).or_default();
         if let Some(evidence) = evidence {
             remedy.pin_evidence(evidence)?;
@@ -1776,7 +1692,6 @@ impl<'a> Sequence<'a> {
         dispatch: &DispatchId,
         plan: &crate::plan::PlanId,
         sanitizer: &SanitizerName,
-        contribution: &Label,
         evidence: &AudienceEvidence,
     ) -> Result<(), TransitionRefusal> {
         if self.engine.registry().sanitizer(sanitizer).is_none_or(|s| !s.on.output) {
@@ -1784,7 +1699,6 @@ impl<'a> Sequence<'a> {
         }
         let remedy = self.land_remedy(dispatch, plan, Some(evidence))?;
         remedy.output = Some(crate::plan::OutputRemedy::Sanitize(sanitizer.clone()));
-        remedy.contribution = Some(contribution.clone());
         Ok(())
     }
 
@@ -1837,12 +1751,8 @@ impl<'a> Sequence<'a> {
             return Err(TransitionRefusal::ForkBasisMismatch);
         }
         match fork {
-            // The policy is the one the release's spent approval declared, and nothing else.
-            ForkId::Spawn(dispatch) => {
-                if self.spawn_policies.remove(dispatch).as_ref() != Some(return_policy) {
-                    return Err(TransitionRefusal::UnbackedReturnPolicy);
-                }
-            }
+            // Its release's obligation held the policy to the one its spent approval declared.
+            ForkId::Spawn(_) => {}
             ForkId::Member { spawn, .. } => {
                 let backed = self
                     .projection
@@ -1898,11 +1808,12 @@ impl<'a> Sequence<'a> {
 
     /// One opened offer. The identity cannot be re-derived here — it mixes the
     /// act's runtime entropy, which is deliberately not in the log — so what the
-    /// validator proves instead is everything the identity is supposed to stand for: the offer is
-    /// new, it belongs to the decision that surfaced it, it carries a plan that decision's own
-    /// block really offers, and it records the basis its subject actually stands at.
+    /// validator proves instead is what the identity stands for in the log: the offer is new, it
+    /// belongs to the act that surfaced it, it stands on a subject that act could block, and it
+    /// records the basis its subject stands at. Which plans the block offers is the surfacing
+    /// act's decision, and the record carries it.
     ///
-    /// That last one is the reason offers must be declared. An offer recording a basis its subject
+    /// The basis is the reason offers must be declared. An offer recording a basis its subject
     /// never stood at would be stale from birth or, worse, outlive a change that should have ended
     /// it.
     #[allow(clippy::too_many_arguments)]
@@ -1926,194 +1837,42 @@ impl<'a> Sequence<'a> {
             Some(open) if &open.act == act => {}
             _ => return Err(TransitionRefusal::UnbackedOffer),
         }
-        if let Some(debt) = self.menu.as_mut().filter(|debt| &debt.subject == subject) {
-            if debt.block != *block {
-                return Err(TransitionRefusal::SplitBlock);
-            }
-            if debt.call != *call || !debt.menu.contains(plan) {
-                return Err(TransitionRefusal::UnbackedOffer);
-            }
-            // One surfacing reads under one set of pinned answers.
-            if &debt.evidence != evidence {
-                return Err(TransitionRefusal::ForgedEvidence);
-            }
-            if basis != &views.basis_for(subject) {
-                return Err(TransitionRefusal::ForgedBasis);
-            }
-            return match debt.offered.insert(plan.id) {
-                true => Ok(()),
-                false => Err(TransitionRefusal::PlanReoffered),
-            };
-        }
-        // Another subject's block begins: the one before it is done, complete or refused.
-        settled(self.menu.take())?;
-        if views.block_surfaced(block) {
-            return Err(TransitionRefusal::BlockReused);
-        }
-        let expansions = self.recorded_expansions(evidence)?;
-        let menu = self.stage_menu(&views, trajectory, act, call, subject, plan, &expansions)?;
-        self.audit_reads(&expansions);
-        if !menu.contains(plan) {
-            return Err(TransitionRefusal::UnbackedOffer);
-        }
         // The post-decision basis, which the declaration admitted just above already applied.
         if basis != &views.basis_for(subject) {
             return Err(TransitionRefusal::ForgedBasis);
         }
-        self.menu = Some(MenuDebt {
+        if let Some(surfacing) = self
+            .surfacing
+            .as_mut()
+            .filter(|surfacing| &surfacing.subject == subject)
+        {
+            if surfacing.block != *block {
+                return Err(TransitionRefusal::SplitBlock);
+            }
+            if surfacing.call != *call {
+                return Err(TransitionRefusal::UnbackedOffer);
+            }
+            // One surfacing reads under one set of pinned answers.
+            if &surfacing.evidence != evidence {
+                return Err(TransitionRefusal::ForgedEvidence);
+            }
+            return match surfacing.offered.insert(plan.id) {
+                true => Ok(()),
+                false => Err(TransitionRefusal::PlanReoffered),
+            };
+        }
+        if views.block_surfaced(block) {
+            return Err(TransitionRefusal::BlockReused);
+        }
+        offer_subject(&views, trajectory, act, call, subject)?;
+        self.surfacing = Some(Surfacing {
             subject: subject.clone(),
             block: *block,
             call: *call,
-            menu,
             offered: BTreeSet::from([plan.id]),
             evidence: evidence.clone(),
         });
         Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn stage_menu(
-        &self,
-        views: &Views,
-        trajectory: &TrajectoryId,
-        act: &crate::basis::DecidedAct,
-        call: &crate::value::CanonicalDigest,
-        subject: &crate::basis::SubjectKey,
-        plan: &crate::plan::ExecutableRemedyPlan,
-        expansions: &Expansions,
-    ) -> Result<Vec<crate::plan::ExecutableRemedyPlan>, TransitionRefusal> {
-        // The pins of the record the surfacing act continues are inherited evidence.
-        match act {
-            crate::basis::DecidedAct::Offer(offer) => {
-                if let Some(recorded) = views.offer(offer) {
-                    self.audit_inherit(&recorded.evidence)?;
-                }
-            }
-            crate::basis::DecidedAct::Outcome(dispatch) => {
-                if let Some(pinned) = views.dispatch_evidence(dispatch) {
-                    self.audit_inherit(pinned)?;
-                }
-            }
-            _ => {}
-        }
-        match subject {
-            crate::basis::SubjectKey::Call {
-                trajectory: subject_trajectory,
-                batch,
-                ..
-            } => {
-                if subject_trajectory != trajectory {
-                    return Err(TransitionRefusal::ForeignOffer);
-                }
-                if !matches!(act, crate::basis::DecidedAct::Proposals(decided) if decided == batch)
-                    && !matches!(act, crate::basis::DecidedAct::Offer(_))
-                {
-                    return Err(TransitionRefusal::ForeignOffer);
-                }
-                let candidate = views.standing_call(subject).ok_or(TransitionRefusal::UnbackedOffer)?;
-                if candidate.digest() != *call {
-                    return Err(TransitionRefusal::UnbackedOffer);
-                }
-                let contract = annotation_or_unknown(self.engine.registry(), candidate)?;
-                let stage = views.call_stage(subject);
-                let role = views.call_role(subject);
-                let context = self.context(expansions);
-                let CheckOutcome::Block(block) =
-                    crate::check::evaluate(&contract, views, candidate, &stage, role, &context)
-                        .map_err(TransitionRefusal::from)?
-                else {
-                    return Err(TransitionRefusal::UnbackedOffer);
-                };
-                // The live act answered this whole gate before planning; the enumeration may
-                // read less, but the gathered evidence is still the operation's own ask.
-                self.audit_gate(&contract, &block, || {
-                    crate::check::decides_asking(&contract, views, candidate, &stage, &context)
-                });
-                let blocked = || crate::plan::BlockedCall {
-                    call: candidate,
-                    contract: &contract,
-                    raw: &block,
-                    stage: &stage,
-                    role,
-                    occurrence: views.call_occurrence(subject),
-                };
-                // A recorded act whose pinned evidence leaves an enumeration read undecided
-                // reconstructed a menu the evidence cannot back.
-                let menu: Vec<crate::plan::ExecutableRemedyPlan> =
-                    crate::plan::plan(self.engine.registry(), views, blocked(), &context)
-                        .map_err(TransitionRefusal::from)?
-                        .plans
-                        .iter()
-                        .filter_map(crate::plan::RemedyPlan::executable)
-                        .cloned()
-                        .collect();
-                // A log an earlier planner wrote offers an undeclared spawn its bundled menu.
-                // No such log carries a deferral mark.
-                if !menu.contains(plan)
-                    && !matches!(role, crate::check::CallRole::MarkedSpawn(class) if class.deferral)
-                    && crate::plan::Declaring::of(role, views, candidate, views.call_occurrence(subject))
-                        != crate::plan::Declaring::No
-                {
-                    let bundled = crate::plan::bundled_spawn_menu(self.engine.registry(), views, blocked(), &context)
-                        .map_err(TransitionRefusal::from)?;
-                    if bundled.contains(plan) {
-                        return Ok(bundled);
-                    }
-                }
-                // Only a check the pinned evidence answers in full reached an earlier planner's
-                // menu: the `blocked` mark closing it here never planned anything.
-                if !menu.contains(plan)
-                    && block.is_hard()
-                    && crate::check::decides_asking(&contract, views, candidate, &stage, &context)
-                {
-                    let legacy = crate::plan::hard_block_menu(self.engine.registry(), views, blocked(), &context)
-                        .map_err(TransitionRefusal::from)?;
-                    if legacy.contains(plan) {
-                        return Ok(legacy);
-                    }
-                }
-                Ok(menu)
-            }
-            crate::basis::SubjectKey::ConfinedResult(dispatch) => {
-                if dispatch.trajectory() != trajectory || dispatch.digest() != call {
-                    return Err(TransitionRefusal::ForeignOffer);
-                }
-                match act {
-                    crate::basis::DecidedAct::Outcome(decided) if decided == dispatch => {}
-                    crate::basis::DecidedAct::Offer(_) => {}
-                    _ => return Err(TransitionRefusal::ForeignOffer),
-                }
-                let receiving = views
-                    .receiving_bound(dispatch)
-                    .ok_or(TransitionRefusal::UnknownDispatch)?;
-                let Some(DerivedCandidate::Result {
-                    value,
-                    residual: Some(residual),
-                    ..
-                }) = views.candidate(subject)
-                else {
-                    return Err(TransitionRefusal::UnbackedOffer);
-                };
-                let lineage = views.lineage(subject);
-                let contract = self.dispatch_contract(trajectory, dispatch)?;
-                crate::plan::confined_stage(
-                    self.engine.registry(),
-                    contract.tags(),
-                    receiving,
-                    &value.label,
-                    residual,
-                    &lineage,
-                    views,
-                    &self.context(expansions),
-                )
-                .map_err(TransitionRefusal::from)
-            }
-            // A child return is never planned: it crosses at the child's stop, is refused there, or is
-            // frozen there for the parent's settlement, which no offer carries.
-            crate::basis::SubjectKey::Return(_) | crate::basis::SubjectKey::Approval(_) => {
-                Err(TransitionRefusal::ForeignOffer)
-            }
-        }
     }
 
     fn offer_accepted(
@@ -2124,8 +1883,6 @@ impl<'a> Sequence<'a> {
         use crate::basis::SubjectKey;
         let views = self.projection.view(trajectory);
         let recorded = ending_offer(&views, trajectory, offer)?;
-        // The executing act inherits the accepted offer's pinned evidence.
-        self.audit_inherit(&recorded.evidence)?;
         let (basis, subject) = (recorded.basis, recorded.subject.clone());
         let owed = match (&subject, recorded.plan.hop().is_some()) {
             (SubjectKey::Call { .. }, false) => Owed::Approval(*offer),
@@ -2193,15 +1950,11 @@ impl<'a> Sequence<'a> {
         if recorded.end != Some(crate::projection::OfferEnd::Accepted) {
             return Err(TransitionRefusal::OfferEnded);
         }
-        // One approval per offer, and one current approval per call: a second would leave the
-        // release choosing between two plans the agent selected separately, and only one of them
-        // is the choice it made.
-        // A marked spawn's declaration stands beside the approval of its other gaps.
+        // One approval per offer. Whether another approval of the call still stood beside it was
+        // the approving act's judgment: one the rules deciding then no longer let stand did not.
         let offered = &recorded.plan;
         let role = views.call_role(&recorded.subject);
-        if views.approval(offer).is_some()
-            || views.approval_pending(call, offered.declares_only(), role.deferral(), occurrence)
-        {
+        if views.approval(offer).is_some() {
             return Err(TransitionRefusal::ApprovalRepeated);
         }
         if views.standing_call(&recorded.subject) != Some(call)
@@ -2231,13 +1984,10 @@ impl<'a> Sequence<'a> {
                             declaration.return_policy.as_ref() == Some(policy)
                                 && carries.is_none_or(|carried| *carried == declared)
                         }) => {}
-            (Some(step), Some(policy)) if carries.is_none() => {
-                crate::plan::declared_return_policy(self.engine.registry(), &views, step, policy, role)
-                    .map_err(|_| TransitionRefusal::UnbackedReturnPolicy)?;
-            }
+            // Which return policies a plan's return step admits is the approving act's judgment.
+            (Some(_), Some(_)) if carries.is_none() => {}
             _ => return Err(TransitionRefusal::UnbackedReturnPolicy),
         }
-        let contract = annotation_or_unknown(self.engine.registry(), call)?;
         let live = views.current_label();
         if rulings
             .iter()
@@ -2248,24 +1998,10 @@ impl<'a> Sequence<'a> {
         if basis != &views.basis_for(&crate::basis::SubjectKey::Approval(*offer)) {
             return Err(TransitionRefusal::ForgedBasis);
         }
-        let expansions = self.recorded_expansions(evidence)?;
         // The approval extends what the offer pinned, never contradicts or drops it.
         if !evidence.contains(&recorded.evidence) {
             return Err(TransitionRefusal::ForgedEvidence);
         }
-        self.audit_inherit(&recorded.evidence)?;
-        // The live approval act answered its whole deterministic gate — the standing block's
-        // atoms and the chosen plan's — before ruling; mirror the same ask here.
-        let stage = views.call_stage(&recorded.subject);
-        let role = views.call_role(&recorded.subject);
-        let context = self.context(&expansions);
-        if let Ok(CheckOutcome::Block(raw)) = crate::check::evaluate(&contract, &views, call, &stage, role, &context) {
-            self.audit_gate(&contract, &raw, || {
-                crate::check::decides_asking(&contract, &views, call, &stage, &context)
-            });
-        }
-        self.audit_atoms(crate::plan::plan_atoms(self.engine.registry(), offered));
-        self.audit_reads(&expansions);
         Ok(())
     }
 
@@ -2281,8 +2017,6 @@ impl<'a> Sequence<'a> {
         if !self.accepted.is_empty() {
             return Err(TransitionRefusal::UnmergedCrossing);
         }
-        // The previous act is complete; its evidence must be inherited or asked-for.
-        self.settle_audit()?;
         if advance.flows.iter().any(|flow| !self.projection.is_opened(flow)) {
             return Err(TransitionRefusal::ForeignTrajectory);
         }
@@ -2432,30 +2166,38 @@ impl<'a> Sequence<'a> {
     }
 
     /// A staged candidate is taken the way an approval is spent, except that only its own
-    /// subject must have stood still. The flow moves on every admitted value, and a narrowing
-    /// must leave the derivation takeable: the proposal that takes it is judged against the
-    /// narrowed label rather than refused here.
-    fn may_take(
-        &self,
-        trajectory: &TrajectoryId,
-        subject: &crate::basis::SubjectKey,
-        recorded: crate::basis::SubjectGeneration,
-    ) -> Result<(), TransitionRefusal> {
+    /// subject is read, as [`Views::takeable`] reads it. The flow moves on every admitted value,
+    /// and a narrowing must leave the derivation takeable: the proposal that takes it is judged
+    /// against the narrowed label rather than refused here.
+    fn may_take(&self, trajectory: &TrajectoryId, subject: &crate::basis::SubjectKey) -> Result<(), TransitionRefusal> {
+        self.projection
+            .view(trajectory)
+            .recorded_candidate(subject)
+            .ok_or(TransitionRefusal::UnknownCandidate)?;
         let Some(open) = &self.declared else {
             return Err(TransitionRefusal::UndeclaredAdvance);
         };
         if !open.declared.subjects.contains(subject) {
             return Err(TransitionRefusal::UndeclaredAdvance);
         }
-        if !self.stands(trajectory, subject, recorded) {
-            return Err(TransitionRefusal::StaleSpend);
+        match self.take_standing(trajectory, subject)? {
+            None => Ok(()),
+            // One move since the candidate landed is an offer acceptance only where an approval
+            // stands bound to it; a take's own move is not one. Which approval backs the take is
+            // the following spend's to show.
+            Some(_) => {
+                let views = self.projection.view(trajectory);
+                views
+                    .approvals_on(subject)
+                    .any(|offer| views.bound_to(&offer, subject))
+                    .then_some(())
+                    .ok_or(TransitionRefusal::StaleSpend)
+            }
         }
-        Ok(())
     }
 
-    /// Is this staged candidate one the open decision could judge the call under? Wider than
-    /// [`Self::may_take`]: the decision judges every standing derivation in turn and declares
-    /// only the one it takes.
+    /// Does `subject` stand at `recorded` against the open decision's basis, counting the moves
+    /// the decision has declared but not yet recorded?
     fn stands(
         &self,
         trajectory: &TrajectoryId,
@@ -2572,12 +2314,10 @@ impl<'a> Sequence<'a> {
 
     /// The validated projection, once every record has been admitted. A claim left standing —
     /// a release with no opening, a ruling with no dispatch — means the log stops mid-act.
-    pub(crate) fn finish(mut self) -> Result<Projection, TransitionRefusal> {
+    pub(crate) fn finish(self) -> Result<Projection, TransitionRefusal> {
         if !self.projection.is_opened(&self.family) {
             return Err(TransitionRefusal::Unopened);
         }
-        // A log that stops mid-menu.
-        settled(self.menu.take())?;
         if !self.pending.is_empty() {
             return Err(TransitionRefusal::UnbackedDecision);
         }
@@ -2590,62 +2330,65 @@ impl<'a> Sequence<'a> {
         if self.crossed.values().any(|crossing| crossing != &Crossing::Merged) || !self.accepted.is_empty() {
             return Err(TransitionRefusal::UnmergedCrossing);
         }
-        if !self.spawn_policies.is_empty() {
-            return Err(TransitionRefusal::UnbackedReturnPolicy);
-        }
         if self.declared.as_ref().is_some_and(|open| !open.owed.is_empty()) {
             return Err(TransitionRefusal::UnbackedAdvance);
         }
         if self.owing.is_some() {
             return Err(TransitionRefusal::UndischargedAcceptance);
         }
-        self.settle_audit()?;
         Ok(self.projection)
     }
 
+    /// What the oldest recorded release still owes, met by `fact` or refused: a release records
+    /// its take, its spend and the remedy that lands, its opening and a marked spawn's fork, in
+    /// that order, before anything else.
     fn obliged(&mut self, fact: &Fact) -> Result<Obligation, TransitionRefusal> {
         let Some(next) = self.pending.front() else {
             // No obligation stands; a decision record is free to create one.
             return Ok(Obligation::Free);
         };
-        let prepares_fork = next.prepares_fork;
         match (next.next.clone(), fact) {
-            // The take is recorded first, before whatever else the release owes.
-            (ReleasePart::Take(owed), Fact::CandidateConsumed { subject, dispatch, .. })
-                if subject == &owed && dispatch == &next.dispatch =>
+            // The take is recorded first, and takes a call derivation staged for these bytes.
+            (ReleasePart::Released, Fact::CandidateConsumed { subject, dispatch, .. })
+                if dispatch == &next.dispatch =>
             {
-                let front = self.pending.front_mut().expect("the front was read above");
-                front.next = front.after_take.clone();
+                match self
+                    .projection
+                    .view(dispatch.trajectory())
+                    .recorded_candidate(subject)
+                    .map(|recorded| &recorded.derived)
+                {
+                    Some(DerivedCandidate::Call { call, .. }) if call.digest() == *dispatch.digest() => {}
+                    _ => return Err(TransitionRefusal::UnbackedDecision),
+                }
+                let bound = self.take_standing(dispatch.trajectory(), subject)?;
+                self.pending.front_mut().expect("the front was read above").next = ReleasePart::Taken(bound);
                 Ok(Obligation::Decided)
             }
             // Recorded in the dispatch's own trajectory: that is where its spend retires what
             // it carries.
             (
-                ReleasePart::Consumption(owed),
+                ReleasePart::Released | ReleasePart::Taken(_),
                 Fact::CallApprovalConsumed {
                     trajectory,
                     offer,
                     dispatch,
                 },
-            ) if offer == &owed && dispatch == &next.dispatch && trajectory == dispatch.trajectory() => {
-                // A marked spawn spends an approval that declares its child's return policy;
-                // an ordinary call spends one that declares none.
-                let declared = self
-                    .projection
-                    .view(dispatch.trajectory())
-                    .approval(&owed)
-                    .ok_or(TransitionRefusal::UnknownApproval)?
-                    .return_policy
-                    .clone();
-                match (declared, prepares_fork.is_some()) {
-                    (Some(policy), true) => {
-                        self.spawn_policies.insert(dispatch.clone(), policy);
-                    }
-                    (None, false) => {}
-                    _ => return Err(TransitionRefusal::UnbackedReturnPolicy),
+            ) if dispatch == &next.dispatch && trajectory == dispatch.trajectory() => {
+                // A take bound to an approval is backed only by spending that approval.
+                if let ReleasePart::Taken(Some(bound)) = &next.next
+                    && !self.projection.view(trajectory).bound_to(offer, &bound.subject)
+                {
+                    return Err(TransitionRefusal::UnbackedDecision);
                 }
-                self.pending.front_mut().expect("the front was read above").next = ReleasePart::Remedy(owed);
-                Ok(Obligation::Consuming(owed))
+                let views = self.projection.view(trajectory);
+                let approval = views.approval(offer).ok_or(TransitionRefusal::UnknownApproval)?;
+                // An approval is spent only by the call it was prepared for.
+                if approval.call.digest() != *dispatch.digest() {
+                    return Err(TransitionRefusal::UnbackedDecision);
+                }
+                self.pending.front_mut().expect("the front was read above").next = ReleasePart::Remedy(*offer);
+                Ok(Obligation::Consuming(*offer))
             }
             (
                 ReleasePart::Remedy(owed),
@@ -2655,46 +2398,105 @@ impl<'a> Sequence<'a> {
                 | Fact::OutputWithheld { dispatch, .. },
             ) if dispatch == &next.dispatch => Ok(Obligation::Consuming(owed)),
             (
-                ReleasePart::Opening | ReleasePart::Remedy(_),
+                ReleasePart::Released | ReleasePart::Taken(None) | ReleasePart::Remedy(_),
                 Fact::DispatchOpened {
                     dispatch,
                     tool,
                     arguments,
                     annotation,
                     subject,
-                    evidence,
                     held,
+                    evidence,
                     ..
                 },
             ) if dispatch == &next.dispatch => {
                 let opened = crate::projection::opened_call(tool, arguments, annotation, held);
-                if opened != next.call || subject != &next.subject {
-                    return Err(TransitionRefusal::UnbackedDecision);
-                }
-                // The opening persists the pinned evidence its check read under.
-                if evidence != &next.evidence {
-                    return Err(TransitionRefusal::ForgedEvidence);
-                }
-                let authorized = match next.next {
-                    ReleasePart::Remedy(owed) => Obligation::Consuming(owed),
-                    _ => Obligation::Decided,
+                let (position, prepares_fork) = self.released_proposal(next, subject, &opened, evidence)?;
+                let views = self.projection.view(dispatch.trajectory());
+                // A marked spawn spends an approval that declares its child's return policy;
+                // an ordinary call spends one that declares none, or none at all.
+                let (authorized, spent_policy) = match next.next {
+                    ReleasePart::Remedy(owed) => {
+                        let approval = views.approval(&owed).ok_or(TransitionRefusal::UnknownApproval)?;
+                        if approval.call != opened {
+                            return Err(TransitionRefusal::UnbackedDecision);
+                        }
+                        (Obligation::Consuming(owed), approval.return_policy.clone())
+                    }
+                    _ => (Obligation::Decided, None),
                 };
                 // The marked spawn's preparation is the next record; any other release is done.
-                if next.prepares_fork.is_some() {
-                    self.pending.front_mut().expect("the front was read above").next = ReleasePart::Fork;
-                } else {
-                    self.pending.pop_front();
+                match (spent_policy, prepares_fork) {
+                    (Some(policy), Some(kind)) => {
+                        self.pending.front_mut().expect("the front was read above").next =
+                            ReleasePart::Fork { kind, policy };
+                    }
+                    (None, None) => {
+                        self.pending.pop_front();
+                    }
+                    _ => return Err(TransitionRefusal::UnbackedReturnPolicy),
                 }
+                self.releasing = position + 1;
                 Ok(authorized)
             }
-            (ReleasePart::Fork, Fact::ForkPrepared { fork, kind, .. })
-                if fork == &ForkId::of(&next.dispatch) && Some(*kind) == next.prepares_fork =>
-            {
+            (
+                ReleasePart::Fork { kind: owed, policy },
+                Fact::ForkPrepared {
+                    fork,
+                    kind,
+                    return_policy,
+                    ..
+                },
+            ) if fork == &ForkId::of(&next.dispatch) && *kind == owed => {
+                // The policy is the one the release's spent approval declared, and nothing else.
+                if return_policy != &policy {
+                    return Err(TransitionRefusal::UnbackedReturnPolicy);
+                }
                 self.pending.pop_front();
                 Ok(Obligation::Decided)
             }
             _ => Err(TransitionRefusal::UnbackedDecision),
         }
+    }
+
+    /// The proposal an opening names as the one its decision released: a proposal of that
+    /// decision, after the one the batch's previous opening named, that is the call the opening
+    /// carries. The opening persists the answers its decision pinned, never fewer. Returns its
+    /// position and the fork a spawn mark on it prepares.
+    fn released_proposal(
+        &self,
+        release: &PendingRelease,
+        subject: &crate::basis::SubjectKey,
+        opened: &ResolvedCall,
+        evidence: &AudienceEvidence,
+    ) -> Result<(usize, Option<SpawnKind>), TransitionRefusal> {
+        let crate::basis::SubjectKey::Call {
+            trajectory,
+            batch,
+            position,
+        } = subject
+        else {
+            return Err(TransitionRefusal::UnbackedDecision);
+        };
+        if trajectory != release.dispatch.trajectory() || batch != &release.batch {
+            return Err(TransitionRefusal::UnbackedDecision);
+        }
+        let position = *position as usize;
+        let views = self.projection.view(trajectory);
+        let decided = views.decided_batch(batch).ok_or(TransitionRefusal::UnbackedDecision)?;
+        if position < self.releasing || decided.proposals.get(position) != Some(opened) {
+            return Err(TransitionRefusal::UnbackedDecision);
+        }
+        if !evidence.contains(&decided.evidence) {
+            return Err(TransitionRefusal::ForgedEvidence);
+        }
+        Ok((
+            position,
+            decided
+                .spawn
+                .filter(|mark| mark.index() == position)
+                .map(SpawnMark::kind),
+        ))
     }
 
     /// The strict judgment of the durable opening: the family's first record, naming
@@ -2764,7 +2566,6 @@ impl<'a> Sequence<'a> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn decided(
         &mut self,
         trajectory: &TrajectoryId,
@@ -2772,8 +2573,6 @@ impl<'a> Sequence<'a> {
         proposals: &[ResolvedCall],
         spawn: Option<SpawnMark>,
         released: &[DispatchId],
-        evidence: &AudienceEvidence,
-        occurrence: Option<&crate::value::CallOccurrence>,
     ) -> Result<(), TransitionRefusal> {
         // A mark this deployment cannot make, or one naming no proposal.
         if let Some(mark) = spawn {
@@ -2804,125 +2603,29 @@ impl<'a> Sequence<'a> {
         {
             return Err(TransitionRefusal::ForeignAdmission);
         }
-        let expansions = self.recorded_expansions(evidence)?;
-        for call in proposals {
-            if !self.engine.registry().contains_tool(call.tool()) {
-                return Err(TransitionRefusal::UnknownTool(call.tool().as_str().to_string()));
-            }
-            let declaration = self
-                .engine
-                .registry()
-                .declaration(call)
-                .ok_or(TransitionRefusal::InvalidPayload(
-                    crate::params::ArgumentError::NoMatchingContract,
-                ))?;
-            if crate::check::validate_annotation(self.engine.registry(), declaration, call).is_err() {
-                return Err(TransitionRefusal::ForgedEvidence);
-            }
-        }
-        let mut working = std::borrow::Cow::Borrowed(&self.projection);
-        let act =
-            crate::engine::ActEvidence::validated(evidence.clone(), expansions, self.projection.principal().cloned());
-        let composed = crate::engine::compose_batch(
-            self.engine.registry(),
-            &mut working,
-            crate::engine::ComposingBatch { trajectory, id: batch },
-            proposals,
-            spawn,
-            &|views, call| {
-                views
-                    .approvals_for(call, occurrence)
-                    .map(|(offer, approval)| (offer, approval.basis))
-                    .filter(|(offer, basis)| {
-                        self.may_spend(trajectory, &crate::basis::SubjectKey::Approval(*offer), basis)
-                            .is_ok()
-                    })
-                    .map(|(offer, _)| offer)
-                    .collect()
-            },
-            // Whatever the record claims to spend: the declaration that stood for the proposal.
-            &|views, call| {
-                views.owned_declaration(call, occurrence, |offer, approval| {
-                    self.stood(trajectory, &crate::basis::SubjectKey::Approval(*offer), &approval.basis)
-                })
-            },
-            &|views, call, taken| {
-                views
-                    .call_candidates_for(call)
-                    .filter(|(subject, recorded)| {
-                        !taken.contains(*subject) && self.stands(trajectory, subject, recorded.generation)
-                    })
-                    .map(|(subject, _)| subject.clone())
-                    .collect()
-            },
-            &act,
-        )
-        .map_err(|refusal| match refusal {
-            crate::engine::ComposeRefusal::MembershipNeeded(needed) => needed.into(),
-            crate::engine::ComposeRefusal::Evidence(refusal) => refusal.into(),
-            crate::engine::ComposeRefusal::Malformed(error) => match error {
-                crate::engine::EngineError::InvalidCall(error) => TransitionRefusal::InvalidPayload(error),
-                crate::engine::EngineError::UnknownTool(tool) | crate::engine::EngineError::ProviderRunTool(tool) => {
-                    TransitionRefusal::UnknownTool(tool)
-                }
-                other => unreachable!("composing a batch refuses only on the call it cannot build, not {other}"),
-            },
-        })?;
-        self.audit_reads(act.expansions());
-        // The live act answered every refused sibling's whole block gate before planning its
-        // remedies; a planless block leaves no offer record, so mirror that ask here.
-        let final_views = working.view(trajectory);
-        for (position, call) in composed
+        if let Some(call) = proposals
             .iter()
-            .enumerate()
-            .filter(|(_, release)| release.is_none())
-            .map(|(position, _)| (position, &proposals[position]))
+            .find(|call| !self.engine.registry().contains_tool(call.tool()))
         {
-            let Some(contract) = self.engine.registry().annotation_of(call) else {
-                continue;
-            };
-            let context = self.context(act.expansions());
-            let role = crate::check::CallRole::of(spawn, position);
-            if let Ok(CheckOutcome::Block(raw)) =
-                crate::check::evaluate(&contract, &final_views, call, &CallStage::default(), role, &context)
-            {
-                self.audit_gate(&contract, &raw, || {
-                    crate::check::decides_asking(&contract, &final_views, call, &CallStage::default(), &context)
-                });
-            }
+            return Err(TransitionRefusal::UnknownTool(call.tool().as_str().to_string()));
         }
-        let expected: Vec<&DispatchId> = composed.iter().flatten().map(|release| &release.dispatch).collect();
-        if expected.into_iter().ne(released) {
-            return Err(TransitionRefusal::MisdecidedBatch);
+        // The record's releases are what the decision released: each names a later proposal of
+        // its call than the release before it, and owes the records that open it. Proposals that
+        // share a digest differ in what the opening carries, so the opening names which it was.
+        let mut from = 0;
+        for dispatch in released {
+            let position = (from..proposals.len())
+                .find(|at| dispatch.trajectory() == trajectory && proposals[*at].digest() == *dispatch.digest())
+                .ok_or(TransitionRefusal::UnbackedDecision)?;
+            self.pending.push_back(PendingRelease {
+                dispatch: dispatch.clone(),
+                batch: batch.clone(),
+                next: ReleasePart::Released,
+            });
+            from = position + 1;
         }
+        self.releasing = 0;
         self.deciding = Some(batch.clone());
-        self.pending
-            .extend(
-                composed
-                    .into_iter()
-                    .zip(proposals)
-                    .enumerate()
-                    .filter_map(|(position, (release, call))| {
-                        release.map(|release| {
-                            let after_take = match release.consumes {
-                                Some(offer) => ReleasePart::Consumption(offer),
-                                None => ReleasePart::Opening,
-                            };
-                            PendingRelease {
-                                dispatch: release.dispatch,
-                                subject: crate::engine::ComposingBatch { trajectory, id: batch }.subject(position),
-                                call: call.clone(),
-                                prepares_fork: release.prepares_fork,
-                                evidence: release.evidence,
-                                next: match &release.takes {
-                                    Some(subject) => ReleasePart::Take(subject.clone()),
-                                    None => after_take.clone(),
-                                },
-                                after_take,
-                            }
-                        })
-                    }),
-            );
         Ok(())
     }
 
@@ -2933,19 +2636,14 @@ impl<'a> Sequence<'a> {
         call: &ResolvedCall,
         authorized: Obligation,
         evidence: &AudienceEvidence,
+        receiving: &Label,
     ) -> Result<(), TransitionRefusal> {
-        let expansions = &self.recorded_expansions(evidence)?;
         if dispatch.trajectory() != trajectory {
             return Err(TransitionRefusal::ForeignDispatch);
         }
         if self.projection.view(trajectory).dispatch_tool(dispatch).is_some() {
             return Err(TransitionRefusal::DispatchReopened);
         }
-        let contract = annotation_or_unknown(self.engine.registry(), call)?;
-        contract
-            .parameters
-            .validate(call.arguments())
-            .map_err(TransitionRefusal::InvalidPayload)?;
         let digest = call.digest();
         if dispatch.digest() != &digest {
             return Err(TransitionRefusal::DigestMismatch);
@@ -2975,13 +2673,13 @@ impl<'a> Sequence<'a> {
             }
             Obligation::Consuming(offer) => {
                 let approval = views.approval(&offer).ok_or(TransitionRefusal::UnknownApproval)?;
-                self.audit_inherit(&approval.evidence)?;
                 let lands = !approval.rulings.is_empty() || approval.acceptance.is_some() || approval.output.is_some();
                 match (lands, remedy) {
                     // A plan of only a return declaration lands nothing on the dispatch: the fork
                     // preparation the obligation checked is what backs it.
                     (false, None) => {}
                     (false, Some(_)) => return Err(TransitionRefusal::DanglingRemedy),
+                    // The remedy records land exactly what the spent approval prepared.
                     (true, landed) => {
                         let expected = Remedy {
                             rulings: approval
@@ -2993,17 +2691,6 @@ impl<'a> Sequence<'a> {
                             reviewed: approval.rulings.iter().map(|given| given.reviewed.clone()).collect(),
                             acceptance: approval.acceptance.clone(),
                             output: approval.output.clone(),
-                            contribution: match approval.output.as_ref() {
-                                Some(crate::plan::OutputRemedy::Sanitize(name)) => crate::plan::bound_contribution(
-                                    self.engine.registry(),
-                                    &contract,
-                                    &call.output_label(&contract),
-                                    name,
-                                    &self.context(expansions),
-                                )
-                                .map_err(TransitionRefusal::from)?,
-                                Some(crate::plan::OutputRemedy::Withhold) | None => None,
-                            },
                             evidence: (!approval.rulings.is_empty()
                                 || matches!(approval.output, Some(crate::plan::OutputRemedy::Sanitize(_))))
                             .then(|| evidence.clone()),
@@ -3015,12 +2702,21 @@ impl<'a> Sequence<'a> {
                 }
                 Ok(())
             }
-            // Every opening stands on a release this validator recomputed. Nothing opens a
-            // dispatch on its own account: a hop stages a derivation and opens nothing.
+            // Every opening stands on a release a decision record made. Nothing opens a dispatch
+            // on its own account: a hop stages a derivation and opens nothing.
             Obligation::Free => Err(TransitionRefusal::UnbackedDecision),
+        }?;
+        // The label the call receives restates the folded live label; what it proposes to
+        // return was the releasing act's judgment.
+        if receiving != &views.current_label() {
+            return Err(TransitionRefusal::ForgedLabel);
         }
+        Ok(())
     }
 
+    /// One admitted value, read against the records it follows: the act that admits it, the
+    /// dispatch or crossing it lands from, and the staged derivation or observation it restates.
+    /// A label no earlier record carries is the record's: the admitting act derived it.
     fn value_admitted(
         &mut self,
         trajectory: &TrajectoryId,
@@ -3052,18 +2748,11 @@ impl<'a> Sequence<'a> {
                 }
             }
             Provenance::ProviderRun {
-                tool,
-                batch,
-                position,
-                effects,
-                evidence,
+                tool, batch, position, ..
             } => {
-                let contract = self
-                    .engine
-                    .registry()
-                    .provider_run_annotation(tool)
-                    .ok_or_else(|| TransitionRefusal::NotProviderRun(tool.as_str().to_string()))?;
-                self.recorded_expansions(evidence)?;
+                if self.engine.registry().provider_run_annotation(tool).is_none() {
+                    return Err(TransitionRefusal::NotProviderRun(tool.as_str().to_string()));
+                }
                 let views = self.projection.view(trajectory);
                 if !self
                     .declared
@@ -3088,29 +2777,17 @@ impl<'a> Sequence<'a> {
                 if admitted.next().is_some_and(|(first, ..)| first != trajectory) {
                     return Err(TransitionRefusal::ForeignAdmission);
                 }
-                if effects != &contract.emits {
-                    return Err(TransitionRefusal::EffectsMismatch);
-                }
-                if value.label != contract.output_label() {
-                    return Err(TransitionRefusal::ForgedLabel);
-                }
                 self.admitting = Some(batch.clone());
                 Ok(())
             }
             Provenance::ToolResult { dispatch } => {
-                // Inlined dispatch_contract: borrowing whole `self` here would conflict with
-                // the `admitted`/`derived` field mutations below.
                 if dispatch.trajectory() != trajectory {
                     return Err(TransitionRefusal::ForeignDispatch);
                 }
-                let call = self
-                    .projection
+                self.projection
                     .dispatch_call_of(dispatch)
                     .ok_or(TransitionRefusal::UnknownDispatch)?;
                 let views = self.projection.view(trajectory);
-                let contract =
-                    crate::admit::outcome_contract(self.engine.registry(), call, views.pinned_release(dispatch))
-                        .ok_or(TransitionRefusal::UnknownDispatch)?;
                 // Admission lands with the close, and only a success admits anything.
                 if !views.closed_successfully(dispatch) && !views.failed_with_body(dispatch) {
                     return Err(TransitionRefusal::DispatchNotOpen);
@@ -3122,13 +2799,9 @@ impl<'a> Sequence<'a> {
                 if views.withholds_output(dispatch) {
                     return Err(TransitionRefusal::ForgedLabel);
                 }
-                let expected = match self.derived.remove(dispatch) {
-                    Some(candidate) => {
-                        if value != &candidate {
-                            return Err(TransitionRefusal::ForgedLabel);
-                        }
-                        candidate.label
-                    }
+                match self.derived.remove(dispatch) {
+                    Some(candidate) if value != &candidate => Err(TransitionRefusal::ForgedLabel),
+                    Some(_) => Ok(()),
                     None => match views.candidate(&crate::basis::SubjectKey::ConfinedResult(dispatch.clone())) {
                         Some(DerivedCandidate::Result {
                             value: candidate,
@@ -3141,12 +2814,13 @@ impl<'a> Sequence<'a> {
                             if self.candidate_accepted.remove(dispatch).as_ref() != residual.as_ref() {
                                 return Err(TransitionRefusal::AcceptanceMismatch);
                             }
-                            candidate.label.clone()
+                            Ok(())
                         }
                         Some(DerivedCandidate::Call { .. } | DerivedCandidate::Return { .. }) => {
-                            return Err(TransitionRefusal::ForgedLabel);
+                            Err(TransitionRefusal::ForgedLabel)
                         }
                         None => {
+                            // A bound sanitizer's result enters only through its derivation.
                             if views.bound_sanitizer(dispatch).is_some() {
                                 return Err(TransitionRefusal::ForgedLabel);
                             }
@@ -3161,14 +2835,10 @@ impl<'a> Sequence<'a> {
                             views
                                 .receiving_bound(dispatch)
                                 .ok_or(TransitionRefusal::UnknownDispatch)?;
-                            contract.result_label()
+                            Ok(())
                         }
                     },
-                };
-                if value.label != expected {
-                    return Err(TransitionRefusal::ForgedLabel);
                 }
-                Ok(())
             }
             Provenance::ChildReturn { child, id } => {
                 let views = self.projection.view(trajectory);
@@ -3190,27 +2860,24 @@ impl<'a> Sequence<'a> {
         }
     }
 
-    /// One crossing, re-derived from the fork's recorded policy: the label is the child's fold,
-    /// or the fork's sanitizer's derivation of it; an attested body is canonical under the
-    /// stored shape at a fork whose seed covers the attestation's rank; a named sanitizer's
-    /// crossing is exactly the derivation the log staged for it; and the label stands at or
-    /// above the floor the parent set, on the dimensions the sanitizer does not raise.
+    /// One crossing, read against the fork's recorded return policy: an accepted deferred return
+    /// crosses the value its stop froze; a raw crossing carries the child's fold; a sanitized one
+    /// names the sanitizer its fork bound, and a named sanitizer's crossing is exactly the
+    /// derivation the log staged for it. Whether the value may cross, and the label an attested
+    /// body carries, were the crossing act's to judge.
     fn child_return(
         &mut self,
         child: &TrajectoryId,
         id: &ChildReturnId,
         value: &crate::value::LabeledValue,
         derivation: &ReturnDerivation,
-        evidence: &AudienceEvidence,
     ) -> Result<(), TransitionRefusal> {
-        let expansions = self.recorded_expansions(evidence)?;
         // An accepted deferred return crosses the value its stop froze, whose label that stop
         // already derived: the child has ended, and nothing is read again.
         if let Some(frozen) = self.accepted.remove(id) {
             if id.child() != child || &frozen != value || *derivation != ReturnDerivation::Raw {
                 return Err(TransitionRefusal::ReturnRecordMismatch);
             }
-            self.audit_reads(&expansions);
             return Ok(());
         }
         let parent = self
@@ -3222,27 +2889,24 @@ impl<'a> Sequence<'a> {
         let views = self.projection.view(&parent);
         let policy = match standing_return(&views, child, id)?.clone() {
             ReturnPolicy::Void => return Err(TransitionRefusal::ReturnVoid),
-            // A value that would narrow the parent is deferred, never crossed at the stop.
             ReturnPolicy::Deferred => {
-                let standing = views.branch_label(&parent);
                 if *derivation != ReturnDerivation::Raw {
                     return Err(TransitionRefusal::ReturnRecordMismatch);
                 }
                 if value.label != views.branch_label(child) {
                     return Err(TransitionRefusal::ForgedLabel);
                 }
-                if standing.combine(&value.label) != standing {
-                    return Err(TransitionRefusal::ReturnBelowFloor);
-                }
-                self.holds_child_floor(child, &value.label)?;
-                self.audit_reads(&expansions);
                 return Ok(());
             }
             ReturnPolicy::Crossing(policy) => policy,
         };
-        let fold = views.branch_label(child);
-        let expected = match (&policy.sanitizer, derivation) {
-            (None, ReturnDerivation::Raw) => fold.clone(),
+        match (&policy.sanitizer, derivation) {
+            (None, ReturnDerivation::Raw) => {
+                if value.label != views.branch_label(child) {
+                    return Err(TransitionRefusal::ForgedLabel);
+                }
+                Ok(())
+            }
             (
                 Some(sanitizer),
                 ReturnDerivation::Sanitized {
@@ -3253,60 +2917,28 @@ impl<'a> Sequence<'a> {
                 if sanitizer.name() != *named {
                     return Err(TransitionRefusal::ReturnRecordMismatch);
                 }
-                let registered = self
-                    .engine
-                    .registry()
-                    .sanitizer(named)
-                    .ok_or_else(|| TransitionRefusal::UnknownSanitizer(named.as_str().to_string()))?;
+                if self.engine.registry().sanitizer(named).is_none() {
+                    return Err(TransitionRefusal::UnknownSanitizer(named.as_str().to_string()));
+                }
                 match sanitizer {
-                    ReturnSanitizer::Attest(shape) => {
-                        let text = value.body.text().map_err(TransitionRefusal::BodyDetached)?;
-                        match shape.validate(text) {
-                            Ok(canonical) if canonical == text => {}
-                            _ => return Err(TransitionRefusal::ReturnShapeViolation),
-                        }
-                        if !views
-                            .fork_seed(child)
-                            .is_some_and(|seed| crate::plan::attest_fits(&registered.transition, seed))
+                    ReturnSanitizer::Attest(_) => Ok(()),
+                    // The staging act derived the label; the crossing carries that derivation.
+                    ReturnSanitizer::Named(_) => match views.candidate(&crate::basis::SubjectKey::Return(id.clone())) {
+                        Some(DerivedCandidate::Return { source, value: staged })
+                            if staged == value && source == raw_digest =>
                         {
-                            return Err(TransitionRefusal::SanitizerUnapplicable);
+                            Ok(())
                         }
-                        sanitized_label(registered.derive_output(&fold, &[], &self.context(&expansions)))?
-                    }
-                    // The staging act derived and validated the label with its own pinned
-                    // reads; the crossing reads nothing again.
-                    ReturnSanitizer::Named(_) => {
-                        let subject = crate::basis::SubjectKey::Return(id.clone());
-                        match views.candidate(&subject) {
-                            Some(DerivedCandidate::Return { source, value: staged })
-                                if staged == value && source == raw_digest =>
-                            {
-                                staged.label.clone()
-                            }
-                            _ => return Err(TransitionRefusal::ReturnRecordMismatch),
-                        }
-                    }
+                        _ => Err(TransitionRefusal::ReturnRecordMismatch),
+                    },
                 }
             }
-            _ => return Err(TransitionRefusal::ReturnRecordMismatch),
-        };
-        if value.label != expected {
-            return Err(TransitionRefusal::ForgedLabel);
-        }
-        self.holds_child_floor(child, &value.label)?;
-        self.audit_reads(&expansions);
-        Ok(())
-    }
-
-    fn holds_child_floor(&self, child: &TrajectoryId, label: &Label) -> Result<(), TransitionRefusal> {
-        match crate::plan::floor_of(self.engine.registry(), &self.projection.view(child)) {
-            Some(floor) if !floor.holds(label) => Err(TransitionRefusal::ReturnBelowFloor),
-            Some(_) | None => Ok(()),
+            _ => Err(TransitionRefusal::ReturnRecordMismatch),
         }
     }
 
-    /// A deferral, re-derived from the fork's recorded policy: the child is live under a
-    /// deferred return, the label is its fold, and the value would narrow its parent.
+    /// A deferral, read against the fork's recorded policy: the child is live under a deferred
+    /// return, and the value carries its fold.
     fn return_deferred(
         &self,
         child: &TrajectoryId,
@@ -3328,11 +2960,7 @@ impl<'a> Sequence<'a> {
         if value.label != views.branch_label(child) {
             return Err(TransitionRefusal::ForgedLabel);
         }
-        let standing = views.branch_label(&parent);
-        if standing.combine(&value.label) == standing {
-            return Err(TransitionRefusal::DeferralUnneeded);
-        }
-        self.holds_child_floor(child, &value.label)
+        Ok(())
     }
 
     /// The value a pending deferred return froze, for the parent that owns it.
@@ -3352,7 +2980,7 @@ impl<'a> Sequence<'a> {
     }
 
     /// An acceptance records exactly the narrowing the frozen value causes at the parent's
-    /// label now, and the parent's own floor holds the result.
+    /// label now.
     fn return_accepted(
         &self,
         parent: &TrajectoryId,
@@ -3360,15 +2988,11 @@ impl<'a> Sequence<'a> {
         narrowing: &crate::check::Narrowing,
     ) -> Result<crate::value::LabeledValue, TransitionRefusal> {
         let frozen = self.pending_deferral(parent, id)?;
-        let views = self.projection.view(parent);
-        let standing = views.branch_label(parent);
+        let standing = self.projection.view(parent).branch_label(parent);
         if narrowing.from != standing || narrowing.to != standing.combine(&frozen.label) {
             return Err(TransitionRefusal::AcceptanceMismatch);
         }
-        match crate::plan::floor_of(self.engine.registry(), &views) {
-            Some(floor) if !floor.holds(&narrowing.to) => Err(TransitionRefusal::ReturnBelowFloor),
-            Some(_) | None => Ok(frozen),
-        }
+        Ok(frozen)
     }
 
     fn boundary(&mut self, trajectory: &TrajectoryId, kind: &BoundaryKind) -> Result<(), TransitionRefusal> {
@@ -3429,103 +3053,38 @@ impl<'a> Sequence<'a> {
         }
     }
 
-    /// The membership answers a record's pinned primitives recompute to. Every pinned entry
-    /// must belong to a registered source: junk or foreign evidence never validates, whatever
-    /// answers it would add. The one funnel every evidence-carrying record passes, so it also
-    /// pins the evidence into the open act's ledger.
-    fn recorded_expansions(&self, evidence: &AudienceEvidence) -> Result<Expansions, TransitionRefusal> {
-        let expansions = self
-            .engine
-            .registry()
-            .audience()
-            .expansions(evidence, self.projection.principal())
-            .map_err(TransitionRefusal::from)?;
-        self.audit.borrow_mut().pin(evidence).map_err(TransitionRefusal::from)?;
-        Ok(expansions)
-    }
-
-    /// Fold a validation context's asks into the open act's ledger, after the record's
-    /// re-derivations ran over it.
-    fn audit_reads(&self, expansions: &Expansions) {
-        self.audit.borrow_mut().read(expansions.reads());
-    }
-
-    /// Count a block's planning gate as asked where the act that recorded it reached the gate:
-    /// every act reaches a soft block's. A hard block's was reached only by a planner whose
-    /// check asked every comparison, so only where `asked_all` says the evidence answered them.
-    fn audit_gate(&self, contract: &ToolAnnotation, raw: &crate::check::RawBlock, asked_all: impl FnOnce() -> bool) {
-        if !raw.is_hard() || asked_all() {
-            self.audit_atoms(crate::plan::gate_atoms(self.engine.registry(), contract, raw));
-        }
-    }
-
-    /// Contribute the deterministic gate atoms the live act answered before this record's
-    /// decision ran — a validation that re-derives less than the live gates demanded still
-    /// justifies the evidence those gates gathered.
-    fn audit_atoms(&self, atoms: impl IntoIterator<Item = crate::label::SymbolicAtom>) {
-        self.audit.borrow_mut().read(atoms);
-    }
-
-    /// Count `pins` — entries pinned by a record the open act continues — as inherited.
-    fn audit_inherit(&self, pins: &AudienceEvidence) -> Result<(), TransitionRefusal> {
-        self.audit.borrow_mut().inherit(pins).map_err(TransitionRefusal::from)
-    }
-
-    /// Settle the open act's ledger: every pinned entry is an inherited pin or answers a
-    /// collected ask, exactly the test the live act passed.
-    fn settle_audit(&self) -> Result<(), TransitionRefusal> {
-        let audit = std::mem::take(&mut *self.audit.borrow_mut());
-        audit
-            .settle(self.engine.registry().audience(), self.projection.principal())
-            .map_err(|refusal| match refusal {
-                crate::audience::EvidenceRefusal::UnrequestedEvidence { entry } => {
-                    TransitionRefusal::UnrequestedEvidence { entry }
-                }
-                other => TransitionRefusal::ForeignEvidence(other),
-            })
-    }
-
-    /// The membership context a record's evaluation reads: the policy's `within` assertions
-    /// and registered providers beside the record's own recomputed answers.
-    fn context<'e>(&'e self, expansions: &'e Expansions) -> MembershipContext<'e> {
-        let audience = self.engine.registry().audience();
-        MembershipContext::new(audience.within_assertions(), audience.providers(), expansions)
-    }
-
-    /// The contract a dispatch's outcome is judged under: the terms its release pinned, met with
-    /// the judging revision's declaration ([`crate::admit::OutcomeContract`]).
-    fn dispatch_contract(
-        &self,
-        trajectory: &TrajectoryId,
+    /// What a dispatch's release pinned: the records of its outcome read against it, never
+    /// against the policy deciding now.
+    fn pinned_release<'s>(
+        &'s self,
+        trajectory: &'s TrajectoryId,
         dispatch: &DispatchId,
-    ) -> Result<crate::admit::OutcomeContract, TransitionRefusal> {
+    ) -> Result<&'s crate::projection::PinnedRelease, TransitionRefusal> {
         if dispatch.trajectory() != trajectory {
             return Err(TransitionRefusal::ForeignDispatch);
         }
-        let call = self
-            .projection
-            .dispatch_call_of(dispatch)
-            .ok_or(TransitionRefusal::UnknownDispatch)?;
-        crate::admit::outcome_contract(
-            self.engine.registry(),
-            call,
-            self.projection.view(trajectory).pinned_release(dispatch),
-        )
-        .ok_or(TransitionRefusal::UnknownDispatch)
+        self.projection
+            .view(trajectory)
+            .pinned_release(dispatch)
+            .ok_or(TransitionRefusal::UnknownDispatch)
     }
 
-    fn open_dispatch_contract(
-        &self,
-        trajectory: &TrajectoryId,
+    fn open_pinned_release<'s>(
+        &'s self,
+        trajectory: &'s TrajectoryId,
         dispatch: &DispatchId,
-    ) -> Result<crate::admit::OutcomeContract, TransitionRefusal> {
-        let contract = self.dispatch_contract(trajectory, dispatch)?;
+    ) -> Result<&'s crate::projection::PinnedRelease, TransitionRefusal> {
+        let release = self.pinned_release(trajectory, dispatch)?;
         if !self.projection.view(trajectory).is_open(dispatch) {
             return Err(TransitionRefusal::DispatchNotOpen);
         }
-        Ok(contract)
+        Ok(release)
     }
 
+    /// One staged derivation, read against the records it continues: the sanitizer is the one the
+    /// dispatch bound or the taken hop offer names, it reads the bytes its predecessor holds, and
+    /// its lineage extends the one that ran. The derived label is the record's: the staging act
+    /// derived it.
     fn candidate_derived(
         &mut self,
         trajectory: &TrajectoryId,
@@ -3533,32 +3092,13 @@ impl<'a> Sequence<'a> {
         sanitizer: &SanitizerName,
         derived: &DerivedCandidate,
         lineage: &SanitizerLineage,
-        evidence: &AudienceEvidence,
     ) -> Result<(), TransitionRefusal> {
-        let expansions = self.recorded_expansions(evidence)?;
-        let registered = self
-            .engine
-            .registry()
-            .sanitizer(sanitizer)
-            .ok_or_else(|| TransitionRefusal::UnknownSanitizer(sanitizer.as_str().to_string()))?;
+        if self.engine.registry().sanitizer(sanitizer).is_none() {
+            return Err(TransitionRefusal::UnknownSanitizer(sanitizer.as_str().to_string()));
+        }
         let (dispatch, source, from, value, residual) = match derived {
-            DerivedCandidate::Call {
-                source,
-                from,
-                call,
-                label,
-            } => {
-                return self.substitution(
-                    trajectory,
-                    subject,
-                    sanitizer,
-                    source,
-                    from,
-                    call,
-                    label,
-                    lineage,
-                    &expansions,
-                );
+            DerivedCandidate::Call { source, from, call, .. } => {
+                return self.substitution(trajectory, subject, sanitizer, source, from, call, lineage);
             }
             DerivedCandidate::Result {
                 dispatch,
@@ -3567,21 +3107,18 @@ impl<'a> Sequence<'a> {
                 value,
                 residual,
             } => (dispatch, source, from, value, residual),
-            DerivedCandidate::Return { source: _, value } => {
-                return self.return_derived(trajectory, subject, sanitizer, registered, value, lineage, &expansions);
-            }
+            DerivedCandidate::Return { .. } => return self.return_derived(trajectory, subject, sanitizer, lineage),
         };
         // The subject a confined candidate advances is its own dispatch's, never another's.
         if subject != &crate::basis::SubjectKey::ConfinedResult(dispatch.clone()) {
             return Err(TransitionRefusal::ForgedLabel);
         }
-        let contract = self.dispatch_contract(trajectory, dispatch)?;
+        self.pinned_release(trajectory, dispatch)?;
         self.deriving(trajectory, dispatch, residual.is_none())?;
         let views = self.projection.view(trajectory);
-        let receiving = views
+        views
             .receiving_bound(dispatch)
-            .ok_or(TransitionRefusal::UnknownDispatch)?
-            .clone();
+            .ok_or(TransitionRefusal::UnknownDispatch)?;
         let predecessor = match from {
             ConfinedFrom::Bound => {
                 if views.bound_sanitizer(dispatch) != Some(sanitizer)
@@ -3593,68 +3130,35 @@ impl<'a> Sequence<'a> {
                 None
             }
             ConfinedFrom::Offer(offer) => {
-                let recorded = hop_offer(&views, offer, sanitizer, subject)?;
-                self.audit_inherit(&recorded.evidence)?;
-                let current = views.candidate(subject).ok_or(TransitionRefusal::UnknownOffer)?;
-                let DerivedCandidate::Result {
-                    value: predecessor,
-                    residual: owed,
-                    ..
-                } = current
-                else {
-                    return Err(TransitionRefusal::ForgedLabel);
+                hop_offer(&views, offer, sanitizer, subject)?;
+                let Some(DerivedCandidate::Result { value: predecessor, .. }) = views.candidate(subject) else {
+                    return Err(TransitionRefusal::UnknownOffer);
                 };
                 extends_lineage(&views, subject, sanitizer, lineage)?;
-                Some((predecessor.clone(), owed.clone()))
+                Some(predecessor)
             }
         };
         // The bytes this hop read are the predecessor's, whichever it was.
-        match &predecessor {
+        match predecessor {
             None => self.observed_as(trajectory, dispatch, source)?,
-            Some((body, _)) if source == &body.body.digest() => {}
+            Some(body) if source == &body.body.digest() => {}
             Some(_) => return Err(TransitionRefusal::ObservationMismatch),
-        }
-        let from_label = match &predecessor {
-            None => contract.result_label(),
-            Some((body, _)) => body.label.clone(),
-        };
-        let label =
-            sanitized_label(registered.derive_output(&from_label, contract.tags(), &self.context(&expansions)))?;
-        if value.label != label {
-            return Err(TransitionRefusal::ForgedLabel);
-        }
-        let derived_residual = crate::admit::confined_residual(&receiving, &label);
-        if residual != &derived_residual {
-            return Err(TransitionRefusal::AcceptanceMismatch);
-        }
-        if let Some((predecessor, _)) = &predecessor
-            && !crate::plan::confined_hop_helps(&receiving, &predecessor.label, &label)
-        {
-            return Err(TransitionRefusal::SanitizerUnapplicable);
         }
         if residual.is_none() {
             self.derived.insert(dispatch.clone(), value.clone());
         }
-        if let Some(pinned) = views.dispatch_evidence(dispatch) {
-            self.audit_inherit(pinned)?;
-        }
-        self.audit_reads(&expansions);
         Ok(())
     }
 
-    /// One staged return derivation: the fork's named sanitizer, applied once to the child's
-    /// fold, before any crossing of this occurrence. The source digest is the record's own
-    /// claim over bytes the log deliberately never stores.
-    #[allow(clippy::too_many_arguments)]
+    /// One staged return derivation: the fork's named sanitizer, applied once, before any
+    /// crossing of this occurrence. The source digest is the record's own claim over bytes the log
+    /// deliberately never stores.
     fn return_derived(
         &mut self,
         trajectory: &TrajectoryId,
         subject: &crate::basis::SubjectKey,
         sanitizer: &SanitizerName,
-        registered: &crate::authority::Sanitizer,
-        value: &crate::value::LabeledValue,
         lineage: &SanitizerLineage,
-        expansions: &Expansions,
     ) -> Result<(), TransitionRefusal> {
         let crate::basis::SubjectKey::Return(id) = subject else {
             return Err(TransitionRefusal::ForgedLabel);
@@ -3673,16 +3177,11 @@ impl<'a> Sequence<'a> {
         if views.candidate(subject).is_some() || lineage.names() != [sanitizer.clone()] {
             return Err(TransitionRefusal::SanitizerUnapplicable);
         }
-        let fold = views.branch_label(child);
-        let label = sanitized_label(registered.derive_output(&fold, &[], &self.context(expansions)))?;
-        if value.label != label {
-            return Err(TransitionRefusal::ForgedLabel);
-        }
-        self.holds_child_floor(child, &label)?;
-        self.audit_reads(expansions);
         Ok(())
     }
 
+    /// One staged rewrite of a blocked call: the taken hop offer's sanitizer, reading the bytes
+    /// the harness would have dispatched, rewriting the arguments of the same tool.
     #[allow(clippy::too_many_arguments)]
     fn substitution(
         &mut self,
@@ -3692,88 +3191,25 @@ impl<'a> Sequence<'a> {
         source: &RawResultDigest,
         from: &crate::value::OfferId,
         call: &ResolvedCall,
-        label: &Label,
         lineage: &SanitizerLineage,
-        expansions: &Expansions,
     ) -> Result<(), TransitionRefusal> {
         if !matches!(subject, crate::basis::SubjectKey::Call { .. }) {
             return Err(TransitionRefusal::ForgedLabel);
         }
-        let registered = self
-            .engine
-            .registry()
-            .sanitizer(sanitizer)
-            .ok_or_else(|| TransitionRefusal::UnknownSanitizer(sanitizer.as_str().to_string()))?;
         let views = self.projection.view(trajectory);
         let recorded = hop_offer(&views, from, sanitizer, subject)?;
         let predecessor = views.standing_call(subject).ok_or(TransitionRefusal::UnbackedOffer)?;
         if predecessor.digest() != recorded.call {
             return Err(TransitionRefusal::UnbackedOffer);
         }
-        // The bytes this hop read are the ones the harness would have dispatched.
         if source != &RawResultDigest::of(predecessor.canonical_arguments().canonical_bytes()) {
             return Err(TransitionRefusal::ObservationMismatch);
         }
         extends_lineage(&views, subject, sanitizer, lineage)?;
-        // The contract the offer was planned on judges the sanitizer's scope and the block the
-        // hop improves; the contract the rewritten arguments select judges the rewrite.
-        let registry = self.engine.registry();
-        let before_contract = annotation_or_unknown(registry, predecessor)?;
         // A sanitizer rewrites arguments; the tool is never replaced.
         if call.tool() != predecessor.tool() {
             return Err(TransitionRefusal::ForgedLabel);
         }
-        let declaration = registry
-            .declaration(call)
-            .ok_or(TransitionRefusal::SanitizerUnapplicable)?;
-        // Annotation evidence binds the exact canonical call: whatever declaration the rewrite
-        // selects, the pin the record carries is judged afresh against it.
-        if crate::check::validate_annotation(registry, declaration, call).is_err() {
-            return Err(TransitionRefusal::ForgedEvidence);
-        }
-        let contract = annotation_or_unknown(registry, call)?;
-        contract
-            .parameters
-            .validate(call.arguments())
-            .map_err(TransitionRefusal::InvalidPayload)?;
-        // The sanitizer's jurisdiction reaches the contract the rewrite selects as well as the
-        // one the offer was planned on.
-        if !registered.applies_to(&contract.tags) {
-            return Err(TransitionRefusal::SanitizerUnapplicable);
-        }
-        // A rewrite carries only the arguments and a fresh annotation pin, never a host-pinned
-        // file basis.
-        if registry.selects_alike(call, predecessor) && call.held().is_some() {
-            return Err(TransitionRefusal::ForgedLabel);
-        }
-        let stage = views.call_stage(subject);
-        let context = self.context(expansions);
-        let derived = sanitized_label(registered.derive_input(
-            &stage.released(&views.current_label()),
-            &before_contract.tags,
-            &context,
-        ))?;
-        if label != &derived {
-            return Err(TransitionRefusal::ForgedLabel);
-        }
-        let role = views.call_role(subject);
-        let Ok(CheckOutcome::Block(before)) =
-            crate::check::evaluate(&before_contract, &views, predecessor, &stage, role, &context)
-        else {
-            return Err(TransitionRefusal::UnbackedOffer);
-        };
-        let next = CallStage::substituting(derived, lineage.clone());
-        let after =
-            crate::check::evaluate(&contract, &views, call, &next, role, &context).map_err(TransitionRefusal::from)?;
-        if !crate::plan::substitution_helps(&before, &after) {
-            return Err(TransitionRefusal::SanitizerUnapplicable);
-        }
-        // The live hop's act gated the standing block's whole atom set before offering.
-        self.audit_gate(&before_contract, &before, || {
-            crate::check::decides_asking(&before_contract, &views, predecessor, &stage, &context)
-        });
-        self.audit_inherit(&recorded.evidence)?;
-        self.audit_reads(expansions);
         Ok(())
     }
 
@@ -3808,7 +3244,7 @@ impl<'a> Sequence<'a> {
         let crate::basis::SubjectKey::ConfinedResult(dispatch) = subject else {
             return Err(TransitionRefusal::ForgedLabel);
         };
-        self.dispatch_contract(trajectory, dispatch)?;
+        self.pinned_release(trajectory, dispatch)?;
         let views = self.projection.view(trajectory);
         let recorded = taken_offer(&views, offer)?;
         if &recorded.subject != subject || recorded.plan.narrowing() != Some(narrowing) {
@@ -3851,6 +3287,59 @@ fn ending_offer<'v>(
         return Err(TransitionRefusal::OfferEnded);
     }
     Ok(recorded)
+}
+
+/// The subject an opened offer stands on is one its surfacing act could block: a call of that
+/// act's batch, or of an offer's continuation, or a confined result its outcome staged with a
+/// residual still owed.
+fn offer_subject(
+    views: &Views<'_>,
+    trajectory: &TrajectoryId,
+    act: &crate::basis::DecidedAct,
+    call: &crate::value::CanonicalDigest,
+    subject: &crate::basis::SubjectKey,
+) -> Result<(), TransitionRefusal> {
+    use crate::basis::{DecidedAct, SubjectKey};
+    match subject {
+        SubjectKey::Call {
+            trajectory: subject_trajectory,
+            batch,
+            ..
+        } => {
+            if subject_trajectory != trajectory {
+                return Err(TransitionRefusal::ForeignOffer);
+            }
+            match act {
+                DecidedAct::Proposals(decided) if decided == batch => {}
+                DecidedAct::Offer(_) => {}
+                _ => return Err(TransitionRefusal::ForeignOffer),
+            }
+            match views.standing_call(subject) {
+                Some(candidate) if candidate.digest() == *call => Ok(()),
+                _ => Err(TransitionRefusal::UnbackedOffer),
+            }
+        }
+        SubjectKey::ConfinedResult(dispatch) => {
+            if dispatch.trajectory() != trajectory || dispatch.digest() != call {
+                return Err(TransitionRefusal::ForeignOffer);
+            }
+            match act {
+                DecidedAct::Outcome(decided) if decided == dispatch => {}
+                DecidedAct::Offer(_) => {}
+                _ => return Err(TransitionRefusal::ForeignOffer),
+            }
+            views
+                .receiving_bound(dispatch)
+                .ok_or(TransitionRefusal::UnknownDispatch)?;
+            match views.candidate(subject) {
+                Some(DerivedCandidate::Result { residual: Some(_), .. }) => Ok(()),
+                _ => Err(TransitionRefusal::UnbackedOffer),
+            }
+        }
+        // A child return is never planned: it crosses at the child's stop, is refused there, or is
+        // frozen there for the parent's settlement, which no offer carries.
+        SubjectKey::Return(_) | SubjectKey::Approval(_) => Err(TransitionRefusal::ForeignOffer),
+    }
 }
 
 fn taken_offer<'v>(
@@ -4296,7 +3785,7 @@ mod tests {
 
     /// A batch decided at a revision whose trust chain names other ranks carries the view's labels
     /// across by rank name: a rank the new chain keeps keeps its name wherever it now sits, and the
-    /// view advanced batch by batch equals a replay that judges each batch under its own revision.
+    /// view advanced batch by batch equals a replay that reads each batch under its own revision.
     #[test]
     fn a_later_revision_carries_trust_across_by_rank_name() {
         let first = engine_over(&["suspicious", "trusted"]).at(line(), PolicyRevision::FIRST);

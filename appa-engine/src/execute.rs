@@ -46,8 +46,7 @@ pub enum PlanError {
 
 /// The mandate envelope of a released block: no ruling claims a gap the block
 /// does not carry or its authority's mandate does not reach, and every requirement gap is claimed
-/// by one that does. Shared by live execution and by the transition validator, so the envelope a
-/// persisted release is held to is the one the live path enforced.
+/// by one that does. Held by an offer's execution and again when an approval is spent.
 pub(crate) fn rulings_cover<'a>(
     registry: &Registry,
     contract: &crate::contract::ToolAnnotation,

@@ -70,9 +70,9 @@
 //! ## What this crate does not do
 //!
 //! It never judges. It stores what the engine produced and returns what it stored. A log whose
-//! records do not form a legal history is refused by the engine's transition validator when the
-//! log is next read, not here: serialization removes the in-process seal, and
-//! re-validation on read is the gate.
+//! records do not form a legal sequence is refused by the engine's transition validator when the
+//! log is next read, not here: serialization removes the in-process seal, and checking the
+//! sequence on read is the gate. Reading a log never decides its records again.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
