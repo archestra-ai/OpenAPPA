@@ -1569,6 +1569,129 @@ fn a_gapped_spawn_declares_first_and_its_retry_asks_the_authority_for_the_gap_al
     assert_eq!(e.validate_replay(&[log, released].concat()), Ok(()));
 }
 
+/// A spawn whose gap is `@team`'s readers, which an officer may admit.
+fn team_gapped_spawn_engine() -> Engine {
+    let mut spawn = plain_tool("spawn");
+    spawn.requires.label.audience = vec![AudienceRequirement::Includes(RecipientSpec::Static(group_audience(
+        "team",
+    )))];
+    let mut cfg = returning_registry(vec![]);
+    cfg.tools = declared(vec![spawn]);
+    cfg.audience = slack_groups(&["team"]);
+    cfg.authorities = vec![crate::authority::Authority {
+        except: Vec::new(),
+        name: AuthorityName::new("officer"),
+        mandate: crate::authority::Mandate {
+            reader_ceiling: Some(DeclaredAudience::literal(Audience::restricted([
+                corp_reader("partner"),
+                corp_reader("carol"),
+            ]))),
+            ..crate::authority::Mandate::default()
+        },
+        scope: crate::authority::Scope::default(),
+        hint: None,
+    }];
+    open_engine_at(
+        cfg,
+        Label::new(SUSPICIOUS, Audience::restricted([ReaderId::new("insider")])),
+    )
+}
+
+fn marked_under(id: &str, audience: crate::audience::AudienceEvidence) -> EngineEvent {
+    match marked(id, "spawn") {
+        EngineEvent::Proposals(batch) => EngineEvent::Proposals(ProposalBatch { audience, ..batch }),
+        _ => unreachable!("a marked spawn is a proposal batch"),
+    }
+}
+
+fn team_answered(member: &str) -> crate::audience::AudienceEvidence {
+    source_evidence(vec![user_group("team", vec![corp_reader(member)])])
+}
+
+/// A marked spawn declared bare while `@team` answered as partner.
+fn declared_under_partner(e: &Engine) -> Vec<Fact> {
+    let log = vec![opened(e)];
+    let blocked = appended_facts(
+        e.handle(&viewing(e, &log), marked_under("team-1", team_answered("partner")))
+            .expect("the spawn decides under its answer"),
+    );
+    let offered = opened_offers(&blocked);
+    let log = [log, blocked].concat();
+    [log.clone(), declare_bare(e, &log, &offered)].concat()
+}
+
+/// The declaration approved first pinned `@team`. While it is current it frames the spawn's
+/// remaining block: the retry, carrying `retry`, asks nothing fresh for `@team` and plans the
+/// gap under the declaration's pins, so the gap's approval, spent with it, releases the spawn.
+fn released_within_the_declarations_frame(retry: crate::audience::AudienceEvidence) {
+    let e = team_gapped_spawn_engine();
+    let log = declared_under_partner(&e);
+    let retried = e
+        .handle(&viewing(&e, &log), marked_under("team-2", retry))
+        .expect("the retry is judged under the declaration's pins, asking nothing");
+    let ([], [block]) = answered(&retried) else {
+        panic!(
+            "the declaration alone does not cover the gap, got {:?}",
+            answered(&retried)
+        )
+    };
+    assert_eq!(
+        block.block.raw.requirement_gaps,
+        [Gap::Includes {
+            recipients: group_audience("team")
+        }]
+    );
+    let retried = appended_facts(retried);
+    let (offer, plan) = match opened_offers(&retried).as_slice() {
+        [(offer, plan)] => (*offer, plan.clone()),
+        other => panic!("the gap alone is planned, got {other:?}"),
+    };
+    assert_eq!(plan.return_step(), None, "the declaration already stands");
+    let log = [log, retried].concat();
+    let label = viewing(&e, &log).views(&traj()).unwrap().current_label();
+    let approved = appended_facts(
+        execute_offer_declaring(
+            &e,
+            &log,
+            offer,
+            OfferOutcome::Approved(evidence_for(offer, &plan, "spawn", label)),
+            None,
+        )
+        .expect("the officer's ruling covers the gap"),
+    );
+    let log = [log, approved].concat();
+
+    let position = log.len() as u64;
+    let mut held = viewing(&e, &log);
+    let released = e.handle(&held, marked("team-3", "spawn")).unwrap();
+    assert!(matches!(answered(&released), ([release], []) if release.fork.is_some()));
+    held.advance(released.append.as_ref().expect("the release appends"))
+        .expect("the held view advances");
+    let log = [log, appended_facts(released)].concat();
+    assert_eq!(Ok(held), e.view(&traj(), log, position + 1));
+}
+
+/// The provider would now answer `@team` otherwise, but nothing asks it while the declaration
+/// frames the spawn: the retry carries no answer. One that held a contradicting answer anyway,
+/// which no ask produces, is refused rather than judged under two rosters.
+#[test]
+fn a_standing_declaration_plans_the_spawns_remaining_gap_without_asking_its_pinned_group() {
+    released_within_the_declarations_frame(Default::default());
+    let e = team_gapped_spawn_engine();
+    let log = declared_under_partner(&e);
+    assert!(matches!(
+        e.handle(&viewing(&e, &log), marked_under("team-2", team_answered("carol"))),
+        Err(TransitionError::ForeignEvidence(
+            crate::audience::EvidenceRefusal::ContradictedPin { .. }
+        ))
+    ));
+}
+
+#[test]
+fn a_standing_declaration_plans_the_spawns_remaining_gap_beside_an_agreeing_answer() {
+    released_within_the_declarations_frame(team_answered("partner"));
+}
+
 #[test]
 fn a_declaration_lapses_when_the_label_moves_before_the_spawn() {
     let e = open_engine(returning_registry(vec![]));

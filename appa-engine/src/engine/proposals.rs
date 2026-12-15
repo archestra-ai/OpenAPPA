@@ -191,6 +191,7 @@ impl Engine {
         })?;
 
         let released: Vec<Released> = composed
+            .releases
             .iter()
             .zip(&proposals)
             .filter_map(|(release, call)| {
@@ -213,14 +214,23 @@ impl Engine {
             evidence: act.pinned().clone(),
             occurrence: batch.occurrence.clone(),
         });
-        facts.extend(composed.iter().flatten().flat_map(|release| release.facts.clone()));
+        facts.extend(
+            composed
+                .releases
+                .iter()
+                .flatten()
+                .flat_map(|release| release.facts.clone()),
+        );
         // What this decision moves, derived before the offers that have to record where it lands.
         // The declaration prepended below re-derives it over the whole batch; an offer record
         // moves nothing, so the two agree by construction.
         let advance = Sequence::advance_of(self, view, &facts);
         let final_views = working.view(&batch.trajectory);
         let mut refused: Vec<(usize, &ResolvedCall, ToolAnnotation, RawBlock, CallRole)> = Vec::new();
+        // A refused call is planned under the evidence it was judged under.
+        let under = composed.planned_under(act);
         for (position, call) in composed
+            .releases
             .iter()
             .enumerate()
             .filter(|(_, release)| release.is_none())
@@ -234,7 +244,7 @@ impl Engine {
                 call,
                 &CallStage::default(),
                 role,
-                &self.context(act),
+                &self.context(under),
             )? {
                 CheckOutcome::Block(raw) => raw,
                 CheckOutcome::Allow => {
@@ -247,7 +257,7 @@ impl Engine {
             .iter()
             .flat_map(|(_, _, contract, raw, _)| plan::block_atoms(&self.registry, contract, raw))
             .collect();
-        require_atoms(act, block_stage)?;
+        require_atoms(under, block_stage)?;
         let mut blocked = Vec::new();
         for (position, call, contract, raw, role) in refused {
             let subject = composing.subject(position);
@@ -267,11 +277,13 @@ impl Engine {
                     role,
                     occurrence: batch.occurrence.as_ref(),
                 },
-                act,
+                under,
             )?;
             facts.extend(opened_offers);
             blocked.push(block);
         }
+        // The frame read on behalf of this act; its operation-scope justification counts them.
+        act.absorb(under);
         let decided = self.declaring(
             view.family(),
             crate::basis::DecidedAct::Proposals(batch.id.clone()),

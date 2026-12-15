@@ -142,7 +142,7 @@ pub(crate) fn compose_batch<'a>(
     owned: &impl Fn(&Views, &ResolvedCall) -> Option<crate::value::OfferId>,
     stands_at: &impl Fn(&Views, &crate::basis::SubjectKey, crate::basis::SubjectGeneration) -> bool,
     act: &ActEvidence,
-) -> Result<Vec<Option<SiblingRelease>>, ComposeRefusal> {
+) -> Result<Composed, ComposeRefusal> {
     let trajectory = batch.trajectory;
     let mut needed: Vec<SymbolicAtom> = Vec::new();
     // Only a batch of one call spends an approval; the spend reads under the approval's pins.
@@ -157,7 +157,7 @@ pub(crate) fn compose_batch<'a>(
             stands_at,
             act,
             &mut needed,
-        ),
+        )?,
         _ => None,
     };
     if !needed.is_empty() {
@@ -167,6 +167,7 @@ pub(crate) fn compose_batch<'a>(
             needed,
         }));
     }
+    let frame = spend.as_ref().filter(|spend| spend.frames()).map(|spend| &spend.under);
     let mut composed = Vec::with_capacity(proposals.len());
     // Whether any earlier sibling was refused, and so will be re-planned against the final state.
     let mut refused = false;
@@ -213,15 +214,16 @@ pub(crate) fn compose_batch<'a>(
             // A standing approval is spent first, at exactly the stage it was judged at and under
             // its own pins: whether it stands never depends on fresh answers for the keys it
             // pinned, so none are asked. Only where none is spent is the call judged plainly,
-            // under the act's own evidence alone, which no approval's pins reach.
+            // under the act's own evidence, which no other approval's pins reach, or within the
+            // frame of its current declaration.
             let spent = match &spend {
-                Some(spend) => spend.release(registry, &contract, &views, call, role, act)?,
+                Some(spend) => spend.release(registry, &contract, &views, call, role)?,
                 None => None,
             };
             let chosen = match spent {
                 Some(spent) => Some(spent),
                 None => {
-                    let context = membership_context(registry, act);
+                    let context = membership_context(registry, frame.unwrap_or(act));
                     let clears = |stage: &CallStage| {
                         check::evaluate(&contract, &views, call, stage, role, &context)
                             .map(|outcome| matches!(outcome, CheckOutcome::Allow))
@@ -255,7 +257,7 @@ pub(crate) fn compose_batch<'a>(
                     dispatch: dispatch.clone(),
                 });
             }
-            if let Release::Spent { spend, under } = &chosen {
+            if let Release::Spent(spend) = &chosen {
                 let prepared = views
                     .approval(&spend.offer)
                     .expect("a spend names an approval this state records")
@@ -270,11 +272,11 @@ pub(crate) fn compose_batch<'a>(
                     &dispatch,
                     &prepared,
                     spend.contribution.as_ref(),
-                    under,
+                    &spend.under,
                 ));
                 // The spent approval's context read on behalf of this act; the act's
                 // operation-scope justification must count those asks.
-                act.absorb(under);
+                act.absorb(&spend.under);
             }
             facts.push(opening);
             let prepares_fork = if matches!(role, CallRole::MarkedSpawn(_)) {
@@ -313,7 +315,24 @@ pub(crate) fn compose_batch<'a>(
         }
         composed.push(Some(release));
     }
-    Ok(composed)
+    Ok(Composed {
+        releases: composed,
+        frame: spend.filter(Spend::frames).map(|spend| spend.under),
+    })
+}
+
+/// What a batch's composition decided: each position's release, `None` where refused, and the
+/// frame a refused call of a single-call batch is planned within.
+pub(crate) struct Composed {
+    pub(crate) releases: Vec<Option<SiblingRelease>>,
+    frame: Option<ActEvidence>,
+}
+
+impl Composed {
+    /// The evidence a refused call is planned under: the one it was judged under.
+    pub(crate) fn planned_under<'a>(&'a self, act: &'a ActEvidence) -> &'a ActEvidence {
+        self.frame.as_ref().unwrap_or(act)
+    }
 }
 
 /// What one call releases on: the act alone, taking the candidate that cleared it if any, or a
@@ -321,21 +340,21 @@ pub(crate) fn compose_batch<'a>(
 /// only inside the spend that consumes it.
 enum Release<'s> {
     Plain { takes: Option<crate::basis::SubjectKey> },
-    Spent { spend: &'s Spend, under: ActEvidence },
+    Spent(&'s Spend),
 }
 
 impl Release<'_> {
     fn under<'a>(&'a self, act: &'a ActEvidence) -> &'a ActEvidence {
         match self {
             Release::Plain { .. } => act,
-            Release::Spent { under, .. } => under,
+            Release::Spent(spend) => &spend.under,
         }
     }
 
     fn takes(&self) -> Option<&crate::basis::SubjectKey> {
         match self {
             Release::Plain { takes } => takes.as_ref(),
-            Release::Spent { spend, .. } => match &spend.judged {
+            Release::Spent(spend) => match &spend.judged {
                 Judged::Stands { candidate } => candidate.as_ref(),
                 Judged::DeclarationOnly => None,
             },
@@ -345,7 +364,7 @@ impl Release<'_> {
     fn spent(&self) -> Option<&Spend> {
         match self {
             Release::Plain { .. } => None,
-            Release::Spent { spend, .. } => Some(spend),
+            Release::Spent(spend) => Some(spend),
         }
     }
 }
@@ -356,6 +375,8 @@ struct Spend {
     judged: Judged,
     /// What the approval's bound output sanitizer derives for the result now.
     contribution: Option<Label>,
+    /// The approval's pins overlaid on the act: the context a release on it is made under.
+    under: ActEvidence,
 }
 
 /// What judging the spend found as the batch began.
@@ -383,18 +404,11 @@ impl Spend {
         views: &Views,
         call: &ResolvedCall,
         role: CallRole,
-        act: &ActEvidence,
     ) -> Result<Option<Release<'_>>, ComposeRefusal> {
-        let prepared = views
-            .approval(&self.offer)
-            .expect("a spend names an approval this state records");
-        let under = act
-            .overlay(&prepared.evidence, registry.audience())
-            .map_err(ComposeRefusal::Evidence)?;
         let releases = match self.judged {
             Judged::Stands { .. } => true,
             Judged::DeclarationOnly => {
-                let context = membership_context(registry, &under);
+                let context = membership_context(registry, &self.under);
                 match check::evaluate(contract, views, call, &CallStage::default(), role, &context)
                     .map_err(ComposeRefusal::MembershipNeeded)?
                 {
@@ -403,13 +417,26 @@ impl Spend {
                 }
             }
         };
-        Ok(releases.then_some(Release::Spent { spend: self, under }))
+        Ok(releases.then_some(Release::Spent(self)))
+    }
+
+    /// A current declaration of a marked spawn is a partial approval, spent together with the
+    /// approval of the spawn's remaining gaps, which carries it. So while it is current it frames
+    /// that spawn: where it does not release the spawn alone, the remaining block is judged and
+    /// planned under its pins, no fresh answer is asked for a key they pin, and the gap offer
+    /// opened there pins what the declaration does. Any other approval contributes nothing
+    /// unless spent.
+    fn frames(&self) -> bool {
+        match self.judged {
+            Judged::DeclarationOnly => true,
+            Judged::Stands { .. } => false,
+        }
     }
 }
 
 /// The approval a single-call batch spends, if one stands: the first standing approval that
-/// covers gaps, a declaration alone otherwise. Only the spent approval's pins reach the act;
-/// one that does not stand contributes nothing. Asks the judgments read are added to `needed`.
+/// covers gaps, a declaration alone otherwise. Only the spent approval's pins, or a current
+/// declaration's, reach the act; one that does not stand contributes nothing. Asks the judgments read are added to `needed`.
 #[allow(clippy::too_many_arguments)]
 fn prepared_spend(
     registry: &Registry,
@@ -421,10 +448,17 @@ fn prepared_spend(
     stands_at: &impl Fn(&Views, &crate::basis::SubjectKey, crate::basis::SubjectGeneration) -> bool,
     act: &ActEvidence,
     needed: &mut Vec<SymbolicAtom>,
-) -> Option<Spend> {
+) -> Result<Option<Spend>, ComposeRefusal> {
     // A malformed call is reported by the composition, at its position.
     let Ok(contract) = contract_for_call(registry, call) else {
-        return None;
+        return Ok(None);
+    };
+    let overlaid = |offer: &crate::value::OfferId| {
+        let prepared = views
+            .approval(offer)
+            .expect("a spend names an approval this state records");
+        act.overlay(&prepared.evidence, registry.audience())
+            .map_err(ComposeRefusal::Evidence)
     };
     // An approval declaring a child's return policy spends only at the marked spawn's position,
     // and one declaring none only at an ordinary one.
@@ -496,25 +530,31 @@ fn prepared_spend(
                     .offer(&offer)
                     .expect("an approval stands only on the offer it was posed by")
                     .subject;
-                return Some(Spend {
+                return Ok(Some(Spend {
                     offer,
                     judged: Judged::Stands {
                         candidate: views.recorded_candidate(posed).map(|_| posed.clone()),
                     },
                     contribution,
-                });
+                    under: overlaid(&offer)?,
+                }));
             }
             Err(more) => {
                 needed.extend(asks.chain(more.needed));
-                return None;
+                return Ok(None);
             }
         }
     }
-    declaration.map(|offer| Spend {
-        offer,
-        judged: Judged::DeclarationOnly,
-        contribution: None,
-    })
+    declaration
+        .map(|offer| {
+            Ok(Spend {
+                offer,
+                judged: Judged::DeclarationOnly,
+                contribution: None,
+                under: overlaid(&offer)?,
+            })
+        })
+        .transpose()
 }
 
 /// [`approval_stands`] judged under the approval's own pins, the act's answers filling only
