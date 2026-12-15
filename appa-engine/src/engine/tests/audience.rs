@@ -2382,13 +2382,19 @@ fn stale_approval_engine() -> Engine {
 }
 
 fn stale_approval_engine_with(extra: Vec<AudienceRequirement>) -> Engine {
+    stale_approval_engine_of(|tool| {
+        tool.requires.label.audience = [AudienceRequirement::Includes(RecipientSpec::Static(chain_audience(
+            crate::label::ChainAudience::Internal,
+        )))]
+        .into_iter()
+        .chain(extra)
+        .collect();
+    })
+}
+
+fn stale_approval_engine_of(ticket: impl FnOnce(&mut ToolAnnotation)) -> Engine {
     let mut ticket_tool = crm_tool();
-    ticket_tool.requires.label.audience = [AudienceRequirement::Includes(RecipientSpec::Static(chain_audience(
-        crate::label::ChainAudience::Internal,
-    )))]
-    .into_iter()
-    .chain(extra)
-    .collect();
+    ticket(&mut ticket_tool);
     let officer = crate::authority::Authority {
         except: Vec::new(),
         name: AuthorityName::new("officer"),
@@ -2519,14 +2525,7 @@ fn released_on_the_replacement(
 /// call blocks on the changed membership and offers the replacement, which then releases it.
 #[test]
 fn an_approval_that_no_longer_stands_leaves_the_retry_its_fresh_membership() {
-    let team = DeclaredAudience::Union(
-        crate::label::Clause::new(
-            [],
-            [crate::label::GroupRef::Named(crate::names::GroupName::new("team"))],
-            [],
-        )
-        .expect("a group clause"),
-    );
+    let team = team_audience();
     let e = stale_approval_engine_with(vec![AudienceRequirement::Includes(RecipientSpec::Static(team.clone()))]);
     let recorded: Vec<Fact> = serde_json::from_str(include_str!("fixtures/stale-team-approval-log.json"))
         .expect("a log recorded before the fix decodes");
@@ -2623,4 +2622,103 @@ fn a_standing_approval_is_judged_under_its_own_pins_and_refuses_a_competitor() {
     let log = [log, first].concat();
     let second = approve(&log, daves, &dave_plan).map(appended_facts);
     assert!(matches!(second, Err(TransitionError::ApprovalPending)), "{second:?}");
+}
+
+fn team_audience() -> DeclaredAudience {
+    DeclaredAudience::Union(
+        crate::label::Clause::new(
+            [],
+            [crate::label::GroupRef::Named(crate::names::GroupName::new("team"))],
+            [],
+        )
+        .expect("a group clause"),
+    )
+}
+
+/// The stale-team approval covered a trust gap that the current rules no longer raise, and
+/// `@team`, pinned as alice, now also has bob. Nothing is left for the approval to cover, so
+/// it lapses: the retry reads `@team` as the provider answers now and blocks on bob, and with
+/// no answer it asks for the group rather than release under the stale pin.
+#[test]
+fn an_approval_whose_block_no_longer_arises_lapses_and_the_retry_reads_current_membership() {
+    let team = team_audience();
+    let e = stale_approval_engine_of(|tool| {
+        tool.delta = Delta::default();
+        tool.requires.label = LabelRequirements {
+            trust_floor: None,
+            audience: vec![AudienceRequirement::Includes(RecipientSpec::Static(team.clone()))],
+        };
+    });
+    let recorded: Vec<Fact> = serde_json::from_str(include_str!("fixtures/stale-team-approval-log.json"))
+        .expect("a log recorded before the fix decodes");
+    assert_eq!(e.validate_replay(&recorded), Ok(()));
+    let ticket = || vec![raw(&call("get_ticket", json!({})))];
+    assert_eq!(
+        e.handle(
+            &viewing(&e, &recorded),
+            evidenced_batch("b2", ticket(), Default::default())
+        )
+        .map(|decision| decision.follow_up),
+        Err(TransitionError::MembershipNeeded {
+            needed: vec![group_atom("team")]
+        })
+    );
+    let now = source_evidence(vec![user_group("team", vec![corp_reader("alice"), corp_reader("bob")])]);
+    let decided = e
+        .handle(&viewing(&e, &recorded), evidenced_batch("b2", ticket(), now))
+        .expect("the retry decides under the current answer");
+    let (released, blocked) = answered(&decided);
+    assert!(released.is_empty());
+    assert_eq!(
+        blocked
+            .iter()
+            .map(|blocked| blocked.block.raw.requirement_gaps.clone())
+            .collect::<Vec<_>>(),
+        [vec![crate::check::Gap::Includes { recipients: team }]]
+    );
+    let facts = appended_facts(decided);
+    assert!(
+        !facts
+            .iter()
+            .any(|fact| matches!(fact, Fact::CallApprovalConsumed { .. }))
+    );
+    assert_eq!(e.validate_replay(&[recorded, facts].concat()), Ok(()));
+}
+
+/// Judging the stale sanitizer approval reads `@team`, the `from` of its bound sanitizer, which
+/// neither its pins nor the retry answer: composition asks for exactly that group before any
+/// block is planned.
+#[test]
+fn judging_a_standing_approval_asks_for_the_membership_it_reads() {
+    let e = open_engine_at(masking_config(team_audience(), &["team"]), internal_session());
+    let recorded: Vec<Fact> = serde_json::from_str(include_str!("fixtures/stale-sanitizer-approval-log.json"))
+        .expect("a log recorded before the fix decodes");
+    let view = viewing(&e, &recorded);
+    let mut working = std::borrow::Cow::Borrowed(view.projection());
+    let principal = view.projection().principal().cloned();
+    let unanswered = crate::audience::AudienceEvidence::default();
+    let expansions = e
+        .registry
+        .audience()
+        .expansions(&unanswered, principal.as_ref())
+        .expect("no answers expand");
+    let act = crate::engine::ActEvidence::validated(unanswered, expansions, principal);
+    let composed = crate::engine::compose_batch(
+        &e.registry,
+        &mut working,
+        crate::engine::ComposingBatch {
+            trajectory: &traj(),
+            id: &crate::transition::ProposalBatchId::new("san-release"),
+        },
+        &[call("read", json!({}))],
+        None,
+        &|views, call| views.approvals_for(call, None).map(|(offer, _)| offer).collect(),
+        &|_, _| None,
+        &|_, _, _| Vec::new(),
+        &act,
+    );
+    let Err(crate::engine::ComposeRefusal::MembershipNeeded(asked)) = composed else {
+        panic!("judging the approval asks for its sanitizer's members")
+    };
+    assert_eq!(asked.needed, [group_atom("team")]);
 }

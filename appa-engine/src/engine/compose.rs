@@ -486,8 +486,8 @@ pub(crate) enum Standing {
 
 /// Does a prepared approval still answer its call under the rules deciding now? Spending one is
 /// a decision of this build, whichever build prepared it. It answers the call as its offer posed
-/// it, at that offer's stage, and stands only where its rulings cover every gap the check raises
-/// there now, its narrowing settlement is one the current rules offer, and a bound output
+/// it, at that offer's stage, and stands only where the check still blocks there now, its
+/// rulings cover every gap raised, its narrowing settlement is one the current rules offer, and a bound output
 /// sanitizer still derives the result. One that does not stand is neither spent nor current. A
 /// declaration alone stands: it covers no gap. `Err` asks for the answers this reads.
 pub(crate) fn approval_stands(
@@ -505,41 +505,44 @@ pub(crate) fn approval_stands(
     let Some(posed) = views.offer(offer).map(|recorded| &recorded.subject) else {
         return Ok(Standing::Lapsed);
     };
-    let raised = check::evaluate(
+    // Where nothing blocks the call now, the approval has nothing to answer: its pins and its
+    // rulings would only stand in for the judgment the proposal gets without it.
+    let CheckOutcome::Block(raised) = check::evaluate(
         contract,
         views,
         call,
         &views.call_stage(posed),
         views.call_role(posed),
         context,
-    )?;
-    if let CheckOutcome::Block(raised) = raised {
-        match crate::execute::rulings_cover(
-            registry,
-            contract,
-            &raised,
-            prepared
-                .rulings
-                .iter()
-                .map(|given| (&given.authority, given.covers.as_slice())),
-            context,
-        ) {
-            Ok(()) => {}
-            Err(crate::execute::PlanError::MembershipNeeded(needed)) => return Err(needed),
-            Err(_) => return Ok(Standing::Lapsed),
-        }
-        if !crate::plan::settles_narrowing(
-            registry,
-            views,
-            contract,
-            call,
-            raised.narrowing.as_ref(),
-            prepared.acceptance.as_ref(),
-            prepared.output.as_ref(),
-            context,
-        )? {
-            return Ok(Standing::Lapsed);
-        }
+    )?
+    else {
+        return Ok(Standing::Lapsed);
+    };
+    match crate::execute::rulings_cover(
+        registry,
+        contract,
+        &raised,
+        prepared
+            .rulings
+            .iter()
+            .map(|given| (&given.authority, given.covers.as_slice())),
+        context,
+    ) {
+        Ok(()) => {}
+        Err(crate::execute::PlanError::MembershipNeeded(needed)) => return Err(needed),
+        Err(_) => return Ok(Standing::Lapsed),
+    }
+    if !crate::plan::settles_narrowing(
+        registry,
+        views,
+        contract,
+        call,
+        raised.narrowing.as_ref(),
+        prepared.acceptance.as_ref(),
+        prepared.output.as_ref(),
+        context,
+    )? {
+        return Ok(Standing::Lapsed);
     }
     match &prepared.output {
         // A bound sanitizer that derives nothing leaves the approval nothing to land.
