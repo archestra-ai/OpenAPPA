@@ -2185,6 +2185,22 @@ fn a_gap_offer_opened_beside_a_spent_declaration_is_stale_under_a_new_one() {
     let offered = opened_offers(&blocked);
     let log = [log, blocked].concat();
     let log = [log.clone(), declare_bare(&e, &log, &offered)].concat();
+    // The offer's recorded frame, not the newer declaration under carol, still frames the position.
+    assert!(matches!(
+        e.recovery_routes(
+            &viewing(&e, &log),
+            &crate::basis::SubjectKey::Call {
+                trajectory: traj(),
+                batch: crate::transition::ProposalBatchId::new("gap-b"),
+                position: 0,
+            },
+            &team_answered("carol"),
+            crate::route::RouteDepth::ONE,
+        ),
+        Err(crate::route::RouteError::Evidence(
+            crate::audience::EvidenceRefusal::ContradictedPin { .. }
+        ))
+    ));
     assert!(matches!(
         e.offer_consults(&viewing(&e, &log), &traj(), &second),
         Ok(crate::transition::OfferConsult::Stale { .. })

@@ -233,27 +233,28 @@ impl AudienceEvidence {
     /// unanswered: how that record is judged by an act that does not continue it. Nothing is
     /// contradicted, since a pinned key never reads this act's answer.
     pub(crate) fn beneath(&self, pinned: &AudienceEvidence) -> AudienceEvidence {
+        // Pinned keys indexed once: a repeat merges its batch beneath every offered sibling's pins.
+        let sources: BTreeSet<(&str, &str)> = pinned
+            .sources
+            .iter()
+            .map(|claims| (claims.provider.as_str(), claims.selector.as_str()))
+            .collect();
+        let lookups: BTreeSet<(&str, &str)> = pinned
+            .lookups
+            .iter()
+            .map(|lookup| (lookup.provider.as_str(), lookup.member.as_str()))
+            .collect();
         let mut merged = pinned.clone();
         merged.sources.extend(
             self.sources
                 .iter()
-                .filter(|claims| {
-                    !pinned
-                        .sources
-                        .iter()
-                        .any(|entry| entry.provider == claims.provider && entry.selector == claims.selector)
-                })
+                .filter(|claims| !sources.contains(&(claims.provider.as_str(), claims.selector.as_str())))
                 .cloned(),
         );
         merged.lookups.extend(
             self.lookups
                 .iter()
-                .filter(|lookup| {
-                    !pinned
-                        .lookups
-                        .iter()
-                        .any(|entry| entry.provider == lookup.provider && entry.member == lookup.member)
-                })
+                .filter(|lookup| !lookups.contains(&(lookup.provider.as_str(), lookup.member.as_str())))
                 .cloned(),
         );
         merged
@@ -1165,6 +1166,28 @@ mod tests {
             member: member.into(),
             principal: principal.map(reader),
         }
+    }
+
+    #[test]
+    fn answers_beneath_pins_fill_only_the_keys_the_pins_leave_open() {
+        let pinned = AudienceEvidence {
+            sources: vec![slack("user-group/team", &["alice"])],
+            lookups: vec![lookup("slack", "bob", Some("bob"))],
+        };
+        let answers = AudienceEvidence {
+            sources: vec![slack("user-group/team", &["carol"]), slack("user-group/ops", &["dave"])],
+            lookups: vec![lookup("slack", "bob", None), lookup("slack", "erin", Some("erin"))],
+        };
+        assert_eq!(
+            answers.beneath(&pinned),
+            AudienceEvidence {
+                sources: vec![slack("user-group/team", &["alice"]), slack("user-group/ops", &["dave"])],
+                lookups: vec![
+                    lookup("slack", "bob", Some("bob")),
+                    lookup("slack", "erin", Some("erin"))
+                ],
+            }
+        );
     }
 
     /// The ledger's verdict reads sets: the settlement of one act's pins is exactly "every pin
