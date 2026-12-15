@@ -1692,6 +1692,94 @@ fn a_standing_declaration_plans_the_spawns_remaining_gap_beside_an_agreeing_answ
     released_within_the_declarations_frame(team_answered("partner"));
 }
 
+/// A repeat of the framed retry answers as the first run did: under the declaration's pins,
+/// asking nothing, with the gap offer still pending.
+#[test]
+fn a_repeated_framed_retry_answers_with_its_pending_offer_and_asks_nothing() {
+    let e = team_gapped_spawn_engine();
+    let log = declared_under_partner(&e);
+    let first = e
+        .handle(&viewing(&e, &log), marked("team-2", "spawn"))
+        .expect("the retry is judged under the declaration's pins");
+    let offers = match answered(&first) {
+        ([], [blocked]) => blocked.offers.clone(),
+        other => panic!("the retry blocks, got {other:?}"),
+    };
+    assert!(!offers.is_empty());
+    let log = [log, appended_facts(first)].concat();
+    let repeated = e
+        .handle(&viewing(&e, &log), marked("team-2", "spawn"))
+        .expect("the repeat answers without asking");
+    assert!(repeated.append.is_none());
+    match answered(&repeated) {
+        ([], [blocked]) => assert_eq!(blocked.offers, offers),
+        other => panic!("the repeat answers with the block, got {other:?}"),
+    }
+}
+
+/// Beside an unmarked sibling the marked spawn is still framed by its declaration: its gap is
+/// planned under the declaration's roster while the sibling reads the batch's own, so the gap's
+/// approval, which carries the declaration, pins what the declaration does, and a later retry
+/// spends the two together.
+#[test]
+fn a_declaration_frames_its_marked_spawn_beside_a_sibling() {
+    let e = team_gapped_spawn_engine();
+    let log = declared_under_partner(&e);
+    let carol = team_answered("carol");
+    let pair = EngineEvent::Proposals(ProposalBatch {
+        occurrence: None,
+        id: crate::transition::ProposalBatchId::new("pair"),
+        trajectory: traj(),
+        provider_results: Vec::new(),
+        proposals: vec![raw(&call("spawn", json!({}))); 2],
+        spawn: Some(crate::transition::SpawnMark::at(0)),
+        offer_nonce: nonce(),
+        evidence: Vec::new(),
+        audience: carol.clone(),
+    });
+    let facts = appended_facts(e.handle(&viewing(&e, &log), pair).expect("the pair decides"));
+    let offered_at = |at: u32| {
+        facts
+            .iter()
+            .find_map(|fact| match fact {
+                Fact::OfferOpened {
+                    offer,
+                    plan,
+                    evidence,
+                    subject: crate::basis::SubjectKey::Call { position, .. },
+                    ..
+                } if *position == at => Some((*offer, plan.clone(), evidence.clone())),
+                _ => None,
+            })
+            .expect("the position is offered")
+    };
+    let (offer, plan, marked_pins) = offered_at(0);
+    assert_eq!(
+        marked_pins,
+        team_answered("partner"),
+        "the marked spawn reads the declaration's roster"
+    );
+    assert_eq!(offered_at(1).2, carol, "the sibling reads the batch's own");
+    assert_eq!(plan.return_step(), None, "the declaration already stands");
+
+    let log = [log, facts].concat();
+    let label = viewing(&e, &log).views(&traj()).unwrap().current_label();
+    let approved = appended_facts(
+        execute_offer_declaring(
+            &e,
+            &log,
+            offer,
+            OfferOutcome::Approved(evidence_for(offer, &plan, "spawn", label)),
+            None,
+        )
+        .expect("the officer's ruling covers the gap"),
+    );
+    let log = [log, approved].concat();
+    let released = e.handle(&viewing(&e, &log), marked("team-3", "spawn")).unwrap();
+    assert!(matches!(answered(&released), ([release], []) if release.fork.is_some()));
+    assert_eq!(e.validate_replay(&[log, appended_facts(released)].concat()), Ok(()));
+}
+
 #[test]
 fn a_declaration_lapses_when_the_label_moves_before_the_spawn() {
     let e = open_engine(returning_registry(vec![]));

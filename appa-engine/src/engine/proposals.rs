@@ -1,4 +1,5 @@
 use super::*;
+use std::borrow::Cow;
 
 impl Engine {
     /// The guards a proposal batch passes before anything is read for a decision, in the order the
@@ -191,7 +192,6 @@ impl Engine {
         })?;
 
         let released: Vec<Released> = composed
-            .releases
             .iter()
             .zip(&proposals)
             .filter_map(|(release, call)| {
@@ -214,23 +214,14 @@ impl Engine {
             evidence: act.pinned().clone(),
             occurrence: batch.occurrence.clone(),
         });
-        facts.extend(
-            composed
-                .releases
-                .iter()
-                .flatten()
-                .flat_map(|release| release.facts.clone()),
-        );
+        facts.extend(composed.iter().flatten().flat_map(|release| release.facts.clone()));
         // What this decision moves, derived before the offers that have to record where it lands.
         // The declaration prepended below re-derives it over the whole batch; an offer record
         // moves nothing, so the two agree by construction.
         let advance = Sequence::advance_of(self, view, &facts);
         let final_views = working.view(&batch.trajectory);
-        let mut refused: Vec<(usize, &ResolvedCall, ToolAnnotation, RawBlock, CallRole)> = Vec::new();
-        // A refused call is planned under the evidence it was judged under.
-        let under = composed.planned_under(act);
+        let mut refused: Vec<Refused<'_, '_>> = Vec::new();
         for (position, call) in composed
-            .releases
             .iter()
             .enumerate()
             .filter(|(_, release)| release.is_none())
@@ -238,28 +229,49 @@ impl Engine {
         {
             let contract = self.validated_contract(call)?.into_owned();
             let role = CallRole::of(batch.spawn, position);
+            let under = self.position_frame(&final_views, call, role, batch.occurrence.as_ref(), &advance, act)?;
             let raw = match check::evaluate(
                 &contract,
                 &final_views,
                 call,
                 &CallStage::default(),
                 role,
-                &self.context(under),
+                &self.context(&under),
             )? {
                 CheckOutcome::Block(raw) => raw,
                 CheckOutcome::Allow => {
                     unreachable!("an in-batch release only ever adds gaps to a refused sibling's block")
                 }
             };
-            refused.push((position, call, contract, raw, role));
+            refused.push(Refused {
+                position,
+                call,
+                contract,
+                raw,
+                role,
+                under,
+            });
         }
+        // Every refused position's asks at once, each judged under its own frame.
         let block_stage: Vec<SymbolicAtom> = refused
             .iter()
-            .flat_map(|(_, _, contract, raw, _)| plan::block_atoms(&self.registry, contract, raw))
+            .flat_map(|refused| {
+                plan::block_atoms(&self.registry, &refused.contract, &refused.raw)
+                    .into_iter()
+                    .filter(|atom| !refused.under.expansions.settled(atom))
+            })
             .collect();
-        require_atoms(under, block_stage)?;
+        require_atoms(act, block_stage)?;
         let mut blocked = Vec::new();
-        for (position, call, contract, raw, role) in refused {
+        for Refused {
+            position,
+            call,
+            contract,
+            raw,
+            role,
+            under,
+        } in refused
+        {
             let subject = composing.subject(position);
             let (block, opened_offers) = self.surface_call_block(
                 &final_views,
@@ -277,13 +289,13 @@ impl Engine {
                     role,
                     declaring: plan::Declaring::after(role, &final_views, call, batch.occurrence.as_ref(), &advance),
                 },
-                under,
+                &under,
             )?;
+            // A frame read on behalf of this act; its operation-scope justification counts them.
+            act.absorb(&under);
             facts.extend(opened_offers);
             blocked.push(block);
         }
-        // The frame read on behalf of this act; its operation-scope justification counts them.
-        act.absorb(under);
         let decided = self.declaring(
             view.family(),
             crate::basis::DecidedAct::Proposals(batch.id.clone()),
@@ -446,6 +458,30 @@ impl Engine {
             .collect()
     }
 
+    /// The evidence a refused position is re-checked, planned and surfaced under. The declaration
+    /// of a marked spawn standing for it once `advance` applies is a partial approval, spent
+    /// together with the approval of the spawn's remaining gaps, which carries it. So while it
+    /// stands it frames the position: its pins answer the keys they pin and `act` only the rest,
+    /// nothing asks a fresh answer for a pinned key, and the offers opened there pin what the
+    /// declaration does. Every other position reads `act`; any other approval contributes nothing
+    /// unless spent.
+    fn position_frame<'a>(
+        &self,
+        views: &Views,
+        call: &ResolvedCall,
+        role: CallRole,
+        occurrence: Option<&crate::value::CallOccurrence>,
+        advance: &crate::basis::BasisAdvance,
+        act: &'a ActEvidence,
+    ) -> Result<Cow<'a, ActEvidence>, TransitionError> {
+        Ok(
+            match plan::standing_declaration(role, views, call, occurrence, advance) {
+                Some(declaration) => Cow::Owned(act.probe(&declaration.evidence, self.registry.audience())?),
+                None => Cow::Borrowed(act),
+            },
+        )
+    }
+
     fn decided_follow_up(
         &self,
         views: &Views,
@@ -467,6 +503,17 @@ impl Engine {
             .map(|(position, call)| {
                 let subject = composing.subject(position);
                 let under = act.overlay(views.candidate_evidence(&subject), self.registry.audience())?;
+                // A repeat answers as the decision did, within the frame it was planned under.
+                let under = self
+                    .position_frame(
+                        views,
+                        call,
+                        CallRole::of(batch.spawn, position),
+                        batch.occurrence.as_ref(),
+                        &crate::basis::BasisAdvance::default(),
+                        &under,
+                    )?
+                    .into_owned();
                 Ok((views.standing_call(&subject).unwrap_or(call), under))
             })
             .collect::<Result<_, TransitionError>>()?;
@@ -530,6 +577,16 @@ impl Engine {
             settled,
         })
     }
+}
+
+/// A position composition refused, as its block is planned: judged under its frame.
+struct Refused<'p, 'a> {
+    position: usize,
+    call: &'p ResolvedCall,
+    contract: ToolAnnotation,
+    raw: RawBlock,
+    role: CallRole,
+    under: Cow<'a, ActEvidence>,
 }
 
 /// The calls `recorded` holds, when `batch` names exactly them — tool and canonical arguments at

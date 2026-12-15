@@ -142,7 +142,7 @@ pub(crate) fn compose_batch<'a>(
     owned: &impl Fn(&Views, &ResolvedCall) -> Option<crate::value::OfferId>,
     stands_at: &impl Fn(&Views, &crate::basis::SubjectKey, crate::basis::SubjectGeneration) -> bool,
     act: &ActEvidence,
-) -> Result<Composed, ComposeRefusal> {
+) -> Result<Vec<Option<SiblingRelease>>, ComposeRefusal> {
     let trajectory = batch.trajectory;
     let mut needed: Vec<SymbolicAtom> = Vec::new();
     // Only a batch of one call spends an approval; the spend reads under the approval's pins.
@@ -167,7 +167,6 @@ pub(crate) fn compose_batch<'a>(
             needed,
         }));
     }
-    let frame = spend.as_ref().filter(|spend| spend.frames()).map(|spend| &spend.under);
     let mut composed = Vec::with_capacity(proposals.len());
     // Whether any earlier sibling was refused, and so will be re-planned against the final state.
     let mut refused = false;
@@ -211,19 +210,15 @@ pub(crate) fn compose_batch<'a>(
                     })
                     .collect(),
             };
-            // A standing approval is spent first, at exactly the stage it was judged at and under
-            // its own pins: whether it stands never depends on fresh answers for the keys it
-            // pinned, so none are asked. Only where none is spent is the call judged plainly,
-            // under the act's own evidence, which no other approval's pins reach, or within the
-            // frame of its current declaration.
-            let spent = match &spend {
+            // A standing approval is spent, at exactly the stage it was judged at and under its
+            // own pins: whether it stands never depends on fresh answers for the keys it pinned,
+            // so none are asked. A declaration that does not release its marked spawn alone
+            // leaves nothing to clear plainly. Only where nothing is spent is the call judged
+            // plainly, under the act's own evidence, which no approval's pins reach.
+            let chosen = match &spend {
                 Some(spend) => spend.release(registry, &contract, &views, call, role)?,
-                None => None,
-            };
-            let chosen = match spent {
-                Some(spent) => Some(spent),
                 None => {
-                    let context = membership_context(registry, frame.unwrap_or(act));
+                    let context = membership_context(registry, act);
                     let clears = |stage: &CallStage| {
                         check::evaluate(&contract, &views, call, stage, role, &context)
                             .map(|outcome| matches!(outcome, CheckOutcome::Allow))
@@ -315,24 +310,7 @@ pub(crate) fn compose_batch<'a>(
         }
         composed.push(Some(release));
     }
-    Ok(Composed {
-        releases: composed,
-        frame: spend.filter(Spend::frames).map(|spend| spend.under),
-    })
-}
-
-/// What a batch's composition decided: each position's release, `None` where refused, and the
-/// frame a refused call of a single-call batch is planned within.
-pub(crate) struct Composed {
-    pub(crate) releases: Vec<Option<SiblingRelease>>,
-    frame: Option<ActEvidence>,
-}
-
-impl Composed {
-    /// The evidence a refused call is planned under: the one it was judged under.
-    pub(crate) fn planned_under<'a>(&'a self, act: &'a ActEvidence) -> &'a ActEvidence {
-        self.frame.as_ref().unwrap_or(act)
-    }
+    Ok(composed)
 }
 
 /// What one call releases on: the act alone, taking the candidate that cleared it if any, or a
@@ -419,24 +397,11 @@ impl Spend {
         };
         Ok(releases.then_some(Release::Spent(self)))
     }
-
-    /// A current declaration of a marked spawn is a partial approval, spent together with the
-    /// approval of the spawn's remaining gaps, which carries it. So while it is current it frames
-    /// that spawn: where it does not release the spawn alone, the remaining block is judged and
-    /// planned under its pins, no fresh answer is asked for a key they pin, and the gap offer
-    /// opened there pins what the declaration does. Any other approval contributes nothing
-    /// unless spent.
-    fn frames(&self) -> bool {
-        match self.judged {
-            Judged::DeclarationOnly => true,
-            Judged::Stands { .. } => false,
-        }
-    }
 }
 
 /// The approval a single-call batch spends, if one stands: the first standing approval that
-/// covers gaps, a declaration alone otherwise. Only the spent approval's pins, or a current
-/// declaration's, reach the act; one that does not stand contributes nothing. Asks the judgments read are added to `needed`.
+/// covers gaps, a declaration alone otherwise. Only the spent approval's pins reach the act;
+/// one that does not stand contributes nothing. Asks the judgments read are added to `needed`.
 #[allow(clippy::too_many_arguments)]
 fn prepared_spend(
     registry: &Registry,

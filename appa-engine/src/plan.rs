@@ -698,15 +698,28 @@ impl Declaring {
         advance: &crate::basis::BasisAdvance,
     ) -> Declaring {
         match role {
-            CallRole::MarkedSpawn(class)
-                if views
-                    .declaration_after(call, class.deferral, occurrence, advance)
-                    .is_none() =>
-            {
+            CallRole::MarkedSpawn(class) if standing_declaration(role, views, call, occurrence, advance).is_none() => {
                 Declaring::Separately(class.kind)
             }
             CallRole::MarkedSpawn(_) | CallRole::Ordinary => Declaring::No,
         }
+    }
+}
+
+/// The declaration that stands for a marked spawn's position once `advance` has applied, the
+/// one its plans are made beside. `None` for an ordinary call.
+pub(crate) fn standing_declaration<'v>(
+    role: CallRole,
+    views: &'v Views,
+    call: &ResolvedCall,
+    occurrence: Option<&crate::value::CallOccurrence>,
+    advance: &crate::basis::BasisAdvance,
+) -> Option<&'v crate::projection::PreparedApproval> {
+    match role {
+        CallRole::MarkedSpawn(class) => views
+            .declaration_after(call, class.deferral, occurrence, advance)
+            .map(|(_, declaration)| declaration),
+        CallRole::Ordinary => None,
     }
 }
 
