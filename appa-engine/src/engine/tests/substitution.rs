@@ -1249,16 +1249,7 @@ fn a_hop_offered_beside_an_unanswered_comparison_replays_as_recorded() {
 /// `post` requires `@team` and `@leads`; the officer can cover any recipient and `redact`
 /// relabels the arguments from alice to alice and carol.
 fn team_posting_engine() -> Engine {
-    let group = |name: &str| {
-        AudienceRequirement::Includes(RecipientSpec::Static(DeclaredAudience::Union(
-            crate::label::Clause::new(
-                [],
-                [crate::label::GroupRef::Named(crate::names::GroupName::new(name))],
-                [],
-            )
-            .expect("a group clause"),
-        )))
-    };
+    let group = |name: &str| AudienceRequirement::Includes(RecipientSpec::Static(group_audience(name)));
     let mut post = post_tool("post", vec![crate::names::TagName::new("outbound")]);
     post.requires.label.audience = vec![group("team"), group("leads")];
     open_engine_at(
@@ -1300,7 +1291,8 @@ fn team_posting_engine() -> Engine {
 /// carol. Once dave joined `@team`, a hop stages the same post at alice and carol: it clears
 /// `@leads` and still blocks on dave. Retrying the post reads both groups as they stand now:
 /// the approval's pins, under which the staged post would clear, release nothing they are not
-/// spent on.
+/// spent on. Answered with `@team` back to alice, the staged post clears as a plain release: it
+/// takes the derivation, pins only the fresh answers and leaves the approval unspent.
 #[test]
 fn a_standing_approval_lends_its_pins_to_no_release_that_does_not_spend_it() {
     let e = team_posting_engine();
@@ -1354,9 +1346,45 @@ fn a_standing_approval_lends_its_pins_to_no_release_that_does_not_spend_it() {
     let log = [log, appended_facts(hopped)].concat();
 
     assert_eq!(
-        proposed_with(&e, &log, "b3", nonce(), derived, Default::default()).map(|decision| decision.follow_up),
+        proposed_with(&e, &log, "b3", nonce(), derived.clone(), Default::default()).map(|decision| decision.follow_up),
         Err(TransitionError::MembershipNeeded {
             needed: vec![group_atom("leads"), group_atom("team")]
         })
     );
+
+    let staged = log
+        .iter()
+        .rev()
+        .find_map(|fact| match fact {
+            Fact::CandidateDerived { subject, .. } => Some(subject.clone()),
+            _ => None,
+        })
+        .expect("the hop staged the post");
+    let fresh = team(&["alice"]);
+    let released = appended_facts(
+        proposed_with(&e, &log, "b3", nonce(), derived, fresh.clone()).expect("the answered retry decides"),
+    );
+    assert!(released.iter().any(|fact| matches!(
+        fact,
+        Fact::CandidateConsumed { subject, .. } if *subject == staged
+    )));
+    assert!(
+        !released
+            .iter()
+            .any(|fact| matches!(fact, Fact::CallApprovalConsumed { .. }))
+    );
+    let pinned = released
+        .iter()
+        .find_map(|fact| match fact {
+            Fact::DispatchOpened { evidence, .. } => Some(evidence),
+            _ => None,
+        })
+        .expect("the post opens");
+    assert!(pinned.contains(&fresh));
+    assert!(
+        !pinned.contains(&team(&["alice", "carol"])),
+        "the approval's pins stay out"
+    );
+    let log = [log, released].concat();
+    assert_eq!(e.validate_replay(&log), Ok(()));
 }
