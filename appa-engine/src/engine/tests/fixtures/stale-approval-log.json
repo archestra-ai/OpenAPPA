@@ -1,0 +1,218 @@
+[
+  {
+    "TrajectoryOpened": {
+      "trajectory": "t",
+      "profile": {
+        "starting_label": {
+          "trust": 0,
+          "audience": [
+            {
+              "readers": [
+                "alice@corp.com"
+              ]
+            }
+          ]
+        },
+        "context_control": true,
+        "dispatch": "enforced",
+        "executor_exceptions": {},
+        "confined_results": [
+          "get_ticket",
+          "spawn"
+        ],
+        "provider_surfaces": {},
+        "binding": "harness"
+      },
+      "policy_file_key": "823412d1eacb67956220e532959f0104603057c88704863ca38e7cd188fda812",
+      "deployment": "default",
+      "revision": 1,
+      "principal": "alice@corp.com"
+    }
+  },
+  {
+    "BasisAdvanced": {
+      "trajectory": "t",
+      "act": {
+        "Proposals": "b1"
+      },
+      "advance": {
+        "family": false,
+        "flows": [],
+        "subjects": []
+      },
+      "revision": 1
+    }
+  },
+  {
+    "ProposalBatchDecided": {
+      "trajectory": "t",
+      "batch": "b1",
+      "proposals": [
+        {
+          "tool": "get_ticket",
+          "arguments": "{}",
+          "annotation": null
+        }
+      ],
+      "spawn": null,
+      "released": []
+    }
+  },
+  {
+    "OfferOpened": {
+      "trajectory": "t",
+      "offer": "d867dfe0ca6e0494c15e72690a7814e5872424279ac1b58f5c82a6eb3621936e",
+      "block": "92f9f54113baa8f03ae3117fe9bf6e55ae879a56a3e1d5fa24ded6bfc6412553",
+      "act": {
+        "Proposals": "b1"
+      },
+      "call": "eb35e8248ce64163999d1c98a27ff59c06938bd8d0c6b932f00459ccc3a3dd98",
+      "subject": {
+        "Call": {
+          "trajectory": "t",
+          "batch": "b1",
+          "position": 0
+        }
+      },
+      "plan": {
+        "id": 0,
+        "steps": [
+          {
+            "Accept": {
+              "from": {
+                "trust": 0,
+                "audience": [
+                  {
+                    "readers": [
+                      "alice@corp.com"
+                    ]
+                  }
+                ]
+              },
+              "to": {
+                "trust": 0,
+                "audience": [
+                  {}
+                ]
+              }
+            }
+          },
+          {
+            "Authorize": "officer"
+          }
+        ],
+        "required": [
+          {
+            "authority": "officer",
+            "covers": [
+              {
+                "TrustFloor": {
+                  "required": 1,
+                  "actual": 0
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "basis": {
+        "family": 0,
+        "flow": 0,
+        "subject": 0
+      }
+    }
+  },
+  {
+    "BasisAdvanced": {
+      "trajectory": "t",
+      "act": {
+        "Offer": "d867dfe0ca6e0494c15e72690a7814e5872424279ac1b58f5c82a6eb3621936e"
+      },
+      "advance": {
+        "family": false,
+        "flows": [],
+        "subjects": [
+          {
+            "Call": {
+              "trajectory": "t",
+              "batch": "b1",
+              "position": 0
+            }
+          }
+        ]
+      },
+      "revision": 1
+    }
+  },
+  {
+    "OfferAccepted": {
+      "trajectory": "t",
+      "offer": "d867dfe0ca6e0494c15e72690a7814e5872424279ac1b58f5c82a6eb3621936e",
+      "initiator": "agent"
+    }
+  },
+  {
+    "CallApproved": {
+      "trajectory": "t",
+      "offer": "d867dfe0ca6e0494c15e72690a7814e5872424279ac1b58f5c82a6eb3621936e",
+      "call": {
+        "tool": "get_ticket",
+        "arguments": "{}",
+        "annotation": null
+      },
+      "plan": 0,
+      "acceptance": {
+        "from": {
+          "trust": 0,
+          "audience": [
+            {
+              "readers": [
+                "alice@corp.com"
+              ]
+            }
+          ]
+        },
+        "to": {
+          "trust": 0,
+          "audience": [
+            {}
+          ]
+        }
+      },
+      "rulings": [
+        {
+          "offer": "d867dfe0ca6e0494c15e72690a7814e5872424279ac1b58f5c82a6eb3621936e",
+          "authority": "officer",
+          "covers": [
+            {
+              "TrustFloor": {
+                "required": 1,
+                "actual": 0
+              }
+            }
+          ],
+          "reviewed": {
+            "tool": "get_ticket",
+            "trajectory_label": {
+              "trust": 0,
+              "audience": [
+                {
+                  "readers": [
+                    "alice@corp.com"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "output": null,
+      "return_policy": null,
+      "basis": {
+        "family": 0,
+        "flow": 0,
+        "subject": 0
+      }
+    }
+  }
+]

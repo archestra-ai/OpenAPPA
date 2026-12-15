@@ -1134,6 +1134,7 @@ fn enumerate_assignments(
 /// residual its relabel cannot shed. These choices are mutually exclusive. A block with no
 /// narrowing settles nothing. The settlement carries *what* is settled; [`enumerate_plans`]
 /// composes it into the canonical step order.
+#[derive(PartialEq)]
 enum NarrowingSettlement {
     Nothing,
     Accept(Narrowing),
@@ -1178,6 +1179,41 @@ fn narrowing_remedies(
         settlements.push(NarrowingSettlement::Sanitize(sanitizer.name.clone()));
     }
     settlements
+}
+
+/// Is a prepared approval's settlement of the call's narrowing — its acceptance, or the output
+/// remedy it binds — one the current rules offer for `narrowing` now? An undecided offer is no
+/// settlement: the approval is not spent on it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn settles_narrowing(
+    registry: &Registry,
+    views: &Views,
+    contract: &ToolAnnotation,
+    call: &ResolvedCall,
+    narrowing: Option<&Narrowing>,
+    acceptance: Option<&Narrowing>,
+    output: Option<&OutputRemedy>,
+    context: &MembershipContext<'_>,
+) -> bool {
+    let settlement = match (acceptance, output) {
+        (None, None) => NarrowingSettlement::Nothing,
+        (Some(accepted), None) => NarrowingSettlement::Accept(accepted.clone()),
+        (None, Some(OutputRemedy::Withhold)) => NarrowingSettlement::Withhold,
+        (None, Some(OutputRemedy::Sanitize(sanitizer))) => NarrowingSettlement::Sanitize(sanitizer.clone()),
+        (Some(_), Some(_)) => return false,
+    };
+    let mut needs = NeededAtoms::default();
+    let offered = narrowing_remedies(
+        registry,
+        &views.current_label(),
+        contract,
+        &call.output_label(contract),
+        narrowing,
+        floor_of(registry, views).as_ref(),
+        context,
+        &mut needs,
+    );
+    needs.refuse_if_any().is_ok() && offered.contains(&settlement)
 }
 
 /// Every input-substitution progress hop this call stage offers, in registry name order. A
@@ -1690,10 +1726,9 @@ pub(crate) fn block_atoms(registry: &Registry, contract: &ToolAnnotation, raw: &
     }
 }
 
-/// The atoms any planner's gate may have asked for this block, a hard one included.
-/// Replay counts them as asked, so a log whose act gathered a blocked call's mandates
-/// still settles.
-pub(crate) fn gate_atoms(registry: &Registry, contract: &ToolAnnotation, raw: &RawBlock) -> Vec<SymbolicAtom> {
+/// The atoms the gate asks for a block that is not hard: each in-scope authority's mandate
+/// over its gaps.
+fn gate_atoms(registry: &Registry, contract: &ToolAnnotation, raw: &RawBlock) -> Vec<SymbolicAtom> {
     let providers = registry.audience().providers();
     let mut atoms: Vec<SymbolicAtom> = Vec::new();
     let has = |wanted: fn(&Gap) -> bool| raw.requirement_gaps.iter().any(wanted);

@@ -1,15 +1,15 @@
 use super::*;
 
+/// The records a spent approval lands on its dispatch. `contribution` is what its bound output
+/// sanitizer derives for the result now; the spend gate admits a sanitizing approval only where
+/// it derives one, and the seal refuses a landing that departs from the approval.
 fn approved_release(
-    registry: &Registry,
-    contract: &ToolAnnotation,
-    output: &Label,
     trajectory: &TrajectoryId,
     dispatch: &DispatchId,
     approval: &crate::projection::PreparedApproval,
+    contribution: Option<&Label>,
     act: &ActEvidence,
 ) -> Vec<Fact> {
-    let context = membership_context(registry, act);
     let mut facts = Vec::new();
     if let Some(narrowing) = &approval.acceptance {
         facts.push(Fact::Acceptance {
@@ -35,16 +35,14 @@ fn approved_release(
             plan: approval.plan,
         }),
         Some(crate::plan::OutputRemedy::Sanitize(sanitizer)) => {
-            facts.push(Fact::OutputSanitizerBound {
+            facts.extend(contribution.map(|contribution| Fact::OutputSanitizerBound {
                 trajectory: trajectory.clone(),
                 dispatch: dispatch.clone(),
                 plan: approval.plan,
                 sanitizer: sanitizer.clone(),
-                contribution: crate::plan::bound_contribution(registry, contract, output, sanitizer, &context)
-                    .expect("the compose gate answers a spent approval's sanitizer atoms")
-                    .expect("a prepared approval binds an output sanitizer enumeration found applicable"),
+                contribution: contribution.clone(),
                 evidence: act.pinned().clone(),
-            });
+            }));
         }
         None => {}
     }
@@ -153,16 +151,20 @@ pub(crate) fn compose_batch<'a>(
     let singleton = proposals.len() == 1;
     let mut needed: Vec<SymbolicAtom> = Vec::new();
     // Owned only where a spent approval overlays its pins; every other sibling reads the act's.
-    let mut per_call: Vec<(std::borrow::Cow<'_, ActEvidence>, Option<crate::value::OfferId>)> =
-        Vec::with_capacity(proposals.len());
+    // Beside it, what the approval's bound output sanitizer derives for the result, where it does.
+    let mut per_call: Vec<(
+        std::borrow::Cow<'_, ActEvidence>,
+        Option<crate::value::OfferId>,
+        Option<Label>,
+    )> = Vec::with_capacity(proposals.len());
     {
         let views = working.view(trajectory);
         for (position, call) in proposals.iter().enumerate() {
-            if contract_for_call(registry, call).is_err() {
+            let Ok(contract) = contract_for_call(registry, call) else {
                 // Reported as malformed by the composition below, at its position.
-                per_call.push((std::borrow::Cow::Borrowed(act), None));
+                per_call.push((std::borrow::Cow::Borrowed(act), None, None));
                 continue;
-            }
+            };
             // An approval declaring a child's return policy spends only at the marked spawn's
             // position, and one declaring none only at an ordinary one.
             let proposing = CallRole::of(spawn, position);
@@ -215,14 +217,27 @@ pub(crate) fn compose_batch<'a>(
             // The check's own reads surface from its three-valued evaluation below — asking
             // by the label's actual state, not the contract's whole vocabulary. Only a spent
             // approval's consumption reads atoms the evaluation never touches.
+            let mut contribution = None;
             if let Some(prepared) = spends.and_then(|offer| views.approval(&offer)) {
                 needed.extend(
                     approval_atoms(registry, prepared)
                         .into_iter()
                         .filter(|atom| !under.expansions.settled(atom)),
                 );
+                if let Some(crate::plan::OutputRemedy::Sanitize(sanitizer)) = &prepared.output {
+                    match crate::plan::bound_contribution(
+                        registry,
+                        &contract,
+                        &call.output_label(&contract),
+                        sanitizer,
+                        &membership_context(registry, &under),
+                    ) {
+                        Ok(derived) => contribution = derived,
+                        Err(asked) => needed.extend(asked.needed),
+                    }
+                }
             }
-            per_call.push((under, spends));
+            per_call.push((under, spends, contribution));
         }
     }
     if !needed.is_empty() {
@@ -240,7 +255,7 @@ pub(crate) fn compose_batch<'a>(
     // so two identical proposals would otherwise both stand on it.
     let mut taken: std::collections::BTreeSet<crate::basis::SubjectKey> = std::collections::BTreeSet::new();
     for (position, call) in proposals.iter().enumerate() {
-        let (under, spends) = &per_call[position];
+        let (under, spends, contribution) = &per_call[position];
         let release = {
             let views = working.view(trajectory);
             let malformed = ComposeRefusal::Malformed;
@@ -299,10 +314,51 @@ pub(crate) fn compose_batch<'a>(
                     }
                 }
             };
-            // A declaration alone covers no gap and settles no narrowing.
+            // Spending an approval is a decision of this build, whichever build prepared it. The
+            // approval answers the call as its offer posed it, at that offer's stage: it releases
+            // only where its rulings cover every gap the check raises there now and its
+            // settlement is one the current rules offer for the narrowing. A declaration alone
+            // covers no gap and settles no narrowing.
             let covers = |raw: &crate::check::RawBlock, offer: &crate::value::OfferId| {
-                views.approval(offer).is_some_and(|prepared| !prepared.declares_only())
-                    || (raw.requirement_gaps.is_empty() && raw.narrowing.is_none())
+                let Some(prepared) = views.approval(offer) else {
+                    return false;
+                };
+                if prepared.declares_only() {
+                    return raw.requirement_gaps.is_empty() && raw.narrowing.is_none();
+                }
+                let Some(posed) = views.offer(offer).map(|recorded| &recorded.subject) else {
+                    return false;
+                };
+                let stage = views.call_stage(posed);
+                let raised = match check::evaluate(&contract, &views, call, &stage, views.call_role(posed), &context) {
+                    Ok(CheckOutcome::Allow) => return true,
+                    Ok(CheckOutcome::Block(raised)) => raised,
+                    // An answer the act did not carry covers nothing: the call stays blocked.
+                    Err(_) => return false,
+                };
+                crate::execute::rulings_cover(
+                    registry,
+                    &contract,
+                    &raised,
+                    prepared
+                        .rulings
+                        .iter()
+                        .map(|given| (&given.authority, given.covers.as_slice())),
+                    &context,
+                )
+                .is_ok()
+                    && crate::plan::settles_narrowing(
+                        registry,
+                        &views,
+                        &contract,
+                        call,
+                        raised.narrowing.as_ref(),
+                        prepared.acceptance.as_ref(),
+                        prepared.output.as_ref(),
+                        &context,
+                    )
+                    && (!matches!(prepared.output, Some(crate::plan::OutputRemedy::Sanitize(_)))
+                        || contribution.is_some())
             };
             let consumes = match &outcome {
                 CheckOutcome::Allow => None,
@@ -336,12 +392,10 @@ pub(crate) fn compose_batch<'a>(
                     dispatch: dispatch.clone(),
                 });
                 facts.extend(approved_release(
-                    registry,
-                    &contract,
-                    &call.output_label(&contract),
                     trajectory,
                     &dispatch,
                     &prepared,
+                    contribution.as_ref(),
                     under,
                 ));
             }
@@ -383,7 +437,7 @@ pub(crate) fn compose_batch<'a>(
     }
     // A spent approval's overlay context read on behalf of this act; the act's
     // operation-scope justification must count those asks.
-    for (under, _) in &per_call {
+    for (under, _, _) in &per_call {
         if let std::borrow::Cow::Owned(under) = under {
             act.absorb(under);
         }

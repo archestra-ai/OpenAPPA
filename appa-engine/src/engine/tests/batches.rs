@@ -1218,3 +1218,42 @@ fn a_batch_admits_every_result_it_exposed() {
         Err(TransitionRefusal::ForeignAdmission)
     );
 }
+
+/// Two identical calls of one batch can be decided apart: the marked one blocks as an
+/// undeclared spawn while its unmarked twin releases. A repeat answers each position with
+/// what its own position decided, never the twin's dispatch twice.
+#[test]
+fn a_repeat_answers_identical_siblings_by_their_own_positions() {
+    let e = engine(vec![]);
+    let log = vec![opened(&e)];
+    let twins = || {
+        EngineEvent::Proposals(ProposalBatch {
+            occurrence: None,
+            id: crate::transition::ProposalBatchId::new("b1"),
+            trajectory: traj(),
+            provider_results: Vec::new(),
+            proposals: vec![raw(&call("spawn", json!({}))), raw(&call("spawn", json!({})))],
+            spawn: Some(crate::transition::SpawnMark::at(0)),
+            offer_nonce: nonce(),
+            evidence: Vec::new(),
+            audience: crate::audience::AudienceEvidence::default(),
+        })
+    };
+    let first = e.handle(&viewing(&e, &log), twins()).expect("the batch decides");
+    let (released, blocked) = answered(&first);
+    assert_eq!((released.len(), blocked.len()), (1, 1));
+    let ran = released[0].dispatch.clone();
+    let log = [log, appended_facts(first)].concat();
+
+    let repeat = e.handle(&viewing(&e, &log), twins()).expect("the repeat answers");
+    assert!(repeat.append.is_none(), "a repeat appends nothing");
+    let (released, blocked) = answered(&repeat);
+    assert_eq!(
+        released
+            .iter()
+            .map(|release| release.dispatch.clone())
+            .collect::<Vec<_>>(),
+        [ran]
+    );
+    assert_eq!(blocked.len(), 1);
+}

@@ -2372,3 +2372,89 @@ fn a_release_an_earlier_build_recorded_stays_released_and_the_next_proposal_is_j
     )));
     assert_eq!(e.validate_replay(&[recorded, decided].concat()), Ok(()));
 }
+
+/// The engine of the stale-approval fixture: `get_ticket` needs trusted input and, now that an
+/// unsourced `internal` no longer answers as the principal, an `internal` recipient the session
+/// cannot show. Only the trust gap has an authority.
+fn stale_approval_engine() -> Engine {
+    let mut ticket_tool = crm_tool();
+    ticket_tool.requires.label.audience = vec![AudienceRequirement::Includes(RecipientSpec::Static(chain_audience(
+        crate::label::ChainAudience::Internal,
+    )))];
+    let officer = crate::authority::Authority {
+        except: Vec::new(),
+        name: AuthorityName::new("officer"),
+        mandate: crate::authority::Mandate {
+            trust_ceiling: Some(TRUSTED),
+            ..crate::authority::Mandate::default()
+        },
+        scope: crate::authority::Scope::default(),
+        hint: None,
+    };
+    open_engine_at(
+        RegistryConfig {
+            authorities: vec![officer],
+            ..test_config(vec![ticket_tool])
+        },
+        Label::new(SUSPICIOUS, Audience::restricted([corp_reader("alice")])),
+    )
+}
+
+/// An approval an earlier build prepared reads as recorded, but spending it on a new proposal
+/// is a new decision: the signoff covers only the trust gap, so the recipient gap this build
+/// raises keeps the call blocked.
+#[test]
+fn an_approval_an_earlier_build_prepared_spends_only_where_it_covers_the_block_raised_now() {
+    let e = stale_approval_engine();
+    let recorded: Vec<Fact> = serde_json::from_str(include_str!("fixtures/stale-approval-log.json"))
+        .expect("a log recorded before the fix decodes");
+    assert_eq!(e.validate_replay(&recorded), Ok(()));
+    let decided = e
+        .handle(
+            &viewing(&e, &recorded),
+            batch("b2", vec![], vec![raw(&call("get_ticket", json!({})))]),
+        )
+        .expect("the next batch decides");
+    assert!(
+        matches!(answered(&decided), ([], [_])),
+        "the stale approval does not release the call"
+    );
+    let facts = appended_facts(decided);
+    assert!(
+        !facts
+            .iter()
+            .any(|fact| matches!(fact, Fact::CallApprovalConsumed { .. }))
+    );
+    assert_eq!(e.validate_replay(&[recorded, facts].concat()), Ok(()));
+}
+
+/// An output-sanitizer approval an earlier build prepared while an unsourced `internal`
+/// answered as the principal. This build cannot apply `mask`'s `from` any more, so the
+/// approval lands nothing it could bind: it is not spent, and the call blocks again.
+#[test]
+fn an_output_sanitizer_approval_that_no_longer_applies_is_not_spent() {
+    let e = open_engine_at(
+        masking_config(chain_audience(crate::label::ChainAudience::Internal), &[]),
+        internal_session(),
+    );
+    let recorded: Vec<Fact> = serde_json::from_str(include_str!("fixtures/stale-sanitizer-approval-log.json"))
+        .expect("a log recorded before the fix decodes");
+    assert_eq!(e.validate_replay(&recorded), Ok(()));
+    let decided = e
+        .handle(
+            &viewing(&e, &recorded),
+            batch("san-release", vec![], vec![raw(&call("read", json!({})))]),
+        )
+        .expect("the next batch decides");
+    assert!(
+        matches!(answered(&decided), ([], [_])),
+        "the stale approval does not release the call"
+    );
+    let facts = appended_facts(decided);
+    assert!(
+        !facts
+            .iter()
+            .any(|fact| matches!(fact, Fact::CallApprovalConsumed { .. }))
+    );
+    assert_eq!(e.validate_replay(&[recorded, facts].concat()), Ok(()));
+}
