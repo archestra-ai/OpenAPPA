@@ -1569,14 +1569,17 @@ fn a_gapped_spawn_declares_first_and_its_retry_asks_the_authority_for_the_gap_al
     assert_eq!(e.validate_replay(&[log, released].concat()), Ok(()));
 }
 
-/// A spawn whose gap is `@team`'s readers, which an officer may admit.
-fn team_gapped_spawn_engine() -> Engine {
+/// A spawn whose gap is `@team`'s readers, which an officer may admit, beside an unrelated
+/// `note` and `seen`, which commits an effect.
+fn team_gapped_config() -> RegistryConfig {
     let mut spawn = plain_tool("spawn");
     spawn.requires.label.audience = vec![AudienceRequirement::Includes(RecipientSpec::Static(group_audience(
         "team",
     )))];
     let mut cfg = returning_registry(vec![]);
-    cfg.tools = declared(vec![spawn, plain_tool("note")]);
+    let mut seen = plain_tool("seen");
+    seen.emits = EffectSet::new([EffectKind::new("k")]).unwrap();
+    cfg.tools = declared(vec![spawn, plain_tool("note"), seen]);
     cfg.audience = slack_groups(&["team"]);
     cfg.authorities = vec![crate::authority::Authority {
         except: Vec::new(),
@@ -1591,10 +1594,15 @@ fn team_gapped_spawn_engine() -> Engine {
         scope: crate::authority::Scope::default(),
         hint: None,
     }];
-    open_engine_at(
-        cfg,
-        Label::new(SUSPICIOUS, Audience::restricted([ReaderId::new("insider")])),
-    )
+    cfg
+}
+
+fn team_starting_label() -> Label {
+    Label::new(SUSPICIOUS, Audience::restricted([ReaderId::new("insider")]))
+}
+
+fn team_gapped_spawn_engine() -> Engine {
+    open_engine_at(team_gapped_config(), team_starting_label())
 }
 
 fn marked_under(id: &str, audience: crate::audience::AudienceEvidence) -> EngineEvent {
@@ -1877,6 +1885,89 @@ fn a_declaration_lapses_when_the_label_moves_before_the_spawn() {
             .all(|(_, plan)| plan.declares_only()),
         "the lapsed declaration is offered again"
     );
+}
+
+/// The team-gapped spawn with `seen` run by the provider.
+fn team_engine_with_provider_run() -> Engine {
+    let cfg = team_gapped_config();
+    let mut profile = crate::profile::ProfileDeclaration {
+        starting_label: team_starting_label(),
+        ..crate::profile::covering_declaration(&cfg)
+    };
+    profile
+        .executor_exceptions
+        .insert(ToolName::new("seen"), crate::profile::ExecutorClass::ProviderRun);
+    profile.confined_results.remove(&ToolName::new("seen"));
+    placed(
+        Engine::open(DeploymentPolicy {
+            registry: cfg,
+            planner_cap: crate::registry::PlannerCap::default(),
+            profile,
+        })
+        .unwrap(),
+    )
+}
+
+/// A framed retry is read from its record: an unrelated admission that lapses its declaration
+/// before the identical batch repeats leaves the repeat answering under the pins its block
+/// recorded, asking nothing. The admission moved the family, so the gap offer itself is stale
+/// and the repeat holds no live offer.
+#[test]
+fn a_framed_repeat_after_its_declaration_lapses_answers_from_its_record() {
+    let e = team_engine_with_provider_run();
+    let log = declared_under_partner(&e);
+    let first = e
+        .handle(&viewing(&e, &log), marked("team-2", "spawn"))
+        .expect("the retry is framed");
+    assert!(matches!(answered(&first), ([], [blocked]) if !blocked.offers.is_empty()));
+    let log = [log, appended_facts(first)].concat();
+    let admitted = appended_facts(
+        e.handle(
+            &viewing(&e, &log),
+            batch("seen-1", vec![exposed("seen", "result")], Vec::new()),
+        )
+        .expect("the admission decides"),
+    );
+    let log = [log, admitted].concat();
+    let repeated = e
+        .handle(&viewing(&e, &log), marked("team-2", "spawn"))
+        .expect("the repeat answers from its record, asking nothing");
+    assert!(repeated.append.is_none());
+    assert!(matches!(answered(&repeated), ([], [blocked]) if blocked.offers.is_empty()));
+}
+
+/// Recovery routes for a framed position read its offer's pins over its batch's, so the
+/// sibling's roster in the batch evidence does not contradict them.
+#[test]
+fn recovery_routes_for_a_framed_position_read_its_offers_pins() {
+    let e = team_gapped_spawn_engine();
+    let log = declared_under_partner(&e);
+    let pair = EngineEvent::Proposals(ProposalBatch {
+        occurrence: None,
+        id: crate::transition::ProposalBatchId::new("pair"),
+        trajectory: traj(),
+        provider_results: Vec::new(),
+        proposals: vec![raw(&call("spawn", json!({}))); 2],
+        spawn: Some(crate::transition::SpawnMark::at(0)),
+        offer_nonce: nonce(),
+        evidence: Vec::new(),
+        audience: team_answered("carol"),
+    });
+    let log = [log.clone(), appended_facts(e.handle(&viewing(&e, &log), pair).unwrap())].concat();
+    let subject = crate::basis::SubjectKey::Call {
+        trajectory: traj(),
+        batch: crate::transition::ProposalBatchId::new("pair"),
+        position: 0,
+    };
+    let routes = e
+        .recovery_routes(
+            &viewing(&e, &log),
+            &subject,
+            &Default::default(),
+            crate::route::RouteDepth::ONE,
+        )
+        .expect("the position's records answer its membership");
+    assert!(!routes.is_empty(), "the surfaced plan is a route");
 }
 
 /// A provider-run result committing an effect in the spawn's own retry stales its declaration

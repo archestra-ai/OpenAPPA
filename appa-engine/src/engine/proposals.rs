@@ -229,7 +229,15 @@ impl Engine {
         {
             let contract = self.validated_contract(call)?.into_owned();
             let role = CallRole::of(batch.spawn, position);
-            let under = self.position_frame(&final_views, call, role, batch.occurrence.as_ref(), &advance, act)?;
+            let under = self.position_frame(
+                &final_views,
+                &composing.subject(position),
+                call,
+                role,
+                batch.occurrence.as_ref(),
+                &advance,
+                act,
+            )?;
             let raw = match check::evaluate(
                 &contract,
                 &final_views,
@@ -458,28 +466,39 @@ impl Engine {
             .collect()
     }
 
-    /// The evidence a refused position is re-checked, planned and surfaced under. The declaration
-    /// of a marked spawn standing for it once `advance` applies is a partial approval, spent
-    /// together with the approval of the spawn's remaining gaps, which carries it. So while it
-    /// stands it frames the position: its pins answer the keys they pin and `act` only the rest,
-    /// nothing asks a fresh answer for a pinned key, and the offers opened there pin what the
-    /// declaration does. Every other position reads `act`; any other approval contributes nothing
-    /// unless spent.
+    /// The evidence a refused position is re-checked, planned and surfaced under.
+    ///
+    /// A position already decided is read from its record: the pins its pending offer recorded,
+    /// its batch's answers beneath them, and `act`'s only for keys neither pins. Nothing about it
+    /// is derived again, so a declaration that has since lapsed or been spent changes nothing
+    /// its block already said.
+    ///
+    /// A position decided now is framed by the declaration of a marked spawn standing for it once
+    /// `advance` applies: a partial approval, spent together with the approval of the spawn's
+    /// remaining gaps, which carries it. Its pins answer the keys they pin and `act` only the
+    /// rest, nothing asks a fresh answer for a pinned key, and the offers opened there record
+    /// what the declaration pins. Every other position reads `act`; any other approval
+    /// contributes nothing unless spent.
+    #[allow(clippy::too_many_arguments)]
     fn position_frame<'a>(
         &self,
         views: &Views,
+        subject: &crate::basis::SubjectKey,
         call: &ResolvedCall,
         role: CallRole,
         occurrence: Option<&crate::value::CallOccurrence>,
         advance: &crate::basis::BasisAdvance,
         act: &'a ActEvidence,
     ) -> Result<Cow<'a, ActEvidence>, TransitionError> {
-        Ok(
-            match plan::standing_declaration(role, views, call, occurrence, advance) {
-                Some(declaration) => Cow::Owned(act.probe(&declaration.evidence, self.registry.audience())?),
-                None => Cow::Borrowed(act),
-            },
-        )
+        let pins = match views.recorded_frame(subject) {
+            Some(recorded) => Some(Cow::Owned(recorded)),
+            None => plan::standing_declaration(role, views, call, occurrence, advance)
+                .map(|declaration| Cow::Borrowed(&declaration.evidence)),
+        };
+        Ok(match pins {
+            Some(pins) => Cow::Owned(act.probe(&pins, self.registry.audience())?),
+            None => Cow::Borrowed(act),
+        })
     }
 
     fn decided_follow_up(
@@ -507,6 +526,7 @@ impl Engine {
                 let under = self
                     .position_frame(
                         views,
+                        &subject,
                         call,
                         CallRole::of(batch.spawn, position),
                         views.call_occurrence(&subject),

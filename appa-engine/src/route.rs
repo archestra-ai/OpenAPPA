@@ -241,15 +241,11 @@ impl BlockContext {
             .ok_or(RouteError::UnknownSubject)?
             .into_owned();
 
-        let mut evidence = answers.clone();
-        if let Some((_, offers)) = views.pending_block(subject) {
-            for (offer, _) in &offers {
-                if let Some(recorded) = views.offer(offer) {
-                    evidence = evidence.inheriting(&recorded.evidence)?;
-                }
-            }
-        }
-        evidence = evidence.inheriting(&decided.evidence)?;
+        // The position is read from its record; the caller answers only keys it leaves open.
+        let recorded = views
+            .recorded_frame(subject)
+            .unwrap_or_else(|| decided.evidence.clone());
+        let mut evidence = answers.inheriting(&recorded)?;
         // A candidate an input hop derived may stand under another contract than the proposal;
         // the atoms that contract reads were pinned by the hop.
         evidence = evidence.inheriting(views.candidate_evidence(subject))?;

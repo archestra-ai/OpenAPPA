@@ -1525,6 +1525,27 @@ impl<'a> Views<'a> {
     /// subject stands at now. An offer whose basis has moved is stale and never revives,
     /// so this is what a repeat of the same act is answered with — current guidance, derived from
     /// the facts rather than from anything the runtime remembered.
+    /// What a decided position was read under, as its records say: the pins its latest surfacing
+    /// recorded on its offers, pending or not, with its batch's answers beneath for the keys they
+    /// leave open. `None` where nothing was surfaced on it. One surfacing reads under one set of
+    /// pinned answers, so any of its offers says the same.
+    pub(crate) fn recorded_frame(&self, subject: &crate::basis::SubjectKey) -> Option<AudienceEvidence> {
+        let recorded = &self
+            .projection
+            .offers
+            .values()
+            .filter(|open| &open.subject == subject)
+            .max_by_key(|open| open.basis.subject)?
+            .evidence;
+        Some(match subject {
+            crate::basis::SubjectKey::Call { batch, .. } => match self.decided_batch(batch) {
+                Some(decided) => decided.evidence.beneath(recorded),
+                None => recorded.clone(),
+            },
+            _ => recorded.clone(),
+        })
+    }
+
     pub(crate) fn pending_block(
         &self,
         subject: &crate::basis::SubjectKey,
