@@ -642,10 +642,11 @@ fn a_produced_symbolic_audience_reads_membership_per_act_and_replays_from_the_pi
         Some(1),
         "the recorded release stands"
     );
-    // A later decision under bob's answer is judged by the current check, and blocks.
+    // A later decision under bob's answer is judged by its own answer, not the alice answer
+    // `b1` pinned for the same group, and blocks.
     let later = e
         .handle(
-            &viewing(&e, &bob),
+            &viewing(&e, &[log, facts].concat()),
             evidenced_batch(
                 "b2",
                 vec![requiring.clone()],
