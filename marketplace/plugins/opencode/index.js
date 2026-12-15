@@ -76,7 +76,7 @@ var ProjectID = Schema2.String.pipe(Schema2.brand("Project.ID"), Schema2.annotat
 
 // integrations/opencode/node_modules/@opencode/schema/dist/workspace-id.js
 import { Schema as Schema3 } from "effect";
-var WorkspaceID = Schema3.String.check(Schema3.isStartingWith("wrk")).pipe(Schema3.brand("Workspace.ID"), Schema3.annotate({ identifier: "Workspace.ID" }), statics((schema) => {
+var WorkspaceID = Schema3.String.check(Schema3.isPattern(/^wrk_[A-Za-z0-9_-]+$/u)).pipe(Schema3.brand("Workspace.ID"), Schema3.annotate({ identifier: "Workspace.ID" }), statics((schema) => {
   let create2 = () => schema.make("wrk_" + ascending());
   return {
     ascending: (id) => {
@@ -141,7 +141,6 @@ __export(exports_model, {
   VariantID: () => VariantID,
   Variant: () => Variant,
   Type: () => Type,
-  Speed: () => Speed,
   Settings: () => Settings2,
   Ref: () => Ref3,
   ReasoningField: () => ReasoningField,
@@ -485,6 +484,7 @@ var ReasoningField = Schema11.Union([
   supportsPromptCacheKey: Schema11.Boolean.pipe(optional),
   streamUsage: Schema11.Boolean.pipe(optional),
   cacheFormat: CacheFormat.pipe(optional),
+  requireSignature: Schema11.Boolean.pipe(optional),
   supportsThinkingBlockBinding: Schema11.Boolean.pipe(optional),
   supportsEffortUpdates: Schema11.Boolean.pipe(optional),
   supportsSystemUpdates: Schema11.Boolean.pipe(optional),
@@ -564,8 +564,13 @@ var USD = Schema13.Finite.pipe(Schema13.brand("Money.USD"), Schema13.annotate({ 
 // integrations/opencode/node_modules/@opencode/schema/dist/tool.js
 var exports_tool = {};
 __export(exports_tool, {
+  isIdempotent: () => isIdempotent,
+  idempotent: () => idempotent,
+  durablePhases: () => durablePhases,
+  durable: () => durable,
   Tool: () => exports_tool,
   TextContent: () => TextContent,
+  RegistrationError: () => RegistrationError,
   FreeformFormat: () => FreeformFormat,
   Freeform: () => Freeform,
   FileContent: () => FileContent,
@@ -573,7 +578,7 @@ __export(exports_tool, {
   Content: () => Content,
   CallID: () => CallID
 });
-import { Effect as Effect2, JsonSchema, Schema as Schema14 } from "effect";
+import { Effect as Effect2, Exit, JsonSchema, Schema as Schema14 } from "effect";
 var field = Schema14.optionalKey(Schema14.String), Freeform = Schema14.Union([
   Schema14.Struct({ type: Schema14.Literal("text"), field }),
   Schema14.Struct({ type: Schema14.Literal("regex"), pattern: Schema14.String, field }),
@@ -581,6 +586,12 @@ var field = Schema14.optionalKey(Schema14.String), Freeform = Schema14.Union([
 ]).annotate({ identifier: "Tool.Freeform" }), FreeformFormat = Schema14.Literals(Freeform.members.map((member) => member.fields.type.literal)).annotate({
   identifier: "Tool.FreeformFormat"
 }), CallID = Schema14.String.pipe(Schema14.brand("Tool.CallID"));
+
+class RegistrationError extends Schema14.TaggedError()("Tool.RegistrationError", {
+  name: Schema14.String,
+  message: Schema14.String
+}) {
+}
 
 class Error2 extends Schema14.TaggedError()("Tool.Error", {
   message: Schema14.String,
@@ -596,7 +607,11 @@ var TextContent = Schema14.Struct({
   uri: Schema14.String,
   mime: Schema14.String,
   name: Schema14.optional(Schema14.String)
-}).annotate({ identifier: "Tool.FileContent" }), Content = Schema14.Union([TextContent, FileContent]).pipe(Schema14.toTaggedUnion("type")).annotate({ identifier: "Tool.Content" });
+}).annotate({ identifier: "Tool.FileContent" }), Content = Schema14.Union([TextContent, FileContent]).pipe(Schema14.toTaggedUnion("type")).annotate({ identifier: "Tool.Content" }), IdempotentKey = Symbol.for("@opencode/Tool/idempotent"), DurableKey = Symbol.for("@opencode/Tool/durable"), idempotent = (execute) => {
+  if (durablePhases(execute))
+    throw new globalThis.Error("A durable execute can't also be idempotent");
+  return Object.assign((input, context) => execute(input, context), { [IdempotentKey]: !0 });
+}, durable = (options) => Object.assign((input, context) => Effect2.uninterruptibleMask((restore) => Effect2.flatMap(restore(Effect2.suspend(() => options.start(input, context))), (data) => restore(Effect2.suspend(() => options.wait(data, context))).pipe(Effect2.onExit((exit) => Exit.isSuccess(exit) ? Effect2.void : Effect2.ignoreCause(Effect2.suspend(() => options.cancel(data, context))))))), { [DurableKey]: options }), isIdempotent = (execute) => typeof execute === "function" && execute[IdempotentKey] === !0, durablePhases = (execute) => typeof execute === "function" ? execute[DurableKey] : void 0;
 
 // integrations/opencode/node_modules/@opencode/schema/dist/model.js
 var ID6 = Schema15.String.pipe(Schema15.brand("Model.ID")), Updated4 = ephemeral({ type: "model.updated", schema: {} }), Event5 = { Updated: Updated4, Definitions: inventory(Updated4) }, VariantID = Schema15.String.pipe(Schema15.brand("Model.VariantID")), Ref3 = Schema15.Struct({
@@ -648,11 +663,7 @@ var Family = Schema15.String.pipe(Schema15.brand("Model.Family")), Type = Schema
   id: VariantID,
   ...Overlays2,
   settings: VariantSettings.pipe(optional)
-}).annotate({ identifier: "Model.Variant" }), Speed = Schema15.Struct({
-  base: ID6,
-  id: Schema15.String,
-  faster: Schema15.Boolean
-}).annotate({ identifier: "Model.Speed" }), Info6 = Schema15.Struct({
+}).annotate({ identifier: "Model.Variant" }), Info6 = Schema15.Struct({
   id: ID6,
   modelID: ID6,
   providerID: exports_provider.ID,
@@ -665,7 +676,6 @@ var Family = Schema15.String.pipe(Schema15.brand("Model.Family")), Type = Schema
   ...Overlays2,
   capabilities: Capabilities,
   variants: Schema15.Array(Variant),
-  experimental: Schema15.Struct({ speed: Speed.pipe(optional) }).pipe(optional),
   time: Schema15.Struct({
     released: Schema15.Finite
   }),
@@ -768,7 +778,6 @@ var Updated5 = ephemeral({ type: "agent.updated", schema: {} }), ID8 = Schema18.
     hidden: !1,
     permissions: [
       { action: "*", resource: "*", effect: "allow" },
-      { action: "skill", resource: "*@sha256:*", effect: "ask" },
       { action: "read", resource: "*.env", effect: "ask" },
       { action: "read", resource: "*.env.*", effect: "ask" },
       { action: "read", resource: "*.env.example", effect: "allow" }
@@ -1154,7 +1163,8 @@ var ID13 = Schema27.String.check(Schema27.isStartingWith("msg_")).pipe(Schema27.
 }).annotate({ identifier: "Session.Message.ToolState.Streaming" }), ToolStateRunning = Schema27.Struct({
   status: Schema27.tag("running"),
   input: Schema27.Record(Schema27.String, Schema27.Unknown),
-  metadata: Schema27.Record(Schema27.String, Schema27.Json)
+  metadata: Schema27.Record(Schema27.String, Schema27.Json),
+  data: Schema27.Json.pipe(optional)
 }).annotate({ identifier: "Session.Message.ToolState.Running" }), ToolStateCompleted = Schema27.Struct({
   status: Schema27.tag("completed"),
   input: Schema27.Record(Schema27.String, Schema27.Unknown),
