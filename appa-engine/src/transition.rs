@@ -1086,7 +1086,7 @@ pub enum TransitionRefusal {
     OfferReopened,
     #[error("the offer does not belong to the decision that surfaced it")]
     ForeignOffer,
-    #[error("the offer's plan is not one its block offers")]
+    #[error("the offer is not one its act surfaces: another act, call or subject, or none that takes offers")]
     UnbackedOffer,
     #[error("the recorded policy basis is not the one its subject stands at")]
     ForgedBasis,

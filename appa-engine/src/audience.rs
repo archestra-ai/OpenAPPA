@@ -210,8 +210,23 @@ impl AudienceEvidence {
     /// Does this evidence carry every entry of `other`? An operation may extend what an
     /// earlier record pinned, never contradict or drop it.
     pub(crate) fn contains(&self, other: &AudienceEvidence) -> bool {
-        other.sources.iter().all(|claims| self.sources.contains(claims))
-            && other.lookups.iter().all(|lookup| self.lookups.contains(lookup))
+        // Indexed by key once, so a large roster repeated per released sibling costs no
+        // pairwise scan.
+        fn covers<'e, T: PartialEq, K: Ord>(held: &'e [T], wanted: &[T], key: impl Fn(&T) -> K) -> bool {
+            let mut index: BTreeMap<K, Vec<&'e T>> = BTreeMap::new();
+            for entry in held {
+                index.entry(key(entry)).or_default().push(entry);
+            }
+            wanted
+                .iter()
+                .all(|entry| index.get(&key(entry)).is_some_and(|held| held.contains(&entry)))
+        }
+        self == other
+            || (covers(&self.sources, &other.sources, |claims| {
+                (claims.provider.clone(), claims.selector.clone())
+            }) && covers(&self.lookups, &other.lookups, |lookup| {
+                (lookup.provider.clone(), lookup.member.clone())
+            }))
     }
 
     /// An earlier record's pins with this act's answers filling only the keys they leave

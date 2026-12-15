@@ -241,7 +241,8 @@ impl Engine {
                 let subject = crate::basis::SubjectKey::Return(id);
                 if let Some(DerivedCandidate::Return { source, value }) = views.candidate(&subject) {
                     // A derivation stands: it crosses when the child says exactly it, and the
-                    // sanitizer never runs again for this errand.
+                    // sanitizer never runs again for this errand. The crossing is held to the
+                    // floor in force now, which a later revision may have made stricter.
                     if value.body != body {
                         return Ok(EngineDecision {
                             append: None,
@@ -250,6 +251,7 @@ impl Engine {
                             }),
                         });
                     }
+                    above_floor(&value.label)?;
                     return cross(
                         Vec::new(),
                         value.clone(),
