@@ -572,6 +572,7 @@ fn a_substitution_that_leaves_a_gap_re_plans_over_the_derived_call() {
     let proposal = call("post", json!({ "body": "ssn 123" }));
     let (log, derived, subject, sent, offer) = approved_after_a_hop(&e, &proposal);
 
+    let position = log.len() as u64;
     let mut held = viewing(&e, &log);
     let released = e
         .handle(&held, batch("b2", Vec::new(), vec![raw(&derived)]))
@@ -600,11 +601,9 @@ fn a_substitution_that_leaves_a_gap_re_plans_over_the_derived_call() {
     let log = [log, facts].concat();
     assert_eq!(e.validate_replay(&log), Ok(()));
     assert_eq!(
-        viewing(&e, &log)
-            .views(&traj())
-            .expect("the trajectory is opened")
-            .sent_label(&dispatch),
-        Some(&sent)
+        Ok(held),
+        e.view(&traj(), log.clone(), position + 1),
+        "the advanced view is the whole replay"
     );
     match &proposed(&e, &log, "b3", nonce(), proposal)
         .expect("the batch decides")
@@ -654,6 +653,98 @@ fn an_approval_bound_to_a_derivation_lapses_with_any_other_advance() {
         !appended_facts(decided)
             .iter()
             .any(|fact| matches!(fact, Fact::CandidateConsumed { .. } | Fact::CallApprovalConsumed { .. }))
+    );
+}
+
+/// An import that raises the family's label moves the approval's basis: the approval lapses
+/// and the derived call is judged afresh, taking and spending nothing.
+#[test]
+fn an_approval_bound_to_a_derivation_lapses_when_the_family_label_rises() {
+    let e = substituting_engine(SUSPICIOUS);
+    let proposal = call("post", json!({ "body": "ssn 123" }));
+    let (log, derived, ..) = approved_after_a_hop(&e, &proposal);
+    let before = viewing(&e, &log)
+        .views(&traj())
+        .expect("the trajectory is opened")
+        .current_label();
+    let imported = e
+        .import_context(
+            &viewing(&e, &log),
+            &traj(),
+            vec![(
+                crate::value::ImportSource::Session {
+                    root: TrajectoryId::new("narrower"),
+                    trajectory: TrajectoryId::new("narrower"),
+                },
+                Label::new(SUSPICIOUS, Audience::restricted([])),
+            )],
+        )
+        .expect("the import decides")
+        .expect("a narrowing source appends");
+    let log = [log, imported.facts().to_vec()].concat();
+    let after = viewing(&e, &log)
+        .views(&traj())
+        .expect("the trajectory is opened")
+        .current_label();
+    assert_ne!(after, before, "the import raised the family's label");
+    let decided = e
+        .handle(&viewing(&e, &log), batch("b2", Vec::new(), vec![raw(&derived)]))
+        .expect("the batch decides");
+    assert!(matches!(answered(&decided), ([], [_])), "the derived call blocks");
+    assert!(
+        !appended_facts(decided)
+            .iter()
+            .any(|fact| matches!(fact, Fact::CandidateConsumed { .. } | Fact::CallApprovalConsumed { .. }))
+    );
+}
+
+/// A take bound to an approval is backed only by spending that approval: the release with its
+/// spend, its remedy records and the approval's advance struck is refused at the opening.
+#[test]
+fn a_bound_take_without_its_spend_is_unbacked() {
+    let e = substituting_engine(SUSPICIOUS);
+    let proposal = call("post", json!({ "body": "ssn 123" }));
+    let (log, derived, _, _, offer) = approved_after_a_hop(&e, &proposal);
+    let released = appended_facts(
+        e.handle(&viewing(&e, &log), batch("b2", Vec::new(), vec![raw(&derived)]))
+            .expect("the approved call releases"),
+    );
+    let stripped: Vec<Fact> = released
+        .into_iter()
+        .filter(|fact| {
+            !matches!(
+                fact,
+                Fact::CallApprovalConsumed { .. }
+                    | Fact::Acceptance { .. }
+                    | Fact::Ruling { .. }
+                    | Fact::OutputWithheld { .. }
+                    | Fact::OutputSanitizerBound { .. }
+            )
+        })
+        .map(|fact| match fact {
+            Fact::BasisAdvanced {
+                trajectory,
+                act,
+                mut advance,
+                revision,
+            } => {
+                advance
+                    .subjects
+                    .retain(|subject| *subject != crate::basis::SubjectKey::Approval(offer));
+                Fact::BasisAdvanced {
+                    trajectory,
+                    act,
+                    advance,
+                    revision,
+                }
+            }
+            other => other,
+        })
+        .collect();
+    assert!(matches!(stripped.last(), Some(Fact::DispatchOpened { .. })));
+    assert_eq!(
+        e.validate_replay(&[log, stripped].concat()),
+        Err(TransitionRefusal::UnbackedDecision)
     );
 }
 
