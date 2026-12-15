@@ -125,9 +125,9 @@ pub(crate) struct RecordedCandidate {
     /// The pinned audience evidence the hop that derived this candidate consumed: what a
     /// later read of the candidate under its own contract inherits, as it inherits an offer's.
     pub(crate) evidence: AudienceEvidence,
-    /// What this candidate's own subject stood at when the derivation landed. A proposal may
-    /// take the candidate only while the subject has not moved since, which spending it does —
-    /// so a spent candidate cannot be taken twice. Only the generation is kept, never the whole
+    /// What this candidate's own subject stood at when the derivation landed: what
+    /// [`Views::takeable`] reads. Taking the candidate moves the subject, so a spent candidate
+    /// cannot be taken twice. Only the generation is kept, never the whole
     /// basis: the flow moves on every admitted value, and a narrowing must leave the derivation
     /// takeable so the proposal that takes it is judged against the narrowed label.
     pub(crate) generation: crate::basis::SubjectGeneration,
