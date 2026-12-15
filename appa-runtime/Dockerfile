@@ -52,8 +52,14 @@ COPY receiver/appa-yell/salt.txt receiver/appa-yell/salt.txt
 RUN cargo build --release --locked --package appa
 
 FROM dhi.io/python:3.13.18-debian13-dev@sha256:02e72cc2c83c22c06fcb4cbe23c54edb339e248bee4774ac640fabac635529a6
+# curl stays on the 8.14.1-2+deb13u7+dhi1 build and OpenSSL moves to Debian's
+# 3.5.10-1~deb13u1 build: the newer DHI builds of both are inside the 7-day
+# release cooldown. Drop these pins once they are past it.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl \
+    && apt-get install -y --no-install-recommends \
+         curl=8.14.1-2+deb13u7+dhi1 libcurl4t64=8.14.1-2+deb13u7+dhi1 \
+         libssl3t64=3.5.10-1~deb13u1 openssl=3.5.10-1~deb13u1 \
+         openssl-provider-legacy=3.5.10-1~deb13u1 \
     && rm -rf /var/lib/apt/lists/* \
     && python -m venv /opt/appa-venv \
     && /opt/appa-venv/bin/pip install --no-cache-dir 'pyyaml==6.0.2' \

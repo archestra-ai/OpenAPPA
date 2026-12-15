@@ -942,6 +942,74 @@ name = "mcp/archestra/get_llm_usage"
 delta = { audience = ["internal"] }
 
 [[policy.tool]]
+name = "mcp/archestra/get_cost_statistics"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/get_overview_statistics"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/get_cost_savings_statistics"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/get_agent_statistics"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/get_model_statistics"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/get_user_statistics"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/get_llm_proxy_statistics"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/get_model_usage"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/get_my_statistics"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/get_my_usage_breakdown"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/get_my_model_usage"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/get_agent_usage"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/get_mcp_tool_call_usage"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/get_app_statistics"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/get_app_usage"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/get_skill_statistics"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/get_skill_usage"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
 name = "mcp/archestra/create_limit"
 delta = {}
 requires = { trust = "trusted" }

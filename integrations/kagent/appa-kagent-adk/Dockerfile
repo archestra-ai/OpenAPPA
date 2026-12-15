@@ -56,8 +56,9 @@ ARG TARGETARCH
 # them to the new interpreter; their packages are unchanged.
 # The base's world file pins busybox, ca-certificates-bundle, libcrypto3,
 # libssl3 and zlib to exact versions, which apk upgrade keeps, so apk add
-# raises those pins. ca-certificates and npm-12 are held to releases past
-# the 7-day release cooldown. uv and uvx move to 0.11.26 on the same line.
+# raises those pins. ca-certificates, npm-12, git and the iconv data git
+# needs are held to releases past the 7-day release cooldown. uv and uvx
+# move to 0.11.26 on the same line.
 USER root
 COPY --from=cpython --chown=python:pythongroup /out/ /python/
 COPY --from=ghcr.io/astral-sh/uv:0.11.26@sha256:3d868e555f8f1dbc324afa005066cd11e1053fc4743b9808ca8025283e65efa5 /uv /uvx /usr/local/bin/
@@ -66,7 +67,8 @@ RUN apk del --no-cache openssl \
       libexpat1 node-gyp \
  && apk add --no-cache 'ca-certificates~20261020' 'ca-certificates-bundle~20261020' \
       'zlib>=1.3.2.1_rc20260601-r0' 'busybox>=1.38.0-r1' 'libcrypto3>=3.6.3-r5' \
-      'libssl3>=3.6.3-r5' 'npm-12=12.2.3-r0' \
+      'libssl3>=3.6.3-r5' 'npm-12=12.2.3-r0' 'git=2.56.1-r4' \
+      'glibc-2.43-iconv-common=2.43-r39' \
  && case "${TARGETARCH}" in amd64) arch=x86_64 ;; arm64) arch=aarch64 ;; *) exit 1 ;; esac \
  && ln -sfn "/python/cpython-3.13.18-linux-${arch}-gnu" "/python/cpython-3.13-linux-${arch}-gnu" \
  && rm -rf "/python/cpython-3.13.13-linux-${arch}-gnu" \
