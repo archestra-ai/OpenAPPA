@@ -1373,6 +1373,19 @@ impl ActEvidence {
         Ok(ActEvidence::validated(merged, expansions, self.principal.clone()))
     }
 
+    /// A context judging a record this act may not continue: the record's `pins` first, this
+    /// act's answers only for the keys they leave open. The act's own evidence is untouched;
+    /// only the probe's asks are this act's, once absorbed.
+    fn probe(
+        &self,
+        pins: &AudienceEvidence,
+        audience: &crate::audience::AudienceRegistry,
+    ) -> Result<ActEvidence, crate::audience::EvidenceRefusal> {
+        let merged = self.ledger.borrow().evidence().beneath(pins);
+        let expansions = audience.expansions(&merged, self.principal.as_ref())?;
+        Ok(ActEvidence::validated(merged, expansions, self.principal.clone()))
+    }
+
     /// Count an overlay context's asks as this act's: it read on the act's behalf.
     fn absorb(&self, overlay: &ActEvidence) {
         self.ledger.borrow_mut().read(overlay.expansions.reads());

@@ -957,8 +957,6 @@ impl Audience {
         {
             return Evaluation::Holds;
         }
-        // The members are read in the order the asks were always made, so a stored act's pins
-        // stay requested on replay.
         let wanted = match recipients.members(context) {
             Ok(wanted) => wanted,
             Err(needed) => return context.expansions.undecided(needed),

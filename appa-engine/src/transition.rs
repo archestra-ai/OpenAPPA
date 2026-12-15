@@ -1104,7 +1104,7 @@ pub enum TransitionRefusal {
     OfferEnded,
     #[error("the approval does not realize the plan its offer bound")]
     UnbackedApproval,
-    #[error("this offer already prepared its call approval, or this call already has one")]
+    #[error("this offer already prepared its call approval")]
     ApprovalRepeated,
     #[error("an accepted offer's batch does not carry the record its plan promised")]
     UndischargedAcceptance,

@@ -214,6 +214,36 @@ impl AudienceEvidence {
             && other.lookups.iter().all(|lookup| self.lookups.contains(lookup))
     }
 
+    /// An earlier record's pins with this act's answers filling only the keys they leave
+    /// unanswered: how that record is judged by an act that does not continue it. Nothing is
+    /// contradicted, since a pinned key never reads this act's answer.
+    pub(crate) fn beneath(&self, pinned: &AudienceEvidence) -> AudienceEvidence {
+        let mut merged = pinned.clone();
+        merged.sources.extend(
+            self.sources
+                .iter()
+                .filter(|claims| {
+                    !pinned
+                        .sources
+                        .iter()
+                        .any(|entry| entry.provider == claims.provider && entry.selector == claims.selector)
+                })
+                .cloned(),
+        );
+        merged.lookups.extend(
+            self.lookups
+                .iter()
+                .filter(|lookup| {
+                    !pinned
+                        .lookups
+                        .iter()
+                        .any(|entry| entry.provider == lookup.provider && entry.member == lookup.member)
+                })
+                .cloned(),
+        );
+        merged
+    }
+
     /// This act's evidence read under an earlier record's pins: the pinned entries come
     /// first, an answer restating a pin is that one entry, and an answer for a key the pins
     /// hold with different content is a contradiction the operation refuses. Nothing here

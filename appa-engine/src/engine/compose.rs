@@ -178,10 +178,7 @@ pub(crate) fn compose_batch<'a>(
     // so two identical proposals would otherwise both stand on it.
     let mut taken: std::collections::BTreeSet<crate::basis::SubjectKey> = std::collections::BTreeSet::new();
     for (position, call) in proposals.iter().enumerate() {
-        let (under, spends) = match &spend {
-            Some((offer, under)) => (under, Some(*offer)),
-            None => (act, None),
-        };
+        let under = spend.as_ref().map_or(act, |spend| &spend.under);
         let release = {
             let views = working.view(trajectory);
             let malformed = ComposeRefusal::Malformed;
@@ -240,20 +237,10 @@ pub(crate) fn compose_batch<'a>(
                     }
                 }
             };
-            // A declaration alone covers no gap and settles no narrowing.
-            let covers = |raw: &crate::check::RawBlock, offer: &crate::value::OfferId| match views.approval(offer) {
-                None => false,
-                Some(prepared) if prepared.declares_only() => {
-                    raw.requirement_gaps.is_empty() && raw.narrowing.is_none()
-                }
-                Some(prepared) => {
-                    approval_stands(registry, &views, &contract, call, offer, prepared, &context) == Ok(true)
-                }
-            };
             let consumes = match &outcome {
                 CheckOutcome::Allow => None,
-                CheckOutcome::Block(raw) => match spends.filter(|offer| covers(raw, offer)) {
-                    Some(offer) => Some(offer),
+                CheckOutcome::Block(raw) => match spend.as_ref().filter(|spend| spend.covers(raw)) {
+                    Some(spend) => Some(spend),
                     None => {
                         refused = true;
                         composed.push(None);
@@ -271,7 +258,11 @@ pub(crate) fn compose_batch<'a>(
                     dispatch: dispatch.clone(),
                 });
             }
-            if let Some(offer) = consumes {
+            if let Some(Spend {
+                offer, contribution, ..
+            }) = consumes
+            {
+                let offer = *offer;
                 let prepared = views
                     .approval(&offer)
                     .expect("the currency test answered with an approval this state records")
@@ -281,19 +272,6 @@ pub(crate) fn compose_batch<'a>(
                     offer,
                     dispatch: dispatch.clone(),
                 });
-                // The bound output sanitizer derives the result where the approval stands.
-                let contribution = match &prepared.output {
-                    Some(crate::plan::OutputRemedy::Sanitize(sanitizer)) => crate::plan::bound_contribution(
-                        registry,
-                        &contract,
-                        &call.output_label(&contract),
-                        sanitizer,
-                        &context,
-                    )
-                    .ok()
-                    .flatten(),
-                    _ => None,
-                };
                 facts.extend(approved_release(
                     trajectory,
                     &dispatch,
@@ -305,7 +283,7 @@ pub(crate) fn compose_batch<'a>(
             facts.push(opening);
             let prepares_fork = if matches!(role, CallRole::MarkedSpawn(_)) {
                 let return_policy = consumes
-                    .and_then(|offer| views.approval(&offer))
+                    .and_then(|spend| views.approval(&spend.offer))
                     .and_then(|prepared| prepared.return_policy.clone())
                     .expect(
                         "a marked spawn releases only by spending an approval that declares its child's return policy",
@@ -340,15 +318,33 @@ pub(crate) fn compose_batch<'a>(
     }
     // A spent approval's overlay context read on behalf of this act; the act's
     // operation-scope justification must count those asks.
-    if let Some((_, under)) = &spend {
-        act.absorb(under);
+    if let Some(spend) = &spend {
+        act.absorb(&spend.under);
     }
     Ok(composed)
 }
 
-/// The approval a single-call batch spends, if one stands, and the pins its release reads under:
-/// the act's own overlaid with the approval's. The covering approval is spent where one stands,
-/// a declaration alone otherwise. Asks the spend's judgment reads are added to `needed`.
+/// The approval a single-call batch spends.
+struct Spend {
+    offer: crate::value::OfferId,
+    /// The act's evidence overlaid with the approval's pins, contradiction-checked: what the
+    /// release reads under.
+    under: ActEvidence,
+    /// A declaration alone covers no gap and settles no narrowing.
+    declaration: bool,
+    /// What the approval's bound output sanitizer derives for the result now.
+    contribution: Option<Label>,
+}
+
+impl Spend {
+    fn covers(&self, raw: &crate::check::RawBlock) -> bool {
+        !self.declaration || (raw.requirement_gaps.is_empty() && raw.narrowing.is_none())
+    }
+}
+
+/// The approval a single-call batch spends, if one stands: the first standing approval that
+/// covers gaps, a declaration alone otherwise. Only the spent approval's pins reach the act;
+/// one that does not stand contributes nothing. Asks the judgments read are added to `needed`.
 #[allow(clippy::too_many_arguments)]
 fn prepared_spend(
     registry: &Registry,
@@ -359,7 +355,7 @@ fn prepared_spend(
     owned: &impl Fn(&Views, &ResolvedCall) -> Option<crate::value::OfferId>,
     act: &ActEvidence,
     needed: &mut Vec<SymbolicAtom>,
-) -> Result<Option<(crate::value::OfferId, ActEvidence)>, ComposeRefusal> {
+) -> Result<Option<Spend>, ComposeRefusal> {
     // A malformed call is reported by the composition, at its position.
     let Ok(contract) = contract_for_call(registry, call) else {
         return Ok(None);
@@ -398,9 +394,15 @@ fn prepared_spend(
             .approval(offer)
             .is_none_or(|prepared| prepared.occurrence.is_none())
     });
-    let overlaid = |prepared: &crate::projection::PreparedApproval| {
-        act.overlay(&prepared.evidence, registry.audience())
-            .map_err(ComposeRefusal::Evidence)
+    let spent = |offer: crate::value::OfferId, prepared: &crate::projection::PreparedApproval, contribution| {
+        Ok(Some(Spend {
+            offer,
+            under: act
+                .overlay(&prepared.evidence, registry.audience())
+                .map_err(ComposeRefusal::Evidence)?,
+            declaration: prepared.declares_only(),
+            contribution,
+        }))
     };
     let mut declaration = None;
     for offer in spendable {
@@ -411,36 +413,75 @@ fn prepared_spend(
             declaration.get_or_insert(offer);
             continue;
         }
-        let under = overlaid(prepared)?;
+        let Ok(probe) = act.probe(&prepared.evidence, registry.audience()) else {
+            continue;
+        };
         // Only a spent approval's consumption reads atoms the check's own evaluation never
         // touches: its rulings' mandates.
         let asks = approval_atoms(registry, prepared)
             .into_iter()
-            .filter(|atom| !under.expansions.settled(atom));
-        match approval_stands(
+            .filter(|atom| !probe.expansions.settled(atom));
+        let judged = approval_stands(
             registry,
             views,
             &contract,
             call,
             &offer,
             prepared,
-            &membership_context(registry, &under),
-        ) {
-            Ok(false) => continue,
-            Ok(true) => {
+            &membership_context(registry, &probe),
+        );
+        act.absorb(&probe);
+        match judged {
+            Ok(Standing::Lapsed) => continue,
+            Ok(Standing::Stands(contribution)) => {
                 needed.extend(asks);
-                return Ok(Some((offer, under)));
+                return spent(offer, prepared, contribution);
             }
             Err(more) => {
                 needed.extend(asks.chain(more.needed));
-                return Ok(Some((offer, under)));
+                return Ok(None);
             }
         }
     }
     match declaration.and_then(|offer| Some((offer, views.approval(&offer)?))) {
-        Some((offer, prepared)) => Ok(Some((offer, overlaid(prepared)?))),
+        Some((offer, prepared)) => spent(offer, prepared, None),
         None => Ok(None),
     }
+}
+
+/// [`approval_stands`] judged under the approval's own pins, the act's answers filling only
+/// what they leave open: whether an approval stands never depends on what another act read.
+pub(crate) fn stands_under_its_pins(
+    registry: &Registry,
+    views: &Views,
+    contract: &ToolAnnotation,
+    call: &ResolvedCall,
+    offer: &crate::value::OfferId,
+    prepared: &crate::projection::PreparedApproval,
+    act: &ActEvidence,
+) -> Result<Standing, crate::label::MembershipNeeded> {
+    // Pins this build cannot read leave nothing to stand on.
+    let Ok(probe) = act.probe(&prepared.evidence, registry.audience()) else {
+        return Ok(Standing::Lapsed);
+    };
+    let judged = approval_stands(
+        registry,
+        views,
+        contract,
+        call,
+        offer,
+        prepared,
+        &membership_context(registry, &probe),
+    );
+    act.absorb(&probe);
+    judged
+}
+
+/// Whether a prepared approval answers its call under the rules deciding now.
+pub(crate) enum Standing {
+    Lapsed,
+    /// It stands, with what its bound output sanitizer derives for the result.
+    Stands(Option<Label>),
 }
 
 /// Does a prepared approval still answer its call under the rules deciding now? Spending one is
@@ -457,58 +498,58 @@ pub(crate) fn approval_stands(
     offer: &crate::value::OfferId,
     prepared: &crate::projection::PreparedApproval,
     context: &MembershipContext<'_>,
-) -> Result<bool, crate::label::MembershipNeeded> {
+) -> Result<Standing, crate::label::MembershipNeeded> {
     if prepared.declares_only() {
-        return Ok(true);
+        return Ok(Standing::Stands(None));
     }
     let Some(posed) = views.offer(offer).map(|recorded| &recorded.subject) else {
-        return Ok(false);
+        return Ok(Standing::Lapsed);
     };
-    let raised = match check::evaluate(
+    let raised = check::evaluate(
         contract,
         views,
         call,
         &views.call_stage(posed),
         views.call_role(posed),
         context,
-    )? {
-        CheckOutcome::Allow => return Ok(true),
-        CheckOutcome::Block(raised) => raised,
-    };
-    match crate::execute::rulings_cover(
-        registry,
-        contract,
-        &raised,
-        prepared
-            .rulings
-            .iter()
-            .map(|given| (&given.authority, given.covers.as_slice())),
-        context,
-    ) {
-        Ok(()) => {}
-        Err(crate::execute::PlanError::MembershipNeeded(needed)) => return Err(needed),
-        Err(_) => return Ok(false),
-    }
-    if !crate::plan::settles_narrowing(
-        registry,
-        views,
-        contract,
-        call,
-        raised.narrowing.as_ref(),
-        prepared.acceptance.as_ref(),
-        prepared.output.as_ref(),
-        context,
-    )? {
-        return Ok(false);
+    )?;
+    if let CheckOutcome::Block(raised) = raised {
+        match crate::execute::rulings_cover(
+            registry,
+            contract,
+            &raised,
+            prepared
+                .rulings
+                .iter()
+                .map(|given| (&given.authority, given.covers.as_slice())),
+            context,
+        ) {
+            Ok(()) => {}
+            Err(crate::execute::PlanError::MembershipNeeded(needed)) => return Err(needed),
+            Err(_) => return Ok(Standing::Lapsed),
+        }
+        if !crate::plan::settles_narrowing(
+            registry,
+            views,
+            contract,
+            call,
+            raised.narrowing.as_ref(),
+            prepared.acceptance.as_ref(),
+            prepared.output.as_ref(),
+            context,
+        )? {
+            return Ok(Standing::Lapsed);
+        }
     }
     match &prepared.output {
+        // A bound sanitizer that derives nothing leaves the approval nothing to land.
         Some(crate::plan::OutputRemedy::Sanitize(sanitizer)) => {
             Ok(
                 crate::plan::bound_contribution(registry, contract, &call.output_label(contract), sanitizer, context)?
-                    .is_some(),
+                    .map_or(Standing::Lapsed, |derived| Standing::Stands(Some(derived))),
             )
         }
-        _ => Ok(true),
+        _ => Ok(Standing::Stands(None)),
     }
 }
 
