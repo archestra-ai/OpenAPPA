@@ -396,15 +396,19 @@ pub(crate) fn plan(
             plans: Vec::new(),
             fork_advice: None,
             narrowing_impact: None,
-            unanswerable: unanswerable_levels(&views.current_label(), blocked.raw, context),
+            unanswerable: unanswerable_levels(
+                &check::released_label(blocked.contract, &views.current_label(), blocked.stage),
+                blocked.raw,
+                context,
+            ),
         }),
         false => planned(registry, views, blocked, context),
     }
 }
 
 /// The built-in levels the block's `includes` gaps compared that this session can never answer:
-/// the recipients' level and the label's, when either is unmapped.
-fn unanswerable_levels(current: &Label, raw: &RawBlock, context: &MembershipContext<'_>) -> Vec<ChainAudience> {
+/// the recipients' level and the released label's, when either is unmapped.
+fn unanswerable_levels(released: &Label, raw: &RawBlock, context: &MembershipContext<'_>) -> Vec<ChainAudience> {
     let mut compared = raw
         .requirement_gaps
         .iter()
@@ -420,7 +424,7 @@ fn unanswerable_levels(current: &Label, raw: &RawBlock, context: &MembershipCont
     }
     let levels: BTreeSet<ChainAudience> = compared
         .flatten()
-        .chain(current.audience.clauses().filter_map(Clause::chain))
+        .chain(released.audience.clauses().filter_map(Clause::chain))
         .filter(|level| context.expansions.unmapped().contains(level))
         .collect();
     levels.into_iter().collect()
@@ -512,7 +516,7 @@ fn planned(
         plans,
         fork_advice,
         narrowing_impact,
-        unanswerable: unanswerable_levels(&current, raw, context),
+        unanswerable: unanswerable_levels(&check::released_label(contract, &current, stage), raw, context),
     })
 }
 
@@ -3711,6 +3715,34 @@ mod tests {
             (impact.sign_off, impact.blocked),
             (vec![ToolName::new("send_team")], vec![])
         );
+    }
+
+    /// The level a recipient check compares on the held side is the released label's, which
+    /// a call's `forwards` narrows below this session's label.
+    #[test]
+    fn an_unanswerable_level_a_call_forwards_is_named() {
+        let level = |name: &str| DeclaredAudience::parse_entries(&[name.to_string()]).expect("a built-in level parses");
+        let send_internal = ToolAnnotation {
+            forwards: Delta {
+                trust: None,
+                audience: Some(DeltaAudience::Static(level("self"))),
+            },
+            ..gated(
+                "send_internal",
+                LabelRequirements {
+                    trust_floor: None,
+                    audience: vec![AudienceRequirement::Includes(RecipientSpec::Static(level("internal")))],
+                },
+            )
+        };
+        let registry = build(config(vec![send_internal]));
+        let log = vec![opened(Label::new(TRUSTED, Audience::public()))];
+        let unanswerable = crate::label::TestContext {
+            expansions: Expansions::default().with_unmapped([ChainAudience::Self_]),
+            ..Default::default()
+        };
+        let planned = plan_under(&registry, &log, &call("send_internal", json!({})), &unanswerable);
+        assert_eq!(planned.unanswerable, vec![ChainAudience::Self_]);
     }
 
     #[test]

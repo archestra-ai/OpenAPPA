@@ -89,10 +89,6 @@ impl CallStage {
         }
     }
 
-    pub(crate) fn substituted(&self) -> Option<&Label> {
-        self.substituted.as_ref()
-    }
-
     /// The label the bytes this call would release carry now — the source an input sanitizer's
     /// declared `from` is measured against. Model-authored arguments carry the
     /// trajectory's own established bound; a substitution carries its derivation's label instead.

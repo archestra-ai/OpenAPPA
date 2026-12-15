@@ -244,13 +244,10 @@ fn evaluate_state_under(
     });
 
     // Requirements check what the call sends: the current label, which the agent's arguments
-    // carry, met with what the call forwards. A substitution replaces the arguments, so it
-    // replaces the current label in the `contains` check; the trust floor never reads it.
-    let forwarded = forwarded_label(annotation);
-    let checked = current.combine(&forwarded);
-    let released = stage
-        .substituted()
-        .map_or_else(|| checked.clone(), |substituted| substituted.combine(&forwarded));
+    // carry, met with what the call forwards. The trust floor reads it; the `contains` check
+    // reads the released label.
+    let checked = current.combine(&forwarded_label(annotation));
+    let released = released_label(annotation, current, stage);
 
     let mut gaps = Vec::new();
     let mut needed = Vec::new();
@@ -282,6 +279,12 @@ fn evaluate_state_under(
         requirement_gaps: seen,
         narrowing,
     })
+}
+
+/// The label a call's `contains` check compares: what the call sends, met with what it
+/// forwards. A substitution replaces the arguments, so it replaces the current label here.
+pub(crate) fn released_label(annotation: &ToolAnnotation, current: &Label, stage: &CallStage) -> Label {
+    stage.released(current).combine(&forwarded_label(annotation))
 }
 
 /// What the call sends beyond the agent's arguments: the annotation's `forwards`. The sink
