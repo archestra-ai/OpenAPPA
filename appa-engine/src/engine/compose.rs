@@ -335,7 +335,10 @@ impl Release<'_> {
     fn takes(&self) -> Option<&crate::basis::SubjectKey> {
         match self {
             Release::Plain { takes } => takes.as_ref(),
-            Release::Spent { spend, .. } => spend.at.as_ref().and_then(|at| at.candidate.as_ref()),
+            Release::Spent { spend, .. } => match &spend.judged {
+                Judged::Stands { candidate } => candidate.as_ref(),
+                Judged::DeclarationOnly => None,
+            },
         }
     }
 
@@ -350,24 +353,29 @@ impl Release<'_> {
 /// The standing approval a single-call batch spends before judging the call plainly.
 struct Spend {
     offer: crate::value::OfferId,
-    /// The stage the approval was judged at, which its release stands at. `None` for a
-    /// declaration alone, which covers no gap and settles no narrowing.
-    at: Option<SpendStage>,
+    judged: Judged,
     /// What the approval's bound output sanitizer derives for the result now.
     contribution: Option<Label>,
 }
 
-struct SpendStage {
-    stage: CallStage,
-    /// The candidate the approval is bound to, which the release takes.
-    candidate: Option<crate::basis::SubjectKey>,
+/// What judging the spend found as the batch began.
+enum Judged {
+    /// [`approval_stands`] held: the check still blocks at the approval's bound stage and its
+    /// rulings cover every gap raised there. Carries the candidate it is bound to, which the
+    /// release takes.
+    Stands {
+        candidate: Option<crate::basis::SubjectKey>,
+    },
+    /// A declaration alone, which covers no gap and settles no narrowing.
+    DeclarationOnly,
 }
 
 impl Spend {
-    /// The release this spend makes, judged under the approval's pins overlaid on the act:
-    /// exactly the stage it was judged at, taking the candidate it is bound to, where its
-    /// rulings cover every gap raised there now. A declaration alone releases the default
-    /// stage where nothing but the declaration is owed. `None` where it does not release.
+    /// The release this spend makes under the approval's pins overlaid on the act. A standing
+    /// approval releases on its standing judgment, made on this same view under the same answers:
+    /// the overlay merges what that judgment's probe did, refusing only a contradiction. A
+    /// declaration alone releases the default stage where nothing but the declaration is owed.
+    /// `None` where it does not release.
     fn release(
         &self,
         registry: &Registry,
@@ -383,28 +391,17 @@ impl Spend {
         let under = act
             .overlay(&prepared.evidence, registry.audience())
             .map_err(ComposeRefusal::Evidence)?;
-        let context = membership_context(registry, &under);
-        let default = CallStage::default();
-        let stage = self.at.as_ref().map_or(&default, |at| &at.stage);
-        let raw = match check::evaluate(contract, views, call, stage, role, &context)
-            .map_err(ComposeRefusal::MembershipNeeded)?
-        {
-            CheckOutcome::Allow => return Ok(None),
-            CheckOutcome::Block(raw) => raw,
-        };
-        let releases = match &self.at {
-            None => raw.requirement_gaps.is_empty() && raw.narrowing.is_none(),
-            Some(_) => crate::execute::rulings_cover(
-                registry,
-                contract,
-                &raw,
-                prepared
-                    .rulings
-                    .iter()
-                    .map(|given| (&given.authority, given.covers.as_slice())),
-                &context,
-            )
-            .is_ok(),
+        let releases = match self.judged {
+            Judged::Stands { .. } => true,
+            Judged::DeclarationOnly => {
+                let context = membership_context(registry, &under);
+                match check::evaluate(contract, views, call, &CallStage::default(), role, &context)
+                    .map_err(ComposeRefusal::MembershipNeeded)?
+                {
+                    CheckOutcome::Allow => false,
+                    CheckOutcome::Block(raw) => raw.requirement_gaps.is_empty() && raw.narrowing.is_none(),
+                }
+            }
         };
         Ok(releases.then_some(Release::Spent { spend: self, under }))
     }
@@ -501,10 +498,9 @@ fn prepared_spend(
                     .subject;
                 return Some(Spend {
                     offer,
-                    at: Some(SpendStage {
-                        stage: views.call_stage(posed),
+                    judged: Judged::Stands {
                         candidate: views.recorded_candidate(posed).map(|_| posed.clone()),
-                    }),
+                    },
                     contribution,
                 });
             }
@@ -516,7 +512,7 @@ fn prepared_spend(
     }
     declaration.map(|offer| Spend {
         offer,
-        at: None,
+        judged: Judged::DeclarationOnly,
         contribution: None,
     })
 }
