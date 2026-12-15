@@ -175,7 +175,6 @@ pub(crate) fn compose_batch<'a>(
     // so two identical proposals would otherwise both stand on it.
     let mut taken: std::collections::BTreeSet<crate::basis::SubjectKey> = std::collections::BTreeSet::new();
     for (position, call) in proposals.iter().enumerate() {
-        let under = spend.as_ref().map_or(act, |spend| &spend.under);
         let release = {
             let views = working.view(trajectory);
             let malformed = ComposeRefusal::Malformed;
@@ -203,19 +202,17 @@ pub(crate) fn compose_batch<'a>(
                     .filter(|(subject, _)| {
                         !taken.contains(*subject) && views.takeable(subject, None, |at| stands_at(&views, subject, at))
                     })
-                    .map(|(subject, _)| subject.clone())
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .filter_map(|subject| {
-                        let recorded = views.recorded_candidate(&subject)?;
-                        Some((
-                            subject,
+                    .map(|(subject, recorded)| {
+                        (
+                            subject.clone(),
                             CallStage::of(Some(&recorded.derived), recorded.lineage.clone()),
-                        ))
+                        )
                     })
                     .collect(),
             };
-            let context = membership_context(registry, under);
+            // The plain release is judged under the act's own evidence alone: an approval
+            // affects a release only by being spent on it.
+            let context = membership_context(registry, act);
             let mut judged: Option<(crate::basis::SubjectKey, CheckOutcome)> = None;
             for (subject, stage) in stages {
                 let outcome = check::evaluate(&contract, &views, call, &stage, role, &context)
@@ -240,83 +237,59 @@ pub(crate) fn compose_batch<'a>(
                     }
                 }
             };
-            let (takes, consumes) = match (&outcome, &spend) {
-                (CheckOutcome::Allow, _) => (takes, None),
-                (CheckOutcome::Block(raw), Some(spend @ Spend { at: None, .. }))
-                    if raw.requirement_gaps.is_empty() && raw.narrowing.is_none() =>
-                {
-                    (takes, Some(spend))
-                }
-                // An approval releases exactly the stage it was judged at, taking the candidate
-                // it is bound to, and only where its rulings cover every gap raised there now.
-                (CheckOutcome::Block(_), Some(spend @ Spend { at: Some(at), .. })) => {
-                    let covered = match check::evaluate(&contract, &views, call, &at.stage, role, &context)
-                        .map_err(ComposeRefusal::MembershipNeeded)?
-                    {
-                        CheckOutcome::Allow => false,
-                        CheckOutcome::Block(raw) => crate::execute::rulings_cover(
-                            registry,
-                            &contract,
-                            &raw,
-                            views
-                                .approval(&spend.offer)
-                                .into_iter()
-                                .flat_map(|prepared| &prepared.rulings)
-                                .map(|given| (&given.authority, given.covers.as_slice())),
-                            &context,
-                        )
-                        .is_ok(),
-                    };
-                    match covered {
-                        true => (at.candidate.clone(), Some(spend)),
-                        false => {
+            let chosen = match (outcome, &spend) {
+                (CheckOutcome::Allow, _) => Release::Plain { takes },
+                (CheckOutcome::Block(_), Some(spend)) => {
+                    match spend.release(registry, &contract, &views, call, role, act)? {
+                        Some(spent) => spent,
+                        None => {
                             refused = true;
                             composed.push(None);
                             continue;
                         }
                     }
                 }
-                (CheckOutcome::Block(_), _) => {
+                (CheckOutcome::Block(_), None) => {
                     refused = true;
                     composed.push(None);
                     continue;
                 }
             };
             let subject = batch.subject(position);
-            let (dispatch, opening) = opened_dispatch(&contract, &views, call, subject, under);
+            let (dispatch, opening) = opened_dispatch(&contract, &views, call, subject, chosen.under(act));
             let mut facts = Vec::new();
-            if let Some(staged) = &takes {
+            if let Some(staged) = chosen.takes() {
                 facts.push(Fact::CandidateConsumed {
                     trajectory: trajectory.clone(),
                     subject: staged.clone(),
                     dispatch: dispatch.clone(),
                 });
             }
-            if let Some(Spend {
-                offer, contribution, ..
-            }) = consumes
-            {
-                let offer = *offer;
+            if let Release::Spent { spend, under } = &chosen {
                 let prepared = views
-                    .approval(&offer)
-                    .expect("the currency test answered with an approval this state records")
+                    .approval(&spend.offer)
+                    .expect("a spend names an approval this state records")
                     .clone();
                 facts.push(Fact::CallApprovalConsumed {
                     trajectory: trajectory.clone(),
-                    offer,
+                    offer: spend.offer,
                     dispatch: dispatch.clone(),
                 });
                 facts.extend(approved_release(
                     trajectory,
                     &dispatch,
                     &prepared,
-                    contribution.as_ref(),
+                    spend.contribution.as_ref(),
                     under,
                 ));
+                // The spent approval's context read on behalf of this act; the act's
+                // operation-scope justification must count those asks.
+                act.absorb(under);
             }
             facts.push(opening);
             let prepares_fork = if matches!(role, CallRole::MarkedSpawn(_)) {
-                let return_policy = consumes
+                let return_policy = chosen
+                    .spent()
                     .and_then(|spend| views.approval(&spend.offer))
                     .and_then(|prepared| prepared.return_policy.clone())
                     .expect(
@@ -336,8 +309,8 @@ pub(crate) fn compose_batch<'a>(
             } else {
                 None
             };
-            if let Some(subject) = takes {
-                taken.insert(subject);
+            if let Some(subject) = chosen.takes() {
+                taken.insert(subject.clone());
             }
             SiblingRelease {
                 dispatch,
@@ -350,20 +323,43 @@ pub(crate) fn compose_batch<'a>(
         }
         composed.push(Some(release));
     }
-    // A spent approval's overlay context read on behalf of this act; the act's
-    // operation-scope justification must count those asks.
-    if let Some(spend) = &spend {
-        act.absorb(&spend.under);
-    }
     Ok(composed)
 }
 
-/// The approval a single-call batch spends.
+/// What one call releases on: the act alone, taking the candidate that cleared it if any, or a
+/// spent approval with the context its pins overlay on the act. An approval's evidence exists
+/// only inside the spend that consumes it.
+enum Release<'s> {
+    Plain { takes: Option<crate::basis::SubjectKey> },
+    Spent { spend: &'s Spend, under: ActEvidence },
+}
+
+impl Release<'_> {
+    fn under<'a>(&'a self, act: &'a ActEvidence) -> &'a ActEvidence {
+        match self {
+            Release::Plain { .. } => act,
+            Release::Spent { under, .. } => under,
+        }
+    }
+
+    fn takes(&self) -> Option<&crate::basis::SubjectKey> {
+        match self {
+            Release::Plain { takes } => takes.as_ref(),
+            Release::Spent { spend, .. } => spend.at.as_ref().and_then(|at| at.candidate.as_ref()),
+        }
+    }
+
+    fn spent(&self) -> Option<&Spend> {
+        match self {
+            Release::Plain { .. } => None,
+            Release::Spent { spend, .. } => Some(spend),
+        }
+    }
+}
+
+/// The approval a single-call batch may spend where nothing releases the call without it.
 struct Spend {
     offer: crate::value::OfferId,
-    /// The act's evidence overlaid with the approval's pins, contradiction-checked: what the
-    /// release reads under.
-    under: ActEvidence,
     /// The stage the approval was judged at, which its release stands at. `None` for a
     /// declaration alone, which covers no gap and settles no narrowing.
     at: Option<SpendStage>,
@@ -375,6 +371,53 @@ struct SpendStage {
     stage: CallStage,
     /// The candidate the approval is bound to, which the release takes.
     candidate: Option<crate::basis::SubjectKey>,
+}
+
+impl Spend {
+    /// The release this spend makes, judged under the approval's pins overlaid on the act:
+    /// exactly the stage it was judged at, taking the candidate it is bound to, where its
+    /// rulings cover every gap raised there now. A declaration alone releases the default
+    /// stage where nothing but the declaration is owed. `None` where it does not release.
+    fn release(
+        &self,
+        registry: &Registry,
+        contract: &ToolAnnotation,
+        views: &Views,
+        call: &ResolvedCall,
+        role: CallRole,
+        act: &ActEvidence,
+    ) -> Result<Option<Release<'_>>, ComposeRefusal> {
+        let prepared = views
+            .approval(&self.offer)
+            .expect("a spend names an approval this state records");
+        let under = act
+            .overlay(&prepared.evidence, registry.audience())
+            .map_err(ComposeRefusal::Evidence)?;
+        let context = membership_context(registry, &under);
+        let default = CallStage::default();
+        let stage = self.at.as_ref().map_or(&default, |at| &at.stage);
+        let raw = match check::evaluate(contract, views, call, stage, role, &context)
+            .map_err(ComposeRefusal::MembershipNeeded)?
+        {
+            CheckOutcome::Allow => return Ok(None),
+            CheckOutcome::Block(raw) => raw,
+        };
+        let releases = match &self.at {
+            None => raw.requirement_gaps.is_empty() && raw.narrowing.is_none(),
+            Some(_) => crate::execute::rulings_cover(
+                registry,
+                contract,
+                &raw,
+                prepared
+                    .rulings
+                    .iter()
+                    .map(|given| (&given.authority, given.covers.as_slice())),
+                &context,
+            )
+            .is_ok(),
+        };
+        Ok(releases.then_some(Release::Spent { spend: self, under }))
+    }
 }
 
 /// The approval a single-call batch spends, if one stands: the first standing approval that
@@ -430,19 +473,6 @@ fn prepared_spend(
             .approval(offer)
             .is_none_or(|prepared| prepared.occurrence.is_none())
     });
-    let spent = |offer: crate::value::OfferId,
-                 prepared: &crate::projection::PreparedApproval,
-                 at: Option<SpendStage>,
-                 contribution| {
-        Ok(Some(Spend {
-            offer,
-            under: act
-                .overlay(&prepared.evidence, registry.audience())
-                .map_err(ComposeRefusal::Evidence)?,
-            at,
-            contribution,
-        }))
-    };
     let mut declaration = None;
     for offer in spendable {
         let Some(prepared) = views.approval(&offer) else {
@@ -475,14 +505,18 @@ fn prepared_spend(
             Ok(Standing::Lapsed) => continue,
             Ok(Standing::Stands(contribution)) => {
                 needed.extend(asks);
-                let Some(posed) = views.offer(&offer).map(|recorded| &recorded.subject) else {
-                    continue;
-                };
-                let at = SpendStage {
-                    stage: views.call_stage(posed),
-                    candidate: views.recorded_candidate(posed).map(|_| posed.clone()),
-                };
-                return spent(offer, prepared, Some(at), contribution);
+                let posed = &views
+                    .offer(&offer)
+                    .expect("an approval stands only on the offer it was posed by")
+                    .subject;
+                return Ok(Some(Spend {
+                    offer,
+                    at: Some(SpendStage {
+                        stage: views.call_stage(posed),
+                        candidate: views.recorded_candidate(posed).map(|_| posed.clone()),
+                    }),
+                    contribution,
+                }));
             }
             Err(more) => {
                 needed.extend(asks.chain(more.needed));
@@ -490,10 +524,11 @@ fn prepared_spend(
             }
         }
     }
-    match declaration.and_then(|offer| Some((offer, views.approval(&offer)?))) {
-        Some((offer, prepared)) => spent(offer, prepared, None, None),
-        None => Ok(None),
-    }
+    Ok(declaration.map(|offer| Spend {
+        offer,
+        at: None,
+        contribution: None,
+    }))
 }
 
 /// [`approval_stands`] judged under the approval's own pins, the act's answers filling only

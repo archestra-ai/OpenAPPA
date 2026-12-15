@@ -1154,3 +1154,118 @@ fn a_hop_offered_beside_an_unanswered_comparison_replays_as_recorded() {
         .expect("a log recorded at the base commit decodes");
     assert_eq!(e.validate_replay(&recorded), Ok(()));
 }
+
+/// `post` requires `@team` and `@leads`; the officer can cover any recipient and `redact`
+/// relabels the arguments from alice to alice and carol.
+fn team_posting_engine() -> Engine {
+    let group = |name: &str| {
+        AudienceRequirement::Includes(RecipientSpec::Static(DeclaredAudience::Union(
+            crate::label::Clause::new(
+                [],
+                [crate::label::GroupRef::Named(crate::names::GroupName::new(name))],
+                [],
+            )
+            .expect("a group clause"),
+        )))
+    };
+    let mut post = post_tool("post", vec![crate::names::TagName::new("outbound")]);
+    post.requires.label.audience = vec![group("team"), group("leads")];
+    open_engine_at(
+        RegistryConfig {
+            recorders: Default::default(),
+            authorities: vec![crate::authority::Authority {
+                except: Vec::new(),
+                name: AuthorityName::new("officer"),
+                mandate: crate::authority::Mandate {
+                    reader_ceiling: Some(DeclaredAudience::literal(Audience::public())),
+                    ..crate::authority::Mandate::default()
+                },
+                scope: crate::authority::Scope::default(),
+                hint: None,
+            }],
+            sanitizers: vec![crate::authority::Sanitizer {
+                name: crate::names::SanitizerName::new("redact"),
+                on: crate::authority::SanitizerPoints {
+                    input: true,
+                    output: false,
+                },
+                transition: crate::authority::DeclaredTransition::Audience {
+                    from_includes: DeclaredAudience::restricted([corp_reader("alice")]),
+                    to: DeclaredAudience::restricted([corp_reader("alice"), corp_reader("carol")]),
+                },
+                scope: crate::authority::Scope {
+                    tags: vec![crate::names::TagName::new("outbound")],
+                },
+                hint: None,
+            }],
+            audience: slack_groups(&["team", "leads"]),
+            ..test_config(vec![post])
+        },
+        Label::new(TRUSTED, Audience::restricted([corp_reader("alice")])),
+    )
+}
+
+/// The officer approved the redacted post while `@team` was alice and carol and `@leads`
+/// carol. Once dave joined `@team`, a hop stages the same post at alice and carol: it clears
+/// `@leads` and still blocks on dave. Retrying the post reads both groups as they stand now:
+/// the approval's pins, under which the staged post would clear, release nothing they are not
+/// spent on.
+#[test]
+fn a_standing_approval_lends_its_pins_to_no_release_that_does_not_spend_it() {
+    let e = team_posting_engine();
+    let team = |members: &[&str]| {
+        source_evidence(vec![
+            user_group("team", members.iter().map(|member| corp_reader(member)).collect()),
+            user_group("leads", vec![corp_reader("carol")]),
+        ])
+    };
+    let derived = call("post", json!({ "body": "[redacted]" }));
+    let original = call("post", json!({ "body": "ssn 123" }));
+    let log = vec![opened(&e)];
+
+    let facts = appended_facts(
+        proposed_with(&e, &log, "b1", nonce(), derived.clone(), team(&["alice", "carol"])).expect("the batch decides"),
+    );
+    let (offer, plan) = opened_offers(&facts)
+        .into_iter()
+        .find(|(_, plan)| plan.hop().is_none())
+        .expect("the officer's plan is offered");
+    let log = [log, facts].concat();
+    let evidence = evidence_for(
+        offer,
+        &plan,
+        "post",
+        Label::new(TRUSTED, Audience::restricted([corp_reader("alice")])),
+    );
+    let approved =
+        appended_facts(execute_offer(&e, &log, offer, OfferOutcome::Approved(evidence)).expect("the officer answers"));
+    let log = [log, approved].concat();
+
+    let facts = appended_facts(
+        proposed_with(
+            &e,
+            &log,
+            "b2",
+            nonce(),
+            original.clone(),
+            team(&["alice", "carol", "dave"]),
+        )
+        .expect("the batch decides"),
+    );
+    let hop = opened_offers(&facts)
+        .into_iter()
+        .find(|(_, plan)| plan.hop().is_some())
+        .expect("the redaction is offered")
+        .0;
+    let log = [log, facts].concat();
+    let hopped = execute_offer(&e, &log, hop, substitution(&original, REDACTED)).expect("the hop runs");
+    assert!(matches!(offer_answer(&hopped), OfferFollowUp::Substituted { .. }));
+    let log = [log, appended_facts(hopped)].concat();
+
+    assert_eq!(
+        proposed_with(&e, &log, "b3", nonce(), derived, Default::default()).map(|decision| decision.follow_up),
+        Err(TransitionError::MembershipNeeded {
+            needed: vec![group_atom("leads"), group_atom("team")]
+        })
+    );
+}
