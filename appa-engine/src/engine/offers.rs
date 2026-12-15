@@ -32,19 +32,8 @@ impl Engine {
         let contract = self.validated_contract(&call)?;
         let stage = views.call_stage(&recorded.subject);
         let role = views.call_role(&recorded.subject);
-        // A marked spawn's gap offer is spent with the declaration it was framed beside: once no
-        // declaration standing for the spawn agrees with the pins it recorded, it answers nothing
-        // current.
-        if let crate::check::CallRole::MarkedSpawn(class) = role
-            && recorded.plan.return_step().is_none()
-            && !views
-                .declaration(&call, class.deferral, views.call_occurrence(&recorded.subject))
-                .is_some_and(|(declared, _)| {
-                    views.declaration_stands_beside(&declared, &recorded.evidence, |subject, at| {
-                        views.basis_for(subject).subject == at
-                    })
-                })
-        {
+        // Its consult already checked this; the declaration can have moved since.
+        if !gap_offer_stands(&views, &recorded, &call) {
             return Err(TransitionError::StaleOffer);
         }
         let live = match check::evaluate(&contract, &views, &call, &stage, role, &self.context(act))? {
@@ -806,6 +795,26 @@ impl Engine {
             append: Some(self.seal(view, batch)?),
             follow_up: FollowUp::Offer(OfferFollowUp::Denied { block: Box::new(block) }),
         })
+    }
+}
+
+/// A marked spawn's gap offer is spent with the declaration it was framed beside: it stands only
+/// while a declaration standing for the spawn agrees with the pins it recorded. Every other offer
+/// stands on this account.
+pub(super) fn gap_offer_stands(
+    views: &Views,
+    recorded: &crate::projection::RecordedOffer,
+    call: &ResolvedCall,
+) -> bool {
+    match views.call_role(&recorded.subject) {
+        crate::check::CallRole::MarkedSpawn(class) if recorded.plan.return_step().is_none() => views
+            .declaration(call, class.deferral, views.call_occurrence(&recorded.subject))
+            .is_some_and(|(declared, _)| {
+                views.declaration_stands_beside(&declared, &recorded.evidence, |subject, at| {
+                    views.basis_for(subject).subject == at
+                })
+            }),
+        crate::check::CallRole::MarkedSpawn(_) | crate::check::CallRole::Ordinary => true,
     }
 }
 

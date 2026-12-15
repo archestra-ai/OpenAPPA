@@ -2059,7 +2059,8 @@ fn a_framed_repeat_after_its_declaration_lapses_answers_from_its_record() {
 
 /// Recovery routes for a framed position read its offer's pins over its batch's: the sibling's
 /// roster in the batch evidence, outside the officer's ceiling, neither contradicts them nor
-/// decides the route.
+/// decides the route. Once the declaration is spent the offer alone still pins `@team`, so a
+/// caller's other roster contradicts it.
 #[test]
 fn recovery_routes_for_a_framed_position_read_its_offers_pins() {
     let e = team_gapped_spawn_engine();
@@ -2075,21 +2076,41 @@ fn recovery_routes_for_a_framed_position_read_its_offers_pins() {
         evidence: Vec::new(),
         audience: team_answered("dave"),
     });
-    let log = [log.clone(), appended_facts(e.handle(&viewing(&e, &log), pair).unwrap())].concat();
+    let decided = appended_facts(e.handle(&viewing(&e, &log), pair).unwrap());
+    let (offer, plan) = decided
+        .iter()
+        .find_map(|fact| match fact {
+            Fact::OfferOpened {
+                offer,
+                plan,
+                subject: crate::basis::SubjectKey::Call { position: 0, .. },
+                ..
+            } => Some((*offer, plan.clone())),
+            _ => None,
+        })
+        .expect("the marked position is offered");
+    let log = [log, decided].concat();
     let subject = crate::basis::SubjectKey::Call {
         trajectory: traj(),
         batch: crate::transition::ProposalBatchId::new("pair"),
         position: 0,
     };
-    let routes = e
-        .recovery_routes(
-            &viewing(&e, &log),
-            &subject,
-            &Default::default(),
-            crate::route::RouteDepth::ONE,
-        )
-        .expect("the position's records answer its membership");
-    assert!(!routes.is_empty(), "the surfaced plan is a route");
+    let routes = |log: &[Fact], answers: crate::audience::AudienceEvidence| {
+        e.recovery_routes(&viewing(&e, log), &subject, &answers, crate::route::RouteDepth::ONE)
+    };
+    let found = routes(&log, Default::default()).expect("the position's records answer its membership");
+    assert!(!found.is_empty(), "the surfaced plan is a route");
+
+    let log = gap_approved(&e, log, offer, &plan, None);
+    let released = e.handle(&viewing(&e, &log), marked("pair-2", "spawn")).unwrap();
+    assert!(matches!(answered(&released), ([release], []) if release.fork.is_some()));
+    let log = [log, appended_facts(released)].concat();
+    assert!(matches!(
+        routes(&log, team_answered("dave")),
+        Err(crate::route::RouteError::Evidence(
+            crate::audience::EvidenceRefusal::ContradictedPin { .. }
+        ))
+    ));
 }
 
 /// One unbound declaration beside two occurrences' gap approvals: spending the first consumes
@@ -2164,6 +2185,10 @@ fn a_gap_offer_opened_beside_a_spent_declaration_is_stale_under_a_new_one() {
     let offered = opened_offers(&blocked);
     let log = [log, blocked].concat();
     let log = [log.clone(), declare_bare(&e, &log, &offered)].concat();
+    assert!(matches!(
+        e.offer_consults(&viewing(&e, &log), &traj(), &second),
+        Ok(crate::transition::OfferConsult::Stale { .. })
+    ));
     let label = viewing(&e, &log).views(&traj()).unwrap().current_label();
     let (_, second_plan) = opened_offers(&log)
         .into_iter()

@@ -630,6 +630,12 @@ impl Engine {
             crate::basis::SubjectKey::Call { .. } if self.hard_blocked(&self.offer_call(&views, recorded)) => {
                 Ok(stale())
             }
+            // A gap offer whose declaration no longer stands beside it asks no one to rule.
+            crate::basis::SubjectKey::Call { .. }
+                if !offers::gap_offer_stands(&views, recorded, &self.offer_call(&views, recorded)) =>
+            {
+                Ok(stale())
+            }
             crate::basis::SubjectKey::Call { .. } => match recorded.plan.hop() {
                 Some(sanitizer) => Ok(OfferConsult::Rewrite {
                     sanitizer: sanitizer.clone(),
