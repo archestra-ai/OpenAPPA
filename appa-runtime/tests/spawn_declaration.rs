@@ -506,9 +506,23 @@ async fn a_subagent_below_its_floor_is_refused_and_the_self_floor_admits_its_rea
         .expect("the refused read records its cause");
     assert!(cause.gaps.is_empty() && cause.narrowing.is_some(), "{cause:?}");
 
-    // The `self` floor holds the narrowing, so the runtime accepts it at the block.
-    let (_, answer) = private_read_under("suspicious", "self").await;
-    assert_ne!(answer["hookSpecificOutput"]["permissionDecision"], "deny", "{answer}");
+    // The `self` floor holds the narrowing, so the runtime accepts it at the block, and the
+    // return carries the narrowed label to the parent.
+    let (runtime, answer) = private_read_under("suspicious", "self").await;
+    assert_eq!(answer, serde_json::json!({}), "the read is released without a question");
+    let events = events();
+    claude_hook(&runtime, &hook(&events, "PostToolUse", "Bash", true)).await;
+    let (status, answer) = claude_hook(&runtime, &lifecycle(&events, "SubagentStop")).await;
+    assert_eq!(
+        (status, answer),
+        (200, serde_json::json!({})),
+        "the return crosses at the stop"
+    );
+    let parent = runtime.status(&actor_of(&spawn).root).expect("the root answers");
+    assert_eq!(
+        (parent.trust.as_str(), parent.audience.as_str()),
+        ("suspicious", "self")
+    );
 }
 
 /// `claude -p` running a `Workflow` script that starts subagents: a fan-out spawn.
