@@ -585,12 +585,24 @@ fn a_release_replays_with_the_forwards_it_recorded() {
     };
     assert_eq!(e.validate_replay(&[log.clone(), released.clone()].concat()), Ok(()));
     assert_eq!(e.validate_replay(&pinning(Delta::NONE)), Ok(()));
+    let restricted = pinning(Delta {
+        trust: None,
+        audience: Some(DeltaAudience::Static(readers(&["a"]))),
+    });
+    let dispatch = restricted
+        .iter()
+        .find_map(|fact| match fact {
+            Fact::DispatchOpened { dispatch, .. } => Some(dispatch.clone()),
+            _ => None,
+        })
+        .expect("the call releases");
+    let published = e
+        .published_label(&viewing(&e, &restricted), &dispatch)
+        .expect("the dispatch publishes");
     assert_eq!(
-        e.validate_replay(&pinning(Delta {
-            trust: None,
-            audience: Some(DeltaAudience::Static(readers(&["a"]))),
-        })),
-        Ok(())
+        published.audience,
+        Audience::restricted([ReaderId::new("a")]),
+        "the recorded forwards bound the audience, not the declaration's unrestricted ones"
     );
 }
 
