@@ -2014,6 +2014,36 @@ impl<'a> Views<'a> {
         self.projection.candidates.get(subject)
     }
 
+    /// May a release take `subject`'s staged candidate? `stands` says whether the subject stands
+    /// at a generation where the release is judged. The candidate is takeable while nothing has
+    /// moved its subject since it landed, or where the release spends the approval of an offer
+    /// opened against it and accepting that offer is the subject's only move since: the approval
+    /// is bound to the candidate it was judged at.
+    pub(crate) fn takeable(
+        &self,
+        subject: &SubjectKey,
+        spending: Option<&crate::value::OfferId>,
+        stands: impl Fn(crate::basis::SubjectGeneration) -> bool,
+    ) -> bool {
+        let Some(staged) = self.recorded_candidate(subject).map(|candidate| candidate.generation) else {
+            return false;
+        };
+        stands(staged)
+            || spending.and_then(|offer| self.offer(offer)).is_some_and(|offer| {
+                &offer.subject == subject && offer.basis.subject == staged && stands(staged.next())
+            })
+    }
+
+    /// The unspent approvals of offers opened on `subject`.
+    pub(crate) fn approvals_on<'s>(
+        &'s self,
+        subject: &'s SubjectKey,
+    ) -> impl Iterator<Item = crate::value::OfferId> + 's {
+        self.unspent_approvals()
+            .map(|(offer, _)| offer)
+            .filter(move |offer| self.offer(offer).is_some_and(|recorded| &recorded.subject == subject))
+    }
+
     /// Where this call subject's candidate stands: the label its substituted bytes
     /// carry and the sanitizers its chain has spent. A subject no hop has touched stands at the
     /// origin, so a first proposal and an unspent chain read alike.

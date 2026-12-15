@@ -1131,7 +1131,8 @@ struct PendingRelease {
 #[derive(Clone, PartialEq, Eq)]
 enum ReleasePart {
     Released,
-    Taken,
+    /// The candidate is taken; a take bound to a spent approval owes that approval's spend.
+    Taken(Option<crate::value::OfferId>),
     Remedy(crate::value::OfferId),
     /// The marked spawn's fork, of the kind its mark names, under the return policy its spent
     /// approval declared.
@@ -1563,13 +1564,30 @@ impl<'a> Sequence<'a> {
         trajectory: &TrajectoryId,
         subject: &crate::basis::SubjectKey,
     ) -> Result<(), TransitionRefusal> {
-        let recorded = self
-            .projection
-            .view(trajectory)
+        self.may_take(trajectory, subject)
+    }
+
+    /// Whether the open decision may take `subject`'s staged candidate, and the approval the
+    /// take is bound to where only that approval's offer acceptance has moved the subject
+    /// since: [`Views::takeable`], judged against the open decision's basis.
+    fn take_binding(
+        &self,
+        trajectory: &TrajectoryId,
+        subject: &crate::basis::SubjectKey,
+    ) -> Result<Option<crate::value::OfferId>, TransitionRefusal> {
+        let views = self.projection.view(trajectory);
+        let staged = views
             .recorded_candidate(subject)
             .ok_or(TransitionRefusal::UnknownCandidate)?
             .generation;
-        self.may_take(trajectory, subject, recorded)
+        if self.stands(trajectory, subject, staged) {
+            return Ok(None);
+        }
+        views
+            .approvals_on(subject)
+            .find(|offer| views.takeable(subject, Some(offer), |at| self.stands(trajectory, subject, at)))
+            .map(Some)
+            .ok_or(TransitionRefusal::StaleSpend)
     }
 
     fn dispatch_succeeded(
@@ -2141,22 +2159,18 @@ impl<'a> Sequence<'a> {
     /// subject must have stood still. The flow moves on every admitted value, and a narrowing
     /// must leave the derivation takeable: the proposal that takes it is judged against the
     /// narrowed label rather than refused here.
-    fn may_take(
-        &self,
-        trajectory: &TrajectoryId,
-        subject: &crate::basis::SubjectKey,
-        recorded: crate::basis::SubjectGeneration,
-    ) -> Result<(), TransitionRefusal> {
+    fn may_take(&self, trajectory: &TrajectoryId, subject: &crate::basis::SubjectKey) -> Result<(), TransitionRefusal> {
+        self.projection
+            .view(trajectory)
+            .recorded_candidate(subject)
+            .ok_or(TransitionRefusal::UnknownCandidate)?;
         let Some(open) = &self.declared else {
             return Err(TransitionRefusal::UndeclaredAdvance);
         };
         if !open.declared.subjects.contains(subject) {
             return Err(TransitionRefusal::UndeclaredAdvance);
         }
-        if !self.stands(trajectory, subject, recorded) {
-            return Err(TransitionRefusal::StaleSpend);
-        }
-        Ok(())
+        self.take_binding(trajectory, subject).map(|_| ())
     }
 
     /// Is this staged candidate one the open decision could judge the call under? Wider than
@@ -2325,19 +2339,24 @@ impl<'a> Sequence<'a> {
                     Some(DerivedCandidate::Call { call, .. }) if call.digest() == *dispatch.digest() => {}
                     _ => return Err(TransitionRefusal::UnbackedDecision),
                 }
-                self.pending.front_mut().expect("the front was read above").next = ReleasePart::Taken;
+                let bound = self.take_binding(dispatch.trajectory(), subject)?;
+                self.pending.front_mut().expect("the front was read above").next = ReleasePart::Taken(bound);
                 Ok(Obligation::Decided)
             }
             // Recorded in the dispatch's own trajectory: that is where its spend retires what
             // it carries.
             (
-                ReleasePart::Released | ReleasePart::Taken,
+                ReleasePart::Released | ReleasePart::Taken(_),
                 Fact::CallApprovalConsumed {
                     trajectory,
                     offer,
                     dispatch,
                 },
             ) if dispatch == &next.dispatch && trajectory == dispatch.trajectory() => {
+                // A take bound to an approval is backed only by spending that approval.
+                if matches!(next.next, ReleasePart::Taken(Some(bound)) if bound != *offer) {
+                    return Err(TransitionRefusal::UnbackedDecision);
+                }
                 let views = self.projection.view(trajectory);
                 let approval = views.approval(offer).ok_or(TransitionRefusal::UnknownApproval)?;
                 // An approval is spent only by the call it was prepared for.
@@ -2355,7 +2374,7 @@ impl<'a> Sequence<'a> {
                 | Fact::OutputWithheld { dispatch, .. },
             ) if dispatch == &next.dispatch => Ok(Obligation::Consuming(owed)),
             (
-                ReleasePart::Released | ReleasePart::Taken | ReleasePart::Remedy(_),
+                ReleasePart::Released | ReleasePart::Taken(None) | ReleasePart::Remedy(_),
                 Fact::DispatchOpened {
                     dispatch,
                     tool,

@@ -140,11 +140,7 @@ pub(crate) fn compose_batch<'a>(
     spawn: Option<SpawnMark>,
     approval: &impl Fn(&Views, &ResolvedCall) -> Vec<crate::value::OfferId>,
     owned: &impl Fn(&Views, &ResolvedCall) -> Option<crate::value::OfferId>,
-    staged: &impl Fn(
-        &Views,
-        &ResolvedCall,
-        &std::collections::BTreeSet<crate::basis::SubjectKey>,
-    ) -> Vec<crate::basis::SubjectKey>,
+    stands_at: &impl Fn(&Views, &crate::basis::SubjectKey, crate::basis::SubjectGeneration) -> bool,
     act: &ActEvidence,
 ) -> Result<Vec<Option<SiblingRelease>>, ComposeRefusal> {
     let trajectory = batch.trajectory;
@@ -158,6 +154,7 @@ pub(crate) fn compose_batch<'a>(
             spawn,
             approval,
             owned,
+            stands_at,
             act,
             &mut needed,
         )?,
@@ -201,7 +198,13 @@ pub(crate) fn compose_batch<'a>(
             // stage if that clears, taking none, else it blocks under the first.
             let stages: Vec<(crate::basis::SubjectKey, CallStage)> = match role {
                 CallRole::MarkedSpawn(_) => Vec::new(),
-                CallRole::Ordinary => staged(&views, call, &taken)
+                CallRole::Ordinary => views
+                    .call_candidates_for(call)
+                    .filter(|(subject, _)| {
+                        !taken.contains(*subject) && views.takeable(subject, None, |at| stands_at(&views, subject, at))
+                    })
+                    .map(|(subject, _)| subject.clone())
+                    .collect::<Vec<_>>()
                     .into_iter()
                     .filter_map(|subject| {
                         let recorded = views.recorded_candidate(&subject)?;
@@ -237,16 +240,47 @@ pub(crate) fn compose_batch<'a>(
                     }
                 }
             };
-            let consumes = match &outcome {
-                CheckOutcome::Allow => None,
-                CheckOutcome::Block(raw) => match spend.as_ref().filter(|spend| spend.covers(raw)) {
-                    Some(spend) => Some(spend),
-                    None => {
-                        refused = true;
-                        composed.push(None);
-                        continue;
+            let (takes, consumes) = match (&outcome, &spend) {
+                (CheckOutcome::Allow, _) => (takes, None),
+                (CheckOutcome::Block(raw), Some(spend @ Spend { at: None, .. }))
+                    if raw.requirement_gaps.is_empty() && raw.narrowing.is_none() =>
+                {
+                    (takes, Some(spend))
+                }
+                // An approval releases exactly the stage it was judged at, taking the candidate
+                // it is bound to, and only where its rulings cover every gap raised there now.
+                (CheckOutcome::Block(_), Some(spend @ Spend { at: Some(at), .. })) => {
+                    let covered = match check::evaluate(&contract, &views, call, &at.stage, role, &context)
+                        .map_err(ComposeRefusal::MembershipNeeded)?
+                    {
+                        CheckOutcome::Allow => false,
+                        CheckOutcome::Block(raw) => crate::execute::rulings_cover(
+                            registry,
+                            &contract,
+                            &raw,
+                            views
+                                .approval(&spend.offer)
+                                .into_iter()
+                                .flat_map(|prepared| &prepared.rulings)
+                                .map(|given| (&given.authority, given.covers.as_slice())),
+                            &context,
+                        )
+                        .is_ok(),
+                    };
+                    match covered {
+                        true => (at.candidate.clone(), Some(spend)),
+                        false => {
+                            refused = true;
+                            composed.push(None);
+                            continue;
+                        }
                     }
-                },
+                }
+                (CheckOutcome::Block(_), _) => {
+                    refused = true;
+                    composed.push(None);
+                    continue;
+                }
             };
             let subject = batch.subject(position);
             let (dispatch, opening) = opened_dispatch(&contract, &views, call, subject, under);
@@ -330,16 +364,17 @@ struct Spend {
     /// The act's evidence overlaid with the approval's pins, contradiction-checked: what the
     /// release reads under.
     under: ActEvidence,
-    /// A declaration alone covers no gap and settles no narrowing.
-    declaration: bool,
+    /// The stage the approval was judged at, which its release stands at. `None` for a
+    /// declaration alone, which covers no gap and settles no narrowing.
+    at: Option<SpendStage>,
     /// What the approval's bound output sanitizer derives for the result now.
     contribution: Option<Label>,
 }
 
-impl Spend {
-    fn covers(&self, raw: &crate::check::RawBlock) -> bool {
-        !self.declaration || (raw.requirement_gaps.is_empty() && raw.narrowing.is_none())
-    }
+struct SpendStage {
+    stage: CallStage,
+    /// The candidate the approval is bound to, which the release takes.
+    candidate: Option<crate::basis::SubjectKey>,
 }
 
 /// The approval a single-call batch spends, if one stands: the first standing approval that
@@ -353,6 +388,7 @@ fn prepared_spend(
     spawn: Option<SpawnMark>,
     approval: &impl Fn(&Views, &ResolvedCall) -> Vec<crate::value::OfferId>,
     owned: &impl Fn(&Views, &ResolvedCall) -> Option<crate::value::OfferId>,
+    stands_at: &impl Fn(&Views, &crate::basis::SubjectKey, crate::basis::SubjectGeneration) -> bool,
     act: &ActEvidence,
     needed: &mut Vec<SymbolicAtom>,
 ) -> Result<Option<Spend>, ComposeRefusal> {
@@ -394,13 +430,16 @@ fn prepared_spend(
             .approval(offer)
             .is_none_or(|prepared| prepared.occurrence.is_none())
     });
-    let spent = |offer: crate::value::OfferId, prepared: &crate::projection::PreparedApproval, contribution| {
+    let spent = |offer: crate::value::OfferId,
+                 prepared: &crate::projection::PreparedApproval,
+                 at: Option<SpendStage>,
+                 contribution| {
         Ok(Some(Spend {
             offer,
             under: act
                 .overlay(&prepared.evidence, registry.audience())
                 .map_err(ComposeRefusal::Evidence)?,
-            declaration: prepared.declares_only(),
+            at,
             contribution,
         }))
     };
@@ -428,6 +467,7 @@ fn prepared_spend(
             call,
             &offer,
             prepared,
+            &|subject, at| stands_at(views, subject, at),
             &membership_context(registry, &probe),
         );
         act.absorb(&probe);
@@ -435,7 +475,14 @@ fn prepared_spend(
             Ok(Standing::Lapsed) => continue,
             Ok(Standing::Stands(contribution)) => {
                 needed.extend(asks);
-                return spent(offer, prepared, contribution);
+                let Some(posed) = views.offer(&offer).map(|recorded| &recorded.subject) else {
+                    continue;
+                };
+                let at = SpendStage {
+                    stage: views.call_stage(posed),
+                    candidate: views.recorded_candidate(posed).map(|_| posed.clone()),
+                };
+                return spent(offer, prepared, Some(at), contribution);
             }
             Err(more) => {
                 needed.extend(asks.chain(more.needed));
@@ -444,13 +491,14 @@ fn prepared_spend(
         }
     }
     match declaration.and_then(|offer| Some((offer, views.approval(&offer)?))) {
-        Some((offer, prepared)) => spent(offer, prepared, None),
+        Some((offer, prepared)) => spent(offer, prepared, None, None),
         None => Ok(None),
     }
 }
 
 /// [`approval_stands`] judged under the approval's own pins, the act's answers filling only
 /// what they leave open: whether an approval stands never depends on what another act read.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn stands_under_its_pins(
     registry: &Registry,
     views: &Views,
@@ -458,6 +506,7 @@ pub(crate) fn stands_under_its_pins(
     call: &ResolvedCall,
     offer: &crate::value::OfferId,
     prepared: &crate::projection::PreparedApproval,
+    stands_at: &dyn Fn(&crate::basis::SubjectKey, crate::basis::SubjectGeneration) -> bool,
     act: &ActEvidence,
 ) -> Result<Standing, crate::label::MembershipNeeded> {
     // Pins this build cannot read leave nothing to stand on.
@@ -471,6 +520,7 @@ pub(crate) fn stands_under_its_pins(
         call,
         offer,
         prepared,
+        stands_at,
         &membership_context(registry, &probe),
     );
     act.absorb(&probe);
@@ -490,6 +540,7 @@ pub(crate) enum Standing {
 /// rulings cover every gap raised, its narrowing settlement is one the current rules offer, and a bound output
 /// sanitizer still derives the result. One that does not stand is neither spent nor current. A
 /// declaration alone stands: it covers no gap. `Err` asks for the answers this reads.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn approval_stands(
     registry: &Registry,
     views: &Views,
@@ -497,6 +548,7 @@ pub(crate) fn approval_stands(
     call: &ResolvedCall,
     offer: &crate::value::OfferId,
     prepared: &crate::projection::PreparedApproval,
+    stands_at: &dyn Fn(&crate::basis::SubjectKey, crate::basis::SubjectGeneration) -> bool,
     context: &MembershipContext<'_>,
 ) -> Result<Standing, crate::label::MembershipNeeded> {
     if prepared.declares_only() {
@@ -505,6 +557,11 @@ pub(crate) fn approval_stands(
     let Some(posed) = views.offer(offer).map(|recorded| &recorded.subject) else {
         return Ok(Standing::Lapsed);
     };
+    // An approval judged at a derivation is bound to it: one whose candidate its release
+    // cannot take has no stage to release at.
+    if views.recorded_candidate(posed).is_some() && !views.takeable(posed, Some(offer), |at| stands_at(posed, at)) {
+        return Ok(Standing::Lapsed);
+    }
     // Where nothing blocks the call now, the approval has nothing to answer: its pins and its
     // rulings would only stand in for the judgment the proposal gets without it.
     let CheckOutcome::Block(raised) = check::evaluate(

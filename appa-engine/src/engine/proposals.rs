@@ -181,16 +181,7 @@ impl Engine {
                     approval.basis == views.basis_after(&admissions, &crate::basis::SubjectKey::Approval(*offer))
                 })
             },
-            &|views, call, taken| {
-                views
-                    .call_candidates_for(call)
-                    .filter(|(subject, recorded)| {
-                        !taken.contains(*subject)
-                            && recorded.generation == views.basis_after(&admissions, subject).subject
-                    })
-                    .map(|(subject, _)| subject.clone())
-                    .collect()
-            },
+            &|views, subject, at| views.basis_after(&admissions, subject).subject == at,
             act,
         )
         .map_err(|refusal| match refusal {

@@ -2714,7 +2714,7 @@ fn judging_a_standing_approval_asks_for_the_membership_it_reads() {
         None,
         &|views, call| views.approvals_for(call, None).map(|(offer, _)| offer).collect(),
         &|_, _| None,
-        &|_, _, _| Vec::new(),
+        &|_, _, _| false,
         &act,
     );
     let Err(crate::engine::ComposeRefusal::MembershipNeeded(asked)) = composed else {

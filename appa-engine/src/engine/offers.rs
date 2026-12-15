@@ -626,8 +626,17 @@ impl Engine {
         }
         let role = views.call_role(&recorded.subject);
         let stands = |offer: &crate::value::OfferId, standing: &crate::projection::PreparedApproval| {
-            compose::stands_under_its_pins(&self.registry, views, contract, call, offer, standing, act)
-                .map(|standing| matches!(standing, compose::Standing::Stands(_)))
+            compose::stands_under_its_pins(
+                &self.registry,
+                views,
+                contract,
+                call,
+                offer,
+                standing,
+                &|subject, at| views.basis_for(subject).subject == at,
+                act,
+            )
+            .map(|standing| matches!(standing, compose::Standing::Stands(_)))
         };
         if views.approval_pending(
             call,
