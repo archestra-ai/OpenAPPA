@@ -2441,6 +2441,7 @@ fn an_approval_an_earlier_build_prepared_spends_only_where_it_covers_the_block_r
         facts,
         &call("get_ticket", json!({})),
         Label::new(SUSPICIOUS, Audience::restricted([corp_reader("alice")])),
+        Default::default(),
     );
 }
 
@@ -2472,12 +2473,26 @@ fn an_output_sanitizer_approval_that_no_longer_applies_is_not_spent() {
             .iter()
             .any(|fact| matches!(fact, Fact::CallApprovalConsumed { .. }))
     );
-    released_on_the_replacement(&e, recorded, facts, &call("read", json!({})), internal_session());
+    released_on_the_replacement(
+        &e,
+        recorded,
+        facts,
+        &call("read", json!({})),
+        internal_session(),
+        Default::default(),
+    );
 }
 
 /// After this build declined a standing approval, the remedy its block offers now approves, and
-/// the next proposal releases on that approval, never the declined one.
-fn released_on_the_replacement(e: &Engine, log: Vec<Fact>, blocked: Vec<Fact>, proposal: &ResolvedCall, fold: Label) {
+/// the next proposal, carrying `audience`, releases on that approval, never the declined one.
+fn released_on_the_replacement(
+    e: &Engine,
+    log: Vec<Fact>,
+    blocked: Vec<Fact>,
+    proposal: &ResolvedCall,
+    fold: Label,
+    audience: crate::audience::AudienceEvidence,
+) {
     let (offer, plan) = opened_offers(&blocked)
         .into_iter()
         .next()
@@ -2489,7 +2504,7 @@ fn released_on_the_replacement(e: &Engine, log: Vec<Fact>, blocked: Vec<Fact>, p
         execute_offer(e, &log, offer, OfferOutcome::Approved(evidence)).expect("the replacement approves"),
     );
     let log = [log, approved].concat();
-    let released = proposed(e, &log, "b3", nonce(), proposal.clone()).expect("the batch decides");
+    let released = proposed_with(e, &log, "b3", nonce(), proposal.clone(), audience).expect("the batch decides");
     assert_eq!(tool_names(answered(&released).0), [proposal.tool().as_str()]);
     let facts = appended_facts(released);
     assert!(facts.iter().any(|fact| matches!(
@@ -2516,10 +2531,12 @@ fn an_approval_that_no_longer_stands_leaves_the_retry_its_fresh_membership() {
     let recorded: Vec<Fact> = serde_json::from_str(include_str!("fixtures/stale-team-approval-log.json"))
         .expect("a log recorded before the fix decodes");
     assert_eq!(e.validate_replay(&recorded), Ok(()));
-    let ticket = || vec![raw(&call("get_ticket", json!({})))];
     let now = source_evidence(vec![user_group("team", vec![corp_reader("bob")])]);
     let decided = e
-        .handle(&viewing(&e, &recorded), evidenced_batch("b2", ticket(), now.clone()))
+        .handle(
+            &viewing(&e, &recorded),
+            evidenced_batch("b2", vec![raw(&call("get_ticket", json!({})))], now.clone()),
+        )
         .expect("the retry decides under the fresh answer");
     let (released, blocked) = answered(&decided);
     assert!(released.is_empty());
@@ -2539,37 +2556,14 @@ fn an_approval_that_no_longer_stands_leaves_the_retry_its_fresh_membership() {
         fact,
         Fact::ProposalBatchDecided { evidence, .. } if evidence.contains(&now)
     )));
-    let (offer, plan) = opened_offers(&facts)
-        .into_iter()
-        .next()
-        .expect("the block offers a remedy");
-    let log = [recorded, facts].concat();
-    assert_eq!(e.validate_replay(&log), Ok(()));
-    let approved = appended_facts(
-        execute_offer(
-            &e,
-            &log,
-            offer,
-            OfferOutcome::Approved(evidence_for(
-                offer,
-                &plan,
-                "get_ticket",
-                Label::new(SUSPICIOUS, Audience::restricted([corp_reader("alice")])),
-            )),
-        )
-        .expect("the replacement approves"),
+    released_on_the_replacement(
+        &e,
+        recorded,
+        facts,
+        &call("get_ticket", json!({})),
+        Label::new(SUSPICIOUS, Audience::restricted([corp_reader("alice")])),
+        now,
     );
-    let log = [log, approved].concat();
-    let released = e
-        .handle(&viewing(&e, &log), evidenced_batch("b3", ticket(), now))
-        .expect("the batch decides");
-    assert_eq!(tool_names(answered(&released).0), ["get_ticket"]);
-    let facts = appended_facts(released);
-    assert!(facts.iter().any(|fact| matches!(
-        fact,
-        Fact::CallApprovalConsumed { offer: spent, .. } if *spent == offer
-    )));
-    assert_eq!(e.validate_replay(&[log, facts].concat()), Ok(()));
 }
 
 fn recipient_officer(name: &str, reader: &str) -> crate::authority::Authority {
