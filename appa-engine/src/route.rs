@@ -241,10 +241,19 @@ impl BlockContext {
             .ok_or(RouteError::UnknownSubject)?
             .into_owned();
 
-        // The position is read from its record; the caller answers only keys it leaves open.
-        let recorded = views
-            .recorded_frame(subject)
-            .unwrap_or_else(|| decided.evidence.clone());
+        // The position is read under the pins it is framed by, its batch's answers beneath; the
+        // caller answers only keys those leave open.
+        let recorded = match engine.position_pins(
+            views,
+            subject,
+            &call,
+            views.call_role(subject),
+            views.call_occurrence(subject),
+            &crate::basis::BasisAdvance::default(),
+        ) {
+            Some(pins) => decided.evidence.beneath(&pins),
+            None => decided.evidence.clone(),
+        };
         let mut evidence = answers.inheriting(&recorded)?;
         // A candidate an input hop derived may stand under another contract than the proposal;
         // the atoms that contract reads were pinned by the hop.

@@ -1753,20 +1753,38 @@ fn a_declared_spawn_beside_a_sibling_asks_nothing_its_declaration_pins() {
     assert!(!blocked.offers.is_empty(), "the spawn's gap is planned");
 }
 
-/// A repeat reads the frame of the occurrence the decision recorded, not the one it carries.
-#[test]
-fn a_repeat_is_framed_by_the_occurrence_its_decision_recorded() {
-    let e = team_gapped_spawn_engine();
-    let occurrence = crate::value::CallOccurrence::new("turn-1");
-    let at = |id: &str, audience, occurrence: Option<crate::value::CallOccurrence>| match marked_under(id, audience) {
-        EngineEvent::Proposals(batch) => EngineEvent::Proposals(ProposalBatch { occurrence, ..batch }),
-        _ => unreachable!("a marked spawn is a proposal batch"),
-    };
-    let log = vec![opened(&e)];
+/// The team-gapped spawn where partner already reads: declared under `@team` as partner, it owes
+/// nothing beyond its declaration.
+fn team_covered_spawn_engine() -> Engine {
+    open_engine_at(
+        team_gapped_config(),
+        Label::new(SUSPICIOUS, Audience::restricted([corp_reader("partner")])),
+    )
+}
+
+/// `[marked spawn, note]` with no membership answers: composition spends nothing, so the
+/// declaration frames the spawn but no offer is opened on it.
+fn spawn_beside_note(id: &str, occurrence: Option<&str>) -> EngineEvent {
+    EngineEvent::Proposals(ProposalBatch {
+        occurrence: occurrence.map(crate::value::CallOccurrence::new),
+        id: crate::transition::ProposalBatchId::new(id),
+        trajectory: traj(),
+        provider_results: Vec::new(),
+        proposals: vec![raw(&call("spawn", json!({}))), raw(&call("note", json!({})))],
+        spawn: Some(crate::transition::SpawnMark::at(0)),
+        offer_nonce: nonce(),
+        evidence: Vec::new(),
+        audience: Default::default(),
+    })
+}
+
+/// The covered spawn declared bare under partner, bound to `occurrence`.
+fn covered_and_declared(e: &Engine, occurrence: Option<&str>) -> Vec<Fact> {
+    let log = vec![opened(e)];
     let blocked = appended_facts(
         e.handle(
-            &viewing(&e, &log),
-            at("team-1", team_answered("partner"), Some(occurrence.clone())),
+            &viewing(e, &log),
+            marked_in("cover-1", occurrence, team_answered("partner")),
         )
         .expect("the spawn decides under its answer"),
     );
@@ -1776,30 +1794,62 @@ fn a_repeat_is_framed_by_the_occurrence_its_decision_recorded() {
         .expect("the bare declaration is offered");
     let log = [log, blocked].concat();
     let declared = appended_facts(
-        e.handle(
-            &viewing(&e, &log),
-            EngineEvent::ExecuteOffer(OfferExecution {
-                occurrence: Some(occurrence.clone()),
-                initiator: appa_runtime_api::Initiator::Agent,
-                trajectory: traj(),
-                offer,
-                outcome: OfferOutcome::Approved(Vec::new()),
-                return_policy: Some(floor_policy(&e, &log)),
-                offer_nonce: nonce(),
-                audience: crate::audience::AudienceEvidence::default(),
-            }),
+        execute_in(
+            e,
+            &log,
+            offer,
+            OfferOutcome::Approved(Vec::new()),
+            Some(floor_policy(e, &log)),
+            occurrence,
         )
-        .expect("the declaration is approved for the occurrence"),
+        .expect("the declaration is approved"),
     );
-    let log = [log, declared].concat();
+    [log, declared].concat()
+}
+
+/// A repeat reads the frame of the occurrence the decision recorded, not the one it carries:
+/// beside `note` no offer records the frame, so the declaration bound to the recorded occurrence
+/// answers `@team`, which the repeat, carrying none, never asks.
+#[test]
+fn a_repeat_is_framed_by_the_occurrence_its_decision_recorded() {
+    let e = team_covered_spawn_engine();
+    let log = covered_and_declared(&e, Some("turn-1"));
     let retried = e
-        .handle(&viewing(&e, &log), at("team-2", Default::default(), Some(occurrence)))
-        .expect("the occurrence's retry is framed");
-    let log = [log, appended_facts(retried)].concat();
-    let repeated = e
-        .handle(&viewing(&e, &log), at("team-2", Default::default(), None))
-        .expect("the repeat is framed by the recorded occurrence");
-    assert!(matches!(answered(&repeated), ([], [blocked]) if !blocked.offers.is_empty()));
+        .handle(&viewing(&e, &log), spawn_beside_note("pair-1", Some("turn-1")))
+        .expect("the retry is framed by the occurrence's declaration");
+    let retried = appended_facts(retried);
+    assert!(opened_offers(&retried).is_empty(), "no offer records the frame");
+    let log = [log, retried].concat();
+    e.handle(&viewing(&e, &log), spawn_beside_note("pair-1", None))
+        .expect("the repeat is framed by the recorded occurrence, asking nothing");
+}
+
+/// Recovery routes for a framed position no offer records read the declaration that stands
+/// for it, so they ask nothing it pins.
+#[test]
+fn recovery_routes_for_an_unsurfaced_framed_position_read_its_declaration() {
+    let e = team_covered_spawn_engine();
+    let log = covered_and_declared(&e, None);
+    let decided = appended_facts(
+        e.handle(&viewing(&e, &log), spawn_beside_note("pair-1", None))
+            .expect("the pair decides"),
+    );
+    let log = [log, decided].concat();
+    let subject = crate::basis::SubjectKey::Call {
+        trajectory: traj(),
+        batch: crate::transition::ProposalBatchId::new("pair-1"),
+        position: 0,
+    };
+    assert!(
+        e.recovery_routes(
+            &viewing(&e, &log),
+            &subject,
+            &Default::default(),
+            crate::route::RouteDepth::ONE,
+        )
+        .is_ok(),
+        "the declaration answers what the position reads"
+    );
 }
 
 /// Beside an unmarked sibling the marked spawn is still framed by its declaration: its gap is
@@ -2007,8 +2057,9 @@ fn a_framed_repeat_after_its_declaration_lapses_answers_from_its_record() {
     assert!(matches!(answered(&repeated), ([], [blocked]) if blocked.offers.is_empty()));
 }
 
-/// Recovery routes for a framed position read its offer's pins over its batch's, so the
-/// sibling's roster in the batch evidence does not contradict them.
+/// Recovery routes for a framed position read its offer's pins over its batch's: the sibling's
+/// roster in the batch evidence, outside the officer's ceiling, neither contradicts them nor
+/// decides the route.
 #[test]
 fn recovery_routes_for_a_framed_position_read_its_offers_pins() {
     let e = team_gapped_spawn_engine();
@@ -2022,7 +2073,7 @@ fn recovery_routes_for_a_framed_position_read_its_offers_pins() {
         spawn: Some(crate::transition::SpawnMark::at(0)),
         offer_nonce: nonce(),
         evidence: Vec::new(),
-        audience: team_answered("carol"),
+        audience: team_answered("dave"),
     });
     let log = [log.clone(), appended_facts(e.handle(&viewing(&e, &log), pair).unwrap())].concat();
     let subject = crate::basis::SubjectKey::Call {

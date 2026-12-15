@@ -466,19 +466,8 @@ impl Engine {
             .collect()
     }
 
-    /// The evidence a refused position is re-checked, planned and surfaced under.
-    ///
-    /// A position already decided is read from its record: the pins its pending offer recorded,
-    /// its batch's answers beneath them, and `act`'s only for keys neither pins. Nothing about it
-    /// is derived again, so a declaration that has since lapsed or been spent changes nothing
-    /// its block already said.
-    ///
-    /// A position decided now is framed by the declaration of a marked spawn standing for it once
-    /// `advance` applies: a partial approval, spent together with the approval of the spawn's
-    /// remaining gaps, which carries it. Its pins answer the keys they pin and `act` only the
-    /// rest, nothing asks a fresh answer for a pinned key, and the offers opened there record
-    /// what the declaration pins. Every other position reads `act`; any other approval
-    /// contributes nothing unless spent.
+    /// The evidence a refused position is re-checked, planned and surfaced under: `act` behind
+    /// [`Engine::position_pins`].
     #[allow(clippy::too_many_arguments)]
     fn position_frame<'a>(
         &self,
@@ -490,15 +479,41 @@ impl Engine {
         advance: &crate::basis::BasisAdvance,
         act: &'a ActEvidence,
     ) -> Result<Cow<'a, ActEvidence>, TransitionError> {
-        let pins = match views.recorded_frame(subject) {
+        Ok(
+            match self.position_pins(views, subject, call, role, occurrence, advance) {
+                Some(pins) => Cow::Owned(act.probe(&pins, self.registry.audience())?),
+                None => Cow::Borrowed(act),
+            },
+        )
+    }
+
+    /// The pinned answers a refused position is read under ahead of its act's own.
+    ///
+    /// A position already decided is read from its record: the pins its pending offer recorded,
+    /// its batch's answers beneath them, and `act`'s only for keys neither pins. Nothing about it
+    /// is derived again, so a declaration that has since lapsed or been spent changes nothing
+    /// its block already said.
+    ///
+    /// A position decided now is framed by the declaration of a marked spawn standing for it once
+    /// `advance` applies: a partial approval, spent together with the approval of the spawn's
+    /// remaining gaps, which carries it. Its pins answer the keys they pin and `act` only the
+    /// rest, nothing asks a fresh answer for a pinned key, and the offers opened there record
+    /// what the declaration pins. Every other position has none; any other approval contributes
+    /// nothing unless spent.
+    pub(crate) fn position_pins<'v>(
+        &self,
+        views: &'v Views,
+        subject: &crate::basis::SubjectKey,
+        call: &ResolvedCall,
+        role: CallRole,
+        occurrence: Option<&crate::value::CallOccurrence>,
+        advance: &crate::basis::BasisAdvance,
+    ) -> Option<Cow<'v, AudienceEvidence>> {
+        match views.recorded_frame(subject) {
             Some(recorded) => Some(Cow::Owned(recorded)),
             None => plan::standing_declaration(role, views, call, occurrence, advance)
                 .map(|declaration| Cow::Borrowed(&declaration.evidence)),
-        };
-        Ok(match pins {
-            Some(pins) => Cow::Owned(act.probe(&pins, self.registry.audience())?),
-            None => Cow::Borrowed(act),
-        })
+        }
     }
 
     fn decided_follow_up(
