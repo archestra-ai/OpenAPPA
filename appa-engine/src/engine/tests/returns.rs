@@ -292,7 +292,10 @@ fn the_floor_removes_acceptances_below_it_from_the_childs_menu() {
         block.block.fork_advice,
         Some(crate::plan::ForkAdvice::Narrowing {
             standing: crate::plan::FloorStanding::Below {
-                redeclare: Some(Label::new(SUSPICIOUS, Audience::public())),
+                redeclare: Some(crate::fact::CrossingReturn {
+                    floor: Label::new(SUSPICIOUS, Audience::public()),
+                    sanitizer: None,
+                }),
             },
             sanitized_return: true,
             preserving_output: true,
@@ -359,13 +362,16 @@ fn the_floor_removes_acceptances_below_it_from_the_childs_menu() {
         block.block.fork_advice,
         Some(crate::plan::ForkAdvice::Narrowing {
             standing: crate::plan::FloorStanding::Below {
-                redeclare: Some(Label::new(TRUSTED, Audience::restricted([ReaderId::new("insider")]))),
+                redeclare: Some(crate::fact::CrossingReturn {
+                    floor: Label::new(TRUSTED, Audience::restricted([ReaderId::new("insider")])),
+                    sanitizer: named("redactor"),
+                }),
             },
             sanitized_return: false,
             preserving_output: false,
         }),
         "a trust-raising sanitizer lifts no audience drop, so no sanitized delegation is advised; a floor \
-         at the narrowed audience would hold"
+         at the narrowed audience would hold behind the same sanitizer, which keeps trust unbound"
     );
 }
 
@@ -510,7 +516,10 @@ fn a_child_boxed_by_its_floor_with_no_return_sanitizer_is_told_not_to_delegate()
         block.block.fork_advice,
         Some(crate::plan::ForkAdvice::Narrowing {
             standing: crate::plan::FloorStanding::Below {
-                redeclare: Some(Label::new(SUSPICIOUS, Audience::public())),
+                redeclare: Some(crate::fact::CrossingReturn {
+                    floor: Label::new(SUSPICIOUS, Audience::public()),
+                    sanitizer: None,
+                }),
             },
             sanitized_return: false,
             preserving_output: false,

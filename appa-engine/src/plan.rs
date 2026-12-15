@@ -350,10 +350,11 @@ pub enum FloorStanding {
     /// under the same floor gains nothing.
     Within,
     /// The floor refuses the change here and in every child whose return crosses under it.
-    /// `redeclare` is the floor the parent could declare instead so the change holds: the
-    /// current floor met with the narrowed label, or `None` where the parent's own floor
+    /// `redeclare` is the return the parent could declare instead so the change holds: the
+    /// declared floor met with the narrowed label, behind the declared sanitizer, which the
+    /// lowered floor leaves unbound where it raises. `None` where the parent's own floor
     /// refuses that declaration. Advice to relay, never a remedy: the child cannot lower its floor.
-    Below { redeclare: Option<Label> },
+    Below { redeclare: Option<CrossingReturn> },
 }
 
 impl PlannedBlock {
@@ -1449,13 +1450,14 @@ pub(crate) fn raw_floor(views: &Views) -> Option<Floor> {
 /// parent declared met with `narrowed` on every dimension the fork's sanitizer leaves bound. It
 /// starts from the declaration, not the parent's live label, so the child learns nothing of the
 /// parent after the fork. `None` under a deferred return, or where the parent's own floor would
-/// refuse that declaration as [`ReturnPolicyRefusal::FloorBelowOwn`].
-fn redeclared_floor(registry: &Registry, views: &Views, floor: &Floor, narrowed: &Label) -> Option<Label> {
+/// refuse that declaration as [`ReturnPolicyRefusal::FloorBelowOwn`]. The declared sanitizer
+/// rides along: a dimension it raises stays at the declared floor, which only it lifts.
+fn redeclared_floor(registry: &Registry, views: &Views, floor: &Floor, narrowed: &Label) -> Option<CrossingReturn> {
     let trajectory = views.trajectory();
-    let ReturnPolicy::Crossing(declared) = views.return_policy_of(trajectory)? else {
+    let ReturnPolicy::Crossing(crossing) = views.return_policy_of(trajectory)? else {
         return None;
     };
-    let declared = &declared.floor;
+    let declared = &crossing.floor;
     let met = declared.combine(narrowed);
     let lowered = match floor.raised {
         Some(crate::authority::Transition::Trust { .. }) => Label::new(declared.trust, met.audience),
@@ -1465,7 +1467,10 @@ fn redeclared_floor(registry: &Registry, views: &Views, floor: &Floor, narrowed:
     let parent = views.parent_of(trajectory)?;
     floor_of(registry, &views.beside(parent))
         .is_none_or(|own| own.holds(&lowered))
-        .then_some(lowered)
+        .then(|| CrossingReturn {
+            floor: lowered,
+            sanitizer: crossing.sanitizer.clone(),
+        })
 }
 
 /// The return routes a marked spawn may declare here: the bare floor, then in registry name order

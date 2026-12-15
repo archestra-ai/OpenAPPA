@@ -6240,19 +6240,36 @@ fn fork_advice_text(
                 "{raw_refused} Without an output sanitizer, delegate {delegated} to a subagent with a return \
                  sanitizer or no return."
             );
-            if let Some(label) = redeclare.as_ref().and_then(|label| exact_label_spelling(chain, label)) {
-                text.push_str(&format!(" Or tell the parent to re-declare with label {label}."));
+            if let Some(declaration) = redeclare.as_ref().and_then(|crossing| redeclaration(chain, crossing)) {
+                text.push_str(&format!(" Or tell the parent to re-declare with {declaration}."));
             }
             text
         }
         (FloorStanding::Below { redeclare }, false) => {
-            let ask = match redeclare.as_ref().and_then(|label| exact_label_spelling(chain, label)) {
-                Some(label) => format!("tell the parent to re-declare with label {label}, or no return"),
+            let ask = match redeclare.as_ref().and_then(|crossing| redeclaration(chain, crossing)) {
+                Some(declaration) => format!("tell the parent to re-declare with {declaration}, or no return"),
                 None => "tell the parent it needs a lower floor or no return".to_string(),
             };
             format!("{raw_refused} If no answer is needed, delegate to a subagent with no return, or {ask}.")
         }
     }
+}
+
+/// The return a parent could declare instead, as the child relays it: the floor's exact label
+/// and the sanitizer it must keep, since a raw return under that floor binds the dimension the
+/// sanitizer raises. `None` where no exact label spells the floor.
+fn redeclaration(chain: &TrustChain, crossing: &appa_engine::fact::CrossingReturn) -> Option<String> {
+    let label = exact_label_spelling(chain, &crossing.floor)?;
+    Some(match &crossing.sanitizer {
+        None => format!("label {label}"),
+        Some(appa_engine::fact::ReturnSanitizer::Attest(_)) => format!("label {label} and the same `return_schema`"),
+        Some(appa_engine::fact::ReturnSanitizer::Named(name)) => {
+            format!(
+                "label {label} behind the same return sanitizer {}",
+                terminal_safe(name.as_str())
+            )
+        }
+    })
 }
 
 #[cfg(test)]
