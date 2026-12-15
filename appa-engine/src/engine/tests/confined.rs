@@ -622,30 +622,38 @@ fn a_file_derivation_reads_with_the_label_it_recorded() {
     let declared_only = Label::new(TRUSTED, Audience::public());
     let (log, dispatch) = released_file_fetch(&e, &insider_file());
     let mut forged = log.clone();
-    for fact in forged.iter_mut() {
-        if let Fact::OutputSanitizerBound { contribution, .. } = fact {
-            *contribution = declared_only.clone();
-        }
-    }
+    let bound = forged
+        .iter_mut()
+        .find_map(|fact| match fact {
+            Fact::OutputSanitizerBound { contribution, .. } => Some(contribution),
+            _ => None,
+        })
+        .expect("the release binds the output sanitizer");
+    *bound = declared_only.clone();
     assert_eq!(e.validate_replay(&forged), Ok(()));
 
     let (log, derived) = redacted_result(&e, log, &dispatch);
     let mut facts = appended_facts(derived);
-    for fact in facts.iter_mut() {
-        match fact {
+    let derived = facts
+        .iter_mut()
+        .find_map(|fact| match fact {
             Fact::CandidateDerived {
                 derived: DerivedCandidate::Result { value, .. },
                 ..
-            }
-            | Fact::ValueAdmitted {
-                value,
-                provenance: Provenance::ToolResult { .. },
-                ..
-            } => value.label = declared_only.clone(),
-            _ => {}
-        }
-    }
-    assert_eq!(e.validate_replay(&[log, facts].concat()), Ok(()));
+            } => Some(&mut value.label),
+            _ => None,
+        })
+        .expect("the derivation records its result candidate");
+    *derived = declared_only.clone();
+    let log = [log, facts].concat();
+    assert_eq!(e.validate_replay(&log), Ok(()));
+    assert!(matches!(
+        viewing(&e, &log)
+            .views(&traj())
+            .expect("the trajectory is opened")
+            .candidate(&crate::basis::SubjectKey::ConfinedResult(dispatch)),
+        Some(DerivedCandidate::Result { value, .. }) if value.label == declared_only
+    ));
 }
 
 fn confined_of(follow_up: &FollowUp) -> &Confined {
