@@ -1122,11 +1122,6 @@ struct PendingRelease {
     dispatch: DispatchId,
     /// The decision that released it, whose proposal its opening names.
     batch: ProposalBatchId,
-    /// The first proposal position the opening may name: releases follow proposal order.
-    from: usize,
-    /// The answers the decision pinned: its opening reads under them, and under a spent
-    /// approval's beside them.
-    evidence: AudienceEvidence,
     next: ReleasePart,
 }
 
@@ -1205,6 +1200,9 @@ pub(crate) struct Sequence<'a> {
     admitting: Option<ProposalBatchId>,
     deciding: Option<ProposalBatchId>,
     owing: Option<Owed>,
+    /// The first proposal position of the deciding batch an opening may name next: its
+    /// releases open in proposal order.
+    releasing: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1271,6 +1269,7 @@ impl<'a> Sequence<'a> {
             deciding: None,
             surfacing: None,
             owing: None,
+            releasing: 0,
         }
     }
 
@@ -1293,6 +1292,7 @@ impl<'a> Sequence<'a> {
             deciding: None,
             surfacing: None,
             owing: None,
+            releasing: 0,
         }
     }
 
@@ -1379,9 +1379,8 @@ impl<'a> Sequence<'a> {
                 proposals,
                 spawn,
                 released,
-                evidence,
                 ..
-            } => self.decided(trajectory, batch, proposals, *spawn, released, evidence)?,
+            } => self.decided(trajectory, batch, proposals, *spawn, released)?,
             Fact::DispatchOpened {
                 trajectory,
                 dispatch,
@@ -1923,15 +1922,11 @@ impl<'a> Sequence<'a> {
         if recorded.end != Some(crate::projection::OfferEnd::Accepted) {
             return Err(TransitionRefusal::OfferEnded);
         }
-        // One approval per offer, and one current approval per call: a second would leave the
-        // release choosing between two plans the agent selected separately, and only one of them
-        // is the choice it made.
-        // A marked spawn's declaration stands beside the approval of its other gaps.
+        // One approval per offer. Whether another approval of the call still stood beside it was
+        // the approving act's judgment: one the rules deciding then no longer let stand did not.
         let offered = &recorded.plan;
         let role = views.call_role(&recorded.subject);
-        if views.approval(offer).is_some()
-            || views.approval_pending(call, offered.declares_only(), role.deferral(), occurrence)
-        {
+        if views.approval(offer).is_some() {
             return Err(TransitionRefusal::ApprovalRepeated);
         }
         if views.standing_call(&recorded.subject) != Some(call)
@@ -2373,11 +2368,7 @@ impl<'a> Sequence<'a> {
                 },
             ) if dispatch == &next.dispatch => {
                 let opened = crate::projection::opened_call(tool, arguments, annotation, held);
-                let (position, prepares_fork) = self.released_proposal(next, subject, &opened)?;
-                // The opening persists the answers its decision pinned, never fewer.
-                if !evidence.contains(&next.evidence) {
-                    return Err(TransitionRefusal::ForgedEvidence);
-                }
+                let (position, prepares_fork) = self.released_proposal(next, subject, &opened, evidence)?;
                 let views = self.projection.view(dispatch.trajectory());
                 // A marked spawn spends an approval that declares its child's return policy;
                 // an ordinary call spends one that declares none, or none at all.
@@ -2391,7 +2382,6 @@ impl<'a> Sequence<'a> {
                     }
                     _ => (Obligation::Decided, None),
                 };
-                let batch = next.batch.clone();
                 // The marked spawn's preparation is the next record; any other release is done.
                 match (spent_policy, prepares_fork) {
                     (Some(policy), Some(kind)) => {
@@ -2403,13 +2393,7 @@ impl<'a> Sequence<'a> {
                     }
                     _ => return Err(TransitionRefusal::UnbackedReturnPolicy),
                 }
-                for later in self
-                    .pending
-                    .iter_mut()
-                    .filter(|later| later.batch == batch && later.dispatch.trajectory() == dispatch.trajectory())
-                {
-                    later.from = later.from.max(position + 1);
-                }
+                self.releasing = position + 1;
                 Ok(authorized)
             }
             (
@@ -2433,13 +2417,15 @@ impl<'a> Sequence<'a> {
     }
 
     /// The proposal an opening names as the one its decision released: a proposal of that
-    /// decision, at or after where the release may stand, that is the call the opening carries.
-    /// Returns its position and the fork a spawn mark on it prepares.
+    /// decision, after the one the batch's previous opening named, that is the call the opening
+    /// carries. The opening persists the answers its decision pinned, never fewer. Returns its
+    /// position and the fork a spawn mark on it prepares.
     fn released_proposal(
         &self,
         release: &PendingRelease,
         subject: &crate::basis::SubjectKey,
         opened: &ResolvedCall,
+        evidence: &AudienceEvidence,
     ) -> Result<(usize, Option<SpawnKind>), TransitionRefusal> {
         let crate::basis::SubjectKey::Call {
             trajectory,
@@ -2455,8 +2441,11 @@ impl<'a> Sequence<'a> {
         let position = *position as usize;
         let views = self.projection.view(trajectory);
         let decided = views.decided_batch(batch).ok_or(TransitionRefusal::UnbackedDecision)?;
-        if position < release.from || decided.proposals.get(position) != Some(opened) {
+        if position < self.releasing || decided.proposals.get(position) != Some(opened) {
             return Err(TransitionRefusal::UnbackedDecision);
+        }
+        if !evidence.contains(&decided.evidence) {
+            return Err(TransitionRefusal::ForgedEvidence);
         }
         Ok((
             position,
@@ -2541,7 +2530,6 @@ impl<'a> Sequence<'a> {
         proposals: &[ResolvedCall],
         spawn: Option<SpawnMark>,
         released: &[DispatchId],
-        evidence: &AudienceEvidence,
     ) -> Result<(), TransitionRefusal> {
         // A mark this deployment cannot make, or one naming no proposal.
         if let Some(mark) = spawn {
@@ -2589,12 +2577,11 @@ impl<'a> Sequence<'a> {
             self.pending.push_back(PendingRelease {
                 dispatch: dispatch.clone(),
                 batch: batch.clone(),
-                from,
-                evidence: evidence.clone(),
                 next: ReleasePart::Released,
             });
             from = position + 1;
         }
+        self.releasing = 0;
         self.deciding = Some(batch.clone());
         Ok(())
     }
@@ -3755,7 +3742,7 @@ mod tests {
 
     /// A batch decided at a revision whose trust chain names other ranks carries the view's labels
     /// across by rank name: a rank the new chain keeps keeps its name wherever it now sits, and the
-    /// view advanced batch by batch equals a replay that judges each batch under its own revision.
+    /// view advanced batch by batch equals a replay that reads each batch under its own revision.
     #[test]
     fn a_later_revision_carries_trust_across_by_rank_name() {
         let first = engine_over(&["suspicious", "trusted"]).at(line(), PolicyRevision::FIRST);

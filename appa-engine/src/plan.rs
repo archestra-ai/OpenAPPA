@@ -1182,8 +1182,8 @@ fn narrowing_remedies(
 }
 
 /// Is a prepared approval's settlement of the call's narrowing — its acceptance, or the output
-/// remedy it binds — one the current rules offer for `narrowing` now? An undecided offer is no
-/// settlement: the approval is not spent on it.
+/// remedy it binds — one the current rules offer for `narrowing` now? An offer that still awaits
+/// membership answers asks for them.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn settles_narrowing(
     registry: &Registry,
@@ -1194,13 +1194,13 @@ pub(crate) fn settles_narrowing(
     acceptance: Option<&Narrowing>,
     output: Option<&OutputRemedy>,
     context: &MembershipContext<'_>,
-) -> bool {
+) -> Result<bool, MembershipNeeded> {
     let settlement = match (acceptance, output) {
         (None, None) => NarrowingSettlement::Nothing,
         (Some(accepted), None) => NarrowingSettlement::Accept(accepted.clone()),
         (None, Some(OutputRemedy::Withhold)) => NarrowingSettlement::Withhold,
         (None, Some(OutputRemedy::Sanitize(sanitizer))) => NarrowingSettlement::Sanitize(sanitizer.clone()),
-        (Some(_), Some(_)) => return false,
+        (Some(_), Some(_)) => return Ok(false),
     };
     let mut needs = NeededAtoms::default();
     let offered = narrowing_remedies(
@@ -1213,7 +1213,8 @@ pub(crate) fn settles_narrowing(
         context,
         &mut needs,
     );
-    needs.refuse_if_any().is_ok() && offered.contains(&settlement)
+    needs.refuse_if_any()?;
+    Ok(offered.contains(&settlement))
 }
 
 /// Every input-substitution progress hop this call stage offers, in registry name order. A

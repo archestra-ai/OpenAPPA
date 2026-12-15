@@ -1715,16 +1715,20 @@ impl<'a> Views<'a> {
     ///
     /// Only approvals bound alike conflict: an approval bound to an occurrence stands beside one
     /// bound to another, which no proposal can spend both of, and beside an unbound one, which
-    /// that occurrence's proposal spends only after its own.
+    /// that occurrence's proposal spends only after its own. Only one that `stands` for the call
+    /// under the rules deciding now counts: one that does not is never spent.
     pub(crate) fn approval_pending(
         &self,
         call: &ResolvedCall,
         declares_only: bool,
         deferral: bool,
         occurrence: Option<&crate::value::CallOccurrence>,
+        stands: impl Fn(&crate::value::OfferId, &PreparedApproval) -> bool,
     ) -> bool {
-        self.current_approvals_for(call, deferral).any(|(_, standing)| {
-            standing.declares_only() == declares_only && standing.occurrence.as_ref() == occurrence
+        self.current_approvals_for(call, deferral).any(|(offer, standing)| {
+            standing.declares_only() == declares_only
+                && standing.occurrence.as_ref() == occurrence
+                && stands(&offer, standing)
         })
     }
 

@@ -2386,6 +2386,7 @@ fn stale_approval_engine() -> Engine {
         name: AuthorityName::new("officer"),
         mandate: crate::authority::Mandate {
             trust_ceiling: Some(TRUSTED),
+            reader_ceiling: Some(DeclaredAudience::Public),
             ..crate::authority::Mandate::default()
         },
         scope: crate::authority::Scope::default(),
@@ -2425,7 +2426,13 @@ fn an_approval_an_earlier_build_prepared_spends_only_where_it_covers_the_block_r
             .iter()
             .any(|fact| matches!(fact, Fact::CallApprovalConsumed { .. }))
     );
-    assert_eq!(e.validate_replay(&[recorded, facts].concat()), Ok(()));
+    released_on_the_replacement(
+        &e,
+        recorded,
+        facts,
+        &call("get_ticket", json!({})),
+        Label::new(SUSPICIOUS, Audience::restricted([corp_reader("alice")])),
+    );
 }
 
 /// An output-sanitizer approval an earlier build prepared while an unsourced `internal`
@@ -2456,5 +2463,29 @@ fn an_output_sanitizer_approval_that_no_longer_applies_is_not_spent() {
             .iter()
             .any(|fact| matches!(fact, Fact::CallApprovalConsumed { .. }))
     );
-    assert_eq!(e.validate_replay(&[recorded, facts].concat()), Ok(()));
+    released_on_the_replacement(&e, recorded, facts, &call("read", json!({})), internal_session());
+}
+
+/// After this build declined a standing approval, the remedy its block offers now approves, and
+/// the next proposal releases on that approval, never the declined one.
+fn released_on_the_replacement(e: &Engine, log: Vec<Fact>, blocked: Vec<Fact>, proposal: &ResolvedCall, fold: Label) {
+    let (offer, plan) = opened_offers(&blocked)
+        .into_iter()
+        .next()
+        .expect("the block offers a remedy");
+    let log = [log, blocked].concat();
+    assert_eq!(e.validate_replay(&log), Ok(()));
+    let evidence = evidence_for(offer, &plan, proposal.tool().as_str(), fold);
+    let approved = appended_facts(
+        execute_offer(e, &log, offer, OfferOutcome::Approved(evidence)).expect("the replacement approves"),
+    );
+    let log = [log, approved].concat();
+    let released = proposed(e, &log, "b3", nonce(), proposal.clone()).expect("the batch decides");
+    assert_eq!(tool_names(answered(&released).0), [proposal.tool().as_str()]);
+    let facts = appended_facts(released);
+    assert!(facts.iter().any(|fact| matches!(
+        fact,
+        Fact::CallApprovalConsumed { offer: spent, .. } if *spent == offer
+    )));
+    assert_eq!(e.validate_replay(&[log, facts].concat()), Ok(()));
 }
