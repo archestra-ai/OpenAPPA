@@ -2010,6 +2010,11 @@ impl Runtime {
     pub(crate) fn record(&self, root: Option<&TrajectoryId>, event: crate::events::RuntimeEvent) {
         self.inner.record(root, event);
     }
+
+    /// [`Inner::record_missing`], for a hook write ahead of the event it serves.
+    pub(crate) fn record_missing(&self, root: &TrajectoryId, error: &EventError) {
+        self.inner.record_missing(root, error);
+    }
 }
 
 impl Inner {
@@ -2058,6 +2063,14 @@ impl Inner {
     pub(crate) fn record(&self, root: Option<&TrajectoryId>, event: crate::events::RuntimeEvent) {
         crate::telemetry::runtime_event(root, &event);
         self.insert_event(root, event);
+    }
+
+    /// Record the fact `error` says was not obtained, where that is its failure. A caller
+    /// that denies on such an error records it here once, at the exit it leaves through.
+    pub(crate) fn record_missing(&self, root: &TrajectoryId, error: &EventError) {
+        if let Some(fact) = error.missing_fact() {
+            self.record(Some(root), fact.event());
+        }
     }
 
     /// [`Inner::record`] without its telemetry, for a caller that emits that only once it

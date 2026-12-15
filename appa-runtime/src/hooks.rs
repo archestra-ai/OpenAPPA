@@ -589,8 +589,11 @@ pub async fn handle_embedded_tool_calls(
         let ordinary = &ordinary;
         async move {
             if runtime.prompted(actor) {
-                session.on_turn_end().await?;
-                runtime.record_turn_end(actor, EndKind::Housekeeping)?;
+                let unproposed = |error: &EventError| runtime.record_missing(&actor.root, error);
+                session.on_turn_end().await.inspect_err(unproposed)?;
+                runtime
+                    .record_turn_end(actor, EndKind::Housekeeping)
+                    .inspect_err(unproposed)?;
             }
             session.on_tool_calls(ordinary).await
         }
@@ -1090,12 +1093,12 @@ impl Dispatcher<'_> {
             )
             .await
             {
-                return fold(error, Refusal::Deny);
+                return unproposed(self.runtime, &actor.root, error);
             }
             // A housekeeping end: it settles what the interrupted turn left open, and leaves
             // the return this turn declared ahead to the spawn it was declared for.
             if let Err(error) = self.runtime.record_turn_end(&actor, EndKind::Housekeeping) {
-                return fold(error, Refusal::Deny);
+                return unproposed(self.runtime, &actor.root, error);
             }
         }
         if is_control_tool(&call.tool) {
@@ -1530,7 +1533,7 @@ fn control_call(
                 // Unlike an offer's vouch, a declaration's that did not land is reported: its
                 // execution would otherwise answer as one no hook vouched for.
                 if let Err(error) = runtime.record_vouch(&crate::api::declaration_key(&args, named), actor, ruling) {
-                    return fold(error, Refusal::Deny);
+                    return unproposed(runtime, &actor.root, error);
                 }
             }
             tracing::debug!(trajectory = %actor.root.0, "control tool quotes no offer id");
@@ -1642,7 +1645,11 @@ where
             // `AlreadyOpen` means the start hook landed between the two
             // attempts; the event now finds its child, so it is not
             // refused for a race the harness has already resolved.
-            match root_session.open_late(child.clone(), prompt)? {
+            // Written ahead of the event, so the event's own exit never sees its failure.
+            match root_session
+                .open_late(child.clone(), prompt)
+                .inspect_err(|error| runtime.record_missing(root, error))?
+            {
                 LateOpen::Opened => {
                     tracing::debug!(root = %root.0, child = %child.0, "a child event arrived before its start: opened the child late");
                 }
@@ -1667,6 +1674,13 @@ enum Refusal {
     /// The host settles what it holds on a block: a result's dispatch, or a resumed spawn. A
     /// fact a retry could still obtain is refused instead, so the hook can be sent again.
     Settle,
+}
+
+/// A call denied on a write ahead of its proposal. The proposal's own exit records the fact a
+/// failure went without; this write never reached it, so the fact is recorded here.
+fn unproposed(runtime: &Runtime, root: &TrajectoryId, error: EventError) -> HookDecision {
+    runtime.record_missing(root, &error);
+    fold(error, Refusal::Deny)
 }
 
 fn fold(error: EventError, refusal: Refusal) -> HookDecision {

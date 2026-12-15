@@ -78,11 +78,7 @@ impl Session {
         }
         let mut auto_apply = appa_runtime_api::AutoApply::default();
         let mut raw_floor = false;
-        let record_missing = |error: &EventError| {
-            if let Some(fact) = error.missing_fact() {
-                self.inner.record(Some(&self.root), fact.event());
-            }
-        };
+        let record_missing = |error: &EventError| self.inner.record_missing(&self.root, error);
         let decision = self
             .drive_with_evidence(
                 |context, evidence| {
@@ -223,8 +219,8 @@ impl Session {
         let result = self.check_tool_call(proposal).await;
         // A fact the engine went without is recorded where its denial is formed; one an
         // error carries is recorded here, the one exit every proposal leaves through.
-        if let Some(fact) = result.as_ref().err().and_then(EventError::missing_fact) {
-            self.inner.record(Some(&self.root), fact.event());
+        if let Err(error) = &result {
+            self.inner.record_missing(&self.root, error);
         }
         crate::telemetry::policy(&result, &tool, started.elapsed().as_secs_f64());
         result
@@ -257,6 +253,8 @@ impl Session {
         call_id: Option<String>,
         held: appa_engine::value::HeldMessage,
     ) -> Result<ToolCallDecision, EventError> {
+        // A peer delivery's proposal leaves here, not through `on_proposal`: a fact its error
+        // carries is recorded at this exit.
         self.propose_tool_call(Proposal {
             call,
             call_id,
@@ -266,6 +264,7 @@ impl Session {
             held_message: Some(held),
         })
         .await
+        .inspect_err(|error| self.inner.record_missing(&self.root, error))
     }
 
     /// A return this trajectory declared ahead covers its next spawn, which takes it whatever

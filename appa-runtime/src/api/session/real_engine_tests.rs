@@ -7032,6 +7032,56 @@ async fn a_contended_proposals_inventory_denies_it_on_a_missing_fact() {
     assert_eq!(reply["retry"], "later", "{reply}");
 }
 
+/// The settle a prompt leaves for the next call is written ahead of that call's proposal. A
+/// contended settle denies the call on the missing fact, and the fact is recorded.
+#[cfg(feature = "daemon")]
+#[tokio::test]
+async fn a_contended_settle_ahead_of_a_proposal_records_its_missing_fact() {
+    let dir = tempfile::tempdir().expect("a temp dir is creatable");
+    let runtime = open_runtime(&dir);
+    let adapter = appa_adapter_claude_code::adapter();
+    let inventory = r#""inventory":{"tools":[{"name":"Read","tool":"Read"}],"sources":[{"server":"builtin","status":"complete","dynamic":false}]}"#;
+    let answer = |body: String| {
+        let runtime = &runtime;
+        let adapter = &adapter;
+        async move {
+            crate::hooks::answer(
+                runtime,
+                adapter,
+                appa_runtime_api::PrincipalSource::None,
+                body.as_bytes(),
+            )
+            .await
+        }
+    };
+    let opening =
+        format!(r#"{{"protocol":1,"adapter":"claude-code","event":"session_start","root_id":"busy",{inventory}}}"#);
+    assert_eq!(answer(opening).await.0, 200);
+    let prompt = r#"{"protocol":1,"adapter":"claude-code","event":"prompt","root_id":"busy","text":"hi"}"#;
+    assert_eq!(answer(prompt.to_string()).await.0, 200);
+    runtime.store().contend_next_appends(REPLAY_LIMIT as u64 * 4);
+    let (status, reply) = answer(format!(
+        r#"{{"protocol":1,"adapter":"claude-code","event":"tool_call","root_id":"busy","call_id":"toolu-1","tool":"Read","spawn":false,"arguments":{{"file_path":"a"}},{inventory}}}"#
+    ))
+    .await;
+    assert_eq!(
+        (status, &reply["deciding"]),
+        (200, &serde_json::json!("missing_fact")),
+        "{reply}"
+    );
+    let busy: Vec<_> = runtime
+        .inner
+        .events(&TrajectoryId("cc:busy".to_string()))
+        .entries
+        .into_iter()
+        .filter_map(|entry| match entry.event {
+            crate::events::RuntimeEvent::Unobtained { fact, .. } => Some(fact),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(busy, vec![crate::events::Unobtained::SessionBusy]);
+}
+
 fn control_call(name: &str) -> ProposedCall {
     ProposedCall {
         tool: name.to_string(),
