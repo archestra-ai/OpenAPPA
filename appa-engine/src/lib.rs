@@ -21,7 +21,7 @@
 //! over policy-declared facts — the chain, `within` assertions — where that suffices, and
 //! otherwise evaluates the exact denotation from the operation's pinned evidence: primitive
 //! source answers and member lookups ([`audience`]), from which principal substitution,
-//! union, and the symmetric `within` closure are recomputed on replay. A failed
+//! union, and the symmetric `within` closure are recomputed by the deciding act. A failed
 //! derivation never denies; a missing answer is a membership ask, never a label state.
 //!
 //! Every released tool call carries one complete concrete annotation
@@ -188,7 +188,8 @@
 //! comparison is detached, equality identifies the body by its SHA-256 digest and byte length
 //! (inline pairs compare exact bytes). Only tool-result, provider-run, and confined-result
 //! candidate bodies may detach; child-return and deferred-return bodies stay inline because
-//! `attest-schema` validates their text on replay. A detached body cannot be serialized.
+//! replay compares a crossing with its admission by their text. A detached body cannot be
+//! serialized.
 //!
 pub mod admit;
 pub mod analysis;

@@ -1127,20 +1127,23 @@ struct PendingRelease {
     /// The answers the decision pinned: its opening reads under them, and under a spent
     /// approval's beside them.
     evidence: AudienceEvidence,
-    /// The fork a marked spawn's opening owes next.
-    prepares_fork: Option<SpawnKind>,
     next: ReleasePart,
 }
 
 /// Where a recorded release stands in the records that open it: an optional take of a staged
 /// derivation, then an optional approval spend with the remedy it lands, then the opening, then
 /// a marked spawn's fork preparation.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum ReleasePart {
     Released,
     Taken,
     Remedy(crate::value::OfferId),
-    Fork,
+    /// The marked spawn's fork, of the kind its mark names, under the return policy its spent
+    /// approval declared.
+    Fork {
+        kind: SpawnKind,
+        policy: ReturnPolicy,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1197,7 +1200,6 @@ pub(crate) struct Sequence<'a> {
     accepted: BTreeMap<ChildReturnId, crate::value::LabeledValue>,
     /// The return policy each marked spawn's spent approval declared, owed to the fork its
     /// release prepares next.
-    spawn_policies: BTreeMap<DispatchId, ReturnPolicy>,
     surfacing: Option<Surfacing>,
     declared: Option<Declaration>,
     admitting: Option<ProposalBatchId>,
@@ -1264,7 +1266,6 @@ impl<'a> Sequence<'a> {
             candidate_accepted: BTreeMap::new(),
             crossed: BTreeMap::new(),
             accepted: BTreeMap::new(),
-            spawn_policies: BTreeMap::new(),
             declared: None,
             admitting: None,
             deciding: None,
@@ -1287,7 +1288,6 @@ impl<'a> Sequence<'a> {
             candidate_accepted: BTreeMap::new(),
             crossed: BTreeMap::new(),
             accepted: BTreeMap::new(),
-            spawn_policies: BTreeMap::new(),
             declared: None,
             admitting: None,
             deciding: None,
@@ -1580,11 +1580,11 @@ impl<'a> Sequence<'a> {
         effects: &EffectSet,
     ) -> Result<(), TransitionRefusal> {
         self.declaring(&crate::basis::DecidedAct::Outcome(dispatch.clone()))?;
-        let contract = self.open_dispatch_contract(trajectory, dispatch)?;
+        let release = self.open_pinned_release(trajectory, dispatch)?;
         if self.projection.view(trajectory).is_succeeded(dispatch) {
             return Err(TransitionRefusal::RepeatCheckpoint);
         }
-        if effects != contract.emits() {
+        if effects != &release.emits {
             return Err(TransitionRefusal::EffectsMismatch);
         }
         Ok(())
@@ -1597,7 +1597,7 @@ impl<'a> Sequence<'a> {
         outcome: &CloseOutcome,
     ) -> Result<(), TransitionRefusal> {
         self.closing_act(dispatch)?;
-        let contract = self.open_dispatch_contract(trajectory, dispatch)?;
+        let release = self.open_pinned_release(trajectory, dispatch)?;
         let views = self.projection.view(trajectory);
         let checkpointed = views.is_succeeded(dispatch);
         match (outcome, checkpointed) {
@@ -1615,7 +1615,7 @@ impl<'a> Sequence<'a> {
             (CloseOutcome::Success { effects }, true) if effects != &EffectSet::default() => {
                 Err(TransitionRefusal::EffectsMismatch)
             }
-            (CloseOutcome::Success { effects }, false) if effects != contract.emits() => {
+            (CloseOutcome::Success { effects }, false) if effects != &release.emits => {
                 Err(TransitionRefusal::EffectsMismatch)
             }
             _ => Ok(()),
@@ -1724,12 +1724,8 @@ impl<'a> Sequence<'a> {
             return Err(TransitionRefusal::ForkBasisMismatch);
         }
         match fork {
-            // The policy is the one the release's spent approval declared, and nothing else.
-            ForkId::Spawn(dispatch) => {
-                if self.spawn_policies.remove(dispatch).as_ref() != Some(return_policy) {
-                    return Err(TransitionRefusal::UnbackedReturnPolicy);
-                }
-            }
+            // Its release's obligation held the policy to the one its spent approval declared.
+            ForkId::Spawn(_) => {}
             ForkId::Member { spawn, .. } => {
                 let backed = self
                     .projection
@@ -2303,9 +2299,6 @@ impl<'a> Sequence<'a> {
         if self.crossed.values().any(|crossing| crossing != &Crossing::Merged) || !self.accepted.is_empty() {
             return Err(TransitionRefusal::UnmergedCrossing);
         }
-        if !self.spawn_policies.is_empty() {
-            return Err(TransitionRefusal::UnbackedReturnPolicy);
-        }
         if self.declared.as_ref().is_some_and(|open| !open.owed.is_empty()) {
             return Err(TransitionRefusal::UnbackedAdvance);
         }
@@ -2323,7 +2316,7 @@ impl<'a> Sequence<'a> {
             // No obligation stands; a decision record is free to create one.
             return Ok(Obligation::Free);
         };
-        match (next.next, fact) {
+        match (next.next.clone(), fact) {
             // The take is recorded first, and takes a call derivation staged for these bytes.
             (ReleasePart::Released, Fact::CandidateConsumed { subject, dispatch, .. })
                 if dispatch == &next.dispatch =>
@@ -2398,24 +2391,17 @@ impl<'a> Sequence<'a> {
                     }
                     _ => (Obligation::Decided, None),
                 };
-                match (spent_policy, prepares_fork) {
-                    (Some(policy), Some(_)) => {
-                        self.spawn_policies.insert(dispatch.clone(), policy);
-                    }
-                    (None, None) => {}
-                    _ => return Err(TransitionRefusal::UnbackedReturnPolicy),
-                }
                 let batch = next.batch.clone();
                 // The marked spawn's preparation is the next record; any other release is done.
-                match prepares_fork {
-                    Some(kind) => {
-                        let front = self.pending.front_mut().expect("the front was read above");
-                        front.prepares_fork = Some(kind);
-                        front.next = ReleasePart::Fork;
+                match (spent_policy, prepares_fork) {
+                    (Some(policy), Some(kind)) => {
+                        self.pending.front_mut().expect("the front was read above").next =
+                            ReleasePart::Fork { kind, policy };
                     }
-                    None => {
+                    (None, None) => {
                         self.pending.pop_front();
                     }
+                    _ => return Err(TransitionRefusal::UnbackedReturnPolicy),
                 }
                 for later in self
                     .pending
@@ -2426,9 +2412,19 @@ impl<'a> Sequence<'a> {
                 }
                 Ok(authorized)
             }
-            (ReleasePart::Fork, Fact::ForkPrepared { fork, kind, .. })
-                if fork == &ForkId::of(&next.dispatch) && Some(*kind) == next.prepares_fork =>
-            {
+            (
+                ReleasePart::Fork { kind: owed, policy },
+                Fact::ForkPrepared {
+                    fork,
+                    kind,
+                    return_policy,
+                    ..
+                },
+            ) if fork == &ForkId::of(&next.dispatch) && *kind == owed => {
+                // The policy is the one the release's spent approval declared, and nothing else.
+                if return_policy != &policy {
+                    return Err(TransitionRefusal::UnbackedReturnPolicy);
+                }
                 self.pending.pop_front();
                 Ok(Obligation::Decided)
             }
@@ -2595,7 +2591,6 @@ impl<'a> Sequence<'a> {
                 batch: batch.clone(),
                 from,
                 evidence: evidence.clone(),
-                prepares_fork: None,
                 next: ReleasePart::Released,
             });
             from = position + 1;
@@ -3028,38 +3023,32 @@ impl<'a> Sequence<'a> {
         }
     }
 
-    /// The contract a dispatch's outcome is judged under: the terms its release pinned, met with
-    /// the judging revision's declaration ([`crate::admit::OutcomeContract`]).
-    fn dispatch_contract(
-        &self,
-        trajectory: &TrajectoryId,
+    /// What a dispatch's release pinned: the records of its outcome read against it, never
+    /// against the policy deciding now.
+    fn pinned_release<'s>(
+        &'s self,
+        trajectory: &'s TrajectoryId,
         dispatch: &DispatchId,
-    ) -> Result<crate::admit::OutcomeContract, TransitionRefusal> {
+    ) -> Result<&'s crate::projection::PinnedRelease, TransitionRefusal> {
         if dispatch.trajectory() != trajectory {
             return Err(TransitionRefusal::ForeignDispatch);
         }
-        let call = self
-            .projection
-            .dispatch_call_of(dispatch)
-            .ok_or(TransitionRefusal::UnknownDispatch)?;
-        crate::admit::outcome_contract(
-            self.engine.registry(),
-            call,
-            self.projection.view(trajectory).pinned_release(dispatch),
-        )
-        .ok_or(TransitionRefusal::UnknownDispatch)
+        self.projection
+            .view(trajectory)
+            .pinned_release(dispatch)
+            .ok_or(TransitionRefusal::UnknownDispatch)
     }
 
-    fn open_dispatch_contract(
-        &self,
-        trajectory: &TrajectoryId,
+    fn open_pinned_release<'s>(
+        &'s self,
+        trajectory: &'s TrajectoryId,
         dispatch: &DispatchId,
-    ) -> Result<crate::admit::OutcomeContract, TransitionRefusal> {
-        let contract = self.dispatch_contract(trajectory, dispatch)?;
+    ) -> Result<&'s crate::projection::PinnedRelease, TransitionRefusal> {
+        let release = self.pinned_release(trajectory, dispatch)?;
         if !self.projection.view(trajectory).is_open(dispatch) {
             return Err(TransitionRefusal::DispatchNotOpen);
         }
-        Ok(contract)
+        Ok(release)
     }
 
     /// One staged derivation, read against the records it continues: the sanitizer is the one the
@@ -3094,7 +3083,7 @@ impl<'a> Sequence<'a> {
         if subject != &crate::basis::SubjectKey::ConfinedResult(dispatch.clone()) {
             return Err(TransitionRefusal::ForgedLabel);
         }
-        self.dispatch_contract(trajectory, dispatch)?;
+        self.pinned_release(trajectory, dispatch)?;
         self.deriving(trajectory, dispatch, residual.is_none())?;
         let views = self.projection.view(trajectory);
         views
@@ -3225,7 +3214,7 @@ impl<'a> Sequence<'a> {
         let crate::basis::SubjectKey::ConfinedResult(dispatch) = subject else {
             return Err(TransitionRefusal::ForgedLabel);
         };
-        self.dispatch_contract(trajectory, dispatch)?;
+        self.pinned_release(trajectory, dispatch)?;
         let views = self.projection.view(trajectory);
         let recorded = taken_offer(&views, offer)?;
         if &recorded.subject != subject || recorded.plan.narrowing() != Some(narrowing) {

@@ -85,9 +85,9 @@ static NO_INHERITED: BTreeSet<ValueId> = BTreeSet::new();
 pub(crate) struct DecidedBatch {
     pub(crate) trajectory: TrajectoryId,
     pub(crate) payload: CanonicalDigest,
-    /// What the decision was about, in proposal order. An offer names its proposal by position,
-    /// and both a live execution and a replay re-derive the block from that call — so the decision
-    /// record is where the call has to be readable from.
+    /// What the decision was about, in proposal order. An offer and an opening name their
+    /// proposal by position, and a live execution re-derives the block from that call — so the
+    /// decision record is where the call has to be readable from.
     pub(crate) proposals: Vec<ResolvedCall>,
     /// The proposal the runtime marked as the context-controlled spawn, readable by
     /// position: a marked call's block is planned differently on every later read of it.
@@ -1355,7 +1355,7 @@ pub struct Views<'a> {
     trajectory: &'a TrajectoryId,
 }
 
-impl Views<'_> {
+impl<'a> Views<'a> {
     /// The same family, seen from another of its trajectories.
     pub(crate) fn beside<'b>(&'b self, trajectory: &'b TrajectoryId) -> Views<'b> {
         self.projection.view(trajectory)
@@ -1979,7 +1979,7 @@ impl Views<'_> {
     }
 
     /// What this dispatch's release pinned; `None` for a dispatch the family never opened.
-    pub(crate) fn pinned_release(&self, dispatch: &DispatchId) -> Option<&PinnedRelease> {
+    pub(crate) fn pinned_release(&self, dispatch: &DispatchId) -> Option<&'a PinnedRelease> {
         self.projection.pinned_releases.get(dispatch)
     }
 

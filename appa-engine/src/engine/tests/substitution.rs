@@ -84,24 +84,6 @@ fn a_marked_spawn_is_offered_no_input_hop_while_its_identical_sibling_is() {
     assert!(repeat.append.is_none());
     let (_, blocked) = answered(&repeat);
     assert_eq!(hops(blocked), vec![vec![true, false], vec![false, false]]);
-
-    let (unmarked_hop, marked_offer) = {
-        let mut opened = facts.iter().filter(|fact| matches!(fact, Fact::OfferOpened { .. }));
-        (
-            opened.next().expect("the sibling's hop").clone(),
-            opened.nth(1).expect("the marked plan").clone(),
-        )
-    };
-    let mut forged = marked_offer;
-    if let (Fact::OfferOpened { plan, offer, block, .. }, Fact::OfferOpened { plan: hop, .. }) =
-        (&mut forged, &unmarked_hop)
-    {
-        *plan = hop.clone();
-        *offer = crate::value::OfferId::of_plan(block, 9, b"forged");
-    }
-    let mut with_hop = log.clone();
-    with_hop.push(forged);
-    assert_eq!(e.validate_replay(&with_hop), Err(TransitionRefusal::PlanReoffered));
 }
 
 #[test]

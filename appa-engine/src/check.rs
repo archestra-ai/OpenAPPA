@@ -415,7 +415,7 @@ pub(crate) enum AnnotationRefusal {
 /// produced for this exact rendered call — the pin binds the call's canonical digest —
 /// whose every produced value is complete and within the annotator's compiled mandate; a
 /// symbolic audience it names stays symbolic, exactly as a declaration writing it would.
-/// The one validator the live check and replay both consume.
+/// The live check's: replay reads the pin a release recorded.
 pub(crate) fn validate_annotation(
     registry: &crate::registry::Registry,
     declaration: &ToolDeclaration,

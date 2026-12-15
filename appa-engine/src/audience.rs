@@ -188,7 +188,7 @@ pub struct MemberLookup {
 /// recomputed from. Duplicate or malformed entries never validate, and after the act's
 /// decision runs, every entry must be an inherited pin or answer an ask the operation
 /// actually made ([`AudienceRegistry::only_requested`]) — evidence cannot be pre-loaded for
-/// asks nobody made, live or at replay.
+/// asks nobody made. The live act holds it to that; replay reads the pins a record carries.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AudienceEvidence {
@@ -759,9 +759,8 @@ impl AudienceRegistry {
     /// per selector, and close the chain levels symmetrically. Answers exist only for atoms
     /// whose primitives are all present — a selector one of whose qualified members still
     /// owes a lookup stays unanswered, so a check that reads it re-raises its ask. Duplicate,
-    /// malformed, and unroutable entries refuse the evidence — the live act and its replay
-    /// hold it to the same test. A session principal is a member of both chain levels
-    /// without any evidence: the family's opening pinned it.
+    /// malformed, and unroutable entries refuse the evidence. A session principal is a member of
+    /// both chain levels without any evidence: the family's opening pinned it.
     pub fn expansions(
         &self,
         evidence: &AudienceEvidence,
@@ -955,8 +954,8 @@ impl AudienceRegistry {
     /// The operation-scope test on one act's pinned evidence: every entry is an inherited
     /// pin — pinned by a record this act continues — or answers a primitive the operation
     /// deterministically requested, read off the context's ask log after the decision ran.
-    /// Anything else is refused: evidence cannot be pre-loaded for asks nobody made. The
-    /// live act and its replay run this same test over the same reads.
+    /// Anything else is refused: evidence cannot be pre-loaded for asks nobody made. The live
+    /// act runs this test; replay does not decide the act again.
     pub fn only_requested(
         &self,
         evidence: &AudienceEvidence,
@@ -1123,9 +1122,8 @@ mod tests {
         }
     }
 
-    /// The ledger's verdict reads sets: pinned one act at a time as the live engine does,
-    /// or one record and one ask at a time as replay does, the settlement is the same, and
-    /// it is exactly "every pin is inherited or answers a read".
+    /// The ledger's verdict reads sets: the settlement of one act's pins is exactly "every pin
+    /// is inherited or answers a read".
     mod ledger {
         use super::*;
         use proptest::prelude::*;
@@ -1179,16 +1177,11 @@ mod tests {
                 pins in prop::collection::btree_set(0usize..6, 0..5),
                 inherited in prop::collection::btree_set(0usize..6, 0..4),
                 reads in prop::collection::btree_set(0usize..4, 0..4),
-                principal in prop::option::of(Just(reader("alice@corp.com"))),
             ) {
                 let registry = registry(corp_config());
                 let mut live = ActLedger::of(evidence(pins.clone()), evidence(inherited.clone()));
                 live.read(reads.iter().map(|index| atom(*index).0));
-                let live = live.settle(&registry, principal.as_ref());
-                // The justification oracle below reads what each atom requests without a
-                // principal; under one, `self` requests nothing.
-                prop_assume!(principal.is_none());
-
+                let live = live.settle(&registry, None);
                 let requested: BTreeSet<usize> = reads.iter().flat_map(|index| atom(*index).1.iter().copied()).collect();
                 let justified = pins.iter().all(|pin| inherited.contains(pin) || requested.contains(pin));
                 prop_assert_eq!(live.is_ok(), justified);

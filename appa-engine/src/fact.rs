@@ -511,8 +511,9 @@ pub enum Fact {
         dispatch: DispatchId,
         plan: PlanId,
     },
-    /// One sanitizer's derivation of a subject's value; the transition it applied is the
-    /// registry's, recomputed at replay.
+    /// One sanitizer's derivation of a subject's value, with the label the deriving act gave it.
+    /// Replay checks the sanitizer is registered and the derivation continues its predecessor;
+    /// the label is the record's.
     CandidateDerived {
         trajectory: TrajectoryId,
         subject: SubjectKey,
@@ -543,9 +544,8 @@ pub enum Fact {
     /// content is an identity conflict and is refused.
     ///
     /// The proposals are the payload, so the digest the identity binds is derived from them and
-    /// never stored. A refused proposal persists nowhere else — without it the decision would be
-    /// the one record replay cannot check, and a rewritten log could turn a refusal into a
-    /// release with the payload still agreeing.
+    /// never stored. A refused proposal persists nowhere else: a repeat compares against it, and
+    /// each opening names the proposal it released.
     ProposalBatchDecided {
         trajectory: TrajectoryId,
         batch: crate::transition::ProposalBatchId,
@@ -755,8 +755,8 @@ impl Fact {
     /// Detach eligible bodies in this fact whose byte length is at least `threshold`.
     ///
     /// Only tool-result and provider-run admissions and confined-result candidates detach.
-    /// Child-return crossings, deferred returns, and return candidates stay inline because
-    /// `attest-schema` validates their text on replay.
+    /// Child-return crossings, deferred returns, and return candidates stay inline: replay
+    /// compares the crossing, the admission and the deferred value by their text.
     pub fn detach_bodies(&mut self, seq: u64, fact_index: u32, threshold: usize) {
         let at = BodyAt { seq, fact: fact_index };
         let threshold = threshold as u64;
