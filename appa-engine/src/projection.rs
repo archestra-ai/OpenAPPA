@@ -1704,8 +1704,24 @@ impl<'a> Views<'a> {
         deferral: bool,
         occurrence: Option<&crate::value::CallOccurrence>,
     ) -> Option<(crate::value::OfferId, &PreparedApproval)> {
+        self.declaration_after(call, deferral, occurrence, &crate::basis::BasisAdvance::default())
+    }
+
+    /// [`Views::declaration`] once `advance` has applied: the one current where the deciding
+    /// batch lands.
+    pub(crate) fn declaration_after(
+        &self,
+        call: &ResolvedCall,
+        deferral: bool,
+        occurrence: Option<&crate::value::CallOccurrence>,
+        advance: &crate::basis::BasisAdvance,
+    ) -> Option<(crate::value::OfferId, &PreparedApproval)> {
         // The declaration made for this occurrence itself is the one it stands on.
-        self.current_approvals_for(call, deferral)
+        self.approvals_of_call(call)
+            .filter(|(offer, approval)| {
+                approval.deferral == deferral
+                    && approval.basis == self.basis_after(advance, &crate::basis::SubjectKey::Approval(*offer))
+            })
             .filter(|(_, approval)| approval.spendable_by(occurrence) && approval.declares_only())
             .min_by_key(|(_, approval)| approval.occurrence.is_none())
     }

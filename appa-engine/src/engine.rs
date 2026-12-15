@@ -1052,7 +1052,7 @@ impl Engine {
             &self.registry,
             views,
             BlockedCall {
-                occurrence: None,
+                declaring: plan::Declaring::No,
                 call,
                 contract: &contract,
                 raw,
@@ -1112,7 +1112,7 @@ impl Engine {
                 raw: &raw,
                 stage: &stage,
                 role,
-                occurrence: views.call_occurrence(subject),
+                declaring: plan::Declaring::of(role, views, &call, views.call_occurrence(subject)),
             },
             &self.context(act),
         )?;

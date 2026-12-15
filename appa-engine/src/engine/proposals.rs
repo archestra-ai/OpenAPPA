@@ -275,7 +275,7 @@ impl Engine {
                     raw: &raw,
                     stage: &CallStage::default(),
                     role,
-                    occurrence: batch.occurrence.as_ref(),
+                    declaring: plan::Declaring::after(role, &final_views, call, batch.occurrence.as_ref(), &advance),
                 },
                 under,
             )?;

@@ -47,7 +47,7 @@ impl Engine {
                         raw: &raw,
                         stage: &stage,
                         role,
-                        occurrence: views.call_occurrence(&recorded.subject),
+                        declaring: plan::Declaring::of(role, &views, &call, views.call_occurrence(&recorded.subject)),
                     },
                     &self.context(act),
                 )?
@@ -388,7 +388,13 @@ impl Engine {
                         raw: &raw,
                         stage: &next,
                         role,
-                        occurrence: views.call_occurrence(&recorded.subject),
+                        declaring: plan::Declaring::after(
+                            role,
+                            views,
+                            &substituted,
+                            views.call_occurrence(&recorded.subject),
+                            &staged,
+                        ),
                     },
                     under,
                 )?;
@@ -764,7 +770,13 @@ impl Engine {
                 raw,
                 stage,
                 role,
-                occurrence: after.call_occurrence(&recorded.subject),
+                declaring: plan::Declaring::after(
+                    role,
+                    &after,
+                    call,
+                    after.call_occurrence(&recorded.subject),
+                    &advance,
+                ),
             },
             act,
         )?;

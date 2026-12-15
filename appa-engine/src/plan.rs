@@ -375,8 +375,8 @@ pub(crate) struct BlockedCall<'a> {
     pub(crate) raw: &'a RawBlock,
     pub(crate) stage: &'a CallStage,
     pub(crate) role: CallRole,
-    /// The host's call occurrence the blocked proposal was: which declarations stand for it.
-    pub(crate) occurrence: Option<&'a crate::value::CallOccurrence>,
+    /// Whether a declaration stands for the blocked proposal where the deciding act lands.
+    pub(crate) declaring: Declaring,
 }
 
 /// Plan the remedies for a raw block. Emits the executable plans when the block clears in one
@@ -437,7 +437,7 @@ fn planned(
         raw,
         stage,
         role,
-        occurrence,
+        declaring,
     } = blocked;
     let current = views.current_label();
     let no_denials = BTreeSet::new();
@@ -455,7 +455,7 @@ fn planned(
         call,
         stage,
         role,
-        Declaring::of(role, views, call, occurrence),
+        declaring,
         denied,
         floor.as_ref(),
         context,
@@ -685,8 +685,24 @@ impl Declaring {
         call: &ResolvedCall,
         occurrence: Option<&crate::value::CallOccurrence>,
     ) -> Declaring {
+        Declaring::after(role, views, call, occurrence, &crate::basis::BasisAdvance::default())
+    }
+
+    /// Judged where the deciding act lands, once `advance` has applied: a declaration that act
+    /// stales is offered again, as the spend that act makes no longer reads it as current.
+    pub(crate) fn after(
+        role: CallRole,
+        views: &Views,
+        call: &ResolvedCall,
+        occurrence: Option<&crate::value::CallOccurrence>,
+        advance: &crate::basis::BasisAdvance,
+    ) -> Declaring {
         match role {
-            CallRole::MarkedSpawn(class) if views.declaration(call, class.deferral, occurrence).is_none() => {
+            CallRole::MarkedSpawn(class)
+                if views
+                    .declaration_after(call, class.deferral, occurrence, advance)
+                    .is_none() =>
+            {
                 Declaring::Separately(class.kind)
             }
             CallRole::MarkedSpawn(_) | CallRole::Ordinary => Declaring::No,
@@ -1952,7 +1968,7 @@ mod tests {
             registry,
             &views,
             BlockedCall {
-                occurrence: None,
+                declaring: Declaring::No,
                 call,
                 contract: &contract,
                 raw: &raw,
@@ -2998,7 +3014,7 @@ mod tests {
         };
         let stage = CallStage::default();
         let blocked = || BlockedCall {
-            occurrence: None,
+            declaring: Declaring::No,
             call: &proposal,
             contract: &contract,
             raw: &raw,
@@ -4550,7 +4566,7 @@ mod tests {
             registry,
             &views,
             BlockedCall {
-                occurrence: None,
+                declaring: Declaring::No,
                 call: &call,
                 contract,
                 raw: &raw,

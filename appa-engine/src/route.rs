@@ -1818,7 +1818,7 @@ mod tests {
                 &registry,
                 &views,
                 plan::BlockedCall {
-                    occurrence: None,
+                    declaring: plan::Declaring::No,
                     call: &proposal,
                     contract: &contract,
                     raw: &raw_block(&registry, &views, &proposal),
