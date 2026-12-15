@@ -6061,7 +6061,7 @@ fn block_feedback(
         for level in &impact.unanswerable {
             reasons.push(format!(
                 "Accepting is one-way: no membership source answers the built-in audience {level} in this \
-                 session, so after accepting, calls that name readers are blocked."
+                 session, so after accepting, calls whose recipient check needs the members of {level} are blocked."
             ));
         }
     }
