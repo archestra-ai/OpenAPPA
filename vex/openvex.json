@@ -3,8 +3,8 @@
   "@id": "https://github.com/archestra-ai/OpenAPPA/blob/main/vex/openvex.json",
   "author": "Archestra (https://archestra.ai)",
   "role": "Document Creator",
-  "timestamp": "2026-12-07T08:04:17Z",
-  "version": 110,
+  "timestamp": "2026-12-14T08:15:09Z",
+  "version": 118,
   "statements": [
     {
       "vulnerability": {
@@ -1054,6 +1054,63 @@
     },
     {
       "vulnerability": {
+        "name": "CVE-2026-123863"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-kagent-adk",
+          "subcomponents": [
+            {
+              "@id": "pkg:apk/wolfi/nodejs-26@26.5.0-r0"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-12-14T08:15:09Z",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The abort needs a Node.js HTTP/2 server. No JavaScript file in appa-kagent-adk calls http2.createServer or http2.createSecureServer; its Node.js programs (srt from /opt/sandbox-runtime, npm, node-gyp) use HTTP/2 only as a client, and srt's proxy (dist/sandbox/http-proxy.js) is a plain node:http server."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-123864"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-kagent-adk",
+          "subcomponents": [
+            {
+              "@id": "pkg:apk/wolfi/nodejs-26@26.5.0-r0"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-12-14T08:15:09Z",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The memory disclosure needs a Node.js HTTPS server. No JavaScript file in appa-kagent-adk calls https.createServer, tls.createServer or http2.createSecureServer; srt's only HTTP server (/opt/sandbox-runtime/dist/sandbox/http-proxy.js) is a cleartext node:http proxy, and npm and node-gyp use HTTPS only as clients."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-123872"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-kagent-adk",
+          "subcomponents": [
+            {
+              "@id": "pkg:apk/wolfi/nodejs-26@26.5.0-r0"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-12-14T08:15:09Z",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The bypass needs a Node.js TLS server that checks client certificates per servername. No JavaScript file in appa-kagent-adk creates a TLS server (no tls.createServer, https.createServer or http2.createSecureServer); its Node.js programs (srt, npm, node-gyp) only open TLS client connections."
+    },
+    {
+      "vulnerability": {
         "name": "CVE-2026-124709"
       },
       "products": [
@@ -1784,6 +1841,25 @@
       "timestamp": "2026-12-07T07:58:07Z",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "The flaw is in OpenSSL CMP message protection verification. The image removes the openssl CLI (integrations/kagent/appa-kagent-adk/Dockerfile: apk del openssl), and no ELF file in the image that links libcrypto.so.3 imports any OSSL_CMP_ function, so nothing in the image runs a CMP client or server."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-69247"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-kagent-adk",
+          "subcomponents": [
+            {
+              "@id": "pkg:pypi/cryptography@49.0.0"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-12-14T08:15:09Z",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The oracle is in pkcs7_decrypt_der, pkcs7_decrypt_pem and pkcs7_decrypt_smime. No Python file in appa-kagent-adk outside cryptography's own serialization/pkcs7.py references them (searched /.kagent, /python and /app), so the image never decrypts PKCS#7 EnvelopedData."
     },
     {
       "vulnerability": {
@@ -2871,6 +2947,25 @@
     },
     {
       "vulnerability": {
+        "name": "GHSA-3jxr-9vmj-r5cp"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-kagent-adk",
+          "subcomponents": [
+            {
+              "@id": "pkg:npm/brace-expansion@5.0.6"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-12-14T08:15:09Z",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "brace-expansion 5.0.6 ships only in /opt/sandbox-runtime/node_modules as a declared dependency of srt 0.0.38, but no file in srt's dist/ or in any other package under that node_modules imports or requires it, so expand() never runs."
+    },
+    {
+      "vulnerability": {
         "name": "GHSA-4cwx-7wf7-3272"
       },
       "products": [
@@ -3042,6 +3137,25 @@
     },
     {
       "vulnerability": {
+        "name": "GHSA-g6cj-pr64-35w5"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-kagent-adk",
+          "subcomponents": [
+            {
+              "@id": "pkg:pypi/cryptography@49.0.0"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-12-14T08:15:09Z",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The oracle is in pkcs7_decrypt_der, pkcs7_decrypt_pem and pkcs7_decrypt_smime. No Python file in appa-kagent-adk outside cryptography's own serialization/pkcs7.py references them (searched /.kagent, /python and /app), so the image never decrypts PKCS#7 EnvelopedData."
+    },
+    {
+      "vulnerability": {
         "name": "GHSA-gg9x-qcx2-xmrh"
       },
       "products": [
@@ -3058,6 +3172,25 @@
       "timestamp": "2026-11-30T12:53:10Z",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "The forgery needs joserfc to verify an HMAC-signed token. joserfc is imported only by authlib, and authlib's only importers in the image, the google.adk.auth modules, use the requests OAuth2Session client, which never verifies a token; authlib calls joserfc verification only from its Flask, Django and Starlette OpenID mixins and server-side grants, which nothing in the image imports."
+    },
+    {
+      "vulnerability": {
+        "name": "GHSA-mrhx-c7xc-m3w5"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-kagent-adk",
+          "subcomponents": [
+            {
+              "@id": "pkg:npm/zod@3.25.76"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-12-14T08:15:09Z",
+      "justification": "vulnerable_code_cannot_be_controlled_by_adversary",
+      "impact_statement": "zod 3.25.76 ships only in /opt/sandbox-runtime, where srt uses it solely to validate its settings file (dist/utils/config-loader.js). kagent starts srt with --settings set to KAGENT_SRT_SETTINGS_PATH, the pod's mounted configuration, and never with --control-fd, so the agent's command cannot supply the array zod validates."
     },
     {
       "vulnerability": {
@@ -3096,6 +3229,25 @@
       "timestamp": "2026-11-23T07:57:41Z",
       "justification": "vulnerable_code_not_in_execute_path",
       "impact_statement": "The flaw is in undici's WebSocket client. undici 8.6.0 ships only inside node-gyp, and node-gyp's only undici use is lib/download.js, which fetches with an Agent or EnvHttpProxyAgent wrapped in RetryAgent and passes only string ca options; it never opens a WebSocket."
+    },
+    {
+      "vulnerability": {
+        "name": "GHSA-vj7q-gjh5-988w"
+      },
+      "products": [
+        {
+          "@id": "pkg:oci/appa-kagent-adk",
+          "subcomponents": [
+            {
+              "@id": "pkg:pypi/mcp@1.28.0"
+            }
+          ]
+        }
+      ],
+      "status": "not_affected",
+      "timestamp": "2026-12-14T08:15:09Z",
+      "justification": "vulnerable_code_not_in_execute_path",
+      "impact_statement": "The flaw is in the MCP SDK's deprecated WebSocket server transport, mcp.server.websocket.websocket_server. No Python file in appa-kagent-adk references websocket_server or mcp.server.websocket, so the image never serves MCP over WebSocket."
     },
     {
       "vulnerability": {
