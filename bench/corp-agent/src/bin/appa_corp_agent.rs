@@ -174,8 +174,7 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    // The transcript head is this host's configuration, not the policy's (`CFG-18`). The bytes are
-    // the ones the policy files carried before they moved here, unchanged.
+    // The host supplies the transcript head (`CFG-18`).
     let head = TranscriptHead::new(vec![WireMessage::system(system_prompt())]);
     let runtime = Arc::new(runtime);
     let provider = OpenAiCompatible::new(

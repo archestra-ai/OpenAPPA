@@ -496,20 +496,22 @@ async fn delegation_guidance_leads_to_a_floor_that_admits_the_private_read_befor
     replay(&incompatible, &events[..1]).await;
     let (status, answer) = call(&incompatible, &as_root(read.clone())).await;
     assert_eq!(status, 200);
-    let guidance = answer["hookSpecificOutput"]["permissionDecisionReason"]
-        .as_str()
-        .expect("the root's narrowing block carries delegation guidance");
-    assert!(
-        guidance.contains("floor"),
-        "the guidance points at a return floor: {guidance}"
+    assert_eq!(
+        answer["hookSpecificOutput"]["permissionDecision"], "deny",
+        "the root's read is held for its narrowing: {answer}"
     );
 
-    let HookDecision::DenyCall { feedback, .. } = hooks::handle(&incompatible, parsed(&spawn)).await else {
+    let HookDecision::DenyCall {
+        offers: declarations, ..
+    } = hooks::handle(&incompatible, parsed(&spawn)).await
+    else {
         panic!("the spawn asks for its return declaration");
     };
     assert!(
-        feedback.contains("label: {}, return_schema: {type: \"object\", ...}"),
-        "the attestation route keeps this session's audience unless lowered: {feedback}"
+        declarations
+            .iter()
+            .any(|offer| offer.returns == Some(sanitized("attest-schema"))),
+        "the spawn offers the attestation route: {declarations:?}"
     );
 
     declare_spawn(&incompatible, &spawn, sanitized("attest-schema"), attested_at(None)).await;
@@ -531,7 +533,6 @@ async fn delegation_guidance_leads_to_a_floor_that_admits_the_private_read_befor
         offers(reason).is_empty(),
         "attestation does not unbind the public audience floor: {reason}"
     );
-    assert!(reason.contains("delegate"), "delegation remains available: {reason}");
 
     let compatible = make_runtime();
     replay(&compatible, &events[..1]).await;
@@ -602,26 +603,26 @@ async fn a_parent_that_declared_a_suspicious_floor_takes_the_narrowing_return_at
     .await;
     replay(&runtime, &events[..=ack]).await;
 
-    let read = hook(&events, "PreToolUse", Some("Bash"), true);
-    let (status, answer) = call(&runtime, &read).await;
-    assert_eq!(status, 200);
-    assert_eq!(answer["hookSpecificOutput"]["permissionDecision"], "deny", "{answer}");
-    let reason = answer["hookSpecificOutput"]["permissionDecisionReason"]
-        .as_str()
-        .expect("the block names its offers");
-    let offer = offers(reason)
-        .pop()
-        .expect("the suspicious read is offered for acceptance");
-    let acting_child = Actor {
-        root: root.clone(),
-        child: Some(child.clone()),
-    };
-    let accepted = runtime.execute_remedy(&acting_child, offer).await;
-    assert!(
-        matches!(accepted, RemedyOutcome::Authorized { .. }),
-        "the subagent accepts the narrowing: {accepted:?} (offered by: {reason})"
-    );
-    replay(&runtime, &[read, hook(&events, "PostToolUse", Some("Bash"), true)]).await;
+    // The declared floor holds the suspicious read, so the runtime accepts it at the block.
+    replay(
+        &runtime,
+        &[
+            hook(&events, "PreToolUse", Some("Bash"), true),
+            hook(&events, "PostToolUse", Some("Bash"), true),
+        ],
+    )
+    .await;
+    let narrowed = runtime
+        .audit(&root)
+        .expect("the root audits")
+        .into_iter()
+        .filter(|entry| entry.trajectory == child.0)
+        .filter_map(|entry| match entry.event {
+            AuditEvent::Narrowed { initiator, .. } => Some(initiator),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(narrowed, [Some(appa_runtime_api::Initiator::AutoApply)]);
 
     let stop = child_stop(&events);
     let (status, answer) = call(&runtime, &stop).await;

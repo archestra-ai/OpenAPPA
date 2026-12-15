@@ -7,7 +7,7 @@
     ".": "./index.js"
   },
   "dependencies": {
-    "@opencode/plugin": "2.4.1",
+    "@opencode/plugin": "2.4.3",
     "effect": "4.1.0"
   }
 }

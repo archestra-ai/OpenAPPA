@@ -18,7 +18,7 @@ use serde::ser::SerializeStruct as _;
 use serde::{Deserialize, Serialize};
 
 use appa_engine::authority::{Authority, ContextHint, DeclaredTransition, Sanitizer};
-use appa_engine::check::{Gap, Narrowing};
+use appa_engine::check::Gap;
 use appa_engine::contract::AnnotationContext;
 use appa_engine::label::{Clause, DeclaredAudience, Trust};
 use appa_engine::names::ContextProviderName;
@@ -292,44 +292,11 @@ pub struct AuthorityArtifact {
     pub tool: String,
     pub arguments: serde_json::Value,
     pub requirements: Vec<Requirement>,
-    /// What approving also does to this session, for the human review only: the wire
-    /// artifact names what the ruling covers, not what the offer accepts beside it.
-    #[serde(skip)]
-    pub(crate) narrows: Option<ReviewedNarrowing>,
-}
-
-/// What a review tells the person about the rest of the conversation when approving also
-/// accepts a narrowing.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ReviewedNarrowing {
-    /// Judged when the call was blocked, each tool spelled as the person knows it.
-    Judged {
-        blocked: Vec<String>,
-        sign_off: Vec<String>,
-        recipient_checked: Vec<String>,
-        per_call: bool,
-    },
-    /// Read while the offer executes, where the narrowing is known but its impact is not.
-    Unjudged,
-}
-
-impl ReviewedNarrowing {
-    pub(crate) fn unjudged(narrowing: Option<&Narrowing>) -> Option<Self> {
-        narrowing
-            .filter(|narrowing| narrowing.from != narrowing.to)
-            .map(|_| Self::Unjudged)
-    }
 }
 
 impl AuthorityArtifact {
-    pub(crate) fn of(
-        call: &ResolvedCall,
-        requirement: &RequiredRuling,
-        narrows: Option<&ReviewedNarrowing>,
-        chain: &TrustChain,
-    ) -> AuthorityArtifact {
+    pub(crate) fn of(call: &ResolvedCall, requirement: &RequiredRuling, chain: &TrustChain) -> AuthorityArtifact {
         AuthorityArtifact {
-            narrows: narrows.cloned(),
             tool: call.tool().as_str().to_string(),
             arguments: call.arguments().clone(),
             requirements: requirement
@@ -887,15 +854,16 @@ const SANITIZER_PREAMBLE: &str = "You are a sanitizer registered in an OpenAPPA 
 const ANNOTATION_ANSWER: &str = concat!(
     "Your answer. Interpret the call before you answer; do not start from a default annotation. Answer ",
     "only with the schema object, and always with its four fields: `delta`, `forwards`, `requires` and ",
-    "`emits`. Always give `requires.history` and `requires.attention`, even when they are empty. Omit any ",
-    "other leaf only to assert that it adds no restriction and no requirement: omitting `delta.audience` ",
-    "asserts that the result is `public`, not that its readers are unknown.\n\n",
+    "`emits`. Always give `requires.history` and `requires.attention`, even when they are empty. Write ",
+    "`null` for each audience or trust field in the schema that adds no restriction or requirement. ",
+    "For `delta.audience`, `null` means `public`. It preserves all existing restrictions. Use the stricter ",
+    "answer when readers are unknown.\n\n",
     "`delta` labels only the value the call returns: `delta.trust` the rank its data deserves, ",
     "`delta.audience` the readers allowed to read it. It never gates the call. `forwards` labels content ",
     "the call itself sends beyond its arguments, such as a stored object a tool reads server-side and then ",
     "shares or copies: `forwards.trust` the rank of that content, `forwards.audience` its allowed readers. ",
-    "Answer `forwards` as `{}` when the call sends only its arguments. `requires` decides whether the call ",
-    "may run at all, and OpenAPPA checks it before the call against the trajectory's label met with ",
+    "Set the fields of `forwards` to `null` when the call sends only its arguments. `requires` decides ",
+    "whether the call may run. OpenAPPA checks it before the call against the trajectory's label met with ",
     "`forwards`: `requires.trust` is a minimum trust rank, and `requires.audience` holds `contains`, the ",
     "readers that audience must cover.\n\n",
     "`requires.attention` lists review marks that need out-of-band human signoff. Use it only where no ",
@@ -909,7 +877,12 @@ const ANNOTATION_ANSWER: &str = concat!(
     "that OpenAPPA resolves: `self` is the requester, `internal` the organization, `@name` a configured ",
     "group. An array holds at most one of `self` and `internal`.\n\n",
     "Your declaration follows as JSON on the last line of this prompt. `hint`, when present, is the ",
-    "deployer's instruction for this tool. `deployment_hint`, when present, is the deployer's statement about ",
+    "deployer's instruction for this tool. Apply it even when a worked example shows the same command. ",
+    "An instruction to keep the current audience means `delta.audience = null` for the results it covers. ",
+    "An instruction to require no audience check means `requires.audience = null`. Decide each separately. ",
+    "If a local inspection and a push run together, an exception for the inspection's output still applies ",
+    "to that output. The push still needs its own audience and trust checks. ",
+    "`deployment_hint`, when present, is the deployer's statement about ",
     "this deployment's environment and trust boundaries: which hosts, forges and services are the ",
     "organization's own, and which sources the operator treats as `trusted` or `suspicious`. ",
     "`context_hints`, when present, maps a context provider to the deployer's ",
@@ -1520,7 +1493,6 @@ mod tests {
                     requirements: vec![Requirement::Trust {
                         required: "trusted".to_string(),
                     }],
-                    narrows: None,
                 },
             },
         };

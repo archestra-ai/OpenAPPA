@@ -211,6 +211,19 @@ impl Framed {
     }
 }
 
+/// The host's identity for one call occurrence: the call id a single spawn's proposal carries.
+/// An approval made for that occurrence's own declaration is spent by that occurrence alone, so
+/// two identical calls never trade return contracts.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CallOccurrence(String);
+
+impl CallOccurrence {
+    pub fn new(id: impl Into<String>) -> CallOccurrence {
+        CallOccurrence(id.into())
+    }
+}
+
 /// One act's fresh 256 bits of runtime entropy. The engine mixes it into every
 /// identity it derives for that act and keeps none of it: explicit entropy is input data, never
 /// engine state. Runtime supplies it and persists the result; it never allocates or
@@ -407,7 +420,9 @@ impl ChildReturnId {
 /// How a value entered the trajectory — recorded for audit and branch attribution. The label's
 /// numeric fold does not depend on this; provenance answers *where from*, the label *what it is*.
 /// These are the admitted values, and only these: a user turn or other principal
-/// context is outside engine policy and admits nothing, so it has no provenance here.
+/// context is outside engine policy and admits nothing, so it has no provenance here. Context
+/// that another trajectory's tools and children brought in, carried into this one by its harness,
+/// is admitted as an [`Provenance::Imported`] value at that trajectory's label.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Provenance {
     ToolResult {
@@ -425,11 +440,31 @@ pub enum Provenance {
         #[serde(default, skip_serializing_if = "crate::audience::AudienceEvidence::is_empty")]
         evidence: crate::audience::AudienceEvidence,
     },
+    /// Context of another trajectory that this trajectory's harness carries in its history.
+    /// The value has no body: the bytes are already in the harness's history, and only their
+    /// label enters.
+    Imported {
+        source: ImportSource,
+    },
+}
+
+/// Where imported context came from. The import records the label its source held when it
+/// was read, so a replay never reads the source's log.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ImportSource {
+    /// A trajectory of another family, imported at its label as it stood.
+    Session {
+        root: TrajectoryId,
+        trajectory: TrajectoryId,
+    },
+    /// A source whose label is unreadable: its log is gone, or it decides under another
+    /// deployment or principal. It is imported at [`crate::label::Label::bottom`].
+    Floor,
 }
 
 /// The position of a detached body in its family log: the batch sequence number and the
 /// fact's 0-based index within that batch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct BodyAt {
     pub seq: u64,
     pub fact: u32,
@@ -456,7 +491,7 @@ pub struct BodyMismatch {
 
 /// Default byte threshold at or above which tool-result, provider-run, and confined-result
 /// bodies may detach from in-memory logs and views.
-pub const DETACH_AT: usize = 64 * 1024;
+pub const DETACH_AT: usize = 4 * 1024;
 
 #[derive(Clone, Debug)]
 enum BodyBytes {
@@ -535,6 +570,14 @@ impl ValueBody {
 
     pub fn detach(&mut self, at: BodyAt) {
         self.bytes = BodyBytes::Detached(at);
+    }
+
+    pub(crate) fn from_detached(at: BodyAt, len: u64, digest: RawResultDigest) -> Self {
+        ValueBody {
+            digest,
+            len,
+            bytes: BodyBytes::Detached(at),
+        }
     }
 
     pub fn attach(&self, text: std::sync::Arc<str>) -> Result<ValueBody, BodyMismatch> {

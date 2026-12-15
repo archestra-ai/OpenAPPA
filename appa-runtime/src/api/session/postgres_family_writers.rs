@@ -201,7 +201,12 @@ async fn postgres_a_declaration_ahead_lands_on_a_single_connection_pool() {
     assert!(matches!(declared, RemedyOutcome::Returned { .. }), "{declared:?}");
     let session = runtime.session(&root, &root).expect("the session reattaches");
     let decision = session
-        .on_tool_call_identified(fetch(1), Some("toolu-x".to_string()), Some(SpawnKind::Single), None)
+        .on_tool_call_identified(
+            fetch(1),
+            Some("toolu-x".to_string()),
+            Some(SpawnKind::Single(SpawnNaming::Unnamed)),
+            None,
+        )
         .await;
     assert!(
         matches!(decision, Ok(ToolCallDecision::Allow { spawn: Some(_), .. })),
@@ -240,7 +245,12 @@ async fn postgres_two_spawns_of_one_family_take_one_declaration() {
                 let session = runtime.session(&root, &root).expect("the session reattaches");
                 barrier.wait().await;
                 session
-                    .on_tool_call_identified(fetch(1), Some(call_id.to_string()), Some(SpawnKind::Single), None)
+                    .on_tool_call_identified(
+                        fetch(1),
+                        Some(call_id.to_string()),
+                        Some(SpawnKind::Single(SpawnNaming::Unnamed)),
+                        None,
+                    )
                     .await
             })
         })

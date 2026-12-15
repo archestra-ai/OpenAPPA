@@ -21,15 +21,17 @@ use std::sync::Arc;
 pub use crate::engine::{
     AuditEntry, AuditEvent, AuditLabel, DispatchOutcome, LabelSpelling, RemedyArguments, TrajectoryStatus,
 };
-pub use crate::events::{ExternalOutcome, ExternalRole, NoAnswerClass};
+pub use crate::events::{ExternalOutcome, ExternalRole, NoAnswerClass, NoRemedy};
 pub use crate::external::Diagnostics;
 pub use crate::transcriber::{ConsultBackend, ConsultContext, ConsultRecord, ConsultTranscriber};
+pub use appa_engine::value::ImportSource;
 pub use appa_runtime_api::{
-    Actor, OfferedRemedy, OutcomeBody, PromptKey, ProposedCall, Review, SpawnBinding, SpawnKind, SpawnRef, ToolOutcome,
-    TrajectoryId,
+    Actor, OfferedRemedy, OutcomeBody, PromptKey, ProposedCall, Review, SpawnBinding, SpawnKind, SpawnNaming, SpawnRef,
+    ToolOutcome, TrajectoryId,
 };
-pub use embedded::{EmbeddedPeerArrival, EmbeddedPeerError, EmbeddedPeerId, EmbeddedPeerNotice};
+pub use embedded::{EmbeddedPeerArrival, EmbeddedPeerError, EmbeddedPeerId, EmbeddedPeerNotice, PeerReceive};
 pub(crate) use launch::{Deciding, LaunchedStart};
+pub use session::ImportRefusal;
 pub(crate) use session::{LateOpen, Session, Stop, is_control_tool};
 
 /// Why a host could not read a root's current status.
@@ -138,6 +140,17 @@ impl Quoted {
 /// control call may quote.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeferredReturnNotice {
+    pub feedback: String,
+    pub accept: ReturnReference,
+    pub discard: ReturnReference,
+}
+
+/// One deferred return owned by a parent trajectory, paired with its child trajectory and the
+/// parent's spawn `call_id` (if bound).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedDeferredReturn {
+    pub call_id: Option<String>,
+    pub child: TrajectoryId,
     pub feedback: String,
     pub accept: ReturnReference,
     pub discard: ReturnReference,
@@ -311,9 +324,9 @@ impl ToolCallDecision {
     /// The denial a proposal gets when judging it met a fact it could not obtain, as every
     /// proposal exit classifies it; `None` for any other error.
     pub(crate) fn missing_fact(error: &EventError) -> Option<ToolCallDecision> {
-        error.missing_fact().map(|missing| ToolCallDecision::Deny {
-            feedback: crate::engine::MissingIn::Call.model_text().to_string(),
-            outcomes: appa_runtime_api::Outcomes::MissingFact(missing),
+        error.missing_fact().map(|fact| ToolCallDecision::Deny {
+            feedback: crate::engine::unchecked_call(&fact),
+            outcomes: appa_runtime_api::Outcomes::MissingFact(fact.retry()),
             offers: Vec::new(),
             display: Vec::new(),
             review: Vec::new(),
@@ -749,13 +762,21 @@ pub(crate) enum EventError {
     FanOutOutstanding,
     #[error("a fan-out spawn needs the host's call id and prompt id: its subagents bind to it by prompt")]
     FanOutUnkeyed,
-    /// The host carried a return declaration on a call that starts no single subagent.
-    #[error("only a call that starts a single subagent declares its return; this call starts none")]
+    /// The host carried a return declaration on a call that starts no subagent.
+    #[error("only a call that starts a subagent declares its return; this call starts none")]
     DeclaresOffSpawn,
+    /// A fan-out spawn may freeze more than one member child, so the single-spawn lookup cannot
+    /// represent its references.
+    #[error("a fan-out spawn may own multiple deferred returns; read them with Runtime::deferred_returns")]
+    FanOutDeferredReturn,
     /// The host declared a deferred return on a spawn it gave no call id: the parent finds
     /// the answer it decides on by that id.
     #[error("a spawn that declares a deferred return carries the host's call id; this one carries none")]
     DeferralUnkeyed,
+    /// The host proposed a spawn whose child names it by its binding without a call id: the
+    /// spawn's record binds its naming to that id.
+    #[error("a spawn whose subagent names it by its binding carries the host's call id; this one carries none")]
+    NamedSpawnUnkeyed,
     #[error("the host reused a call id")]
     CallIdReused,
     #[error("the trajectory has ended")]
@@ -798,7 +819,9 @@ pub(crate) enum EventError {
     NotAChild,
     #[error("the spawn did not take: no prepared fork to open this child")]
     SpawnNotTaken,
-    #[error("the family has more than one spawn in flight; the child cannot be tied to one")]
+    #[error(
+        "the family has more than one spawn waiting for its subagent and this child names none of them; it cannot be tied to one"
+    )]
     SpawnAmbiguous,
     #[error("the fork and the child are already bound elsewhere")]
     BindingMismatch,
@@ -880,13 +903,17 @@ impl EventError {
 
     /// The fact the check reads and could not obtain, where that is the failure: an
     /// Annotator that gave no answer, or a family log other writers kept contended.
-    pub(crate) fn missing_fact(&self) -> Option<appa_runtime_api::RetryHint> {
+    pub(crate) fn missing_fact(&self) -> Option<crate::events::Unobtained> {
         match self {
             EventError::AnnotationRefused {
-                no_answer: Some(class), ..
-            } => Some(crate::engine::retry_hint(*class)),
-            // Nothing was decided, and asking again later may decide it.
-            EventError::Contended { .. } => Some(appa_runtime_api::RetryHint::Later),
+                annotator,
+                no_answer: Some(class),
+                ..
+            } => Some(crate::events::Unobtained::Annotator {
+                name: annotator.clone(),
+                class: *class,
+            }),
+            EventError::Contended { .. } => Some(crate::events::Unobtained::SessionBusy),
             _ => None,
         }
     }
@@ -936,7 +963,9 @@ impl EventError {
             | EventError::SpawnStopped
             | EventError::SpawnNeverStarted
             | EventError::DeclaresOffSpawn
-            | EventError::DeferralUnkeyed => RefusalClass::Spawn,
+            | EventError::FanOutDeferredReturn
+            | EventError::DeferralUnkeyed
+            | EventError::NamedSpawnUnkeyed => RefusalClass::Spawn,
         }
     }
 
@@ -966,11 +995,13 @@ impl EventError {
             | EventError::LaunchedLineVariant
             | EventError::DeclaresOffSpawn
             | EventError::DeferralUnkeyed
+            | EventError::NamedSpawnUnkeyed
             | EventError::UnexpectedDecision => true,
             EventError::CallOutstanding
             | EventError::SpawnOutstanding
             | EventError::FanOutOutstanding
             | EventError::FanOutUnkeyed
+            | EventError::FanOutDeferredReturn
             | EventError::CallIdReused
             | EventError::TrajectoryEnded
             | EventError::ChildDispatchOpen
@@ -1480,6 +1511,7 @@ impl Prepared {
         Ok(Runtime {
             inner: Arc::new(Inner {
                 shared: Arc::new(Shared {
+                    views: Arc::new(crate::engine::HeldViews::new(store.view_cache_bytes())),
                     recorder_cursors: recorders::Cursors::default(),
                     deployment: std::sync::RwLock::new(Arc::new(deployment)),
                     line,
@@ -1625,6 +1657,7 @@ struct RevisionKey {
 /// view [`Runtime::on`] makes of it, so a reload through any of them serves every view
 /// that pins no deployment.
 struct Shared {
+    views: Arc<crate::engine::HeldViews>,
     /// How far each recorder has read each family.
     recorder_cursors: recorders::Cursors,
     deployment: std::sync::RwLock<Arc<Deployment>>,
@@ -1726,6 +1759,21 @@ impl Runtime {
             view.store = store;
             view.transcriber = None;
         })
+    }
+
+    /// Override the number of committed batches between PostgreSQL view checkpoints (default 64).
+    /// Shared across every leased and encrypted view of this runtime's underlying PostgreSQL store.
+    pub fn set_checkpoint_interval(&self, interval: std::num::NonZeroU64) {
+        self.inner.store.set_checkpoint_interval(interval);
+    }
+
+    #[cfg(all(test, feature = "postgres"))]
+    pub(crate) fn full_replays(&self) -> usize {
+        self.inner
+            .shared
+            .views
+            .full_replays
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// This view with every consult its sessions make handed to `transcriber`, once the
@@ -2022,6 +2070,15 @@ impl Inner {
             .record(root, event);
     }
 
+    /// See [`crate::events::EventLog::no_remedy_causes`].
+    fn no_remedy_causes(&self, root: &TrajectoryId) -> Vec<NoRemedy> {
+        self.shared
+            .events
+            .lock()
+            .expect("the event mutex is never poisoned: no panic runs while it is held")
+            .no_remedy_causes(root)
+    }
+
     /// See [`crate::events::EventLog::events`].
     #[cfg(feature = "daemon")]
     pub(crate) fn events(&self, root: &TrajectoryId) -> crate::events::Events {
@@ -2117,7 +2174,8 @@ impl Inner {
         Ok(match inventory {
             None => PolicyEngine::resident(&deployment.resident, earlier),
             Some(inventory) => PolicyEngine::compiled(self.inventory_engine(deployment, &inventory)?, earlier),
-        })
+        }
+        .with_views(Arc::clone(&self.shared.views)))
     }
 
     /// The replay-only engine of `revision` of this view's line, compiled once from the file the
@@ -2130,10 +2188,7 @@ impl Inner {
     ) -> Result<Arc<RuntimeEngine>, EventError> {
         let line = self.line();
         let stamp = appa_engine::profile::PolicyRevision::new(revision);
-        let file = self
-            .store
-            .policy_key(line, stamp)
-            .map_err(|error| EventError::PolicyUnavailable(error.to_string()))?;
+        let file = self.store.policy_key(line, stamp).map_err(read_refused)?;
         let key = RevisionKey {
             line: line.to_string(),
             file: file.as_str().to_string(),
@@ -2144,7 +2199,7 @@ impl Inner {
             let bytes = self
                 .store
                 .policy_file(line, appa_engine::profile::PolicyRevision::new(revision))
-                .map_err(|error| EventError::PolicyUnavailable(error.to_string()))?;
+                .map_err(read_refused)?;
             compile_stored_with_inventory(&bytes, inventory, self.shared.naming).map_err(EventError::PolicyUnavailable)
         })
     }
@@ -3231,7 +3286,12 @@ impl Runtime {
         let origin = yell::Origin::new(request.author, request.mode);
         let mut budget = yell::Budget::default();
         loop {
-            let projection = self.projection(request.selection.clone(), request.mode, budget);
+            let mut projection = self.projection(request.selection.clone(), request.mode, budget);
+            if let Some(subject) = &request.subject {
+                self.with_source(subject, None, |source| {
+                    projection.attach_subject(source, request.mode, budget)
+                });
+            }
             let (facts, events) = projection.counts();
             let report = yell::Report::serving(
                 report_id.clone(),
@@ -3254,6 +3314,25 @@ impl Runtime {
                 }
             }
         }
+    }
+
+    /// The causes of this family's blocks with no remedy, oldest first, as far as the bounded
+    /// in-process event account still holds them. For the host and the policy author: a cause
+    /// can name literal readers, and the model must not receive it.
+    pub fn no_remedy_causes(&self, root: &TrajectoryId) -> Vec<NoRemedy> {
+        self.inner.no_remedy_causes(root)
+    }
+
+    /// The reasons `cause` gives, as the "Why:" list of a block with a remedy would list them:
+    /// trust ranks named by the serving policy's trust chain, literal readers only counted. For
+    /// the host and the policy author; the model never receives them.
+    pub fn no_remedy_reasons(&self, cause: &NoRemedy) -> Vec<String> {
+        crate::engine::cause_reasons(
+            &cause.gaps,
+            &cause.unanswerable,
+            cause.narrowing.as_ref(),
+            self.inner.deployment().resident.registry(),
+        )
     }
 
     /// One trajectory's decisions, stripped for a report that leaves this machine.
@@ -3286,10 +3365,25 @@ impl Runtime {
                 }
             }
         };
-        let yelling = Some(root.clone());
-        let Ok(log) = self.inner.log(&root) else {
+        self.with_source(&root, Some(root.clone()), |source| match source {
+            Ok(source) => yell::build(source, mode, budget),
+            Err(omitted_reason) => yell::Projection::rules_only(serving(), mode, omitted_reason),
+        })
+    }
+
+    /// What the export builder reads for one trajectory, gathered from the store and handed to
+    /// `build` while the log it borrows is alive.
+    #[cfg(feature = "daemon")]
+    fn with_source<R>(
+        &self,
+        root: &TrajectoryId,
+        yelling: Option<TrajectoryId>,
+        build: impl FnOnce(Result<yell::Source<'_>, yell::OmittedReason>) -> R,
+    ) -> R {
+        let deployment = self.inner.deployment();
+        let Ok(log) = self.inner.log(root) else {
             // The store error is already recorded as a runtime event by `Inner::log`.
-            return yell::Projection::rules_only(serving(), mode, yell::OmittedReason::LogUnavailable);
+            return build(Err(yell::OmittedReason::LogUnavailable));
         };
         // The policy is what names the trust ranks, and the view is what names the parents.
         // Neither is required: without them the facts still export, with the fields a reader
@@ -3321,7 +3415,7 @@ impl Runtime {
             .unwrap_or_default();
         let source = yell::Source {
             facts: log.facts(),
-            events: self.inner.events(&root),
+            events: self.inner.events(root),
             trust_chain,
             policy: policy_section(deployment.config.policy_file().bytes()),
             vouched,
@@ -3329,7 +3423,7 @@ impl Runtime {
             replay_refused,
             yelling,
         };
-        yell::build(source, mode, budget)
+        build(Ok(source))
     }
 
     /// Execute one surfaced remedy offer by its id.
@@ -3896,15 +3990,20 @@ impl Runtime {
                     (standing.actor, attempt, Some(spent))
                 }
             };
-            let label = context
+            let checked = context
                 .engine()
-                .declare_ahead(context.view, acting_trajectory(&actor), arguments)
+                .check_declaration(
+                    context.view,
+                    acting_trajectory(&actor),
+                    arguments,
+                    crate::engine::DeclarationSite::Ahead,
+                )
                 .map_err(|detail| RemedyOutcome::from(EventError::RemedyArguments { detail }))?;
             let declaration = HostObservation::AheadDeclared {
                 actor: host_actor(&actor),
                 attempt,
                 arguments: arguments.clone(),
-                label: StoredLabel::named(&label, context.engine().registry().trust_chain()),
+                label: StoredLabel::named(&checked.label, context.engine().registry().trust_chain()),
                 spends,
             };
             Ok((Some(declaration), declared_ahead(arguments.no_return)))
@@ -4069,8 +4168,9 @@ impl Runtime {
             .unwrap_or(false)
     }
 
-    /// What the spawn `call_id` of `acting` is told when its subagent's answer was deferred,
-    /// before and after `acting` decides; `None` for a spawn with no deferred return.
+    /// What the single-spawn `call_id` of `acting` is told when its subagent's answer was deferred,
+    /// before and after `acting` decides; `None` for a single spawn with no deferred return.
+    /// Refuses a fan-out spawn `call_id`; read fan-out deferrals with [`Runtime::deferred_returns`].
     pub fn deferred_return(
         &self,
         acting: &Actor,
@@ -4082,11 +4182,55 @@ impl Runtime {
             .map_err(embedded::peer_error)
     }
 
+    /// All deferred returns `acting` owns, pending and settled, paired with each child trajectory
+    /// and its bound spawn `call_id`.
+    pub fn deferred_returns(
+        &self,
+        acting: &Actor,
+        presentation: &EmbeddedPresentationOptions,
+    ) -> Result<Vec<OwnedDeferredReturn>, EmbeddedPeerError> {
+        self.session_with_presentation(&acting.root, acting_trajectory(acting), presentation.clone())
+            .and_then(|session| session.deferred_returns())
+            .map_err(embedded::peer_error)
+    }
+
+    /// Clear any unspent ahead declaration on `acting` so the next spawn runs under its host
+    /// default (`deferred`).
+    pub fn clear_return_ahead(&self, acting: &Actor) -> Result<(), EmbeddedPeerError> {
+        self.session(&acting.root, acting_trajectory(acting))
+            .and_then(|session| session.clear_ahead())
+            .map_err(embedded::peer_error)
+    }
+
     /// Was the spawn `call_id` of `acting` released under a deferred return? A declaration made
     /// ahead of a spawn can release it under another return than the one its host declared.
     pub fn defers_return(&self, acting: &Actor, call_id: &str) -> Result<bool, EmbeddedPeerError> {
         self.session(&acting.root, acting_trajectory(acting))
             .and_then(|session| session.defers_return(call_id))
+            .map_err(embedded::peer_error)
+    }
+
+    /// Was the spawn `call_id` of `acting` released under a void (`no_return`) contract?
+    pub fn takes_no_return(&self, acting: &Actor, call_id: &str) -> Result<bool, EmbeddedPeerError> {
+        self.session(&acting.root, acting_trajectory(acting))
+            .and_then(|session| session.takes_no_return(call_id))
+            .map_err(embedded::peer_error)
+    }
+
+    /// Record that `acting`'s bound `call_id` has finished, closing any fan-out window opened by
+    /// that call. Idempotent when `call_id` was never bound or is already settled.
+    pub fn settle_call(&self, acting: &Actor, call_id: String) -> Result<(), EmbeddedPeerError> {
+        self.record_call_settled(acting, call_id).map_err(embedded::peer_error)
+    }
+
+    /// The bound call id of the open fan-out spawn released under `prompt` on `acting`, if any.
+    pub fn open_fan_out_call_id(
+        &self,
+        acting: &Actor,
+        prompt: &PromptKey,
+    ) -> Result<Option<String>, EmbeddedPeerError> {
+        self.session(&acting.root, acting_trajectory(acting))
+            .and_then(|session| session.open_fan_out_call_id(prompt))
             .map_err(embedded::peer_error)
     }
 
@@ -7214,6 +7358,7 @@ delta = { audience = { resolver = "directory", argument = "customer" } }
         let ticket = crate::yell::YellArgs {
             message: "the hook blocked".to_string(),
             with_trajectory: true,
+            session_id: None,
         }
         .ticket();
         let mut actors = Vec::new();
@@ -7266,6 +7411,7 @@ delta = { audience = { resolver = "directory", argument = "customer" } }
         let ticket = crate::yell::YellArgs {
             message: "the hook blocked".to_string(),
             with_trajectory: true,
+            session_id: None,
         }
         .ticket();
         crate::hooks::handle(
@@ -7317,6 +7463,7 @@ delta = { audience = { resolver = "directory", argument = "customer" } }
         let ticket = crate::yell::YellArgs {
             message: "the hook blocked".to_string(),
             with_trajectory: true,
+            session_id: None,
         }
         .ticket();
         let mut actors = Vec::new();
@@ -7450,6 +7597,7 @@ delta = { audience = { resolver = "directory", argument = "customer" } }
         let ticket = crate::yell::YellArgs {
             message: "the hook blocked".to_string(),
             with_trajectory: true,
+            session_id: None,
         }
         .ticket();
         crate::hooks::handle(
@@ -7488,6 +7636,7 @@ delta = { audience = { resolver = "directory", argument = "customer" } }
         let ticket = crate::yell::YellArgs {
             message: "the hook blocked".to_string(),
             with_trajectory: true,
+            session_id: None,
         }
         .ticket();
         for id in ["cc:first", "cc:second"] {
@@ -7566,6 +7715,7 @@ delta = { audience = { resolver = "directory", argument = "customer" } }
         let ticket = crate::yell::YellArgs {
             message: "the hook blocked".to_string(),
             with_trajectory: true,
+            session_id: None,
         }
         .ticket();
         {
@@ -7755,6 +7905,41 @@ delta = { audience = { resolver = "directory", argument = "customer" } }
         assert!(
             matches!(runtime.live(&root, &root), Err(EventError::PolicyUnavailable(_))),
             "the file of the revision that opened the root is gone, which is not a storage failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_committed_label_and_a_published_view_follow_the_same_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Runtime::open(versioned_policy("first"), dir.path().join("appa.db"), None).unwrap();
+        let root = TrajectoryId("published-view".into());
+        let session = runtime.create_session(root.clone(), None).unwrap();
+        let call = ProposedCall {
+            tool: "fetch".into(),
+            arguments: raw(serde_json::json!({})),
+            cwd: None,
+        };
+        let (decision, label) = Runtime::with_dispatch_label(root.clone(), session.on_tool_call(call, false)).await;
+        assert!(matches!(decision.unwrap(), ToolCallDecision::Allow { .. }));
+        let (position, label) = label.expect("the committing step reported its root label");
+        assert_eq!(position, runtime.inner.log(&root).unwrap().basis());
+        let full_replays = || {
+            runtime
+                .inner
+                .shared
+                .views
+                .full_replays
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let before = full_replays();
+        let status = runtime.try_status(&root).unwrap();
+        assert_eq!((label.trust, label.audience), (status.trust, status.audience));
+        runtime.reload(versioned_policy("second")).unwrap();
+        runtime.try_status(&root).unwrap();
+        assert_eq!(
+            full_replays(),
+            before,
+            "the published revision reused the committed view"
         );
     }
 
@@ -7971,7 +8156,7 @@ url = "{url}"
                     cwd: None,
                 },
                 call_id: None,
-                spawn: spawn.then_some(SpawnKind::Single),
+                spawn: spawn.then_some(SpawnKind::Single(SpawnNaming::Unnamed)),
                 prompt: None,
                 ruling: None,
                 declares: None,

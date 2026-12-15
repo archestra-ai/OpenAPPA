@@ -267,7 +267,7 @@ impl BlockContext {
         let denied = views.denied_authorities(&call.digest()).cloned().unwrap_or_default();
         let floor = plan::floor_of(registry, views);
         Ok(BlockContext {
-            declaring: plan::Declaring::of(role, views, &call),
+            declaring: plan::Declaring::of(role, views, &call, views.call_occurrence(subject)),
             contract,
             call,
             stage,
@@ -511,7 +511,7 @@ impl<'a> Search<'a> {
             // advisory menu instead of refusing the search.
             let mut unanswered: Vec<SymbolicAtom> = plan::block_atoms(self.registry, &context.contract, &eval)
                 .into_iter()
-                .filter(|atom| !self.context.expansions.answered(atom))
+                .filter(|atom| !self.context.expansions.settled(atom))
                 .collect();
             if !unanswered.is_empty() {
                 unanswered.sort();
@@ -1818,6 +1818,7 @@ mod tests {
                 &registry,
                 &views,
                 plan::BlockedCall {
+                    occurrence: None,
                     call: &proposal,
                     contract: &contract,
                     raw: &raw_block(&registry, &views, &proposal),

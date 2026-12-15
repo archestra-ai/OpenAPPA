@@ -166,7 +166,7 @@ async fn spawn(runtime: &Runtime, call_id: Option<&str>) -> Result<ToolCallDecis
         .on_tool_call_identified(
             call("fetch"),
             call_id.map(str::to_string),
-            Some(SpawnKind::Single),
+            Some(SpawnKind::Single(SpawnNaming::Unnamed)),
             None,
         )
         .await
@@ -254,7 +254,12 @@ async fn two_spawns_on_two_replicas_take_one_declaration() {
             tokio::spawn(async move {
                 barrier.wait().await;
                 session
-                    .on_tool_call_identified(call("fetch"), Some(call_id.to_string()), Some(SpawnKind::Single), None)
+                    .on_tool_call_identified(
+                        call("fetch"),
+                        Some(call_id.to_string()),
+                        Some(SpawnKind::Single(SpawnNaming::Unnamed)),
+                        None,
+                    )
                     .await
             })
         })
@@ -375,6 +380,41 @@ async fn a_replayed_attempt_does_not_rearm_its_spent_declaration() {
         "the next spawn gets its plain block"
     );
     assert_eq!(declarations(a), 1);
+}
+
+#[tokio::test]
+async fn clearing_an_unspent_declaration_ahead_lapses_it_so_the_next_spawn_defers() {
+    let replicas = replicas();
+    let Replicas { a, b, .. } = &replicas;
+    declare(a, "r1", bare()).await;
+    assert_eq!(ahead(a).live(&root()), Some(&host("r1")));
+    let actor = Actor {
+        root: root(),
+        child: None,
+    };
+    b.clear_return_ahead(&actor).expect("the ahead declaration clears");
+    let state = ahead(a);
+    assert_eq!(state.live(&root()), None);
+    assert_eq!(state.settlement(&root(), &host("r1")), Some(AheadOutcome::Ended));
+    // Re-clearing with no live declaration is a no-op.
+    a.clear_return_ahead(&actor).expect("a clean ahead state clears");
+
+    let session = b.session(&root(), &root()).expect("the session reattaches");
+    let decided = session
+        .on_spawn_declaring(
+            call("fetch"),
+            Some("toolu-def".to_string()),
+            appa_runtime_api::SpawnNaming::Named,
+            None,
+            appa_runtime_api::DeclaredReturn::Deferred,
+        )
+        .await;
+    assert!(released(&decided), "{decided:?}");
+    assert!(
+        a.defers_return(&actor, "toolu-def")
+            .expect("the deferred policy is readable"),
+        "the cleared ahead declaration does not override the next deferred spawn"
+    );
 }
 
 #[tokio::test]
@@ -531,6 +571,129 @@ async fn a_no_return_declaration_ahead_applies_to_the_next_spawn_and_rejects_a_l
     assert!(
         matches!(child_session.on_child_end(None).await, Ok(ChildReturnDecision::NoValue)),
         "empty final return closes the void-declared child cleanly"
+    );
+
+    // Also verify HookEvent::ChildReturn (`on_child_return`) on a void-declared child
+    // and `return_schema` declarations that omit `label`.
+    let void_return = RemedyArguments {
+        label: None,
+        return_schema: None,
+        no_return: true,
+    };
+    assert!(matches!(
+        declare(a, "r-void-return", void_return).await,
+        RemedyOutcome::Returned { .. }
+    ));
+    let Ok(ToolCallDecision::Allow {
+        spawn: Some(void_return_fork),
+        ..
+    }) = spawn(a, Some("toolu-void-return")).await
+    else {
+        panic!("expected void-declared spawn to release with a fork binding");
+    };
+    let runtime_void_child = a
+        .session(&root(), &root())
+        .expect("the root session opens")
+        .on_child_start(
+            TrajectoryId("cc:root:void-runtime-child".to_string()),
+            SpawnRef::Binding(void_return_fork),
+        )
+        .expect("the runtime child binds to the void fork");
+    assert!(
+        matches!(
+            runtime_void_child.on_child_return("not empty".to_string()).await,
+            Ok(ChildReturnDecision::Blocked { ref feedback, .. }) if feedback.contains("takes no return")
+        ),
+        "non-empty on_child_return must be blocked on a void-declared child"
+    );
+    assert!(
+        matches!(
+            runtime_void_child.on_child_return(String::new()).await,
+            Ok(ChildReturnDecision::NoValue)
+        ),
+        "empty on_child_return closes the void-declared child cleanly"
+    );
+    assert!(
+        matches!(
+            runtime_void_child.on_child_return(String::new()).await,
+            Ok(ChildReturnDecision::NoValue)
+        ),
+        "repeated empty on_child_return is idempotent after void completion"
+    );
+    assert!(
+        matches!(
+            runtime_void_child.on_child_return("late".to_string()).await,
+            Ok(ChildReturnDecision::Blocked { ref feedback, .. }) if feedback.contains("ended without a return")
+        ),
+        "non-empty on_child_return after void completion stays blocked"
+    );
+}
+
+/// A shape error is actionable only if this trajectory can ask for attestation.
+#[tokio::test]
+async fn a_declaration_ahead_checks_the_current_routes_before_the_shape() {
+    let replicas = replicas_serving(Revision::Plain);
+    let runtime = &replicas.a;
+    let malformed = RemedyArguments {
+        return_schema: Some(serde_json::json!({"type": "boolean"})),
+        ..bare()
+    };
+    let refusal = |outcome| match outcome {
+        RemedyOutcome::Refused { reason } => reason.detail().into_owned(),
+        other => panic!("a bad declaration must be refused: {other:?}"),
+    };
+    let unavailable = refusal(declare(runtime, "r1", malformed.clone()).await);
+    assert!(unavailable.contains("attest-schema"), "{unavailable}");
+    assert!(unavailable.contains("no_return"), "{unavailable}");
+    assert!(unavailable.contains("label"), "{unavailable}");
+    assert_eq!(unavailable, refusal(declare(runtime, "r2", schema_bound()).await));
+
+    replicas.reload(Revision::Attesting(1));
+    let invalid = refusal(declare(runtime, "r3", malformed.clone()).await);
+    assert!(invalid.contains("closed object"), "{invalid}");
+    narrow(runtime).await;
+    assert_eq!(unavailable, refusal(declare(runtime, "r4", malformed).await));
+    assert_eq!(declarations(runtime), 0);
+    assert!(blocked(&spawn(runtime, Some("toolu-x")).await));
+}
+
+#[tokio::test]
+async fn an_attest_schema_declaration_omitting_label_defaults_to_the_sessions_current_label() {
+    let replicas = replicas_serving(Revision::Attesting(1));
+    let Replicas { a, .. } = &replicas;
+    let schema_without_label = RemedyArguments {
+        label: None,
+        return_schema: schema_bound().return_schema,
+        no_return: false,
+    };
+    assert!(
+        matches!(
+            declare(a, "r-schema-no-label", schema_without_label).await,
+            RemedyOutcome::Returned { .. }
+        ),
+        "an attest-schema declaration omitting label defaults to keeping the session's current label"
+    );
+    let Ok(ToolCallDecision::Allow {
+        spawn: Some(schema_fork),
+        ..
+    }) = spawn(a, Some("toolu-schema-no-label")).await
+    else {
+        panic!("expected schema-declared spawn without label to release with a fork binding");
+    };
+    let schema_child = a
+        .session(&root(), &root())
+        .expect("the root session opens")
+        .on_child_start(
+            TrajectoryId("cc:root:schema-child".to_string()),
+            SpawnRef::Binding(schema_fork),
+        )
+        .expect("the schema child binds");
+    assert!(
+        matches!(
+            schema_child.on_child_return("{\"ok\":true}".to_string()).await,
+            Ok(ChildReturnDecision::Returned { ref value }) if value == "{\"ok\":true}"
+        ),
+        "valid JSON crosses the attest-schema fork declared without explicit label"
     );
 }
 
@@ -770,6 +933,7 @@ fn a_judged_write_every_publish_outruns_refuses_as_a_policy_move() {
 async fn a_declaration_that_spends_a_vouch_folds_as_its_release() {
     let key = PermitKey::call("execute_remedy_plan", &serde_json::json!({}));
     let vouched = |actor: &Actor, seq| appa_eventlog::HostRecord {
+        position: 0,
         seq,
         observation: HostObservation::Vouched {
             actor: host_actor(actor),
@@ -801,6 +965,7 @@ async fn a_declaration_that_spends_a_vouch_folds_as_its_release() {
             records.push(vouched(&child(), 2));
         }
         records.push(appa_eventlog::HostRecord {
+            position: 0,
             seq: 3,
             observation: last,
         });

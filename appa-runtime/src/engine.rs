@@ -94,9 +94,9 @@ use crate::api::{
 pub(crate) use crate::api::{OfferId, ProposedCall, SpawnBinding, ToolOutcome, TrajectoryId};
 use crate::consult::{
     AnnotationAnswer, AnnotationDeclaration, AnswerDelta, AuthorityAnswer, AuthorityArtifact, AuthorityDeclaration,
-    ContextArtifact, HistoryEntry, ReviewedNarrowing, SanitizerArtifact, SanitizerDeclaration, SanitizerPoint,
-    ToolNameAuthor,
+    ContextArtifact, HistoryEntry, SanitizerArtifact, SanitizerDeclaration, SanitizerPoint, ToolNameAuthor,
 };
+use crate::events::Unobtained;
 pub(crate) use appa_engine::engine::DeferredReturn;
 use appa_runtime_api::{
     AutoApply, OfferedInputSanitizer, OfferedRemedy, OfferedReturn, Outcomes, Remediable, Remedy, RetryHint, Ruling,
@@ -134,6 +134,8 @@ pub struct Feedback {
     /// Every authority an offered plan would consult, with the review a person would read.
     /// The engine lists them all; the session keeps the ones whose backend is a person.
     pub review: Vec<PendingReview>,
+    /// What the session records beside the denial: a fact not obtained, or a block's cause.
+    pub(crate) recorded: Option<crate::events::RuntimeEvent>,
 }
 
 /// One authority an offered plan consults, and the review as a person reads it — the
@@ -218,9 +220,15 @@ pub enum ExternalRequest {
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExternalEvidence {
+    ForProposal {
+        id: String,
+        answer: Box<ExternalEvidence>,
+    },
     /// The held peer message a read pins from the runtime's own store, never an external
     /// Annotator answer.
-    Held { message: appa_engine::value::HeldMessage },
+    Held {
+        message: appa_engine::value::HeldMessage,
+    },
     Authority {
         authority: String,
         verdict: AuthorityVerdict,
@@ -289,6 +297,7 @@ impl ExternalEvidence {
                 principal: Err(_),
                 ..
             } => (ExternalRole::AudienceSource, provider),
+            ExternalEvidence::ForProposal { answer, .. } => return answer.unanswered(),
             ExternalEvidence::Held { .. }
             | ExternalEvidence::Authority { .. }
             | ExternalEvidence::Sanitizer { .. }
@@ -345,11 +354,23 @@ impl AuthorityVerdict {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ReplayProposal {
+    pub batch: ProposalBatchId,
+    pub position: usize,
+    pub dispatch: Option<EngineDispatchId>,
+}
+
 /// One session event in the engine boundary's vocabulary. The session
 /// constructs it; [`RuntimeEngine::handle`] translates it onto the
 /// engine's own `handle` boundary and back.
 #[derive(Debug, Clone)]
 pub enum EngineEvent {
+    ToolCalls {
+        calls: Vec<(String, ProposedCall, bool)>,
+        evidence: Vec<ExternalEvidence>,
+        entropy: OfferNonce,
+    },
     ModelResponse {
         call: ProposedCall,
         evidence: Vec<ExternalEvidence>,
@@ -358,7 +379,9 @@ pub enum EngineEvent {
         /// The batch identity this response was already decided under: the session sets it
         /// when the host's call id names a recorded decision, and the response is answered
         /// from that record rather than decided again.
-        replay: Option<ProposalBatchId>,
+        replay: Option<ReplayProposal>,
+        /// The host's call id of a single spawn: an approval bound to another one is not spent.
+        occurrence: Option<appa_engine::value::CallOccurrence>,
     },
     ToolOutcome {
         dispatch: EngineDispatchId,
@@ -376,6 +399,9 @@ pub enum EngineEvent {
         /// The directory the harness last proposed a call from: what a rewritten call is
         /// annotated in.
         cwd: Option<String>,
+        /// The single spawn whose own declaration this execution applies: its approval is
+        /// spent by that call alone. `None` for an offer the agent executes.
+        occurrence: Option<appa_engine::value::CallOccurrence>,
     },
     BindFork {
         fork: ForkId,
@@ -392,6 +418,18 @@ pub enum EngineEvent {
         id: ChildReturnId,
         decision: ReturnDecision,
     },
+    /// Context of other trajectories, imported into the acting one at the labels read for it.
+    ImportContext {
+        sources: Vec<(appa_engine::value::ImportSource, Label)>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BatchAnswer {
+    Singleton,
+    Allowed(ReleasedCall),
+    Denied(Feedback),
+    Refused(EngineRefusal),
 }
 
 /// What `execute_remedy_plan` carries beside the offer id: the floor the child's return may
@@ -402,8 +440,38 @@ pub use appa_eventlog::DeclaredArguments as RemedyArguments;
 
 pub use appa_eventlog::LabelSpelling;
 
+/// Before the spawn the planner supplies the possible routes. At the spawn use
+/// the actual block, which also accounts for the kind of spawn and its plans.
+pub(crate) enum DeclarationSite<'a> {
+    Ahead,
+    Spawn(&'a [OfferedRemedy]),
+}
+
+/// An advance declaration stands at this label. A spawn must also find a live
+/// declaration-only offer for this exact route.
+pub(crate) struct CheckedDeclaration {
+    pub label: Label,
+    pub route: OfferedReturn,
+}
+
+fn offered_return(route: &ReturnRoute) -> OfferedReturn {
+    match route {
+        ReturnRoute::Raw => OfferedReturn::AsSpoken,
+        ReturnRoute::Sanitized(name) => OfferedReturn::Sanitized {
+            sanitizer: name.as_str().to_string(),
+        },
+        ReturnRoute::Void => OfferedReturn::Void,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Next {
+    ProposalConsults(Vec<(String, ExternalRequest)>),
+    ToolCalls {
+        answers: Vec<BatchAnswer>,
+        recorded: Vec<usize>,
+        batch: ProposalBatchId,
+    },
     Done,
     ModelResponse {
         invocations: Vec<ReleasedCall>,
@@ -512,6 +580,8 @@ impl From<&TransitionRefusal> for ReplayRefusalClass {
             TransitionRefusal::UndeclaredAdmission => ReplayRefusalClass("undeclared_admission"),
             TransitionRefusal::SplitAdmission => ReplayRefusalClass("split_admission"),
             TransitionRefusal::ForgedLabel => ReplayRefusalClass("forged_label"),
+            TransitionRefusal::UndeclaredImport => ReplayRefusalClass("undeclared_import"),
+            TransitionRefusal::ImportedBody => ReplayRefusalClass("imported_body"),
             TransitionRefusal::ForgedEvidence => ReplayRefusalClass("forged_evidence"),
             TransitionRefusal::ForeignEvidence(evidence) => evidence.into(),
             TransitionRefusal::UnansweredDecision { .. } => ReplayRefusalClass("unanswered_decision"),
@@ -641,7 +711,7 @@ impl From<&appa_engine::audience::EvidenceRefusal> for ReplayRefusalClass {
 /// Why the engine boundary refused an event outright. Model-visible outcomes (a deny, a
 /// declined offer) are decisions, not refusals; a refusal means the event
 /// cannot be processed as it stands.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum EngineRefusal {
     #[error("the persisted log is refused: {detail}")]
     UntrustedLog {
@@ -854,6 +924,7 @@ pub struct OpenDispatch {
 /// engine decides or frames a consult; an earlier engine validates the batches its revision
 /// decided and nothing else.
 pub struct PolicyEngine<'a> {
+    views: Option<std::sync::Arc<HeldViews>>,
     deciding: Deciding<'a>,
     earlier: Vec<std::sync::Arc<RuntimeEngine>>,
 }
@@ -866,6 +937,7 @@ enum Deciding<'a> {
 impl<'a> PolicyEngine<'a> {
     pub(crate) fn resident(engine: &'a RuntimeEngine, earlier: Vec<std::sync::Arc<RuntimeEngine>>) -> Self {
         PolicyEngine {
+            views: None,
             deciding: Deciding::Resident(engine),
             earlier,
         }
@@ -873,9 +945,15 @@ impl<'a> PolicyEngine<'a> {
 
     pub(crate) fn compiled(engine: std::sync::Arc<RuntimeEngine>, earlier: Vec<std::sync::Arc<RuntimeEngine>>) -> Self {
         PolicyEngine {
+            views: None,
             deciding: Deciding::Compiled(engine),
             earlier,
         }
+    }
+
+    pub(crate) fn with_views(mut self, views: std::sync::Arc<HeldViews>) -> Self {
+        self.views = Some(views);
+        self
     }
 
     /// The engine deciding at the head.
@@ -890,7 +968,80 @@ impl<'a> PolicyEngine<'a> {
     /// [`RuntimeEngine::rebuild_view`].
     pub(crate) fn rebuild_view(&self, log: &Log) -> Result<EngineView, EngineRefusal> {
         let earlier: Vec<&Engine> = self.earlier.iter().map(|engine| &engine.engine).collect();
-        self.engine().rebuild_view(log, &earlier)
+        let deciding = self.engine();
+        let Some(views) = &self.views else {
+            return deciding
+                .extended_from_checkpoint(log, &earlier)
+                .map_or_else(|| deciding.validated(log, &earlier), Ok);
+        };
+        // A status read may cross a rank that a later revision restores. Cache the view
+        // at the last durable stamp, and cross it to the deciding revision only for this read.
+        if let Some(last) = log.stamp()
+            && deciding.engine.revision() != Some(last)
+            && let Some(durable) = self
+                .earlier
+                .iter()
+                .find(|engine| engine.engine.revision() == Some(last))
+        {
+            let view = durable.rebuild_view(log, &earlier, views)?;
+            return deciding
+                .engine
+                .extend(view, &[], &earlier)
+                .or_else(|_| deciding.validated(log, &earlier));
+        }
+        deciding.rebuild_view(log, &earlier, views)
+    }
+
+    /// The family's working view at its last durable batch stamp `log.stamp()`, suitable for
+    /// persisting into `openappa_view_checkpoints` without prematurely crossing to an uncommitted
+    /// deciding revision or trust chain.
+    pub(crate) fn durable_view(&self, log: &Log, current_view: &EngineView) -> Option<EngineView> {
+        if self.engine().engine.revision() == log.stamp()
+            && current_view.position() == log.basis()
+            && current_view.stamp() == log.stamp()
+        {
+            return Some(current_view.clone());
+        }
+        let last = log.stamp()?;
+        let durable = self
+            .earlier
+            .iter()
+            .find(|engine| engine.engine.revision() == Some(last))?;
+        let earlier: Vec<&Engine> = self.earlier.iter().map(|engine| &engine.engine).collect();
+        self.views
+            .as_ref()
+            .and_then(|views| views.advanced(&durable.engine, log, &earlier))
+            .or_else(|| durable.extended_from_checkpoint(log, &earlier))
+            .or_else(|| durable.validated(log, &earlier).ok())
+            .filter(|view| view.position() == log.basis() && view.stamp() == log.stamp())
+    }
+
+    /// Fold only the batch that committed. Detach exactly the bodies a store read would detach.
+    pub(crate) fn committed(
+        &self,
+        log: &Log,
+        view: EngineView,
+        facts: &[Fact],
+        encoded_bytes: usize,
+    ) -> Option<EngineView> {
+        let tail = log.folded_tail(facts).ok()?;
+        let engine = &self.engine().engine;
+        let batch = appa_engine::engine::StampedBatch {
+            revision: engine.revision(),
+            facts: &tail,
+        };
+        let advanced = engine.extend(view, &[batch], &[]).ok()?;
+        if let Some(views) = &self.views {
+            let payload = tail
+                .iter()
+                .filter_map(Fact::detachable_body)
+                .filter(|body| body.is_detached())
+                .fold(encoded_bytes, |size, body| {
+                    size.saturating_sub(usize::try_from(body.len()).unwrap_or(usize::MAX))
+                });
+            views.keep(log, &advanced, &tail, payload);
+        }
+        Some(advanced)
     }
 
     /// Render the family's recorded decisions; see [`RuntimeEngine::audit`].
@@ -923,20 +1074,14 @@ pub struct RuntimeEngine {
     /// model to run one names it the way that model's harness dispatches it. A property of
     /// the deployment, not of the policy: an engine of any revision carries the same one.
     naming: ToolNaming,
-    /// The views this engine built last, one per family; see [`RuntimeEngine::rebuild_view`].
-    views: HeldViews,
 }
-
-/// How many families' views one engine holds at most.
-const HELD_VIEWS: usize = 128;
-
-/// How many retained log bytes one engine's held views represent at most, together.
-const HELD_VIEWS_BYTES: usize = 32 * 1024 * 1024;
 
 /// The last view this engine built for each of a bounded number of families, so the next read
 /// of a family validates only the batches its log accepted since rather than the whole log.
-#[derive(Default)]
-struct HeldViews {
+pub(crate) struct HeldViews {
+    #[cfg(test)]
+    pub(crate) full_replays: std::sync::atomic::AtomicUsize,
+    budget: usize,
     held: std::sync::Mutex<HeldFamilies>,
 }
 
@@ -954,12 +1099,25 @@ struct HeldView {
     basis: u64,
     facts: usize,
     bytes: usize,
-    /// The view's last record, which a later log of the family must still hold at that
-    /// position for the view to describe it.
-    last: Option<Fact>,
+    tip: HeldTip,
+}
+
+#[derive(Clone)]
+enum HeldTip {
+    Read(Option<std::sync::Arc<Fact>>),
+    /// Before the first read after a commit, match every fact of the appended batch.
+    Committed(std::sync::Arc<[Fact]>),
 }
 
 impl HeldViews {
+    pub(crate) fn new(budget: usize) -> Self {
+        Self {
+            budget,
+            #[cfg(test)]
+            full_replays: Default::default(),
+            held: Default::default(),
+        }
+    }
     fn held(&self) -> std::sync::MutexGuard<'_, HeldFamilies> {
         self.held
             .lock()
@@ -971,24 +1129,35 @@ impl HeldViews {
     /// is refused: the caller then rebuilds from the whole log.
     fn advanced(&self, engine: &Engine, log: &Log, earlier: &[&Engine]) -> Option<EngineView> {
         let key = (log.reader(), log.root().clone());
-        let (view, basis) = {
+        let (view, basis, facts, tip) = {
             let held = self.held();
             let found = held.views.get(&key)?;
-            let same_prefix = found.lineage.as_ref() == log.lineage()
+            let same_prefix = found.lineage.is_some()
+                && found.lineage.as_ref() == log.lineage()
                 && found.basis <= log.basis()
-                && found.facts <= log.facts().len()
-                && found.facts.checked_sub(1).map(|last| &log.facts()[last]) == found.last.as_ref();
+                && found.facts <= log.facts().len();
             if !same_prefix {
                 return None;
             }
-            (found.view.clone(), found.basis)
+            (found.view.clone(), found.basis, found.facts, found.tip.clone())
         };
+        let matches = match tip {
+            HeldTip::Read(last) => facts.checked_sub(1).map(|at| &log.facts()[at]) == last.as_deref(),
+            HeldTip::Committed(batch) => log.batch_at(basis.checked_sub(1)?) == Some(batch.as_ref()),
+        };
+        if !matches {
+            return None;
+        }
         engine.extend(view, &log.stamped_after(basis)?, earlier).ok()
     }
 
-    fn keep(&self, log: &Log, view: &EngineView) {
-        let byte_size = log.retained_bytes();
-        if byte_size > HELD_VIEWS_BYTES {
+    fn keep(&self, log: &Log, view: &EngineView, tail: &[Fact], extra_payload: usize) {
+        let byte_size = view
+            .index_bytes()
+            .saturating_add(log.folded_payload_bytes())
+            .saturating_add(extra_payload.saturating_mul(2))
+            .saturating_add(std::mem::size_of_val(tail));
+        if byte_size > self.budget / 2 {
             return;
         }
         let key = (log.reader(), log.root().clone());
@@ -996,22 +1165,33 @@ impl HeldViews {
         // The family was used now, whether or not this view replaces the held one.
         held.order.retain(|entry| entry != &key);
         held.order.push_back(key.clone());
-        if held.views.get(&key).is_none_or(|found| found.basis <= log.basis()) {
+        if held
+            .views
+            .get(&key)
+            .is_none_or(|found| found.lineage.as_ref() != log.lineage() || found.basis <= view.position())
+        {
             if let Some(older) = held.views.remove(&key) {
                 held.bytes -= older.bytes;
             }
             let fresh = HeldView {
                 view: view.clone(),
                 lineage: log.lineage().cloned(),
-                basis: log.basis(),
-                facts: log.facts().len(),
+                basis: view.position(),
+                facts: log.facts().len() + tail.len(),
                 bytes: byte_size,
-                last: log.facts().last().cloned(),
+                tip: if tail.is_empty() {
+                    HeldTip::Read(log.facts().last().cloned().map(std::sync::Arc::new))
+                } else {
+                    HeldTip::Committed(tail.into())
+                },
             };
             held.bytes += byte_size;
             held.views.insert(key, fresh);
+            // Once `HeldViews` holds the family's folded view, release any cold checkpoint view
+            // still attached to the shared `LogCache` entry so the view is not retained twice.
+            log.clear_checkpoint_view();
         }
-        while held.order.len() > HELD_VIEWS || held.bytes > HELD_VIEWS_BYTES {
+        while held.bytes > self.budget {
             let Some(oldest) = held.order.pop_front() else {
                 break;
             };
@@ -1066,7 +1246,6 @@ impl RuntimeEngine {
                 .collect(),
             deployment_hint: policy.deployment_hint().cloned(),
             naming,
-            views: HeldViews::default(),
         }
     }
 
@@ -1081,7 +1260,6 @@ impl RuntimeEngine {
             annotators: self.annotators.clone(),
             deployment_hint: self.deployment_hint.clone(),
             naming: self.naming,
-            views: HeldViews::default(),
         }
     }
 
@@ -1140,8 +1318,13 @@ impl RuntimeEngine {
     /// validated only from where the view stands, batch by batch, through the validator a sealed
     /// batch passes. That view equals the one a replay of the whole log builds; anything the
     /// advance refuses is judged by that whole replay instead.
-    pub(crate) fn rebuild_view(&self, log: &Log, earlier: &[&Engine]) -> Result<EngineView, EngineRefusal> {
-        let view = match self.views.advanced(&self.engine, log, earlier) {
+    pub(crate) fn rebuild_view(
+        &self,
+        log: &Log,
+        earlier: &[&Engine],
+        views: &HeldViews,
+    ) -> Result<EngineView, EngineRefusal> {
+        let view = match views.advanced(&self.engine, log, earlier) {
             Some(view) => {
                 // Every debug test build checks the advance against a whole replay.
                 #[cfg(all(test, debug_assertions))]
@@ -1153,10 +1336,39 @@ impl RuntimeEngine {
                 );
                 view
             }
-            None => self.validated(log, earlier)?,
+            None => match self.extended_from_checkpoint(log, earlier) {
+                Some(view) => {
+                    #[cfg(all(test, debug_assertions))]
+                    assert_eq!(
+                        view,
+                        self.validated(log, earlier)
+                            .expect("a whole replay accepts every log a checkpoint advance accepts"),
+                        "a checkpoint-hydrated view equals the view a replay of the whole log builds"
+                    );
+                    view
+                }
+                None => {
+                    #[cfg(test)]
+                    views.full_replays.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.validated(log, earlier)?
+                }
+            },
         };
-        self.views.keep(log, &view);
+        views.keep(log, &view, &[], 0);
         Ok(view)
+    }
+
+    pub(crate) fn extended_from_checkpoint(&self, log: &Log, earlier: &[&Engine]) -> Option<EngineView> {
+        let checkpoint = log.checkpoint_view()?;
+        if checkpoint.family() != log.root() || checkpoint.position() > log.basis() {
+            return None;
+        }
+        let tail = log.stamped_after(checkpoint.position())?;
+        let base_view = match std::sync::Arc::try_unwrap(checkpoint) {
+            Ok(owned) => owned,
+            Err(shared) => (*shared).clone(),
+        };
+        self.engine.extend(base_view, &tail, earlier).ok()
     }
 
     /// Where this trajectory stands in the log:
@@ -1286,12 +1498,6 @@ impl RuntimeEngine {
     /// released call names the decision it is answered from.
     pub(crate) fn decided_batch_of(&self, view: &EngineView, dispatch: &EngineDispatchId) -> Option<ProposalBatchId> {
         self.engine.batch_of_dispatch(view, dispatch)
-    }
-
-    /// Does the denial decided under this batch identity still stand at its recorded basis?
-    /// Only while it does is the denied call's repeat answered from the record.
-    pub(crate) fn denial_stands(&self, view: &EngineView, batch: &ProposalBatchId) -> bool {
-        self.engine.denial_stands(view, batch)
     }
 
     /// Where one fork stands in the rebuilt view. The runtime uses it
@@ -1703,12 +1909,18 @@ impl RuntimeEngine {
         presentation: &EmbeddedPresentationOptions,
     ) -> Result<EngineDecision, EngineRefusal> {
         match event {
+            EngineEvent::ToolCalls {
+                calls,
+                evidence,
+                entropy,
+            } => self.tool_calls(view, trajectory, &calls, &evidence, &entropy, presentation),
             EngineEvent::ModelResponse {
                 call,
                 evidence,
                 entropy,
                 spawn,
                 replay,
+                occurrence,
             } => self.model_response(
                 view,
                 trajectory,
@@ -1717,6 +1929,7 @@ impl RuntimeEngine {
                 &entropy,
                 spawn,
                 replay,
+                occurrence,
                 presentation,
             ),
             EngineEvent::ToolOutcome {
@@ -1733,6 +1946,7 @@ impl RuntimeEngine {
                 evidence,
                 entropy,
                 cwd,
+                occurrence,
             } => self.execute_offer(
                 view,
                 &owner,
@@ -1742,6 +1956,7 @@ impl RuntimeEngine {
                 &evidence,
                 &entropy,
                 cwd.as_deref(),
+                occurrence,
                 presentation,
             ),
             EngineEvent::BindFork { fork, child } => self.bind_fork(view, &fork, &child),
@@ -1753,7 +1968,189 @@ impl RuntimeEngine {
                 id,
                 decision,
             } => self.settle_return(view, parent, id, decision),
+            EngineEvent::ImportContext { sources } => {
+                let batch = self.engine.import_context(view, trajectory, sources).map_err(|error| {
+                    EngineRefusal::Invariant {
+                        detail: format!("importing context: {error}"),
+                    }
+                })?;
+                Ok(EngineDecision {
+                    append: batch.map(ValidatedFactBatch::into_unsealed),
+                    then: Next::Done,
+                })
+            }
         }
+    }
+
+    fn tool_calls(
+        &self,
+        view: &EngineView,
+        trajectory: &TrajectoryId,
+        calls: &[(String, ProposedCall, bool)],
+        evidence: &[ExternalEvidence],
+        entropy: &OfferNonce,
+        presentation: &EmbeddedPresentationOptions,
+    ) -> Result<EngineDecision, EngineRefusal> {
+        let views = view.views(trajectory).ok_or(EngineRefusal::Ended)?;
+        let mut answers = vec![BatchAnswer::Singleton; calls.len()];
+        let mut recorded = Vec::new();
+        let mut proposals = Vec::new();
+        let mut requests = Vec::new();
+        let batch = batch_id(entropy);
+        for (index, (id, call, singleton)) in calls.iter().enumerate() {
+            if *singleton {
+                continue;
+            }
+            let resolved = match self
+                .engine
+                .resolve_call(ToolName::new(call.tool.clone()), call.arguments.get().as_bytes())
+            {
+                Ok(call) => call,
+                Err(EngineError::UnknownTool(tool)) => {
+                    answers[index] = BatchAnswer::Refused(EngineRefusal::UndeclaredTool { tool });
+                    continue;
+                }
+                Err(error) => {
+                    answers[index] = BatchAnswer::Denied(integrity_feedback(malformed_feedback(&error, self.naming)));
+                    continue;
+                }
+            };
+            let scoped: Vec<_> = evidence
+                .iter()
+                .filter_map(|entry| match entry {
+                    ExternalEvidence::ForProposal { id: owner, answer } if owner == id => Some((**answer).clone()),
+                    _ => None,
+                })
+                .collect();
+            let annotation = match self.answers_for(&views, &resolved, call.cwd.as_deref(), &scoped) {
+                Ok(answers) => answers.annotation,
+                Err(AnnotationNeed::Consult(Resolution(asks))) => {
+                    requests.extend(asks.into_iter().map(|request| (id.clone(), request)));
+                    continue;
+                }
+                Err(AnnotationNeed::Refused(error)) => {
+                    answers[index] = BatchAnswer::Refused(error);
+                    continue;
+                }
+            };
+            if views.has_ordinary_approval(&resolved.with_annotation(annotation.clone())) {
+                continue;
+            }
+            proposals.push(CoreProposedCall {
+                tool: ToolName::new(call.tool.clone()),
+                arguments: call.arguments.get().as_bytes().to_vec(),
+                annotation,
+            });
+            recorded.push(index);
+        }
+        if !requests.is_empty() {
+            return Ok(EngineDecision::deliver(Next::ProposalConsults(requests)));
+        }
+        while !recorded.is_empty() {
+            let judged = self.judge_under_audience(
+                view.principal(),
+                evidence,
+                UnresolvedAudience::Denied {
+                    tool: &calls[recorded[0]].1.tool,
+                },
+                |audience| {
+                    self.engine.handle(
+                        view,
+                        CoreEvent::Proposals(ProposalBatch {
+                            occurrence: None,
+                            id: batch.clone(),
+                            trajectory: trajectory.clone(),
+                            provider_results: Vec::new(),
+                            proposals: proposals.clone(),
+                            spawn: None,
+                            offer_nonce: engine_nonce(entropy),
+                            evidence: Vec::new(),
+                            audience: audience.clone(),
+                        }),
+                    )
+                },
+            )?;
+            let decision = match judged {
+                AudienceRound::Judged(decision) => decision,
+                AudienceRound::Presented(decision) if matches!(decision.then, Next::ResolveExternal(_)) => {
+                    return Ok(decision);
+                }
+                // A failed membership lookup may affect only some calls. Each singleton
+                // resolves its own audience, so unrelated siblings can still proceed.
+                AudienceRound::Failed(_) if calls.len() > 1 => {
+                    recorded.clear();
+                    break;
+                }
+                AudienceRound::Presented(_) => {
+                    recorded.clear();
+                    break;
+                }
+                AudienceRound::Failed(error) => return Err(proposal_refusal(error)),
+            };
+            match decision.follow_up {
+                FollowUp::Malformed { position, error } => {
+                    answers[recorded.remove(position)] =
+                        BatchAnswer::Denied(integrity_feedback(malformed_feedback(&error, self.naming)));
+                    proposals.remove(position);
+                }
+                FollowUp::Proposals {
+                    released: releases,
+                    blocked,
+                    ..
+                } => {
+                    let facts = decision.append.map(ValidatedFactBatch::into_unsealed).ok_or_else(|| {
+                        EngineRefusal::Invariant {
+                            detail: "a fresh proposal batch has no facts".into(),
+                        }
+                    })?;
+                    let mut releases = releases.into_iter();
+                    for fact in &facts {
+                        if let Fact::DispatchOpened {
+                            dispatch,
+                            subject: appa_engine::basis::SubjectKey::Call { position, .. },
+                            ..
+                        } = fact
+                        {
+                            let release = releases.next().filter(|r| &r.dispatch == dispatch).ok_or_else(|| {
+                                EngineRefusal::Invariant {
+                                    detail: "a proposal opening has no matching release".into(),
+                                }
+                            })?;
+                            answers[recorded[*position as usize]] = BatchAnswer::Allowed(released(&batch, &release));
+                        }
+                    }
+                    let bounds = self.return_bounds(&views);
+                    let mut blocks = blocked.into_iter();
+                    for index in &recorded {
+                        if matches!(answers[*index], BatchAnswer::Singleton) {
+                            let block = blocks.next().ok_or_else(|| EngineRefusal::Invariant {
+                                detail: "a proposal has no decision".into(),
+                            })?;
+                            answers[*index] =
+                                BatchAnswer::Denied(self.block_delivery(&block, &views, &bounds, presentation));
+                        }
+                    }
+                    return Ok(EngineDecision {
+                        append: Some(facts),
+                        then: Next::ToolCalls {
+                            answers,
+                            recorded,
+                            batch,
+                        },
+                    });
+                }
+                _ => {
+                    return Err(EngineRefusal::Invariant {
+                        detail: "unexpected proposal batch decision".into(),
+                    });
+                }
+            }
+        }
+        Ok(EngineDecision::deliver(Next::ToolCalls {
+            answers,
+            recorded,
+            batch,
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1765,7 +2162,8 @@ impl RuntimeEngine {
         evidence: &[ExternalEvidence],
         entropy: &OfferNonce,
         spawn: Option<SpawnMark>,
-        replay: Option<ProposalBatchId>,
+        replay: Option<ReplayProposal>,
+        occurrence: Option<appa_engine::value::CallOccurrence>,
         presentation: &EmbeddedPresentationOptions,
     ) -> Result<EngineDecision, EngineRefusal> {
         if let Some(batch) = replay {
@@ -1820,6 +2218,7 @@ impl RuntimeEngine {
             |audience| {
                 let decide = |spawn: Option<SpawnMark>| {
                     let batch = ProposalBatch {
+                        occurrence: occurrence.clone(),
                         id: batch_id(entropy),
                         trajectory: trajectory.clone(),
                         provider_results: Vec::new(),
@@ -1871,11 +2270,12 @@ impl RuntimeEngine {
         view: &EngineView,
         trajectory: &TrajectoryId,
         call: &ProposedCall,
-        batch: &ProposalBatchId,
+        replay: &ReplayProposal,
         marked: Option<SpawnMark>,
         entropy: &OfferNonce,
         presentation: &EmbeddedPresentationOptions,
     ) -> Result<EngineDecision, EngineRefusal> {
+        let batch = &replay.batch;
         let recorded = self
             .engine
             .recorded_batch(view, batch)
@@ -1885,9 +2285,9 @@ impl RuntimeEngine {
         if recorded.trajectory != *trajectory {
             return Err(EngineRefusal::CallIdReused);
         }
-        let [proposal] = recorded.proposals.as_slice() else {
+        let Some(proposal) = recorded.proposals.get(replay.position) else {
             return Err(EngineRefusal::Invariant {
-                detail: "a bound call's recorded batch holds more than its one proposal".to_string(),
+                detail: "the bound position is outside the recorded batch".to_string(),
             });
         };
         // The repeat must name the recorded call byte for byte. It is matched on its arguments
@@ -1910,6 +2310,7 @@ impl RuntimeEngine {
             detail: "replaying a proposal for a trajectory the log has not opened".to_string(),
         })?;
         let repeated = ProposalBatch {
+            occurrence: None,
             id: batch.clone(),
             trajectory: trajectory.clone(),
             provider_results: Vec::new(),
@@ -1957,16 +2358,17 @@ impl RuntimeEngine {
             FollowUp::Proposals {
                 released: releases,
                 blocked,
-                spent,
                 settled,
                 ..
             } => {
-                if let Some(release) = releases.into_iter().next() {
+                let pending = views.proposal_block(batch, replay.position as u32);
+                let matches_dispatch = |id: &EngineDispatchId| replay.dispatch.as_ref() == Some(id);
+                if let Some(release) = releases.into_iter().find(|release| matches_dispatch(&release.dispatch)) {
                     Next::ModelResponse {
                         invocations: vec![released(batch, &release)],
                         feedback: Vec::new(),
                     }
-                } else if let Some(settled) = settled.into_iter().next() {
+                } else if let Some(settled) = settled.into_iter().find(|settled| matches_dispatch(&settled.dispatch)) {
                     // The release stands after its outcome landed: the repeat of the call is
                     // answered with the dispatch and fork binding it first released.
                     let fork = ForkId::of(&settled.dispatch);
@@ -1979,14 +2381,13 @@ impl RuntimeEngine {
                         invocations: vec![released(batch, &release)],
                         feedback: Vec::new(),
                     }
-                } else if let Some(block) = blocked.into_iter().next() {
+                } else if let Some(block) = blocked.into_iter().find(|block| Some(block.block_id) == pending) {
                     let feedback = self.block_delivery(&block, &views, &self.return_bounds(&views), presentation);
                     Next::ModelResponse {
                         invocations: Vec::new(),
                         feedback: vec![feedback],
                     }
                 } else {
-                    let _ = spent;
                     deny(
                         "[appa] this call's earlier decision no longer stands; propose it again".to_string(),
                         Outcomes::Integrity,
@@ -2090,7 +2491,7 @@ impl RuntimeEngine {
             seen_output_sanitizer: views
                 .has_prior_offer_matching(current_block, |plan| plan.sanitizer().is_some() && plan.hop().is_none()),
         };
-        let rendered = block_feedback_with_prior(
+        let rendered = block_feedback(
             &block.block,
             &offers,
             registry,
@@ -2102,9 +2503,18 @@ impl RuntimeEngine {
             prior,
         );
         let review = self.pending_reviews(block, &offers);
+        let outcomes = block_outcomes(block);
         Feedback {
             text: rendered.text,
-            outcomes: block_outcomes(block),
+            recorded: matches!(outcomes, Outcomes::HardBlock).then(|| {
+                crate::events::RuntimeEvent::NoRemedy(crate::events::NoRemedy {
+                    tool: block.call.tool().as_str().to_string(),
+                    gaps: block.block.raw.requirement_gaps.clone(),
+                    narrowing: block.block.raw.narrowing.clone(),
+                    unanswerable: block.block.unanswerable.clone(),
+                })
+            }),
+            outcomes,
             offers: self.offered_remedies(block, offers.into_iter().map(|(offer, _)| offer).collect()),
             display: Some(rendered.display),
             review,
@@ -2125,15 +2535,7 @@ impl RuntimeEngine {
                             _ => None,
                         })
                     });
-                let returns = plan.and_then(|plan| {
-                    plan.return_step().map(|route| match route {
-                        ReturnRoute::Raw => OfferedReturn::AsSpoken,
-                        ReturnRoute::Sanitized(name) => OfferedReturn::Sanitized {
-                            sanitizer: name.as_str().to_string(),
-                        },
-                        ReturnRoute::Void => OfferedReturn::Void,
-                    })
-                });
+                let returns = plan.and_then(|plan| plan.return_step().map(offered_return));
                 let input_sanitizer = plan.and_then(|plan| {
                     plan.hop().map(|sanitizer| OfferedInputSanitizer {
                         name: sanitizer.as_str().to_string(),
@@ -2167,8 +2569,7 @@ impl RuntimeEngine {
             let Some((offer, _)) = offers.iter().find(|(_, planned)| *planned == plan.id) else {
                 continue;
             };
-            let narrows = reviewed_narrowing(plan, block.block.narrowing_impact.as_ref(), self.naming);
-            reviews.extend(self.reviews_of(offer, &block.call, &plan.required, narrows.as_ref()));
+            reviews.extend(self.reviews_of(offer, &block.call, &plan.required));
         }
         reviews
     }
@@ -2186,34 +2587,19 @@ impl RuntimeEngine {
             return Vec::new();
         };
         match self.engine.offer_consults(view, trajectory, &engine_offer) {
-            Ok(OfferConsult::Authorities {
-                call,
-                required,
-                narrowing,
-            }) => self.reviews_of(
-                offer,
-                &call,
-                &required,
-                ReviewedNarrowing::unjudged(narrowing.as_ref()).as_ref(),
-            ),
+            Ok(OfferConsult::Authorities { call, required }) => self.reviews_of(offer, &call, &required),
             _ => Vec::new(),
         }
     }
 
-    fn reviews_of(
-        &self,
-        offer: &OfferId,
-        call: &ResolvedCall,
-        required: &[RequiredRuling],
-        narrows: Option<&ReviewedNarrowing>,
-    ) -> Vec<PendingReview> {
+    fn reviews_of(&self, offer: &OfferId, call: &ResolvedCall, required: &[RequiredRuling]) -> Vec<PendingReview> {
         let registry = self.engine.registry();
         let chain = registry.trust_chain();
         required
             .iter()
             .filter_map(|requirement| {
                 let declaration = AuthorityDeclaration::of(registry.authority(&requirement.authority)?, chain);
-                let artifact = AuthorityArtifact::of(call, requirement, narrows, chain);
+                let artifact = AuthorityArtifact::of(call, requirement, chain);
                 Some(PendingReview {
                     offer: offer.clone(),
                     authority: requirement.authority.as_str().to_string(),
@@ -2305,6 +2691,7 @@ impl RuntimeEngine {
         evidence: &[ExternalEvidence],
         entropy: &OfferNonce,
         cwd: Option<&str>,
+        occurrence: Option<appa_engine::value::CallOccurrence>,
         presentation: &EmbeddedPresentationOptions,
     ) -> Result<EngineDecision, EngineRefusal> {
         let Some(engine_offer) = parse_offer(offer) else {
@@ -2390,17 +2777,15 @@ impl RuntimeEngine {
                 }),
                 Err(next) => return Ok(*next),
             },
-            OfferConsult::Authorities {
-                call,
-                required,
-                narrowing,
-            } => match self.offer_authorities(&views, &engine_offer, &call, &required, narrowing.as_ref(), evidence) {
-                AuthorityOutcome::Outcome(outcome) => outcome,
-                AuthorityOutcome::Consult(requests) => {
-                    return Ok(EngineDecision::deliver(Next::ResolveExternal(requests)));
+            OfferConsult::Authorities { call, required } => {
+                match self.offer_authorities(&views, &engine_offer, &call, &required, evidence) {
+                    AuthorityOutcome::Outcome(outcome) => outcome,
+                    AuthorityOutcome::Consult(requests) => {
+                        return Ok(EngineDecision::deliver(Next::ResolveExternal(requests)));
+                    }
+                    AuthorityOutcome::NoAnswer(feedback) => return Ok(no_answer(feedback, None)),
                 }
-                AuthorityOutcome::NoAnswer(feedback) => return Ok(no_answer(feedback, None)),
-            },
+            }
         };
         let denied_by = match &outcome {
             OfferOutcome::Denied { authority } => Some(authority.clone()),
@@ -2412,6 +2797,7 @@ impl RuntimeEngine {
             UnresolvedAudience::OfferStands,
             |audience| {
                 let execution = OfferExecution {
+                    occurrence: occurrence.clone(),
                     trajectory: trajectory.clone(),
                     offer: engine_offer,
                     initiator,
@@ -2497,12 +2883,10 @@ impl RuntimeEngine {
         offer: &EngineOfferId,
         call: &ResolvedCall,
         required: &[RequiredRuling],
-        narrowing: Option<&appa_engine::check::Narrowing>,
         evidence: &[ExternalEvidence],
     ) -> AuthorityOutcome {
         let registry = self.engine.registry();
         let chain = registry.trust_chain();
-        let narrows = ReviewedNarrowing::unjudged(narrowing);
         let mut approvals = Vec::new();
         let mut requests = Vec::new();
         let mut abstained = None;
@@ -2516,7 +2900,7 @@ impl RuntimeEngine {
                     requests.push(ExternalRequest::Authority {
                         authority: name,
                         declaration: AuthorityDeclaration::of(registered, chain),
-                        artifact: AuthorityArtifact::of(call, requirement, narrows.as_ref(), chain),
+                        artifact: AuthorityArtifact::of(call, requirement, chain),
                         review: AuthorityReview {
                             tool: call.tool().clone(),
                             trajectory_label: views.current_label(),
@@ -2574,6 +2958,7 @@ impl RuntimeEngine {
             offers,
             display,
             review,
+            ..
         } = self.block_delivery(block, views, bounds, presentation);
         let feedback = match denied_by {
             Some(authority) => format!("[appa] authority {} denied this plan.\n{text}", authority.as_str()),
@@ -2589,9 +2974,23 @@ impl RuntimeEngine {
     }
 
     fn return_bounds(&self, views: &Views) -> ReturnBounds {
+        let label = views.current_label();
+        let lowest = self.engine.lowest_return_trust(views);
+        let self_only = Audience::of_clauses([
+            Clause::new([ChainAudience::Self_], [], []).expect("a chain atom alone names no reader")
+        ]);
+        // Met with this session's label, so it never stands above it. Offered only where the
+        // declaration would pass and lowers the audience: `self` lies below this session's
+        // audience, and the floor stands at or above its own.
+        let lowest_self = label.combine(&Label::new(lowest, self_only.clone()));
+        let lowest_self = (label.audience != self_only
+            && lowest_self.audience == self_only
+            && self.engine.within_own_floor(views, &lowest_self))
+        .then_some(lowest_self);
         ReturnBounds {
-            label: views.current_label(),
-            lowest: self.engine.lowest_return_trust(views),
+            label,
+            lowest,
+            lowest_self,
         }
     }
 
@@ -2625,15 +3024,15 @@ impl RuntimeEngine {
         }
     }
 
-    /// A return declaration made ahead of the spawn: the bare floor, or the attestation when
-    /// `return_schema` is passed, checked as the spawn's own declaration would be at this
-    /// trajectory's label. Answers the label it was checked at, which the declaration stands at.
-    pub(crate) fn declare_ahead(
+    /// Check the requested route before compiling its arguments. A shape error
+    /// only helps the caller when a well-formed shape could actually be used.
+    pub(crate) fn check_declaration(
         &self,
         view: &EngineView,
         trajectory: &TrajectoryId,
         arguments: &RemedyArguments,
-    ) -> Result<Label, String> {
+        site: DeclarationSite<'_>,
+    ) -> Result<CheckedDeclaration, String> {
         if !self.engine.registry().profile().context_control() {
             return Err("this deployment does not control subagent context, so no return is declared".to_string());
         }
@@ -2649,11 +3048,36 @@ impl RuntimeEngine {
         } else {
             ReturnRoute::Raw
         };
+        let requested = offered_return(&route);
+        if matches!(route, ReturnRoute::Sanitized(_)) {
+            match site {
+                DeclarationSite::Ahead if !self.engine.return_routes_ahead(&views).contains(&route) => {
+                    return Err(
+                        "`return_schema` cannot be enforced here because `attest-schema` is unavailable. \
+                         If an unattested answer is acceptable, omit the schema and pass `label: {}` \
+                         to keep the current label as the floor. For no return, pass only `no_return: true`."
+                            .to_string(),
+                    );
+                }
+                DeclarationSite::Spawn(offers)
+                    if !offers.iter().any(|offer| offer.returns.as_ref() == Some(&requested)) =>
+                {
+                    return Err(
+                        "No plan for this call offers `attest-schema`. The available plans cannot enforce `return_schema`"
+                            .to_string(),
+                    );
+                }
+                _ => {}
+            }
+        }
         let policy = self.return_policy_of_route(&views, route, arguments)?;
         self.engine
             .check_return_declaration(view, trajectory, &policy)
             .map_err(|refusal| format!("this return declaration does not stand: {refusal}"))?;
-        Ok(views.current_label())
+        Ok(CheckedDeclaration {
+            label: views.current_label(),
+            route: requested,
+        })
     }
 
     /// The trajectory's label now, or `None` before it opens.
@@ -2668,21 +3092,26 @@ impl RuntimeEngine {
             .is_some_and(|plan| plan.declares_only())
     }
 
-    /// What this offer's plan asks at most, by its most demanding step, where `auto_apply`
-    /// lets the runtime apply it with rulings only by authorities `rules` accepts. `None` for a
-    /// plan the agent applies itself.
+    /// Of `offers`, the one the runtime applies itself under `auto_apply` with rulings only by
+    /// authorities `rules` accepts: the one whose most demanding step asks the least, and the
+    /// first of those in order. `None` where every plan is the agent's.
     pub(crate) fn auto_applied(
         &self,
         view: &EngineView,
         trajectory: &TrajectoryId,
-        offer: &OfferId,
+        offers: &[OfferId],
         auto_apply: AutoApply,
         rules: impl Fn(&str) -> bool,
-    ) -> Option<Remedy> {
-        parse_offer(offer)
-            .and_then(|offer| self.engine.offer_plan(view, trajectory, &offer))
-            .filter(|plan| plan.auto_applies(auto_apply, |authority| rules(authority.as_str())))
-            .and_then(|plan| plan.steps.iter().map(step_remedy).min())
+    ) -> Option<OfferId> {
+        let parsed: Vec<EngineOfferId> = offers.iter().filter_map(parse_offer).collect();
+        self.engine
+            .auto_applied_plans(view, trajectory, &parsed, auto_apply, |authority| {
+                rules(authority.as_str())
+            })
+            .into_iter()
+            .filter_map(|(offer, plan)| plan.steps.iter().map(step_remedy).min().map(|asks| (asks, offer)))
+            .min_by_key(|(asks, _)| std::cmp::Reverse(*asks))
+            .and_then(|(_, chosen)| offers.iter().find(|offer| parse_offer(offer) == Some(chosen)).cloned())
     }
 
     fn return_policy_of_route(
@@ -2708,12 +3137,19 @@ impl RuntimeEngine {
         if arguments.no_return {
             return Err("this plan returns a value, so omit `no_return`".to_string());
         }
-        let Some(spelling) = &arguments.label else {
-            return Err(
-                "this plan declares the subagent's return: pass `label`, the lowest label this session \
-                        accepts from the return (omit a dimension to keep this session's current value)"
-                    .to_string(),
-            );
+        let default_label = LabelSpelling::default();
+        let spelling = match &arguments.label {
+            Some(spelling) => spelling,
+            None if step.as_ref().is_some_and(|name| name.is_attest_schema()) && arguments.return_schema.is_some() => {
+                &default_label
+            }
+            None => {
+                return Err(
+                    "this plan declares the subagent's return: pass `label`, the lowest label this session \
+                            accepts from the return (omit a dimension to keep this session's current value)"
+                        .to_string(),
+                );
+            }
         };
         let current = views.current_label();
         let delta = appa_policy::parse_delta(
@@ -2962,24 +3398,55 @@ impl RuntimeEngine {
         self.engine.deferred_returns(view, parent)
     }
 
-    /// The deferred return of the child `parent`'s spawn `dispatch` bound, if its answer froze.
+    /// The spawn dispatch on `parent` that opened `child` (single or fan-out member fork).
+    pub(crate) fn child_spawn_dispatch(
+        &self,
+        view: &EngineView,
+        parent: &TrajectoryId,
+        child: &TrajectoryId,
+    ) -> Option<EngineDispatchId> {
+        self.engine.child_spawn_dispatch(view, parent, child)
+    }
+
+    /// The spawn kind (`Single` or `FanOut`) of `parent`'s spawn `dispatch`.
+    pub(crate) fn prepared_spawn_kind(
+        &self,
+        view: &EngineView,
+        parent: &TrajectoryId,
+        dispatch: &EngineDispatchId,
+    ) -> Option<appa_engine::transition::SpawnKind> {
+        self.engine.prepared_spawn_kind(view, parent, &ForkId::of(dispatch))
+    }
+
+    /// The deferred return of the single child `parent`'s spawn `dispatch` opened, if it froze.
+    /// Returns `None` for fan-out dispatches, which may freeze multiple member children.
     pub(crate) fn deferred_return_of(
         &self,
         view: &EngineView,
         parent: &TrajectoryId,
         dispatch: &EngineDispatchId,
     ) -> Option<DeferredReturn> {
-        let ForkStatus::Bound(child) = self.engine.fork_status(view, &ForkId::of(dispatch)) else {
+        if self.prepared_spawn_kind(view, parent, dispatch) != Some(appa_engine::transition::SpawnKind::Single) {
             return None;
-        };
+        }
         self.deferred_returns(view, parent)
             .into_iter()
-            .find(|deferred| *deferred.id.child() == child)
+            .find(|deferred| self.child_spawn_dispatch(view, parent, deferred.id.child()).as_ref() == Some(dispatch))
     }
 
     /// Was `parent`'s spawn `dispatch` released under a deferred return?
     pub(crate) fn defers_return(&self, view: &EngineView, parent: &TrajectoryId, dispatch: &EngineDispatchId) -> bool {
         self.engine.prepared_return_policy(view, parent, &ForkId::of(dispatch)) == Some(ReturnPolicy::Deferred)
+    }
+
+    /// Was `parent`'s spawn `dispatch` released under a void (`no_return`) contract?
+    pub(crate) fn takes_no_return(
+        &self,
+        view: &EngineView,
+        parent: &TrajectoryId,
+        dispatch: &EngineDispatchId,
+    ) -> bool {
+        self.engine.prepared_return_policy(view, parent, &ForkId::of(dispatch)) == Some(ReturnPolicy::Void)
     }
 
     /// What the parent that owns a deferred return is told about it. A function of the frozen
@@ -3594,8 +4061,8 @@ impl RuntimeEngine {
                     Next::ResolveExternal(requests),
                 )));
             }
-            Err(AudienceFailure::Refused(retry)) => {
-                return Ok(AudienceRound::Presented(unresolved.present(retry)));
+            Err(AudienceFailure::Refused(fact)) => {
+                return Ok(AudienceRound::Presented(unresolved.present(fact)));
             }
         };
         match judge(&act.payload) {
@@ -3605,7 +4072,7 @@ impl RuntimeEngine {
                     AudienceConsult::Requests(requests) => Ok(AudienceRound::Presented(EngineDecision::deliver(
                         Next::ResolveExternal(requests),
                     ))),
-                    AudienceConsult::Unresolved(retry) => Ok(AudienceRound::Presented(unresolved.present(retry))),
+                    AudienceConsult::Unresolved(fact) => Ok(AudienceRound::Presented(unresolved.present(fact))),
                     AudienceConsult::Unconfigured(level) => Ok(AudienceRound::Presented(
                         unresolved.present_unconfigured(level, self.naming),
                     )),
@@ -3691,7 +4158,7 @@ impl RuntimeEngine {
             // the model has not seen, so only its class is logged by default.
             tracing::debug!(%refusal, "gathered audience evidence refused");
             return Err(AudienceFailure::Refused(unobtained_logged(
-                RetryHint::AfterRepair,
+                Unobtained::AudienceEvidence,
                 format_args!(
                     "the gathered audience evidence is not admissible ({})",
                     refusal_class(&refusal)
@@ -3724,8 +4191,8 @@ impl RuntimeEngine {
                 )
                 .collect();
         }
-        if let Some(retry) = unobtained(&failed) {
-            return Err(AudienceFailure::Refused(retry));
+        if let Some(fact) = unobtained(&failed) {
+            return Err(AudienceFailure::Refused(fact));
         }
         if !requests.is_empty() {
             return Err(AudienceFailure::Consult(requests));
@@ -3751,7 +4218,7 @@ impl RuntimeEngine {
             // never a policy state. (A statically written one refuses at policy load.)
             Err(unroutable) => {
                 return Ok(AudienceConsult::Unresolved(unobtained_logged(
-                    RetryHint::AfterRepair,
+                    Unobtained::AudienceEvidence,
                     format_args!("{unroutable}"),
                 )));
             }
@@ -3792,8 +4259,8 @@ impl RuntimeEngine {
                 self.templates_of(&spec.provider)?,
             ));
         }
-        if let Some(retry) = unobtained(&failed) {
-            return Ok(AudienceConsult::Unresolved(retry));
+        if let Some(fact) = unobtained(&failed) {
+            return Ok(AudienceConsult::Unresolved(fact));
         }
         if requests.is_empty() {
             // Every primitive is answered and pre-validated, yet the act still asked.
@@ -3933,13 +4400,9 @@ impl NoAnswer {
     }
 }
 
-/// The facts one round did not obtain, as one refusal. A failure only a repair fixes
-/// outranks a transient one in the retry hint.
-fn unobtained(failed: &[NoAnswer]) -> Option<RetryHint> {
-    let retry = failed
-        .iter()
-        .map(|failure| retry_hint(failure.reason))
-        .max_by_key(|retry| *retry == RetryHint::AfterRepair)?;
+/// The facts one round did not obtain, as one refusal named by the failure that sets its
+/// retry hint: one only a repair fixes outranks a transient one.
+fn unobtained(failed: &[NoAnswer]) -> Option<Unobtained> {
     for failure in failed {
         tracing::info!(
             provider = %failure.provider,
@@ -3947,27 +4410,33 @@ fn unobtained(failed: &[NoAnswer]) -> Option<RetryHint> {
             "an audience source gave no answer"
         );
     }
-    Some(retry)
+    let deciding = failed
+        .iter()
+        .max_by_key(|failure| retry_hint(failure.reason) == RetryHint::AfterRepair)?;
+    Some(Unobtained::AudienceSource {
+        name: deciding.provider.clone(),
+        class: deciding.reason,
+    })
 }
 
 /// A sanitizer's missing derivation. A sanitizer of a confined value fails on what it read,
-/// so the hint for it is the same for every class: the class would carry a bit of the value.
+/// so its class is dropped: the class would carry a bit of the value.
 fn sanitizer_unobtained(
     sanitizer: &str,
     reason: crate::events::NoAnswerClass,
     subject: &SanitizerSubject<'_>,
-) -> RetryHint {
-    let retry = match subject {
-        SanitizerSubject::Input { .. } => retry_hint(reason),
-        SanitizerSubject::Output { .. } => RetryHint::AfterRepair,
+) -> Unobtained {
+    let class = match subject {
+        SanitizerSubject::Input { .. } => Some(reason),
+        SanitizerSubject::Output { .. } => None,
     };
-    match subject {
-        SanitizerSubject::Input { .. } => {
-            unobtained_logged(retry, format_args!("sanitizer {sanitizer} gave no answer: {reason}"))
-        }
-        SanitizerSubject::Output { .. } => {
-            unobtained_logged(retry, format_args!("sanitizer {sanitizer} gave no answer"))
-        }
+    let fact = Unobtained::Sanitizer {
+        name: sanitizer.to_string(),
+        class,
+    };
+    match class {
+        Some(reason) => unobtained_logged(fact, format_args!("sanitizer {sanitizer} gave no answer: {reason}")),
+        None => unobtained_logged(fact, format_args!("sanitizer {sanitizer} gave no answer")),
     }
 }
 
@@ -4004,9 +4473,8 @@ struct Resolution(Vec<ExternalRequest>);
 
 enum AudienceConsult {
     Requests(Vec<ExternalRequest>),
-    /// An answer this trajectory did not obtain, with safe guidance based on the known
-    /// failure class.
-    Unresolved(RetryHint),
+    /// An answer this trajectory did not obtain.
+    Unresolved(Unobtained),
     /// A built-in level the loaded policy maps to no sources; proposing again cannot
     /// change the answer.
     Unconfigured(ChainAudience),
@@ -4026,10 +4494,21 @@ enum UnresolvedAudience<'a> {
 }
 
 impl UnresolvedAudience<'_> {
-    fn present(self, retry: RetryHint) -> EngineDecision {
+    fn present(self, fact: Unobtained) -> EngineDecision {
+        let retry = fact.retry();
         let missing = Outcomes::MissingFact(retry);
         match self {
-            UnresolvedAudience::Denied { .. } => deny(MissingIn::Call.model_text().to_string(), missing),
+            UnresolvedAudience::Denied { .. } => EngineDecision::deliver(Next::ModelResponse {
+                invocations: Vec::new(),
+                feedback: vec![Feedback {
+                    text: unchecked_call(&fact),
+                    outcomes: missing,
+                    offers: Vec::new(),
+                    display: None,
+                    review: Vec::new(),
+                    recorded: Some(fact.event()),
+                }],
+            }),
             UnresolvedAudience::Withheld(kind) => EngineDecision::deliver(Next::PresentToModel(
                 blocked_without_offers(MissingIn::Value(kind).model_text().to_string(), missing),
             )),
@@ -4069,14 +4548,13 @@ enum AudienceRound<T> {
 /// operational refusal a failed or inadmissible answer forces.
 enum AudienceFailure {
     Consult(Vec<ExternalRequest>),
-    Refused(RetryHint),
+    Refused(Unobtained),
 }
 
-/// A fact an act could not obtain, as the host reads it: what asking again can do. What failed,
-/// and how, goes to the diagnostics only.
-fn unobtained_logged(retry: RetryHint, diagnostic: impl std::fmt::Display) -> RetryHint {
-    tracing::info!(%diagnostic, ?retry, "a fact was not obtained");
-    retry
+/// A fact an act could not obtain. The diagnostic may name what the fact never carries.
+fn unobtained_logged(fact: Unobtained, diagnostic: impl std::fmt::Display) -> Unobtained {
+    tracing::info!(%diagnostic, retry = ?fact.retry(), "a fact was not obtained");
+    fact
 }
 
 /// The value a withholding keeps from the model.
@@ -4095,12 +4573,42 @@ impl ValueKind {
     }
 }
 
-/// What a fact not obtained refused. The model reads one text per kind: nothing in it
-/// depends on which source failed or how, and whether asking again helps is the host's to
-/// read, from the typed retry hint.
+/// What a call denied on a fact not obtained reads: which source failed, how, and the next
+/// step. Without them a model retries what only a repair fixes, or gives up on what a retry
+/// would fix. An audience source's class and hint follow which members its lookups met,
+/// directory data the model has not seen, so its text depends on its name alone.
+pub(crate) fn unchecked_call(fact: &Unobtained) -> String {
+    let source = match fact {
+        Unobtained::Annotator { name, class } => format!("annotator {name} gave no answer ({class})"),
+        Unobtained::AudienceSource { name, .. } => {
+            return format!(
+                "[appa] this call was not checked: audience source {name} gave no answer. Make the same call \
+                 again later; if it keeps failing, the deployment needs attention."
+            );
+        }
+        Unobtained::Sanitizer {
+            name,
+            class: Some(class),
+        } => format!("sanitizer {name} gave no answer ({class})"),
+        Unobtained::Sanitizer { name, class: None } => format!("sanitizer {name} gave no answer"),
+        Unobtained::AudienceEvidence => "the audience sources' answers cannot be used".to_string(),
+        Unobtained::SessionBusy => "the session record stayed busy with other writes".to_string(),
+    };
+    let next = match fact.retry() {
+        RetryHint::Later => "This can be temporary: make the same call again later.",
+        RetryHint::AfterRepair => {
+            "The deployment needs fixing, and making the call again will not help until it is fixed."
+        }
+    };
+    format!("[appa] this call was not checked: {source}. {next}")
+}
+
+/// What a fact not obtained withheld or left standing. The model reads one text per kind:
+/// a value's facts are not the model's to know, so nothing in it depends on which source
+/// failed or how, and whether asking again helps is the host's to read, from the typed
+/// retry hint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MissingIn {
-    Call,
     Value(ValueKind),
     Remedy,
 }
@@ -4108,7 +4616,6 @@ pub(crate) enum MissingIn {
 impl MissingIn {
     pub(crate) fn model_text(self) -> &'static str {
         match self {
-            MissingIn::Call => "[appa] this call was not checked: a fact its check needs could not be obtained.",
             MissingIn::Value(ValueKind::Result) => {
                 "[appa] the result is withheld: a fact it needs could not be obtained."
             }
@@ -4217,6 +4724,17 @@ fn deny(text: String, outcomes: Outcomes) -> EngineDecision {
     EngineDecision::deliver(deny_next(text, outcomes))
 }
 
+fn integrity_feedback(text: String) -> Feedback {
+    Feedback {
+        text,
+        outcomes: Outcomes::Integrity,
+        offers: Vec::new(),
+        display: None,
+        review: Vec::new(),
+        recorded: None,
+    }
+}
+
 fn deny_next(text: String, outcomes: Outcomes) -> Next {
     Next::ModelResponse {
         invocations: Vec::new(),
@@ -4226,6 +4744,7 @@ fn deny_next(text: String, outcomes: Outcomes) -> Next {
             offers: Vec::new(),
             display: None,
             review: Vec::new(),
+            recorded: None,
         }],
     }
 }
@@ -4994,9 +5513,37 @@ fn shape_feedback(mismatch: &ReturnMismatch, policy: Option<&ReturnPolicy>) -> S
     )
 }
 
-/// Formats a return floor label for `execute_remedy_plan`.
+fn quoted(text: &str) -> String {
+    format!("\"{}\"", terminal_safe(text))
+}
+
+/// The wire spelling of an audience a declaration can name: public or one non-empty union whose
+/// entries survive quoting unchanged. An intersection of several unions, nobody, or an entry
+/// that quoting would alter has none.
+fn audience_spelling(audience: &Audience) -> Option<String> {
+    let entries = if audience.is_public() {
+        vec!["public".to_string()]
+    } else {
+        match audience.clauses().collect::<Vec<_>>().as_slice() {
+            [clause] if !clause.is_empty() => crate::consult::clause_entries(clause),
+            _ => return None,
+        }
+    };
+    if entries
+        .iter()
+        .any(|entry| entry.contains(['"', '\\']) || terminal_safe(entry) != *entry)
+    {
+        return None;
+    }
+    Some(format!(
+        "[{}]",
+        entries.iter().map(|entry| quoted(entry)).collect::<Vec<_>>().join(", ")
+    ))
+}
+
+/// Formats a return floor label for `execute_remedy_plan`. An audience with no spelling is
+/// left out, which keeps the declaring session's own audience.
 fn label_spelling(chain: &TrustChain, label: &Label) -> String {
-    let quoted = |text: &str| format!("\"{}\"", terminal_safe(text));
     let top = Trust::new((chain.len() - 1) as u8);
     let trust = chain
         .name_of(if label.trust == Trust::new(u8::MAX) {
@@ -5006,27 +5553,23 @@ fn label_spelling(chain: &TrustChain, label: &Label) -> String {
         })
         .map(quoted)
         .unwrap_or_else(|| "\"<rank>\"".to_string());
-    let audience = if label.audience.is_public() {
-        Some(vec!["public".to_string()])
-    } else {
-        match label.audience.clauses().collect::<Vec<_>>().as_slice() {
-            [clause] => Some(crate::consult::clause_entries(clause)),
-            _ => None,
-        }
-    };
-    match audience {
-        Some(entries) => format!(
-            "{{trust: {trust}, audience: [{}]}}",
-            entries.iter().map(|entry| quoted(entry)).collect::<Vec<_>>().join(", ")
-        ),
+    match audience_spelling(&label.audience) {
+        Some(audience) => format!("{{trust: {trust}, audience: {audience}}}"),
         None => format!("{{trust: {trust}}}"),
     }
 }
 
-/// Trajectory bounds for a return declaration: current label and lowest allowed trust.
+/// [`label_spelling`] where it names `label` exactly; `None` where it would leave the audience out.
+fn exact_label_spelling(chain: &TrustChain, label: &Label) -> Option<String> {
+    audience_spelling(&label.audience).map(|_| label_spelling(chain, label))
+}
+
+/// Trajectory bounds for a return declaration: current label, lowest allowed trust, and the
+/// lowest-trust floor at audience `self` where that is declarable and lowers the audience.
 struct ReturnBounds {
     label: Label,
     lowest: Trust,
+    lowest_self: Option<Label>,
 }
 
 /// Formats the example return floor label and permitted trust ranks.
@@ -5035,6 +5578,9 @@ struct ReturnSpelling {
     /// The floor at the lowest trust a return may carry, with this session's audience; `None`
     /// when that is this session's own trust.
     lowest_trust_floor: Option<String>,
+    /// The floor at the lowest trust and audience `self`, for a child that reads private data;
+    /// `None` where it is not declarable or lowers no audience.
+    lowest_self_floor: Option<String>,
     /// The trust ranks a return may carry, lowest first; `None` when only this session's own.
     ranks: Option<String>,
 }
@@ -5042,7 +5588,11 @@ struct ReturnSpelling {
 impl ReturnSpelling {
     /// Permitted trust ranks between lowest and current trust.
     fn of(chain: &TrustChain, bounds: &ReturnBounds) -> ReturnSpelling {
-        let ReturnBounds { label, lowest } = bounds;
+        let ReturnBounds {
+            label,
+            lowest,
+            lowest_self,
+        } = bounds;
         let held = if label.trust == Trust::new(u8::MAX) {
             chain.len()
         } else {
@@ -5053,6 +5603,7 @@ impl ReturnSpelling {
         ReturnSpelling {
             floor: label_spelling(chain, label),
             lowest_trust_floor: lowerable.then(|| label_spelling(chain, &Label::new(*lowest, label.audience.clone()))),
+            lowest_self_floor: lowest_self.as_ref().map(|floor| label_spelling(chain, floor)),
             ranks: lowerable.then(|| {
                 chain
                     .names()
@@ -5140,14 +5691,14 @@ fn return_description(route: &ReturnRoute) -> String {
     }
 }
 
-fn sanitizer_hint(registry: Option<&Registry>, sanitizer: &appa_engine::names::SanitizerName) -> Option<String> {
+fn sanitizer_hint(registry: &Registry, sanitizer: &appa_engine::names::SanitizerName) -> Option<String> {
     registry
-        .and_then(|registry| registry.sanitizer(sanitizer))
+        .sanitizer(sanitizer)
         .and_then(|sanitizer| sanitizer.hint.as_ref())
         .map(|hint| terminal_safe(hint.as_str()))
 }
 
-fn remedy_action(plan: &ExecutableRemedyPlan, registry: Option<&Registry>, target: &str) -> String {
+fn remedy_action(plan: &ExecutableRemedyPlan, registry: &Registry, target: &str) -> String {
     let needs_approval = !plan.required.is_empty();
     if let Some(sanitizer) = plan.hop() {
         let mut action = format!(
@@ -5178,7 +5729,7 @@ fn remedy_action(plan: &ExecutableRemedyPlan, registry: Option<&Registry>, targe
                 format!("{lead} sanitizer {}'s result", terminal_safe(sanitizer.as_str()))
             }
             (needs_approval, Some(narrowing), None) => {
-                let chain = registry.map(Registry::trust_chain);
+                let chain = registry.trust_chain();
                 match (needs_approval, SessionNarrowing::of(narrowing, chain)) {
                     (true, Some(change)) => {
                         format!("Submit this call for approval; once approved, {change} for the rest of this session")
@@ -5197,18 +5748,15 @@ fn remedy_action(plan: &ExecutableRemedyPlan, registry: Option<&Registry>, targe
 /// Where accepting a narrowing moves this session's label, by the names the reasons use. The
 /// move is permanent: labels only narrow, so a plan offering it binds more than its one call.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum SessionNarrowing {
+enum SessionNarrowing {
     Trust(String),
     Audience(String),
     Both { trust: String, audience: String },
 }
 
 impl SessionNarrowing {
-    pub(crate) fn of(narrowing: &appa_engine::check::Narrowing, chain: Option<&TrustChain>) -> Option<Self> {
-        let trust = (narrowing.from.trust != narrowing.to.trust).then(|| match chain {
-            Some(chain) => trust_feedback(narrowing.to.trust, chain),
-            None => format!("rank {}", narrowing.to.trust.rank()),
-        });
+    fn of(narrowing: &appa_engine::check::Narrowing, chain: &TrustChain) -> Option<Self> {
+        let trust = (narrowing.from.trust != narrowing.to.trust).then(|| trust_feedback(narrowing.to.trust, chain));
         let audience =
             (narrowing.from.audience != narrowing.to.audience).then(|| audience_count(&narrowing.to.audience));
         match (trust, audience) {
@@ -5235,28 +5783,7 @@ impl std::fmt::Display for SessionNarrowing {
     }
 }
 
-/// What one plan's review says about the narrowing. The impact is the block's, so a plan that
-/// clears the narrowing without accepting it, such as an output sanitizer, takes none of it.
-fn reviewed_narrowing(
-    plan: &ExecutableRemedyPlan,
-    impact: Option<&appa_engine::plan::NarrowingImpact>,
-    naming: ToolNaming,
-) -> Option<ReviewedNarrowing> {
-    let spell = |tools: &[ToolName]| {
-        tools
-            .iter()
-            .map(|tool| terminal_safe(&naming.model_spelling(tool.as_str())))
-            .collect()
-    };
-    plan.narrowing().and(impact).map(|impact| ReviewedNarrowing::Judged {
-        blocked: spell(&impact.blocked),
-        sign_off: spell(&impact.sign_off),
-        recipient_checked: spell(&impact.recipient_checked),
-        per_call: !impact.per_call.is_empty(),
-    })
-}
-
-fn remedy_description(plan: &ExecutableRemedyPlan, registry: Option<&Registry>, target: &str) -> String {
+fn remedy_description(plan: &ExecutableRemedyPlan, registry: &Registry, target: &str) -> String {
     match plan.return_step() {
         Some(route) => return_description(route),
         None => remedy_action(plan, registry, target),
@@ -5276,7 +5803,7 @@ fn remedy_instruction(
     id: &OfferId,
     spelling: &ReturnSpelling,
     control: &str,
-    registry: Option<&Registry>,
+    registry: &Registry,
     target: &str,
     include_display_plan: bool,
 ) -> String {
@@ -5315,7 +5842,7 @@ fn remedy_instruction(
 }
 
 struct RemedyRenderContext<'a> {
-    registry: Option<&'a Registry>,
+    registry: &'a Registry,
     target: &'a str,
     presentation: &'a EmbeddedPresentationOptions,
 }
@@ -5396,7 +5923,7 @@ fn display_plans(
     planned: &PlannedBlock,
     offers: &[(OfferId, PlanId)],
     reasons: &[String],
-    registry: Option<&Registry>,
+    registry: &Registry,
     target: &str,
 ) -> Vec<RemedyDisplayPlan> {
     planned
@@ -5419,6 +5946,11 @@ fn display_plans(
         .collect()
 }
 
+/// The body of a block no action of the agent's can lift.
+pub(crate) const NO_REMEDY_FEEDBACK: &str = "Policy does not allow this call in this session, and there is no way to unblock \
+     it here. Do not retry it or try to work around it. Tell the user this action was blocked by policy, and continue \
+     with any permitted work.";
+
 struct RenderedBlock {
     text: String,
     display: RemedyDisplay,
@@ -5431,33 +5963,57 @@ struct PriorGuidance {
     seen_output_sanitizer: bool,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-#[allow(clippy::too_many_arguments)]
-fn block_feedback(
-    planned: &PlannedBlock,
-    offers: &[(OfferId, PlanId)],
+/// The reasons a block's cause gives: the gaps, the unanswerable levels and the narrowing. The
+/// "Why:" list opens with them, and [`crate::api::Runtime::no_remedy_reasons`] renders a recorded
+/// cause with them, so the two can never disagree. Literal readers are only counted.
+pub(crate) fn cause_reasons(
+    gaps: &[appa_engine::check::Gap],
+    unanswerable: &[ChainAudience],
+    narrowing: Option<&appa_engine::check::Narrowing>,
     registry: &Registry,
-    bounds: &ReturnBounds,
-    naming: ToolNaming,
-    target: &str,
-    spawn: Option<appa_engine::transition::SpawnKind>,
-    presentation: &EmbeddedPresentationOptions,
-) -> RenderedBlock {
-    block_feedback_with_prior(
-        planned,
-        offers,
-        registry,
-        bounds,
-        naming,
-        target,
-        spawn,
-        presentation,
-        PriorGuidance::default(),
-    )
+) -> Vec<String> {
+    let chain = registry.trust_chain();
+    let mut reasons = Vec::new();
+    for gap in gaps {
+        reasons.push(terminal_safe(&gap_text(gap, chain)));
+    }
+    // Name the cause an operator can fix: a level with no membership source in this session.
+    reasons.extend(unanswerable.iter().map(|level| unconfigured_audience(*level)));
+    let public_expansion_required = gaps.iter().any(|gap| {
+        matches!(
+            gap,
+            appa_engine::check::Gap::Includes {
+                recipients: DeclaredAudience::Public
+            }
+        )
+    });
+    let fresh_review_available = gaps.iter().any(|gap| match gap {
+        appa_engine::check::Gap::Attention(mark) => registry
+            .authorities()
+            .iter()
+            .any(|authority| authority.mandate.attends.covers(mark)),
+        _ => false,
+    });
+    let public_expansion_reviewable = registry.authorities().iter().any(|authority| {
+        matches!(
+            authority.mandate.reader_ceiling.as_ref(),
+            Some(DeclaredAudience::Public)
+        )
+    });
+    if public_expansion_required && fresh_review_available && !public_expansion_reviewable {
+        reasons.push(
+            "Fresh review is configured for this call, but no authority can review the required expansion to the public audience."
+                .to_string(),
+        );
+    }
+    if let Some(narrowing) = narrowing {
+        reasons.extend(narrowing_feedback(narrowing, chain));
+    }
+    reasons
 }
 
 #[allow(clippy::too_many_arguments)]
-fn block_feedback_with_prior(
+fn block_feedback(
     planned: &PlannedBlock,
     offers: &[(OfferId, PlanId)],
     registry: &Registry,
@@ -5481,7 +6037,7 @@ fn block_feedback_with_prior(
         chain,
         naming,
         RemedyRenderContext {
-            registry: Some(registry),
+            registry,
             target,
             presentation,
         },
@@ -5490,40 +6046,12 @@ fn block_feedback_with_prior(
         && matches!(planned.fork_advice, Some(ForkAdvice::Narrowing { .. }))
         && planned.raw.requirement_gaps.is_empty();
     let no_continuation = remedies.is_empty() && !delegation_available;
-    let mut reasons = Vec::new();
-    for gap in &planned.raw.requirement_gaps {
-        reasons.push(terminal_safe(&gap_text(gap, chain)));
-    }
-    let public_expansion_required = planned.raw.requirement_gaps.iter().any(|gap| {
-        matches!(
-            gap,
-            appa_engine::check::Gap::Includes {
-                recipients: DeclaredAudience::Public
-            }
-        )
-    });
-    let fresh_review_available = planned.raw.requirement_gaps.iter().any(|gap| match gap {
-        appa_engine::check::Gap::Attention(mark) => registry
-            .authorities()
-            .iter()
-            .any(|authority| authority.mandate.attends.covers(mark)),
-        _ => false,
-    });
-    let public_expansion_reviewable = registry.authorities().iter().any(|authority| {
-        matches!(
-            authority.mandate.reader_ceiling.as_ref(),
-            Some(DeclaredAudience::Public)
-        )
-    });
-    if public_expansion_required && fresh_review_available && !public_expansion_reviewable {
-        reasons.push(
-            "Fresh review is configured for this call, but no authority can review the required expansion to the public audience."
-                .to_string(),
-        );
-    }
-    if let Some(narrowing) = &planned.raw.narrowing {
-        reasons.extend(narrowing_feedback(narrowing, chain));
-    }
+    let mut reasons = cause_reasons(
+        &planned.raw.requirement_gaps,
+        &planned.unanswerable,
+        planned.raw.narrowing.as_ref(),
+        registry,
+    );
     if !remedies.is_empty()
         && let Some(impact) = &planned.narrowing_impact
     {
@@ -5554,6 +6082,12 @@ fn block_feedback_with_prior(
         if !impact.per_call.is_empty() {
             reasons.push("Per-call tools (e.g. shell) may also need sign-off.".to_string());
         }
+        for level in &impact.unanswerable {
+            reasons.push(format!(
+                "Accepting is one-way: no membership source answers the built-in audience {level} in this \
+                 session, so after accepting, calls that name readers are blocked."
+            ));
+        }
     }
     let has_return_decl = planned.plans.iter().any(|plan| match plan {
         RemedyPlan::Executable(plan) => plan.return_step().is_some(),
@@ -5570,8 +6104,21 @@ fn block_feedback_with_prior(
                  or {control}(no_return: true) for no return",
                 spelling.floor,
             ));
-            if let Some(lowest) = &spelling.lowest_trust_floor {
-                reason.push_str(&format!(" ({control}(label: {lowest}) if it lowers trust)"));
+            let lower = [
+                spelling
+                    .lowest_trust_floor
+                    .as_ref()
+                    .map(|lowest| format!("{control}(label: {lowest}) if it lowers trust")),
+                spelling
+                    .lowest_self_floor
+                    .as_ref()
+                    .map(|lowest| format!("{control}(label: {lowest}) if it reads private or internal data")),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+            if !lower.is_empty() {
+                reason.push_str(&format!(" ({})", lower.join("; ")));
             }
             reason.push('.');
         }
@@ -5579,25 +6126,21 @@ fn block_feedback_with_prior(
     }
 
     // Name the call the way the model spelled it, never its arguments.
-    let mut lines = vec![
-        if no_continuation {
-            format!("[appa] Blocked: {} cannot run.", terminal_safe(target))
-        } else {
-            format!("[appa] Blocked: {} cannot run yet.", terminal_safe(target))
-        },
-        String::new(),
-        "Why:".to_string(),
-    ];
-    lines.extend(reasons.iter().map(|reason| format!("  - {reason}")));
-
+    let mut lines = Vec::new();
     if no_continuation {
+        // An empty plan list proves no action of the agent's lifts the block, so it gets no reasons.
+        reasons.clear();
+        lines.push(format!("[appa] Blocked: {} cannot run.", terminal_safe(target)));
         lines.push(String::new());
-        lines.push(
-            "No remedy is offered for this call in the current state. Do not retry this flow or reuse an earlier \
-             offer for it. Tell the user that the policy refused this part of the task, and finish any permitted work."
-                .to_string(),
-        );
-    } else if !remedies.is_empty() {
+        lines.push(NO_REMEDY_FEEDBACK.to_string());
+    } else {
+        lines.push(format!("[appa] Blocked: {} cannot run yet.", terminal_safe(target)));
+        lines.push(String::new());
+        lines.push("Why:".to_string());
+        lines.extend(reasons.iter().map(|reason| format!("  - {reason}")));
+    }
+
+    if !remedies.is_empty() {
         lines.push(String::new());
         lines.push("Continue:".to_string());
         lines.extend(remedies);
@@ -5620,16 +6163,16 @@ fn block_feedback_with_prior(
             );
         }
     }
-    let plans = display_plans(planned, offers, &reasons, Some(registry), target);
+    let plans = display_plans(planned, offers, &reasons, registry, target);
     let display = RemedyDisplay { reasons, plans };
     if !no_continuation
         && presentation.supports_delegation
-        && let Some(advice) = planned.fork_advice
+        && let Some(advice) = &planned.fork_advice
     {
         let is_below_floor = matches!(
             advice,
             ForkAdvice::Narrowing {
-                standing: FloorStanding::Below,
+                standing: FloorStanding::Below { .. },
                 ..
             }
         );
@@ -5640,7 +6183,7 @@ fn block_feedback_with_prior(
             lines.push(fork_heading(advice).to_string());
             lines.push(format!(
                 "  {}",
-                fork_advice_text(advice, remedies_required, sanitizer_offered).replace('\n', "\n  ")
+                fork_advice_text(advice, chain, remedies_required, sanitizer_offered).replace('\n', "\n  ")
             ));
         }
     }
@@ -5666,7 +6209,7 @@ fn report_text(yell: &str) -> String {
     )
 }
 
-fn fork_heading(advice: ForkAdvice) -> &'static str {
+fn fork_heading(advice: &ForkAdvice) -> &'static str {
     match advice {
         ForkAdvice::SameLabel => "Alternative:",
         ForkAdvice::Narrowing {
@@ -5678,7 +6221,7 @@ fn fork_heading(advice: ForkAdvice) -> &'static str {
             ..
         } => "Delegation:",
         ForkAdvice::Narrowing {
-            standing: FloorStanding::Below,
+            standing: FloorStanding::Below { .. },
             ..
         } => "Refused by the parent's declaration:",
     }
@@ -5695,7 +6238,12 @@ fn output_sanitizer_offered(planned: &PlannedBlock, offers: &[(OfferId, PlanId)]
 }
 
 /// Guidance text for delegating blocked work to a subagent.
-fn fork_advice_text(advice: ForkAdvice, remedies_required: bool, sanitizer_offered: bool) -> String {
+fn fork_advice_text(
+    advice: &ForkAdvice,
+    chain: &TrustChain,
+    remedies_required: bool,
+    sanitizer_offered: bool,
+) -> String {
     let ForkAdvice::Narrowing {
         standing,
         sanitized_return,
@@ -5734,14 +6282,23 @@ fn fork_advice_text(advice: ForkAdvice, remedies_required: bool, sanitizer_offer
              message if no return is needed."
                 .to_string()
         }
-        (FloorStanding::Below, true) => format!(
-            "{raw_refused} Without an output sanitizer, delegate {delegated} to a subagent with a return sanitizer or \
-             no return."
-        ),
-        (FloorStanding::Below, false) => format!(
-            "{raw_refused} If no answer is needed, delegate to a subagent with no return, or tell the parent it needs \
-             a lower floor or no return."
-        ),
+        (FloorStanding::Below { redeclare }, true) => {
+            let mut text = format!(
+                "{raw_refused} Without an output sanitizer, delegate {delegated} to a subagent with a return \
+                 sanitizer or no return."
+            );
+            if let Some(label) = redeclare.as_ref().and_then(|label| exact_label_spelling(chain, label)) {
+                text.push_str(&format!(" Or tell the parent to re-declare with label {label}."));
+            }
+            text
+        }
+        (FloorStanding::Below { redeclare }, false) => {
+            let ask = match redeclare.as_ref().and_then(|label| exact_label_spelling(chain, label)) {
+                Some(label) => format!("tell the parent to re-declare with label {label}, or no return"),
+                None => "tell the parent it needs a lower floor or no return".to_string(),
+            };
+            format!("{raw_refused} If no answer is needed, delegate to a subagent with no return, or {ask}.")
+        }
     }
 }
 
@@ -5758,9 +6315,9 @@ mod tests {
 
     use super::{
         AnnotationNeed, BARE_CONTROL_TOOL, EngineEvent, EngineRefusal, EngineView, ExternalEvidence, ExternalRequest,
-        Next, NoAnswer, OfferId, OfferNonce, Presentation, ProposedCall, Resolution, RetryHint, ReturnBounds,
-        RuntimeEngine, SanitizerSubject, TrajectoryId, audience_wire, block_feedback, remedy_instruction, remedy_lines,
-        terminal_safe, unobtained,
+        Next, NoAnswer, OfferId, OfferNonce, Presentation, PriorGuidance, ProposedCall, Resolution, RetryHint,
+        ReturnBounds, RuntimeEngine, SanitizerSubject, TrajectoryId, audience_wire, block_feedback, remedy_instruction,
+        remedy_lines, terminal_safe, unobtained,
     };
     use crate::api::{EmbeddedPresentationOptions, ToolNaming, ToolOutcome};
     use crate::consult::{AnnotationAnswer, AnswerDelta, HistoryEntry, SanitizerPoint, ToolNameAuthor};
@@ -5778,7 +6335,7 @@ mod tests {
         use crate::events::NoAnswerClass;
         let failed = |reasons: &[NoAnswerClass]| {
             let failed: Vec<NoAnswer> = reasons.iter().map(|reason| NoAnswer::of("slack", *reason)).collect();
-            unobtained(&failed)
+            unobtained(&failed).map(|fact| fact.retry())
         };
         let unavailable = NoAnswerClass::NonSuccess { status: 503 };
         for (reasons, retry) in [
@@ -5805,6 +6362,19 @@ mod tests {
         ] {
             assert_eq!(failed(&reasons), retry, "{reasons:?}");
         }
+        // The refusal names the source whose failure set the hint.
+        let failed = [
+            NoAnswer::of("slack", unavailable),
+            NoAnswer::of("hr", NoAnswerClass::Unregistered),
+            NoAnswer::of("mail", NoAnswerClass::Timeout),
+        ];
+        assert_eq!(
+            unobtained(&failed),
+            Some(crate::events::Unobtained::AudienceSource {
+                name: "hr".to_string(),
+                class: NoAnswerClass::Unregistered,
+            })
+        );
     }
 
     #[test]
@@ -5813,6 +6383,7 @@ mod tests {
         use appa_engine::label::Label;
 
         let below = |steps: Vec<RemedyStep>| PlannedBlock {
+            unanswerable: Vec::new(),
             raw: RawBlock {
                 requirement_gaps: vec![],
                 narrowing: Some(Narrowing {
@@ -5826,7 +6397,7 @@ mod tests {
                 required: vec![],
             })],
             fork_advice: Some(super::ForkAdvice::Narrowing {
-                standing: super::FloorStanding::Below,
+                standing: super::FloorStanding::Below { redeclare: None },
                 sanitized_return: false,
                 preserving_output: false,
             }),
@@ -5842,22 +6413,23 @@ mod tests {
             "an unoffered plan is not under Continue"
         );
         assert!(!super::output_sanitizer_offered(&withheld, &offers));
+        let policy = appa_policy::Config::from_toml_str("version = 2").expect("the policy compiles");
+        let chain = policy.engine().registry().trust_chain();
         for sanitized_return in [false, true] {
             let advice = super::ForkAdvice::Narrowing {
-                standing: super::FloorStanding::Below,
+                standing: super::FloorStanding::Below { redeclare: None },
                 sanitized_return,
                 preserving_output: false,
             };
             assert_ne!(
-                super::fork_advice_text(advice, false, true),
-                super::fork_advice_text(advice, false, false)
+                super::fork_advice_text(&advice, chain, false, true),
+                super::fork_advice_text(&advice, chain, false, false)
             );
         }
 
-        let policy = appa_policy::Config::from_toml_str("version = 2").expect("the policy compiles");
         let advice_in = |block: &PlannedBlock, sanitizer_offered: bool| {
-            let advice = block.fork_advice.expect("the block advises a fork");
-            assert_eq!(super::fork_heading(advice), "Refused by the parent's declaration:");
+            let advice = block.fork_advice.clone().expect("the block advises a fork");
+            assert_eq!(super::fork_heading(&advice), "Refused by the parent's declaration:");
             let text = block_feedback(
                 block,
                 &offers,
@@ -5865,14 +6437,16 @@ mod tests {
                 &ReturnBounds {
                     label: Label::top(),
                     lowest: Trust::new(0),
+                    lowest_self: None,
                 },
                 ToolNaming::AsAuthored,
                 "read",
                 None,
                 &EmbeddedPresentationOptions::default(),
+                PriorGuidance::default(),
             )
             .text;
-            let advice = super::fork_advice_text(advice, false, sanitizer_offered);
+            let advice = super::fork_advice_text(&advice, chain, false, sanitizer_offered);
             text.contains(&format!("  {}", advice.replace('\n', "\n  ")))
         };
         for (block, offered) in [(&sanitized, true), (&withheld, false)] {
@@ -5937,11 +6511,12 @@ mod tests {
         };
         let policy = appa_policy::Config::from_toml_str("version = 2").expect("the policy compiles");
         let note = "An output sanitizer above can admit this result without changing this session's label";
-        for (standing, noted) in [(Unbound, true), (Within, true), (Below, false)] {
+        for (standing, noted) in [(Unbound, true), (Within, true), (Below { redeclare: None }, false)] {
             for preserving_output in [false, true] {
                 // The note serves a model that cannot delegate as much as one that can.
                 for supports_delegation in [false, true] {
                     let planned = PlannedBlock {
+                        unanswerable: Vec::new(),
                         raw: RawBlock {
                             requirement_gaps: vec![],
                             narrowing: Some(narrowing.clone()),
@@ -5952,7 +6527,7 @@ mod tests {
                             required: vec![],
                         })],
                         fork_advice: Some(super::ForkAdvice::Narrowing {
-                            standing,
+                            standing: standing.clone(),
                             sanitized_return: false,
                             preserving_output,
                         }),
@@ -5965,6 +6540,7 @@ mod tests {
                         &ReturnBounds {
                             label: Label::top(),
                             lowest: Trust::new(0),
+                            lowest_self: None,
                         },
                         ToolNaming::AsAuthored,
                         "read",
@@ -5973,6 +6549,7 @@ mod tests {
                             supports_delegation,
                             ..EmbeddedPresentationOptions::default()
                         },
+                        PriorGuidance::default(),
                     )
                     .text;
                     assert_eq!(
@@ -5988,7 +6565,7 @@ mod tests {
 
     #[test]
     fn subsequent_blocks_in_a_trajectory_omit_repeated_static_guidance() {
-        use super::{FloorStanding, PriorGuidance, block_feedback_with_prior};
+        use super::FloorStanding;
         use appa_engine::check::Narrowing;
         use appa_engine::label::Label;
 
@@ -5997,6 +6574,7 @@ mod tests {
             to: Label::new(Trust::new(2), restricted(&["alice"])),
         };
         let planned = PlannedBlock {
+            unanswerable: Vec::new(),
             raw: RawBlock {
                 requirement_gaps: vec![],
                 narrowing: Some(narrowing.clone()),
@@ -6028,8 +6606,9 @@ mod tests {
         let bounds = ReturnBounds {
             label: Label::top(),
             lowest: Trust::new(0),
+            lowest_self: None,
         };
-        let first = block_feedback_with_prior(
+        let first = block_feedback(
             &planned,
             &offers,
             policy.engine().registry(),
@@ -6041,7 +6620,7 @@ mod tests {
             PriorGuidance::default(),
         )
         .text;
-        let repeat = block_feedback_with_prior(
+        let repeat = block_feedback(
             &planned,
             &offers,
             policy.engine().registry(),
@@ -6149,6 +6728,7 @@ mod tests {
             .handle(
                 &view,
                 super::CoreEvent::Proposals(super::ProposalBatch {
+                    occurrence: None,
                     id: id.clone(),
                     trajectory: trajectory.clone(),
                     provider_results: vec![],
@@ -6183,12 +6763,17 @@ mod tests {
             cwd: None,
         };
         let presentation = EmbeddedPresentationOptions::default();
+        let replay = super::ReplayProposal {
+            batch: id.clone(),
+            position: 0,
+            dispatch: Some(released[0].dispatch.clone()),
+        };
         let replayed = engine
             .replay_response(
                 &view,
                 &trajectory,
                 &call,
-                &id,
+                &replay,
                 None,
                 &OfferNonce([2; 32]),
                 &presentation,
@@ -6209,7 +6794,7 @@ mod tests {
                     &view,
                     &trajectory,
                     &changed,
-                    &id,
+                    &replay,
                     None,
                     &OfferNonce([3; 32]),
                     &presentation
@@ -6267,6 +6852,7 @@ mod tests {
                     view,
                     &trajectory,
                     EngineEvent::ModelResponse {
+                        occurrence: None,
                         call: call.clone(),
                         evidence,
                         entropy: OfferNonce([7u8; 32]),
@@ -6548,6 +7134,7 @@ mod tests {
 
     #[test]
     fn remedies_pair_each_plan_with_its_own_offer() {
+        let policy = appa_policy::Config::from_toml_str("version = 2").expect("the policy compiles");
         let plan = |id: u32| ExecutableRemedyPlan {
             id: PlanId::new(id),
             steps: vec![RemedyStep::Authorize(appa_engine::names::AuthorityName::new(format!(
@@ -6556,6 +7143,7 @@ mod tests {
             required: vec![],
         };
         let planned = PlannedBlock {
+            unanswerable: Vec::new(),
             raw: appa_engine::check::RawBlock {
                 requirement_gaps: vec![],
                 narrowing: None,
@@ -6575,6 +7163,7 @@ mod tests {
         let spelling = super::ReturnSpelling {
             floor: "{}".to_string(),
             lowest_trust_floor: None,
+            lowest_self_floor: None,
             ranks: None,
         };
         assert_eq!(
@@ -6585,7 +7174,7 @@ mod tests {
                 &TrustChain::new(Vec::new()),
                 ToolNaming::AsAuthored,
                 super::RemedyRenderContext {
-                    registry: None,
+                    registry: policy.engine().registry(),
                     target: "tool",
                     presentation: &EmbeddedPresentationOptions::default(),
                 },
@@ -6596,7 +7185,7 @@ mod tests {
                     &offers[1].0,
                     &spelling,
                     BARE_CONTROL_TOOL,
-                    None,
+                    policy.engine().registry(),
                     "tool",
                     false
                 ),
@@ -6605,7 +7194,7 @@ mod tests {
                     &offers[0].0,
                     &spelling,
                     BARE_CONTROL_TOOL,
-                    None,
+                    policy.engine().registry(),
                     "tool",
                     false
                 ),
@@ -6639,10 +7228,11 @@ mod tests {
             &super::ReturnSpelling {
                 floor: "{}".to_string(),
                 lowest_trust_floor: None,
+                lowest_self_floor: None,
                 ranks: None,
             },
             BARE_CONTROL_TOOL,
-            Some(policy.engine().registry()),
+            policy.engine().registry(),
             "shell",
             false,
         );
@@ -6657,12 +7247,14 @@ mod tests {
     /// identity the contract is keyed on.
     #[test]
     fn a_redispatch_line_names_the_tool_the_host_dispatches() {
+        let policy = appa_policy::Config::from_toml_str("version = 2").expect("the policy compiles");
         let redispatch = appa_engine::plan::RedispatchPlan::new(
             appa_engine::value::ToolName::new("host/claude-code/Bash"),
             vec![Gap::Prior(EffectKind::new("reviewed"))],
         )
         .expect("a prior gap is one of the redispatch shapes");
         let planned = PlannedBlock {
+            unanswerable: Vec::new(),
             raw: RawBlock {
                 requirement_gaps: vec![],
                 narrowing: None,
@@ -6674,6 +7266,7 @@ mod tests {
         let spelling = super::ReturnSpelling {
             floor: "{}".to_string(),
             lowest_trust_floor: None,
+            lowest_self_floor: None,
             ranks: None,
         };
         let lines = |naming| {
@@ -6684,7 +7277,7 @@ mod tests {
                 &TrustChain::new(Vec::new()),
                 naming,
                 super::RemedyRenderContext {
-                    registry: None,
+                    registry: policy.engine().registry(),
                     target: "tool",
                     presentation: &EmbeddedPresentationOptions::default(),
                 },
@@ -6707,6 +7300,7 @@ mod tests {
     /// bare name it serves the tool under.
     #[test]
     fn remedy_feedback_names_the_control_tool_the_host_dispatches() {
+        let policy = appa_policy::Config::from_toml_str("version = 2").expect("the policy compiles");
         let claude_code = ToolNaming::Canonical {
             adapter: appa_adapter_claude_code::adapter(),
         };
@@ -6719,6 +7313,7 @@ mod tests {
             required: vec![],
         };
         let planned = PlannedBlock {
+            unanswerable: Vec::new(),
             raw: RawBlock {
                 requirement_gaps: vec![],
                 narrowing: None,
@@ -6731,6 +7326,7 @@ mod tests {
         let spelling = super::ReturnSpelling {
             floor: "{}".to_string(),
             lowest_trust_floor: None,
+            lowest_self_floor: None,
             ranks: None,
         };
         let blocked = |naming| {
@@ -6741,7 +7337,7 @@ mod tests {
                 &TrustChain::new(Vec::new()),
                 naming,
                 super::RemedyRenderContext {
-                    registry: None,
+                    registry: policy.engine().registry(),
                     target: "tool",
                     presentation: &EmbeddedPresentationOptions::default(),
                 },
@@ -6795,6 +7391,28 @@ mod tests {
         TrustChain::new(vec!["suspicious".to_string(), "trusted".to_string()])
     }
 
+    /// A label is spelled exactly only where its audience parses back as written: nobody, an
+    /// intersection, or an entry quoting would alter has no exact spelling.
+    #[test]
+    fn an_exact_label_spelling_names_only_audiences_that_parse_back() {
+        use appa_engine::label::{Audience, ChainAudience, Label};
+        let chain = suspicious_trusted();
+        let exact = |audience: Audience| super::exact_label_spelling(&chain, &Label::new(Trust::new(0), audience));
+        assert_eq!(
+            exact(audience_of(ChainAudience::Self_)).as_deref(),
+            Some("{trust: \"suspicious\", audience: [\"self\"]}")
+        );
+        assert_eq!(exact(Audience::nobody()), None);
+        let clause = |chain: Option<ChainAudience>, readers: &[&str]| {
+            appa_engine::label::Clause::new(chain, [], readers.iter().map(|reader| ReaderId::new(*reader)))
+                .expect("a literal reader")
+        };
+        let intersection = Audience::of_clauses([clause(Some(ChainAudience::Internal), &[]), clause(None, &["alice"])]);
+        assert_eq!(exact(intersection), None);
+        assert_eq!(exact(restricted(&["al\"ice"])), None);
+        assert_eq!(exact(restricted(&["al\u{1b}ice"])), None);
+    }
+
     /// The strict floor is this session's label. The lower-trust floor keeps its audience
     /// and takes the lowest trust a return may carry; it is absent where that trust is this
     /// session's own.
@@ -6834,7 +7452,14 @@ mod tests {
                 None,
             ),
         ] {
-            let spelling = super::ReturnSpelling::of(&chain, &ReturnBounds { label, lowest });
+            let spelling = super::ReturnSpelling::of(
+                &chain,
+                &ReturnBounds {
+                    label,
+                    lowest,
+                    lowest_self: None,
+                },
+            );
             assert_eq!(spelling.floor, floor);
             assert_eq!(spelling.lowest_trust_floor.as_deref(), lowest_trust_floor);
             assert_eq!(spelling.ranks.as_deref(), ranks);
@@ -6843,6 +7468,7 @@ mod tests {
 
     #[test]
     fn a_declaration_renders_a_ready_call_and_a_gap_plan_says_it_asks_for_approval() {
+        let policy = appa_policy::Config::from_toml_str("version = 2").expect("the policy compiles");
         let spelling = super::ReturnSpelling::of(
             &suspicious_trusted(),
             &ReturnBounds {
@@ -6851,6 +7477,7 @@ mod tests {
                     audience_of(appa_engine::label::ChainAudience::Self_),
                 ),
                 lowest: Trust::new(0),
+                lowest_self: None,
             },
         );
         assert_eq!(spelling.ranks, None, "a session at the lowest trust cannot lower it");
@@ -6860,7 +7487,7 @@ mod tests {
                 &OfferId("0123456789abcdef".to_string()),
                 &spelling,
                 "approve_remedy",
-                None,
+                policy.engine().registry(),
                 "subagent",
                 display,
             )
@@ -6930,6 +7557,7 @@ mod tests {
         for (to, change) in cases {
             for (include_display_plan, required) in [(false, false), (false, true), (true, false), (true, true)] {
                 let planned = PlannedBlock {
+                    unanswerable: Vec::new(),
                     raw: RawBlock {
                         requirement_gaps: vec![],
                         narrowing: Some(Narrowing {
@@ -6968,11 +7596,13 @@ mod tests {
                     &ReturnBounds {
                         label: appa_engine::label::Label::top(),
                         lowest: Trust::new(0),
+                        lowest_self: None,
                     },
                     ToolNaming::AsAuthored,
                     "send_mail",
                     None,
                     &options,
+                    PriorGuidance::default(),
                 );
                 let label = if required {
                     format!("Submit this call for approval; once approved, {change} for the rest of this session")
@@ -7017,6 +7647,7 @@ mod tests {
             })
         };
         let planned = PlannedBlock {
+            unanswerable: Vec::new(),
             raw: RawBlock {
                 requirement_gaps: vec![],
                 narrowing: Some(narrowing.clone()),
@@ -7052,11 +7683,13 @@ mod tests {
             &ReturnBounds {
                 label: Label::top(),
                 lowest: Trust::new(0),
+                lowest_self: None,
             },
             ToolNaming::AsAuthored,
             "send_mail",
             None,
             &EmbeddedPresentationOptions::default(),
+            PriorGuidance::default(),
         )
         .text;
 
@@ -7121,45 +7754,6 @@ mod tests {
     }
 
     #[test]
-    fn only_a_plan_accepting_the_narrowing_reviews_its_impact_in_the_hosts_spelling() {
-        use crate::consult::ReviewedNarrowing;
-        use appa_engine::check::Narrowing;
-        use appa_engine::label::Label;
-        use appa_engine::plan::NarrowingImpact;
-
-        let plan = |step| ExecutableRemedyPlan {
-            id: PlanId::new(1),
-            steps: vec![step],
-            required: vec![],
-        };
-        let accepts = plan(RemedyStep::Accept(Narrowing {
-            from: Label::new(Trust::new(2), Audience::public()),
-            to: Label::new(Trust::new(0), Audience::public()),
-        }));
-        let sanitizes = plan(RemedyStep::Sanitize(SanitizerName::new("strip")));
-        let impact = NarrowingImpact {
-            sign_off: vec![ToolName::new("host/claude-code/Bash")],
-            blocked: vec![ToolName::new("send\nmail")],
-            recipient_checked: vec![],
-            per_call: vec![ToolName::new("*")],
-        };
-        let naming = ToolNaming::Canonical {
-            adapter: appa_adapter_claude_code::adapter(),
-        };
-        assert_eq!(
-            super::reviewed_narrowing(&accepts, Some(&impact), naming),
-            Some(ReviewedNarrowing::Judged {
-                blocked: vec!["send\u{FFFD}mail".to_string()],
-                sign_off: vec!["Bash".to_string()],
-                recipient_checked: vec![],
-                per_call: true,
-            })
-        );
-        assert_eq!(super::reviewed_narrowing(&sanitizes, Some(&impact), naming), None);
-        assert_eq!(super::reviewed_narrowing(&accepts, None, naming), None);
-    }
-
-    #[test]
     fn a_narrowing_impact_adds_a_reason_per_part() {
         use appa_engine::check::Narrowing;
         use appa_engine::label::{Audience, Label};
@@ -7168,6 +7762,7 @@ mod tests {
         let policy = appa_policy::Config::from_toml_str("version = 2").expect("the policy compiles");
         let reasons = |narrowing_impact| {
             let planned = PlannedBlock {
+                unanswerable: Vec::new(),
                 raw: RawBlock {
                     requirement_gaps: vec![],
                     narrowing: Some(Narrowing {
@@ -7199,11 +7794,13 @@ mod tests {
                 &ReturnBounds {
                     label: Label::top(),
                     lowest: Trust::new(0),
+                    lowest_self: None,
                 },
                 ToolNaming::AsAuthored,
                 "send_mail",
                 None,
                 &options,
+                PriorGuidance::default(),
             )
             .display
             .reasons
@@ -7217,6 +7814,7 @@ mod tests {
         };
         let impact_with = |sign_off: &[&str], blocked: &[&str], recipient_checked: &[&str], per_call: &[&str]| {
             Some(NarrowingImpact {
+                unanswerable: Vec::new(),
                 sign_off: names(sign_off),
                 blocked: names(blocked),
                 recipient_checked: names(recipient_checked),
@@ -7262,6 +7860,7 @@ mod tests {
             yell_tool: None,
         };
         let planned = PlannedBlock {
+            unanswerable: Vec::new(),
             raw: RawBlock {
                 requirement_gaps: vec![],
                 narrowing: None,
@@ -7285,11 +7884,13 @@ mod tests {
             &ReturnBounds {
                 label: appa_engine::label::Label::top(),
                 lowest: Trust::new(0),
+                lowest_self: None,
             },
             ToolNaming::AsAuthored,
             "tool",
             None,
             &options,
+            PriorGuidance::default(),
         );
         assert!(feedback.text.contains("approve_remedy(offer_id"));
         assert!(feedback.text.contains("plan: \"Submit for approval\""));
@@ -7310,6 +7911,7 @@ mod tests {
     #[test]
     fn a_host_reporting_tool_ends_the_block_with_a_report_section() {
         let planned = PlannedBlock {
+            unanswerable: Vec::new(),
             raw: RawBlock {
                 requirement_gaps: vec![],
                 narrowing: None,
@@ -7327,6 +7929,7 @@ mod tests {
                 &ReturnBounds {
                     label: appa_engine::label::Label::top(),
                     lowest: Trust::new(0),
+                    lowest_self: None,
                 },
                 ToolNaming::AsAuthored,
                 "tool",
@@ -7335,6 +7938,7 @@ mod tests {
                     yell_tool: yell_tool.map(str::to_string),
                     ..EmbeddedPresentationOptions::default()
                 },
+                PriorGuidance::default(),
             )
             .text
         };
@@ -7347,6 +7951,156 @@ mod tests {
             "the Report section comes last and names the host's spelling: {reporting}"
         );
         assert!(!render(None).contains("Report:"));
+    }
+
+    fn logging_first() -> RemedyPlan {
+        RemedyPlan::Redispatch(
+            appa_engine::plan::RedispatchPlan::new(ToolName::new("log"), vec![Gap::Prior(EffectKind::new("logged"))])
+                .expect("a prior gap is one of the redispatch shapes"),
+        )
+    }
+
+    /// A block nothing the agent does can lift names no reason, to the agent or a person watching.
+    #[test]
+    fn a_block_with_no_remedy_names_no_reason() {
+        let policy = appa_policy::Config::from_toml_str("version = 2").expect("the policy compiles");
+        let planned = PlannedBlock {
+            unanswerable: vec![appa_engine::label::ChainAudience::Internal],
+            raw: RawBlock {
+                requirement_gaps: vec![Gap::Attention(MarkName::new("blocked"))],
+                narrowing: None,
+            },
+            plans: vec![],
+            fork_advice: Some(super::ForkAdvice::SameLabel),
+            narrowing_impact: None,
+        };
+        let rendered = block_feedback(
+            &planned,
+            &[],
+            policy.engine().registry(),
+            &ReturnBounds {
+                label: appa_engine::label::Label::top(),
+                lowest: Trust::new(0),
+                lowest_self: None,
+            },
+            ToolNaming::AsAuthored,
+            "deploy",
+            None,
+            &EmbeddedPresentationOptions::default(),
+            PriorGuidance::default(),
+        );
+        assert_eq!(
+            rendered.text,
+            "[appa] Blocked: deploy cannot run.\n\nPolicy does not allow this call in this session, and there is no way \
+             to unblock it here. Do not retry it or try to work around it. Tell the user this action was blocked by \
+             policy, and continue with any permitted work."
+        );
+        assert_eq!(
+            rendered.display,
+            super::RemedyDisplay {
+                reasons: Vec::new(),
+                plans: Vec::new()
+            }
+        );
+    }
+
+    const TRUST_CHAIN: &str = "version = 2\ntrust_chain = [\"untrusted\", \"vendor\", \"internal\"]\n";
+
+    /// The runtime serving [`TRUST_CHAIN`], kept beside the directory its store lives in.
+    fn chained_runtime() -> (tempfile::TempDir, crate::api::Runtime) {
+        let config = crate::config::Config::hosted(
+            &format!("[policy]\n{TRUST_CHAIN}"),
+            crate::config::HostDefaults::new(std::time::Duration::from_secs(30), 65_536),
+            |_| None,
+        )
+        .expect("the hosted document validates");
+        let dir = tempfile::tempdir().expect("a temp dir is creatable");
+        let runtime = crate::api::Runtime::open(config, dir.path().join("appa.db"), None).expect("the runtime opens");
+        (dir, runtime)
+    }
+
+    /// A recorded cause renders to exactly the reasons the same block lists under "Why:" when a
+    /// remedy exists, for every gap kind, a narrowing and an unanswerable level.
+    #[test]
+    fn a_no_remedy_cause_gives_the_reasons_a_remedied_block_lists() {
+        use appa_engine::label::{ChainAudience, Label};
+        let policy = appa_policy::Config::from_toml_str(TRUST_CHAIN).expect("the policy compiles");
+        let (_dir, runtime) = chained_runtime();
+        let cause = crate::api::NoRemedy {
+            tool: "deploy".to_string(),
+            gaps: vec![
+                Gap::Attention(MarkName::new("blocked")),
+                Gap::TrustFloor {
+                    required: Trust::new(2),
+                    actual: Trust::new(0),
+                },
+                Gap::Includes {
+                    recipients: DeclaredAudience::restricted([ReaderId::new("alice")]),
+                },
+                Gap::Prior(EffectKind::new("logged")),
+                Gap::NoPrior(EffectKind::new("sent")),
+            ],
+            narrowing: Some(appa_engine::check::Narrowing {
+                from: Label::new(Trust::new(2), Audience::public()),
+                to: Label::new(Trust::new(1), restricted(&["alice", "bob"])),
+            }),
+            unanswerable: vec![ChainAudience::Internal],
+        };
+        let planned = PlannedBlock {
+            unanswerable: cause.unanswerable.clone(),
+            raw: RawBlock {
+                requirement_gaps: cause.gaps.clone(),
+                narrowing: cause.narrowing.clone(),
+            },
+            plans: vec![logging_first()],
+            fork_advice: None,
+            narrowing_impact: None,
+        };
+        let remedied = block_feedback(
+            &planned,
+            &[],
+            policy.engine().registry(),
+            &ReturnBounds {
+                label: Label::top(),
+                lowest: Trust::new(0),
+                lowest_self: None,
+            },
+            ToolNaming::AsAuthored,
+            "deploy",
+            None,
+            &EmbeddedPresentationOptions::default(),
+            PriorGuidance::default(),
+        );
+
+        let reasons = runtime.no_remedy_reasons(&cause);
+        assert_eq!(reasons, remedied.display.reasons);
+        // One line per gap, the level, and the narrowing's trust and audience change.
+        assert_eq!(reasons.len(), 8, "{reasons:?}");
+    }
+
+    /// Literal readers in a gap or a narrowing are counted, never named.
+    #[test]
+    fn a_no_remedy_cause_names_no_literal_reader() {
+        use appa_engine::label::Label;
+        let (_dir, runtime) = chained_runtime();
+        let readers = ["alice@corp.example", "bob@corp.example"];
+        let cause = crate::api::NoRemedy {
+            tool: "send_mail".to_string(),
+            gaps: vec![Gap::Includes {
+                recipients: DeclaredAudience::restricted(readers.map(ReaderId::new)),
+            }],
+            narrowing: Some(appa_engine::check::Narrowing {
+                from: Label::new(Trust::new(2), restricted(&readers)),
+                to: Label::new(Trust::new(2), restricted(&readers[..1])),
+            }),
+            unanswerable: Vec::new(),
+        };
+
+        let reasons = runtime.no_remedy_reasons(&cause);
+        assert_eq!(reasons.len(), 2, "{reasons:?}");
+        for reader in readers {
+            assert!(reasons.iter().all(|reason| !reason.contains(reader)), "{reasons:?}");
+        }
     }
 
     #[test]
@@ -7369,16 +8123,19 @@ mod tests {
             ))
             .expect("the authority policy compiles");
             let planned = PlannedBlock {
+                unanswerable: Vec::new(),
                 raw: RawBlock {
                     requirement_gaps: vec![
                         Gap::Includes {
                             recipients: DeclaredAudience::Public,
                         },
                         Gap::Attention(MarkName::new("hitl")),
+                        Gap::Prior(EffectKind::new("logged")),
                     ],
                     narrowing: None,
                 },
-                plans: vec![],
+                // A remedy keeps the reasons listed.
+                plans: vec![logging_first()],
                 fork_advice: None,
                 narrowing_impact: None,
             };
@@ -7389,11 +8146,13 @@ mod tests {
                 &ReturnBounds {
                     label: appa_engine::label::Label::top(),
                     lowest: Trust::new(0),
+                    lowest_self: None,
                 },
                 ToolNaming::AsAuthored,
                 "tool",
                 None,
                 &EmbeddedPresentationOptions::default(),
+                PriorGuidance::default(),
             )
         };
         let diagnostic = "Fresh review is configured for this call, but no authority can review the required expansion to the public audience.";
@@ -7412,11 +8171,13 @@ mod tests {
         let policy = appa_policy::Config::from_toml_str("version = 2").expect("the policy compiles");
         let reasons = |recipients: DeclaredAudience| {
             let planned = PlannedBlock {
+                unanswerable: Vec::new(),
                 raw: RawBlock {
                     requirement_gaps: vec![Gap::Includes { recipients }],
                     narrowing: None,
                 },
-                plans: vec![],
+                // A remedy keeps the reasons listed.
+                plans: vec![logging_first()],
                 fork_advice: None,
                 narrowing_impact: None,
             };
@@ -7427,16 +8188,18 @@ mod tests {
                 &ReturnBounds {
                     label: appa_engine::label::Label::top(),
                     lowest: Trust::new(0),
+                    lowest_self: None,
                 },
                 ToolNaming::AsAuthored,
                 "tool",
                 None,
                 &EmbeddedPresentationOptions::default(),
+                PriorGuidance::default(),
             )
-            .text
-            .lines()
-            .filter(|line| line.starts_with("  - "))
-            .map(str::to_string)
+            .display
+            .reasons
+            .iter()
+            .map(|reason| format!("  - {reason}"))
             .collect::<Vec<_>>()
         };
         let readers = |ids: &[&str]| DeclaredAudience::restricted(ids.iter().map(|id| ReaderId::new(*id)));

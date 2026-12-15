@@ -642,7 +642,6 @@ impl Engine {
                 None => Ok(OfferConsult::Authorities {
                     call: self.offer_call(&views, recorded),
                     required: recorded.plan.required.clone(),
-                    narrowing: recorded.plan.narrowing().cloned(),
                 }),
             },
             // No stage stands on a return: it crosses at the child's stop or is refused there.
@@ -697,20 +696,15 @@ impl Engine {
             .cloned()
     }
 
-    /// Does the block this batch's denial surfaced still stand at its recorded basis? Only
-    /// while it does is a repeat of the denied call answered from the record; once the state
-    /// has moved — a remedy executed, a sibling admitted — the repeat is a fresh proposal.
-    pub fn denial_stands(&self, view: &EngineView, batch: &ProposalBatchId) -> bool {
-        let family = view.projection().view(view.family());
-        let Some(decided) = family.decided_batch(batch) else {
-            return false;
-        };
-        let views = view.projection().view(&decided.trajectory);
-        let composing = ComposingBatch {
-            trajectory: &decided.trajectory,
-            id: batch,
-        };
-        (0..decided.proposals.len()).any(|position| views.pending_block(&composing.subject(position)).is_some())
+    /// The routes a single spawn could offer here, before a caller supplies a return
+    /// floor or a schema. The spawn's actual plans still decide what it can apply.
+    pub fn return_routes_ahead(&self, views: &Views) -> Vec<crate::fact::ReturnRoute> {
+        plan::return_options(
+            &self.registry,
+            &views.current_label(),
+            plan::floor_of(&self.registry, views).as_ref(),
+            crate::transition::SpawnKind::Single,
+        )
     }
 
     /// Would `policy` stand as this trajectory's return declaration now? The checks a declaration
@@ -753,6 +747,12 @@ impl Engine {
         plan::floor_of(&self.registry, views).map_or(crate::label::Trust::new(0), |floor| floor.lowest_trust())
     }
 
+    /// Does a return floor at `floor` stand at or above the floor this branch itself stands
+    /// under? A declaration below it is refused as [`plan::ReturnPolicyRefusal::FloorBelowOwn`].
+    pub fn within_own_floor(&self, views: &Views, floor: &crate::label::Label) -> bool {
+        plan::floor_of(&self.registry, views).is_none_or(|own| own.holds(floor))
+    }
+
     /// The return policy the fork `parent` prepared carries, before a child is bound to it: what
     /// the runtime tells the child at its start, read from the view that binds it.
     pub fn prepared_return_policy(
@@ -765,6 +765,20 @@ impl Engine {
             .views(parent)?
             .prepared_fork(fork)
             .map(|prepared| prepared.return_policy.clone())
+    }
+
+    /// The spawn kind (`Single` or `FanOut`) of the fork `parent` prepared, before or after
+    /// children bind to it.
+    pub fn prepared_spawn_kind(
+        &self,
+        view: &EngineView,
+        parent: &TrajectoryId,
+        fork: &crate::value::ForkId,
+    ) -> Option<crate::transition::SpawnKind> {
+        view.crossed_to(self)
+            .views(parent)?
+            .prepared_fork(fork)
+            .map(|prepared| prepared.kind)
     }
 
     /// The deferred returns `parent` owns, pending and settled: those of its direct children.
@@ -783,6 +797,17 @@ impl Engine {
                 },
             })
             .collect()
+    }
+
+    /// The spawn dispatch on `parent` that opened `child` (whether a single spawn fork or a
+    /// member fork of a fan-out spawn).
+    pub fn child_spawn_dispatch(
+        &self,
+        view: &EngineView,
+        parent: &TrajectoryId,
+        child: &TrajectoryId,
+    ) -> Option<DispatchId> {
+        view.views(parent)?.fork_of(child).map(|fork| fork.dispatch().clone())
     }
 
     /// The value `child` crossed most recently: a stop or a spawn result repeating it replays
@@ -804,6 +829,27 @@ impl Engine {
         view.views(trajectory)?
             .offer(offer)
             .map(|recorded| recorded.plan.clone())
+    }
+
+    /// Of `offers` recorded on `trajectory`, each whose plan the runtime applies at its block
+    /// under `auto_apply` with rulings only by authorities `rules` accepts, in the given order.
+    pub fn auto_applied_plans(
+        &self,
+        view: &EngineView,
+        trajectory: &TrajectoryId,
+        offers: &[crate::value::OfferId],
+        auto_apply: appa_runtime_api::AutoApply,
+        rules: impl Fn(&AuthorityName) -> bool,
+    ) -> Vec<(crate::value::OfferId, plan::ExecutableRemedyPlan)> {
+        let Some(views) = view.views(trajectory) else {
+            return Vec::new();
+        };
+        let declared = plan::raw_floor(&views);
+        offers
+            .iter()
+            .filter_map(|offer| Some((*offer, views.offer(offer)?.plan.clone())))
+            .filter(|(_, plan)| plan.auto_applies(auto_apply, declared.as_ref(), &rules))
+            .collect()
     }
 
     /// Where one fork stands: never prepared, prepared and open for binding,
@@ -892,6 +938,47 @@ impl Engine {
         self.opening(trajectory, policy_file_key, Some(forked_from), principal, settings)
     }
 
+    /// Import the context of other trajectories into `trajectory`: one admitted value per source,
+    /// at the label read for it and with no body. Each distinct (source, label) pair is recorded
+    /// once, even while the trajectory's label already covers it: a later policy revision may
+    /// reorder the trust chain, and the fold it then rebuilds needs every captured label. A top
+    /// label restricts nothing under any chain and is not recorded. Importing the same pairs
+    /// again decides nothing and returns `None`. An import only narrows: it releases, offers and
+    /// approves nothing, and leaves the family's opening, a root fork's origin among it, as it was.
+    pub fn import_context(
+        &self,
+        view: &EngineView,
+        trajectory: &TrajectoryId,
+        sources: Vec<(crate::value::ImportSource, Label)>,
+    ) -> Result<Option<ValidatedFactBatch>, TransitionError> {
+        let view = &*self.current(view)?;
+        if !view.projection().is_opened(trajectory) {
+            return Err(TransitionError::UnopenedTrajectory);
+        }
+        let mut recorded: Vec<(crate::value::ImportSource, Label)> = Vec::new();
+        for (source, label) in sources {
+            if label != Label::top()
+                && !view.projection().has_imported(trajectory, &source, &label)
+                && !recorded.contains(&(source.clone(), label.clone()))
+            {
+                recorded.push((source, label));
+            }
+        }
+        if recorded.is_empty() {
+            return Ok(None);
+        }
+        let facts = recorded
+            .into_iter()
+            .map(|(source, label)| Fact::ValueAdmitted {
+                trajectory: trajectory.clone(),
+                value: LabeledValue::new(ValueBody::new(""), label),
+                provenance: Provenance::Imported { source },
+            })
+            .collect();
+        self.decided(view, crate::basis::DecidedAct::Import(trajectory.clone()), facts)
+            .map(Some)
+    }
+
     fn opening(
         &self,
         trajectory: &TrajectoryId,
@@ -963,6 +1050,7 @@ impl Engine {
             &self.registry,
             views,
             BlockedCall {
+                occurrence: None,
                 call,
                 contract: &contract,
                 raw,
@@ -1022,6 +1110,7 @@ impl Engine {
                 raw: &raw,
                 stage: &stage,
                 role,
+                occurrence: views.call_occurrence(subject),
             },
             &self.context(act),
         )?;
@@ -1305,10 +1394,7 @@ impl ActEvidence {
 /// missing ones come back as the runtime's ask. Planning under partial answers would silently
 /// drop plans; the ask keeps the menu complete and the consultation deterministic.
 fn require_atoms(act: &ActEvidence, atoms: impl IntoIterator<Item = SymbolicAtom>) -> Result<(), TransitionError> {
-    let mut needed: Vec<SymbolicAtom> = atoms
-        .into_iter()
-        .filter(|atom| !act.expansions.answered(atom))
-        .collect();
+    let mut needed: Vec<SymbolicAtom> = atoms.into_iter().filter(|atom| !act.expansions.settled(atom)).collect();
     if needed.is_empty() {
         return Ok(());
     }

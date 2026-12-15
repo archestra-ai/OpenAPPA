@@ -2,7 +2,7 @@
   "name": "appa-appencode-cli-smoke",
   "private": true,
   "dependencies": {
-    "@opencode/cli": "2.4.1"
+    "@opencode/cli": "2.4.3"
   },
   "trustedDependencies": ["@opencode/cli"]
 }

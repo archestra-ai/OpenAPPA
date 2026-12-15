@@ -50,6 +50,7 @@ pub enum NoAnswerReason {
         detail: Option<String>,
     },
     Timeout,
+    Saturated,
     Transport,
     Malformed,
     MalformedAnswer(String),
@@ -376,6 +377,7 @@ impl ExternalServices {
         let client = || {
             reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
+                .pool_idle_timeout(Duration::from_secs(30))
                 .timeout(config.timeout)
         };
         let http = client()
@@ -860,7 +862,8 @@ impl ExternalServices {
 }
 
 /// Wait for a permit of a consult gate until `deadline`, the same deadline the consult
-/// itself runs under; a gate saturated for the whole budget is a timeout.
+/// itself runs under. A gate saturated for the whole budget is told apart from a slow
+/// external, since the fix is the deployment's concurrency rather than the external.
 pub(crate) async fn acquire_within<'gate>(
     gate: &'gate tokio::sync::Semaphore,
     deadline: tokio::time::Instant,
@@ -871,7 +874,7 @@ pub(crate) async fn acquire_within<'gate>(
         Ok(permit) => Ok(permit.expect("a consult gate is never closed")),
         Err(_) => {
             tracing::warn!(name, "the {what} consult gate stayed saturated for the whole budget");
-            Err(NoAnswerReason::Timeout)
+            Err(NoAnswerReason::Saturated)
         }
     }
 }
@@ -1113,7 +1116,6 @@ mod tests {
                     tool: "send_message".to_string(),
                     arguments,
                     requirements: vec![],
-                    narrows: None,
                 },
             },
         }

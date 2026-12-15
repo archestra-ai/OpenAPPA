@@ -29,6 +29,7 @@ fn a_proposal_naming_a_provider_run_tool_is_malformed_at_every_fresh_entry_point
     let forged = vec![
         opened(&e),
         Fact::ProposalBatchDecided {
+            occurrence: None,
             trajectory: traj(),
             batch: crate::transition::ProposalBatchId::new("b1"),
             proposals: vec![proposed],
@@ -55,6 +56,7 @@ fn replay_refuses_a_released_tool_nothing_covers_and_a_forged_wildcard_record() 
         vec![
             opened(&e),
             Fact::ProposalBatchDecided {
+                occurrence: None,
                 trajectory: traj(),
                 batch: crate::transition::ProposalBatchId::new("b1"),
                 proposals: vec![proposal.clone()],
@@ -626,6 +628,7 @@ fn a_marked_spawn_prepares_its_fork_from_its_own_position() {
         .handle(
             &viewing(&e, &log),
             EngineEvent::ExecuteOffer(OfferExecution {
+                occurrence: None,
                 initiator: appa_runtime_api::Initiator::Agent,
                 trajectory: traj(),
                 offer,

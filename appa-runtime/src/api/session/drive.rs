@@ -85,6 +85,32 @@ pub(super) fn child_runs_on<'a>(
         )
 }
 
+/// Whether a single spawn whose child names it as `naming` waits behind the family's single
+/// spawns in flight: behind any of them when its child may name none, and behind one whose
+/// child may name none otherwise. The one rule a release and a held spawn's recheck both read.
+pub(in crate::api) fn single_spawn_waits(
+    engine: &crate::engine::RuntimeEngine,
+    view: &EngineView,
+    log: &appa_eventlog::Log,
+    naming: SpawnNaming,
+) -> bool {
+    let in_flight = engine.forks_in_flight(view);
+    match naming {
+        SpawnNaming::Unnamed => !in_flight.is_empty(),
+        SpawnNaming::Named if in_flight.is_empty() => false,
+        SpawnNaming::Named => {
+            // One pass over the host records, however many forks wait: a spawn the host gave
+            // no call id has no binding, and its child names it no more than an unnamed one's.
+            let named: std::collections::HashSet<&appa_engine::value::DispatchId> = log
+                .call_bindings()
+                .filter(|binding| binding.naming == SpawnNaming::Named)
+                .map(|binding| binding.dispatch)
+                .collect();
+            in_flight.iter().any(|fork| !named.contains(fork.dispatch()))
+        }
+    }
+}
+
 pub(super) const REPLAY_LIMIT: u32 = 8;
 
 /// What an append binds beside its facts: a proposal's host call id, the prompt a fan-out
@@ -92,6 +118,7 @@ pub(super) const REPLAY_LIMIT: u32 = 8;
 /// declaration ahead; or the declaration an approved remedy applies.
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct Opening<'a> {
+    calls: &'a [(String, ProposedCall)],
     call_id: Option<&'a str>,
     prompt: Option<&'a PromptKey>,
     spawn: Option<SpawnKind>,
@@ -105,6 +132,15 @@ pub(super) struct Opening<'a> {
 pub(super) type Took = std::sync::Mutex<Option<appa_eventlog::AheadAttempt>>;
 
 impl Opening<'_> {
+    /// How the child of the single spawn this proposal is names it; unnamed for every other
+    /// proposal and occasion.
+    fn naming(&self) -> SpawnNaming {
+        match self.spawn {
+            Some(SpawnKind::Single(naming)) => naming,
+            Some(SpawnKind::FanOut) | None => SpawnNaming::Unnamed,
+        }
+    }
+
     /// What this proposal's call already took, or its invocation reserved.
     fn recorded(&self, ahead: &AheadState, trajectory: &TrajectoryId) -> Option<appa_eventlog::AheadAttempt> {
         match (self.call_id, self.invocation) {
@@ -140,6 +176,8 @@ pub(super) enum Fit {
     Ended,
     /// No offer of the block declares the route the arguments ask for.
     Unfit,
+    /// The caller can correct the declaration or choose a different offer.
+    Invalid(String),
 }
 
 /// A judged host write's failure: the deriver's own refusal, or the store's.
@@ -183,6 +221,10 @@ pub(crate) struct Decided<'a> {
 }
 
 impl Session {
+    pub(in crate::api) fn open_fan_out_call_id(&self, prompt: &PromptKey) -> Result<Option<String>, EventError> {
+        self.with_view(|context| Ok(context.open_fan_out_binding(prompt).map(|(id, _)| id)))
+    }
+
     /// Read the family's log as it stands, without an event: the view under this event's
     /// deployment snapshot.
     pub(super) fn with_view<T>(
@@ -247,9 +289,21 @@ impl Session {
 }
 
 impl Decided<'_> {
-    /// A single spawn binds whichever child starts next, so one waits at a time. A fan-out
-    /// spawn's children bind by the prompt it was released under, so it waits only on another
-    /// fan-out of the same prompt. Answers the prompt a released fan-out binds.
+    pub(super) fn raw_return_floor(&self) -> bool {
+        matches!(
+            self.engine().return_policy_of(self.view, &self.session.trajectory),
+            Some(appa_engine::fact::ReturnPolicy::Crossing(
+                appa_engine::fact::CrossingReturn { sanitizer: None, .. }
+            ))
+        )
+    }
+
+    /// An unnamed single spawn binds whichever child starts naming no spawn, so it is released
+    /// only while no single spawn of the family waits for its child. A named one's child
+    /// presents its binding, so it waits beside other named spawns, but not beside an unnamed
+    /// one: that one's child would no longer be the only candidate. A fan-out spawn's children
+    /// bind by the prompt it was released under, so it waits only on another fan-out of the
+    /// same prompt. Answers the prompt a released fan-out binds.
     fn fan_out_gate(
         &self,
         facts: &[appa_engine::fact::Fact],
@@ -261,9 +315,7 @@ impl Decided<'_> {
             _ => None,
         });
         match (opens_dispatch, released) {
-            (true, Some(appa_engine::transition::SpawnKind::Single))
-                if !self.engine().forks_in_flight(self.view).is_empty() =>
-            {
+            (true, Some(appa_engine::transition::SpawnKind::Single)) if self.single_spawn_waits(opening.naming()) => {
                 Err(EventError::SpawnOutstanding)
             }
             (true, Some(appa_engine::transition::SpawnKind::FanOut)) => match (opening.call_id, opening.prompt) {
@@ -273,6 +325,10 @@ impl Decided<'_> {
             },
             _ => Ok(None),
         }
+    }
+
+    pub(super) fn single_spawn_waits(&self, naming: SpawnNaming) -> bool {
+        single_spawn_waits(self.engine(), self.view, self.log, naming)
     }
 
     /// The host's record of this decision: the call id the dispatch it opens is bound to, or
@@ -348,6 +404,7 @@ impl Decided<'_> {
                     dispatch,
                     prompt: fan_out_prompt,
                     ahead: takes(call_id),
+                    naming: opening.naming(),
                 })
             }
             // A decided proposal batch that opens nothing denied the call: bind the host
@@ -397,41 +454,40 @@ impl Decided<'_> {
         if ahead.cleared(trajectory, declared) {
             return Ok(Judgment::Settled(AheadOutcome::Ended));
         }
-        // Arguments the committing policy no longer accepts would be refused by every
-        // application round.
-        if self
-            .engine()
-            .declare_ahead(self.view, trajectory, &declared.arguments)
-            .is_err()
-        {
-            return Ok(Judgment::Settled(AheadOutcome::Unfit));
-        }
         Ok(match self.fitting_offer(claim.offers, &declared.arguments) {
             Fit::Live(offer) => Judgment::Apply {
                 offer,
                 arguments: declared.arguments.clone(),
             },
             Fit::Stale => Judgment::Stale,
-            Fit::Ended | Fit::Unfit => Judgment::Settled(AheadOutcome::Unfit),
+            Fit::Ended | Fit::Unfit | Fit::Invalid(_) => Judgment::Settled(AheadOutcome::Unfit),
         })
     }
 
-    /// The block's declaration offer for the route `arguments` ask for: `attest-schema` with a
-    /// schema, as spoken without one. Only an offer that declares and asks no authority fits.
+    /// A declaration made ahead must still pass the committing policy, just like
+    /// one carried by the spawn. Neither may fall back to another return route.
     pub(super) fn fitting_offer(&self, offers: &[appa_runtime_api::OfferedRemedy], arguments: &RemedyArguments) -> Fit {
+        match self.engine().check_declaration(
+            self.view,
+            &self.session.trajectory,
+            arguments,
+            crate::engine::DeclarationSite::Spawn(offers),
+        ) {
+            Ok(checked) => self.offer_for_route(offers, &checked.route),
+            Err(detail) => Fit::Invalid(detail),
+        }
+    }
+
+    /// Only an offer that declares and asks no authority fits.
+    pub(super) fn offer_for_route(
+        &self,
+        offers: &[appa_runtime_api::OfferedRemedy],
+        route: &appa_runtime_api::OfferedReturn,
+    ) -> Fit {
         let trajectory = &self.session.trajectory;
-        let route = if arguments.no_return {
-            appa_runtime_api::OfferedReturn::Void
-        } else if arguments.return_schema.is_some() {
-            appa_runtime_api::OfferedReturn::Sanitized {
-                sanitizer: appa_engine::names::SanitizerName::ATTEST_SCHEMA.to_string(),
-            }
-        } else {
-            appa_runtime_api::OfferedReturn::AsSpoken
-        };
         let fitting: Vec<(OfferId, crate::api::OfferStanding)> = offers
             .iter()
-            .filter(|offer| offer.returns.as_ref() == Some(&route))
+            .filter(|offer| offer.returns.as_ref() == Some(route))
             .filter_map(|offer| crate::engine::resolve_rendered(self.log, &OfferId(offer.id.clone())))
             .filter(|offer| self.engine().offer_declares_only(self.view, trajectory, offer))
             .map(|offer| {
@@ -593,7 +649,7 @@ impl Decided<'_> {
         &self,
         call: &ProposedCall,
         call_id: Option<&str>,
-    ) -> Result<Option<ProposalBatchId>, EventError> {
+    ) -> Result<Option<crate::engine::ReplayProposal>, EventError> {
         let Some(call_id) = call_id else {
             return Ok(None);
         };
@@ -613,12 +669,24 @@ impl Decided<'_> {
                 .engine()
                 .decided_batch_of(self.view, binding.dispatch)
                 .ok_or_else(|| EventError::EngineInvariant("a bound call names no decided batch".to_string()))?;
-            return Ok(Some(batch));
+            return Ok(Some(crate::engine::ReplayProposal {
+                batch,
+                position: binding.position,
+                dispatch: Some(binding.dispatch.clone()),
+            }));
         }
-        if let Some(batch) = self.log.denied_call_batch(&self.session.trajectory, call_id) {
+        if let Some((batch, position)) = self.log.denied_call_position(&self.session.trajectory, call_id) {
             let batch = ProposalBatchId::new(batch);
-            if self.engine().denial_stands(self.view, &batch) {
-                return Ok(Some(batch));
+            if self
+                .view
+                .views(&self.session.trajectory)
+                .is_some_and(|v| v.proposal_block(&batch, position as u32).is_some())
+            {
+                return Ok(Some(crate::engine::ReplayProposal {
+                    batch,
+                    position,
+                    dispatch: None,
+                }));
             }
         }
         Ok(None)
@@ -650,13 +718,13 @@ impl Decided<'_> {
             .fork_return_contract(self.view, &self.session.trajectory, fork)
     }
 
-    /// What this trajectory's spawn `dispatch` answers its result with once its child's answer
-    /// was deferred; `None` for every other dispatch.
+    /// What this trajectory's single-spawn `dispatch` answers its result with once its child's
+    /// answer was deferred; `None` for fan-out spawns (whose own result is a launch receipt) and
+    /// every other dispatch.
     pub(super) fn deferral_notice(&self, dispatch: &appa_engine::value::DispatchId) -> Option<String> {
-        let deferred = self
-            .engine()
-            .deferred_return_of(self.view, &self.session.trajectory, dispatch)?;
-        Some(self.engine().deferral_notice(&deferred, &self.session.presentation))
+        self.engine()
+            .deferred_return_of(self.view, &self.session.trajectory, dispatch)
+            .map(|deferred| self.engine().deferral_notice(&deferred, &self.session.presentation))
     }
 
     /// The dispatch this trajectory's call `call_id` was released as.
@@ -665,6 +733,14 @@ impl Decided<'_> {
             .call_bindings()
             .find(|binding| binding.trajectory == &self.session.trajectory && binding.call_id == call_id)
             .map(|binding| binding.dispatch.clone())
+    }
+
+    /// The `call_id` this trajectory's spawn `dispatch` was released as.
+    pub(super) fn spawn_call_id(&self, dispatch: &appa_engine::value::DispatchId) -> Option<String> {
+        self.log
+            .call_bindings()
+            .find(|binding| binding.trajectory == &self.session.trajectory && binding.dispatch == dispatch)
+            .map(|binding| binding.call_id.to_string())
     }
 
     pub(super) fn child_end(&self, child: &TrajectoryId) -> super::child::ChildEnd {
@@ -688,16 +764,22 @@ impl Decided<'_> {
         self.engine().latest_return(self.view, child)
     }
 
-    /// The fan-out spawn released under this prompt that still binds children: its fork
-    /// prepared, its call not reported finished, its parent live.
-    pub(super) fn open_fan_out(&self, prompt: &PromptKey) -> Option<appa_engine::value::ForkId> {
+    pub(super) fn open_fan_out_binding(&self, prompt: &PromptKey) -> Option<(String, appa_engine::value::ForkId)> {
         let settled = self.log.settled_calls();
         self.log
             .call_bindings()
             .filter(|binding| binding.prompt == Some(prompt.0.as_str()))
             .filter(|binding| !settled.contains(&(binding.trajectory, binding.call_id)))
-            .map(|binding| appa_engine::value::ForkId::of(binding.dispatch))
-            .find(|fork| matches!(self.fork_status(fork), ForkStatus::FanOut))
+            .find_map(|binding| {
+                let fork = appa_engine::value::ForkId::of(binding.dispatch);
+                matches!(self.fork_status(&fork), ForkStatus::FanOut).then(|| (binding.call_id.to_string(), fork))
+            })
+    }
+
+    /// The fan-out spawn released under this prompt that still binds children: its fork
+    /// prepared, its call not reported finished, its parent live.
+    pub(super) fn open_fan_out(&self, prompt: &PromptKey) -> Option<appa_engine::value::ForkId> {
+        self.open_fan_out_binding(prompt).map(|(_, fork)| fork)
     }
 
     /// The fork a fan-out spawn's child binds to: the one it already has, else a new member
@@ -781,6 +863,11 @@ impl Session {
                 invocation,
                 applies: None,
                 took: Some(took),
+                calls: &[],
+            },
+            Occasion::Batch(calls) => Opening {
+                calls,
+                ..Opening::default()
             },
             Occasion::AheadApply { claim, .. } => Opening {
                 applies: Some(claim),
@@ -797,7 +884,7 @@ impl Session {
                 None => crate::engine::policy_file_key(opened.policy_file()),
             },
         );
-        drop(opened);
+        let mut prefix = Some(opened);
 
         // External answers carry the exact call or group they answered for, and the
         // engine matches them only while that is still the one in front of it — a
@@ -810,9 +897,26 @@ impl Session {
         for consulted in 0..=RESOLUTION_ROUNDS {
             let carried = evidence.clone();
             let entering = carried.is_empty();
-            let decision = self.drive(&policy, entering, opening, |context| event(context, carried.clone()))?;
+            let decision = self.drive(&policy, prefix.take(), entering, opening, |context| {
+                event(context, carried.clone())
+            })?;
             match decision.then {
-                Next::ResolveExternal(_) if consulted == RESOLUTION_ROUNDS => break,
+                Next::ResolveExternal(_) | Next::ProposalConsults(_) if consulted == RESOLUTION_ROUNDS => break,
+                Next::ProposalConsults(requests) => {
+                    let mut consults = Vec::with_capacity(requests.len());
+                    for (id, request) in requests {
+                        consults.push(async move {
+                            let answer = self
+                                .consult(request, None, ruling, Occasion::Report { call_id: Some(&id) })
+                                .await;
+                            ExternalEvidence::ForProposal {
+                                id,
+                                answer: Box::new(answer),
+                            }
+                        });
+                    }
+                    evidence.extend(crate::external::settle_batch(consults).await);
+                }
                 // The engine batches every missing answer into one request set, and evidence
                 // is matched by name, never by position. Without a reviewer the
                 // consults run concurrently — an annotation consult can take a model call's
@@ -853,15 +957,30 @@ impl Session {
     pub(super) fn drive(
         &self,
         policy: &crate::engine::PolicyEngine<'_>,
+        mut prefix: Option<appa_eventlog::Log>,
         entering: bool,
         opening: Opening<'_>,
         mut event: impl FnMut(&Decided<'_>) -> Result<EngineEvent, EventError>,
     ) -> Result<EngineDecision, EventError> {
         for attempt in 1..=REPLAY_LIMIT {
-            // The read, the decision and the append are one step: the family's other writers
-            // wait for it rather than lose their compare-and-swap to it.
-            let step = self.inner.step(&self.root)?;
-            let log = self.inner.step_log(&step, &self.root)?;
+            // A single call reads the tail while holding the root lock. A proposal batch
+            // can consult external services first and checks its snapshot basis at append.
+            let step = if opening.calls.is_empty() {
+                Some(self.inner.step(&self.root)?)
+            } else {
+                None
+            };
+            let log = match (&step, prefix.take()) {
+                (Some(step), prefix) => step
+                    .log_after(prefix.as_ref())
+                    .inspect_err(|error| {
+                        self.inner
+                            .note_store_error(Some(&self.root), crate::events::StoreOperation::Read, error)
+                    })
+                    .map_err(crate::api::read_refused)?,
+                (None, Some(opened)) => opened,
+                (None, None) => self.inner.log(&self.root)?,
+            };
             let view = policy.rebuild_view(&log).map_err(EventError::from)?;
             let context = Decided {
                 session: self,
@@ -897,7 +1016,14 @@ impl Session {
                             if hydrations < MAX_HYDRATIONS =>
                         {
                             hydrations += 1;
-                            let text = self.inner.step_body(&step, &self.root, at, digest)?;
+                            let text = match &step {
+                                Some(step) => self.inner.step_body(step, &self.root, at, digest)?,
+                                None => self
+                                    .inner
+                                    .store
+                                    .body(&self.root, at, digest)
+                                    .map_err(crate::api::read_refused)?,
+                            };
                             let target = hydrated.get_or_insert_with(|| view.clone());
                             let attached = target.attach_body(at, text).map_err(|error| {
                                 EventError::UntrustedLog(format!(
@@ -918,6 +1044,13 @@ impl Session {
             };
 
             let Some(facts) = decision.append.as_ref() else {
+                drop(step);
+                if self.inner.store.should_checkpoint(&log, log.basis())
+                    && self.inner.store.checkpoints_ready_for_write(&log, log.basis())
+                    && let Some(durable) = policy.durable_view(&log, &view)
+                {
+                    self.inner.store.save_checkpoint(&log, &durable);
+                }
                 if let (Some(took), Some(_)) = (opening.took, opening.spawn) {
                     let ahead = AheadState::fold(log.host_records());
                     *took.lock().expect("the slot's lock is never poisoned") =
@@ -951,7 +1084,7 @@ impl Session {
                 if policy
                     .engine()
                     .opens_a_second_dispatch(&view, &self.trajectory, facts, &spawns)
-                    && (opening.call_id.is_none() || context.has_unbound_open_dispatch())
+                    && ((opening.calls.is_empty() && opening.call_id.is_none()) || context.has_unbound_open_dispatch())
                 {
                     return Err(EventError::CallOutstanding);
                 }
@@ -960,6 +1093,37 @@ impl Session {
             // An approved application of a declaration ahead settles it in the remedy's own
             // batch, which is stamped, so the settlement is fenced with the approval.
             let (host_record, took) = match (opening.applies, &decision.then) {
+                (
+                    None,
+                    Next::ToolCalls {
+                        answers,
+                        recorded,
+                        batch,
+                    },
+                ) => {
+                    let mut calls: Vec<_> = recorded
+                        .iter()
+                        .map(|i| appa_eventlog::ProposalCall {
+                            call_id: opening.calls[*i].0.clone(),
+                            dispatch: match &answers[*i] {
+                                crate::engine::BatchAnswer::Allowed(released) => Some(released.dispatch.clone()),
+                                _ => None,
+                            },
+                        })
+                        .collect();
+                    let trajectory = self.trajectory.clone();
+                    let batch = batch.as_str().to_owned();
+                    let observation = if calls.len() == 1 {
+                        calls.pop().map(|call| call.into_observation(trajectory, batch))
+                    } else {
+                        Some(appa_eventlog::HostObservation::ProposalCalls {
+                            trajectory,
+                            batch,
+                            calls,
+                        })
+                    };
+                    (observation, None)
+                }
                 (Some(claim), Next::Approved { .. }) => (
                     Some(appa_eventlog::HostObservation::AheadSettled {
                         trajectory: self.trajectory.clone(),
@@ -983,23 +1147,28 @@ impl Session {
                 .filter(|hold| hold.root == self.root.as_str());
             // A batch an engine at a revision decided carries that revision on its first record,
             // and commits only while the revision is still the deployment's head.
-            let appended = if let Some(hold) = hold {
-                step.append_holding_embedded_read(
-                    &log,
-                    facts,
-                    host_record.as_ref(),
-                    &appa_eventlog::embedded::EmbeddedAppendHold {
-                        id: &hold.id,
-                        call_id: &hold.call_id,
-                        generation: hold.generation,
-                        bind: binds_read,
-                    },
-                )
-            } else {
-                step.append(&log, facts, host_record.as_ref())
+            let step = match step {
+                Some(step) => step,
+                None => self.inner.step(&self.root)?,
             };
-            match appended {
-                Ok(()) => {
+            let held_read = hold.as_ref().map(|hold| appa_eventlog::embedded::EmbeddedAppendHold {
+                id: &hold.id,
+                call_id: &hold.call_id,
+                generation: hold.generation,
+                bind: binds_read,
+            });
+            match step.append_decided(&log, facts, host_record.as_ref(), held_read.as_ref()) {
+                Ok(committed) => {
+                    let advanced = policy.committed(&log, view, facts, committed.encoded_bytes);
+                    if let (Some(checkpoint_log), Some(advanced_view)) =
+                        (committed.checkpoint_log.as_ref(), advanced.as_ref())
+                    {
+                        self.inner.store.save_checkpoint(checkpoint_log, advanced_view);
+                    }
+                    crate::api::embedded::observe_commit(&self.root, log.basis() + 1, || {
+                        let label = advanced.as_ref()?.views(&self.root)?.current_label();
+                        policy.engine().render_label(&label)
+                    });
                     self.inner.shared.spawn_holds.appended(&self.root);
                     self.inner.deliver_records(&self.root);
                     if let Some(slot) = opening.took {

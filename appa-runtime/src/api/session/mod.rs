@@ -24,14 +24,16 @@ use super::host::AheadState;
 use super::{
     ChildReturnDecision, ConsultContext, ConsultRecord, Deployment, EmbeddedPresentationOptions, EventError, ExactCall,
     Inner, OfferId, OutcomeBody, PromptKey, ProposedCall, RemedyDecision, RemedyPresentation, ReturnReference,
-    SettlementDecision, SpawnKind, SpawnRef, SpawnResultDecision, ToolCallDecision, ToolOutcome, ToolResultDecision,
-    TrajectoryId,
+    SettlementDecision, SpawnKind, SpawnNaming, SpawnRef, SpawnResultDecision, ToolCallDecision, ToolOutcome,
+    ToolResultDecision, TrajectoryId,
 };
 
 mod call;
 mod child;
 mod consult;
 mod drive;
+mod import;
+pub use import::ImportRefusal;
 mod remedy;
 mod result;
 
@@ -49,7 +51,7 @@ pub(crate) enum Stop<T> {
 }
 #[cfg(feature = "daemon")]
 pub(super) use consult::gather_context;
-pub(super) use drive::RESOLUTION_ROUNDS;
+pub(super) use drive::{RESOLUTION_ROUNDS, single_spawn_waits};
 #[cfg(feature = "daemon")]
 pub(super) use remedy::reviews;
 
@@ -68,6 +70,7 @@ pub(crate) fn is_control_tool(tool: &str) -> bool {
 /// and its prompt keys a fan-out spawn it releases.
 #[derive(Debug, Clone, Copy)]
 enum Occasion<'a> {
+    Batch(&'a [(String, ProposedCall)]),
     Proposal {
         call_id: Option<&'a str>,
         prompt: Option<&'a PromptKey>,
@@ -92,6 +95,16 @@ enum Occasion<'a> {
     Other,
 }
 
+/// The spawn a declaration or auto-applied approval is applied for: the call occurrence its
+/// approval is bound to, and the spawn gate (`Single` naming or `FanOut` prompt) that says
+/// whether releasing that spawn would wait or be refused.
+#[derive(Debug, Clone)]
+pub(super) struct Applying {
+    occurrence: Option<appa_engine::value::CallOccurrence>,
+    spawn: SpawnKind,
+    prompt: Option<PromptKey>,
+}
+
 /// The declaration ahead a blocked spawn took, and what its judgment reads: whether the spawn
 /// starts several subagents, and the offers its block made.
 #[derive(Debug)]
@@ -105,7 +118,7 @@ impl<'a> Occasion<'a> {
     fn call_id(self) -> Option<&'a str> {
         match self {
             Occasion::Proposal { call_id, .. } | Occasion::Report { call_id } => call_id,
-            Occasion::Remedy { .. } | Occasion::AheadApply { .. } | Occasion::Other => None,
+            Occasion::Batch(_) | Occasion::Remedy { .. } | Occasion::AheadApply { .. } | Occasion::Other => None,
         }
     }
 }
@@ -321,3 +334,6 @@ mod declares_tests;
 /// loses its append, and no connection is held past its step.
 #[cfg(all(test, feature = "postgres"))]
 mod postgres_family_writers;
+
+#[cfg(all(test, feature = "postgres"))]
+mod postgres_view_checkpoints;

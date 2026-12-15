@@ -130,3 +130,13 @@ CREATE TABLE openappa_embedded_peer_messages (
 );
 CREATE INDEX openappa_embedded_peer_recipient_idx ON openappa_embedded_peer_messages (root, recipient, status);
 CREATE UNIQUE INDEX openappa_embedded_peer_read_call_uidx ON openappa_embedded_peer_messages (root, recipient, read_call_id) WHERE read_call_id IS NOT NULL;
+
+CREATE TABLE openappa_view_checkpoints (
+    root text PRIMARY KEY,
+    basis_seq bigint NOT NULL,
+    engine_version text NOT NULL,
+    policy_revision bigint,
+    payload bytea NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT openappa_view_checkpoints_basis_positive CHECK (basis_seq > 0)
+);

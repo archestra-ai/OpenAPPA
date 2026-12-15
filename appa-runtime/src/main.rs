@@ -439,6 +439,7 @@ async fn report(
         // per-caller boundary: a recent trajectory may belong to another session on this
         // machine, and loopback is the only thing between them.
         selection: crate::yell::Selection::Recent(body.trajectory.map(crate::api::TrajectoryId)),
+        subject: None,
         harness: crate::yell::report::Harness::served(state.adapter.name),
         hostname: None,
     };

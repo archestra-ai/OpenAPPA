@@ -83,10 +83,12 @@ use appa_engine::profile::{PolicyFileKey, PolicyRevision};
 use appa_engine::value::DispatchId;
 pub use appa_engine::value::TrajectoryId;
 use appa_runtime_api::{
-    AdapterName, LaunchToken, PeerAddress, PeerDigest, Ruling, SessionTitle, inventory::ToolInventory,
+    AdapterName, LaunchToken, PeerAddress, PeerDigest, Ruling, SessionTitle, SpawnNaming, inventory::ToolInventory,
 };
 
 mod ahead;
+#[cfg(feature = "postgres")]
+pub mod checkpoint;
 pub mod embedded;
 mod encoding;
 #[cfg(feature = "postgres")]
@@ -167,12 +169,47 @@ pub struct PolicyHead {
     pub key: PolicyFileKey,
 }
 
+/// One-shot cold-loaded checkpoint [`appa_engine::transition::EngineView`], shared across cached
+/// clones of a [`Log`] until the runtime's view cache retains the folded view and clears the slot.
+#[derive(Debug, Clone)]
+pub(crate) struct CheckpointSlot(
+    std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<appa_engine::transition::EngineView>>>>,
+);
+
+impl CheckpointSlot {
+    #[cfg(feature = "postgres")]
+    pub(crate) fn new(view: appa_engine::transition::EngineView) -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(Some(std::sync::Arc::new(
+            view,
+        )))))
+    }
+
+    fn get(&self) -> Option<std::sync::Arc<appa_engine::transition::EngineView>> {
+        self.0
+            .lock()
+            .expect("the checkpoint view slot mutex is never poisoned")
+            .clone()
+    }
+
+    fn clear(&self) {
+        let _ = self
+            .0
+            .lock()
+            .expect("the checkpoint view slot mutex is never poisoned")
+            .take();
+    }
+}
+
 /// The records of one read, and the position they were read at.
 #[derive(Debug, Clone)]
 pub struct Log {
     data: std::sync::Arc<LogData>,
     lineage: Option<LogLineage>,
     reader: ReaderId,
+    checkpoint_basis: u64,
+    checkpoint_view: Option<CheckpointSlot>,
+    #[cfg(feature = "postgres")]
+    postgres_tip: Option<postgres::ReadTip>,
 }
 
 /// Opaque identity of the reader that decrypted a [`Log`].
@@ -235,8 +272,40 @@ struct LogData {
     /// detached body lengths), maintained incrementally on push so cache checks are O(1) and
     /// include call arguments and host payloads.
     retained_batch_bytes: usize,
+    folded_payload_bytes: usize,
     /// Every member list the log's records pin, once, by digest.
     rosters: std::collections::HashMap<appa_engine::audience::RosterDigest, appa_engine::audience::Roster>,
+}
+
+/// The host identity of an ordinary proposal. Its index in the batch identifies
+/// the proposal even when siblings have identical tool names and arguments.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProposalCall {
+    pub call_id: String,
+    pub dispatch: Option<DispatchId>,
+}
+
+impl ProposalCall {
+    /// Single-call records keep the historical host observation encoding.
+    pub fn into_observation(self, trajectory: TrajectoryId, batch: String) -> HostObservation {
+        match self.dispatch {
+            Some(dispatch) => HostObservation::CallBound {
+                trajectory,
+                call_id: self.call_id,
+                dispatch,
+                prompt: None,
+                ahead: None,
+                naming: Default::default(),
+            },
+            None => HostObservation::CallDenied {
+                trajectory,
+                call_id: self.call_id,
+                batch,
+                ahead: None,
+            },
+        }
+    }
 }
 
 /// One thing a harness observed or did, recorded beside the engine's facts.
@@ -272,6 +341,18 @@ pub enum HostObservation {
         /// The declaration ahead this spawn took, on the call's first record only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ahead: Option<AheadAttempt>,
+        /// How a single spawn's child names it: a named spawn's child presents its binding,
+        /// so it may wait for that child beside other named spawns. Absent for every other
+        /// call and for an unnamed spawn.
+        #[serde(default, skip_serializing_if = "SpawnNaming::is_unnamed")]
+        naming: SpawnNaming,
+    },
+    /// Host identities for the ordered proposals of one decision. A release names
+    /// its dispatch and a denial names its position in `batch`.
+    ProposalCalls {
+        trajectory: TrajectoryId,
+        batch: String,
+        calls: Vec<ProposalCall>,
     },
     /// The host reported this bound call finished. A fan-out spawn's fork binds no new child
     /// after it.
@@ -375,6 +456,7 @@ impl HostObservation {
             Self::AheadDeclared { attempt, .. } => Some(attempt.key()),
             Self::Inventory { .. }
             | Self::CallBound { .. }
+            | Self::ProposalCalls { .. }
             | Self::CallSettled { .. }
             | Self::CallDenied { .. }
             | Self::PromptSeen { .. }
@@ -424,19 +506,22 @@ pub struct HostActor {
 
 /// One host observation and the batch position it was appended at, so a reader can order it
 /// against the facts of the same read.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HostRecord {
     pub seq: u64,
+    pub position: usize,
     pub observation: HostObservation,
 }
 
 /// One recorded call identity, as [`Log::call_bindings`] reads it back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CallBinding<'a> {
+    pub position: usize,
     pub trajectory: &'a TrajectoryId,
     pub call_id: &'a str,
     pub dispatch: &'a DispatchId,
     pub prompt: Option<&'a str>,
+    pub naming: SpawnNaming,
 }
 
 impl Log {
@@ -446,6 +531,26 @@ impl Log {
 
     pub fn reader(&self) -> ReaderId {
         self.reader
+    }
+
+    /// Durable batch basis of the most recent persisted checkpoint known for this family (`0` when
+    /// none has been loaded or written yet).
+    pub fn checkpoint_basis(&self) -> u64 {
+        self.checkpoint_basis
+    }
+
+    /// The checkpointed [`appa_engine::transition::EngineView`] loaded alongside a cold PostgreSQL
+    /// read, standing at [`Log::checkpoint_basis`].
+    pub fn checkpoint_view(&self) -> Option<std::sync::Arc<appa_engine::transition::EngineView>> {
+        self.checkpoint_view.as_ref().and_then(CheckpointSlot::get)
+    }
+
+    /// Release the cold-loaded checkpoint [`appa_engine::transition::EngineView`] once the caller's
+    /// in-memory view cache holds the folded view, avoiding duplicate retention in [`Log`] caches.
+    pub fn clear_checkpoint_view(&self) {
+        if let Some(slot) = &self.checkpoint_view {
+            slot.clear();
+        }
     }
 
     pub fn root(&self) -> &TrajectoryId {
@@ -465,6 +570,12 @@ impl Log {
                 (self.data.basis as usize)
                     .saturating_mul(std::mem::size_of::<usize>() + std::mem::size_of::<Option<PolicyRevision>>()),
             )
+    }
+
+    /// Compact payload charge of batches that contributed engine facts. Standalone host
+    /// observations and the opening policy file belong only to the decoded log.
+    pub fn folded_payload_bytes(&self) -> usize {
+        self.data.folded_payload_bytes
     }
 
     pub fn facts(&self) -> &[Fact] {
@@ -496,6 +607,14 @@ impl Log {
     pub fn stamped_batches(&self) -> Vec<StampedBatch<'_>> {
         self.stamped_after(0)
             .expect("every read stands at or after the empty log")
+    }
+
+    /// Engine facts at one durable batch position, excluding its host observation.
+    pub fn batch_at(&self, seq: u64) -> Option<&[Fact]> {
+        let seq = usize::try_from(seq).ok()?;
+        let end = *self.data.batch_ends.get(seq)?;
+        let start = seq.checked_sub(1).map_or(0, |i| self.data.batch_ends[i]);
+        Some(&self.data.facts[start..end])
     }
 
     /// Every batch after position `basis` in log order, with the revision its first record
@@ -541,21 +660,22 @@ impl Log {
                 call_id,
                 dispatch,
                 prompt,
+                naming,
                 ..
             } => Some(CallBinding {
+                position: record.position,
                 trajectory,
                 call_id,
                 dispatch,
                 prompt: prompt.as_deref(),
+                naming: *naming,
             }),
             _ => None,
         })
     }
 
-    /// The batch identity a denied call was decided under, so its repeat is answered from
-    /// the record. The latest record wins: a call id denied again after the state moved
-    /// names the denial that still stands.
-    pub fn denied_call_batch(&self, trajectory: &TrajectoryId, call_id: &str) -> Option<&str> {
+    /// The latest denial of this call, identified by its batch and position within it.
+    pub fn denied_call_position(&self, trajectory: &TrajectoryId, call_id: &str) -> Option<(&str, usize)> {
         self.data
             .host
             .iter()
@@ -566,7 +686,7 @@ impl Log {
                     call_id: id,
                     batch,
                     ..
-                } if owner == trajectory && id == call_id => Some(batch.as_str()),
+                } if owner == trajectory && id == call_id => Some((batch.as_str(), record.position)),
                 _ => None,
             })
     }
@@ -832,6 +952,15 @@ pub enum PublishError {
     Postgres(#[from] postgres::PostgresError),
 }
 
+/// Result of committing a decided batch through [`Step::append_decided`].
+pub struct CommittedAppend {
+    pub encoded_bytes: usize,
+    /// Present when the commit reached the store's checkpoint interval: `based_on` advanced by
+    /// the committed batch so the caller can persist `(log, view)` into `openappa_view_checkpoints`
+    /// without re-reading the database.
+    pub checkpoint_log: Option<Log>,
+}
+
 /// One read-decide-append step on one root's log; see [`LogStore::step`]. An append ends the
 /// step; dropping it without one writes nothing. On PostgreSQL the step holds the family's row
 /// lock from its read to its append; on SQLite it relies on the compare-and-swap alone.
@@ -851,13 +980,22 @@ enum StepBackend<'a> {
 impl Step<'_> {
     /// The root's log as it stands within this step.
     pub fn log(&self) -> Result<Log, ReadError> {
+        self.log_after(None)
+    }
+
+    /// Recheck a prior read of this family inside the step. PostgreSQL verifies its last
+    /// batch and decodes the tail even when the shared cache evicted the prior read.
+    pub fn log_after(&self, prefix: Option<&Log>) -> Result<Log, ReadError> {
         match &self.backend {
-            StepBackend::Sqlite(_) => self.store.log(&self.root),
+            StepBackend::Sqlite(_) => {
+                let _ = prefix;
+                self.store.log(&self.root)
+            }
             #[cfg(feature = "postgres")]
             StepBackend::Postgres(step) => {
                 #[cfg(feature = "fault-injection")]
                 self.store.read_refused()?;
-                step.log()
+                step.log_after(prefix)
             }
         }
     }
@@ -890,6 +1028,28 @@ impl Step<'_> {
         self.write(based_on, Batch::of(based_on, facts, observation)?, None)
     }
 
+    /// Commit a decided batch and return its encoded size and optional checkpoint-ready [`Log`].
+    pub fn append_decided(
+        self,
+        based_on: &Log,
+        facts: &[Fact],
+        observation: Option<&HostObservation>,
+        hold: Option<&embedded::EmbeddedAppendHold<'_>>,
+    ) -> Result<CommittedAppend, AppendError> {
+        let store = self.store;
+        let batch = Batch::of(based_on, facts, observation)?;
+        let encoded_bytes = batch.bytes.len();
+        let raw_for_checkpoint = store
+            .should_checkpoint(based_on, based_on.basis() + 1)
+            .then(|| batch.bytes.clone());
+        self.write(based_on, batch, hold)?;
+        let checkpoint_log = raw_for_checkpoint.and_then(|raw| store.advance_log_for_checkpoint(based_on, &raw));
+        Ok(CommittedAppend {
+            encoded_bytes,
+            checkpoint_log,
+        })
+    }
+
     /// [`LogStore::append_host`] within this step.
     pub fn append_host(self, based_on: &Log, observation: &HostObservation) -> Result<(), AppendError> {
         self.write(based_on, Batch::of(based_on, &[], Some(observation))?, None)
@@ -913,17 +1073,6 @@ impl Step<'_> {
             }),
         };
         self.write(based_on, batch, None)
-    }
-
-    /// [`LogStore::append_holding_embedded_read`] within this step.
-    pub fn append_holding_embedded_read(
-        self,
-        based_on: &Log,
-        facts: &[Fact],
-        observation: Option<&HostObservation>,
-        hold: &embedded::EmbeddedAppendHold<'_>,
-    ) -> Result<(), AppendError> {
-        self.write(based_on, Batch::of(based_on, facts, observation)?, Some(hold))
     }
 
     fn write(
@@ -1061,21 +1210,105 @@ impl LogStore {
 
     /// Open the log. A fresh database gets the schema and its version stamp; an existing one is
     /// checked for damage, upgraded in place from a version this build knows how to upgrade,
-    /// and refused otherwise.
+    /// and refused otherwise. PostgreSQL retains an estimated 32 MiB of decoded logs and
+    /// 32 MiB of folded views by default. Embedders can set their process budget with
+    /// [`LogStore::open_with_cache_budget`].
     pub fn open(backend: Backend) -> Result<LogStore, OpenError> {
+        Self::open_with_cache_budget(backend, 64 * 1024 * 1024)
+    }
+
+    /// Open a store with a combined byte budget for PostgreSQL logs and runtime views.
+    /// Each cache gets half. Zero disables retention. The charges estimate retained data,
+    /// so budget separately for allocation overhead, active requests and other process memory.
+    /// SQLite keeps its standalone cache limits.
+    pub fn open_with_cache_budget(backend: Backend, postgres_cache_bytes: usize) -> Result<LogStore, OpenError> {
+        #[cfg(not(feature = "postgres"))]
+        let _ = postgres_cache_bytes;
         let store = match backend {
             Backend::Sqlite { path } => Store::Sqlite(Sqlite::open(&path)?),
             Backend::Memory => Store::Sqlite(Sqlite::memory()?),
             #[cfg(feature = "postgres")]
-            Backend::Postgres { url, max_connections } => {
-                Store::Postgres(postgres::PostgresStore::open(url, max_connections)?)
-            }
+            Backend::Postgres { url, max_connections } => Store::Postgres(postgres::PostgresStore::open(
+                url,
+                max_connections,
+                postgres_cache_bytes / 2,
+            )?),
         };
         Ok(LogStore {
             store,
             #[cfg(feature = "fault-injection")]
             faults: Default::default(),
         })
+    }
+
+    /// The runtime's share of the retention budget. PostgreSQL reserves the other half for decoded logs.
+    pub fn view_cache_bytes(&self) -> usize {
+        match &self.store {
+            Store::Sqlite(_) => 32 * 1024 * 1024,
+            #[cfg(feature = "postgres")]
+            Store::Postgres(pg) => pg.log_cache_bytes(),
+        }
+    }
+
+    /// Override the number of committed batches between PostgreSQL view checkpoints (default 64).
+    /// No-op on SQLite.
+    pub fn set_checkpoint_interval(&self, interval: std::num::NonZeroU64) {
+        #[cfg(not(feature = "postgres"))]
+        let _ = interval;
+        match &self.store {
+            Store::Sqlite(_) => {}
+            #[cfg(feature = "postgres")]
+            Store::Postgres(pg) => pg.set_checkpoint_interval(interval),
+        }
+    }
+
+    /// Whether `target_basis` has advanced far enough past `based_on`'s last checkpoint attempt to
+    /// persist a fresh PostgreSQL view checkpoint. Always `false` on SQLite.
+    pub fn should_checkpoint(&self, based_on: &Log, target_basis: u64) -> bool {
+        #[cfg(not(feature = "postgres"))]
+        let _ = (based_on, target_basis);
+        match &self.store {
+            Store::Sqlite(_) => false,
+            #[cfg(feature = "postgres")]
+            Store::Postgres(pg) => pg.should_checkpoint(based_on, target_basis),
+        }
+    }
+
+    /// Whether the PostgreSQL `openappa_view_checkpoints` table is ready to accept a checkpoint
+    /// write at `target_basis`. When the table is absent (pre-migration) or cannot be probed,
+    /// records the attempt at `target_basis` so the next probe waits another checkpoint interval.
+    /// Always `false` on SQLite.
+    pub fn checkpoints_ready_for_write(&self, based_on: &Log, target_basis: u64) -> bool {
+        #[cfg(not(feature = "postgres"))]
+        let _ = (based_on, target_basis);
+        match &self.store {
+            Store::Sqlite(_) => false,
+            #[cfg(feature = "postgres")]
+            Store::Postgres(pg) => pg.checkpoints_ready_for_write(based_on, target_basis),
+        }
+    }
+
+    /// Persist a compressed, body-detached, cipher-sealed `(log, view)` checkpoint in PostgreSQL.
+    /// Auxiliary cache operation: transient storage or pre-migration errors are logged and ignored
+    /// so an already-committed dispatch is never aborted. No-op on SQLite.
+    pub fn save_checkpoint(&self, log: &Log, view: &appa_engine::transition::EngineView) {
+        #[cfg(not(feature = "postgres"))]
+        let _ = (log, view);
+        match &self.store {
+            Store::Sqlite(_) => {}
+            #[cfg(feature = "postgres")]
+            Store::Postgres(pg) => pg.save_checkpoint(log, view),
+        }
+    }
+
+    fn advance_log_for_checkpoint(&self, based_on: &Log, batch_plaintext: &[u8]) -> Option<Log> {
+        #[cfg(not(feature = "postgres"))]
+        let _ = (based_on, batch_plaintext);
+        match &self.store {
+            Store::Sqlite(_) => None,
+            #[cfg(feature = "postgres")]
+            Store::Postgres(pg) => pg.advance_log_for_checkpoint(based_on, batch_plaintext),
+        }
     }
 
     /// Where `deployment`'s line stands, or `None` for a deployment that has published nothing.
@@ -1523,26 +1756,12 @@ impl LogStore {
         &self,
         root: &TrajectoryId,
         id: &str,
-        sender: &TrajectoryId,
         recipient: &TrajectoryId,
-        digest: &PeerDigest,
     ) -> Result<DirectTake, EmbeddedError> {
         match &self.store {
-            Store::Sqlite(sqlite) => sqlite.take_embedded_direct(
-                root.as_str(),
-                id,
-                sender.as_str(),
-                recipient.as_str(),
-                &digest.to_string(),
-            ),
+            Store::Sqlite(sqlite) => sqlite.take_embedded_direct(root.as_str(), id, recipient.as_str()),
             #[cfg(feature = "postgres")]
-            Store::Postgres(pg) => pg.take_embedded_direct(
-                root.as_str(),
-                id,
-                sender.as_str(),
-                recipient.as_str(),
-                &digest.to_string(),
-            ),
+            Store::Postgres(pg) => pg.take_embedded_direct(root.as_str(), id, recipient.as_str()),
         }
     }
 
@@ -1593,29 +1812,6 @@ impl LogStore {
             Store::Sqlite(sqlite) => sqlite.release_embedded_read(root.as_str(), id, call_id, generation),
             #[cfg(feature = "postgres")]
             Store::Postgres(pg) => pg.release_embedded_read(root.as_str(), id, call_id, generation),
-        }
-    }
-
-    /// Append a batch only while this read owns its ticket. A batch that opens a dispatch or
-    /// admits a value binds the ticket in the same transaction, so a release cannot put the row
-    /// back in the inbox after the log has consumed the message. A stamped batch is fenced as
-    /// [`LogStore::append`] fences it.
-    pub fn append_holding_embedded_read(
-        &self,
-        based_on: &Log,
-        facts: &[Fact],
-        observation: Option<&HostObservation>,
-        hold: &embedded::EmbeddedAppendHold<'_>,
-    ) -> Result<(), AppendError> {
-        let batch = Batch::of(based_on, facts, observation)?;
-        match &self.store {
-            Store::Sqlite(sqlite) => {
-                sqlite
-                    .appender()
-                    .append_holding_read(based_on.root(), based_on.basis(), &batch, hold)
-            }
-            #[cfg(feature = "postgres")]
-            Store::Postgres(pg) => pg.append_holding_read(based_on.root(), based_on.basis(), batch, hold),
         }
     }
 
@@ -2617,6 +2813,7 @@ mod tests {
             dispatch: dispatch.clone(),
             prompt: None,
             ahead: None,
+            naming: SpawnNaming::Unnamed,
         };
         store.append(&log, &decided(&punctuation()), Some(&bound)).unwrap();
 
@@ -3410,6 +3607,7 @@ mod tests {
                 .find(|record| matches!(&record.observation, HostObservation::Vouched { .. })),
             Some(&HostRecord {
                 seq: before_vouch.basis(),
+                position: 0,
                 observation: vouched,
             }),
             "and the record reads the same through the connection thread"
@@ -3450,6 +3648,7 @@ mod tests {
             ),
             prompt: None,
             ahead: None,
+            naming: SpawnNaming::Unnamed,
         };
         let bindings = |log: &Log| {
             log.call_bindings()
@@ -4054,6 +4253,33 @@ mod tests {
                 .expect("no writer loses its append: the steps take turns");
         }
         assert_eq!(store.log(&root).expect("the log reads").basis(), writers as u64 + 1);
+        forget_postgres_roots(&store, vec![root]);
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    #[ignore = "requires OPENAPPA_TEST_DATABASE_URL and host migrations"]
+    fn postgres_a_step_reuses_its_read_after_cache_eviction() {
+        let store = LogStore::open_with_cache_budget(
+            Backend::Postgres {
+                url: std::env::var("OPENAPPA_TEST_DATABASE_URL").unwrap(),
+                max_connections: std::num::NonZeroUsize::MIN,
+            },
+            0,
+        )
+        .unwrap();
+        let root = postgres_root(&store, "uncached-step");
+        let first = store.log(&root).unwrap();
+        let step = store.step(&root).unwrap();
+        let read = step.log_after(Some(&first)).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first.data, &read.data));
+        drop(step);
+        let other = postgres_store(1);
+        let unrelated = other.log(&root).unwrap();
+        let step = store.step(&root).unwrap();
+        let read = step.log_after(Some(&unrelated)).unwrap();
+        assert_ne!(unrelated.lineage(), read.lineage());
+        drop(step);
         forget_postgres_roots(&store, vec![root]);
     }
 
@@ -5133,15 +5359,18 @@ mod tests {
                 .finish_embedded_read(&root, &read.id, "call-read", claim.generation, r#"{"kind":"finished"}"#)
                 .expect("the finish answers")
         );
+        let elsewhere = TrajectoryId::new(format!("embedded-root:{}", uuid::Uuid::new_v4()));
+        for (scope, who) in [(&elsewhere, &recipient), (&root, &sender)] {
+            assert!(matches!(
+                store
+                    .take_embedded_direct(scope, &direct.id, who)
+                    .expect("the out-of-scope take answers"),
+                DirectTake::Missing
+            ));
+        }
         assert!(matches!(
             store
-                .take_embedded_direct(
-                    &root,
-                    &direct.id,
-                    &sender,
-                    &recipient,
-                    &PeerDigest::parse(&direct.digest).expect("the digest parses")
-                )
+                .take_embedded_direct(&root, &direct.id, &recipient)
                 .expect("the direct take answers"),
             DirectTake::Taken(_)
         ));
@@ -5336,12 +5565,38 @@ mod tests {
     }
 
     #[test]
+    fn decoded_result_history_stays_compact_as_durable_payloads_grow() {
+        use appa_engine::value::{DispatchId, LabeledValue, Provenance, ValueBody};
+        let mut log = opened().log(&root()).unwrap();
+        let call_digest = serde_json::from_value(serde_json::json!("ab".repeat(32))).unwrap();
+        let body = ValueBody::new("a".repeat(16 * 1024));
+        let mut encoded = 0;
+        for occurrence in 0..2048 {
+            let admitted = Fact::ValueAdmitted {
+                trajectory: root(),
+                value: LabeledValue {
+                    label: Label::top(),
+                    body: body.clone(),
+                },
+                provenance: Provenance::ToolResult {
+                    dispatch: DispatchId::new(root(), call_digest, occurrence),
+                },
+            };
+            let batch = encoding::encode(&decided_at(PolicyRevision::FIRST, &[admitted]), None);
+            encoded += batch.len();
+            encoding::push_batch(&mut log, &batch).unwrap();
+        }
+        assert!(encoded > 32 * 1024 * 1024);
+        assert!(log.retained_bytes() < encoded / 4);
+    }
+
+    #[test]
     fn a_large_tool_result_detaches_on_decode_and_loads_via_body() {
         use appa_engine::value::{BodyAt, DETACH_AT, DispatchId, LabeledValue, Provenance, RawResultDigest, ValueBody};
 
         let store = opened();
         let log = store.log(&root()).expect("the opening log reads");
-        let payload = "x".repeat(DETACH_AT + 4096);
+        let payload = "x".repeat(8 * 1024);
         let digest = RawResultDigest::of(payload.as_bytes());
         let call_digest = serde_json::from_value(serde_json::json!("ab".repeat(32))).expect("a digest decodes");
         let admitted = Fact::ValueAdmitted {

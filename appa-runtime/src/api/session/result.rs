@@ -210,7 +210,7 @@ impl Session {
         let Some(offer) = self.auto_applied_offer(&presentation.offers, auto_apply)? else {
             return Ok(decided);
         };
-        match self.auto_apply(offer).await {
+        match self.auto_apply(offer, None).await {
             Ok(RemedyDecision::Returned { value }) => Ok(ToolResultDecision::Deliver { value }),
             Err(error) if error.is_operational() => Err(error),
             applied => {
@@ -256,7 +256,7 @@ impl Session {
         let opened = self.inner.log(&self.root)?;
         let deployment = self.deployment();
         let policy = self.inner.resolve_policy(&deployment, &opened)?;
-        let decision = self.drive(&policy, true, Opening::default(), |context| {
+        let decision = self.drive(&policy, Some(opened), true, Opening::default(), |context| {
             let dispatch = context.classify_resume(&call, &child)?;
             let fork = appa_engine::value::ForkId::of(&dispatch);
             match context.fork_status(&fork) {

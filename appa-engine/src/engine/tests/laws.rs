@@ -438,6 +438,7 @@ mod held_view_law {
                         .map(|tool| raw(&call(PROPOSED[*tool], json!({}))))
                         .collect();
                     Some(EngineEvent::Proposals(ProposalBatch {
+                        occurrence: None,
                         id: crate::transition::ProposalBatchId::new(id),
                         trajectory: on,
                         provider_results: exposed,
@@ -501,6 +502,7 @@ mod held_view_law {
                         })
                     });
                     Some(EngineEvent::ExecuteOffer(OfferExecution {
+                        occurrence: None,
                         initiator: appa_runtime_api::Initiator::Agent,
                         trajectory,
                         offer,

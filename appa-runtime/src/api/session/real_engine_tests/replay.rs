@@ -296,7 +296,8 @@ async fn a_withheld_result_replays_its_withholding() {
 #[tokio::test]
 async fn a_sanitized_result_replays_its_admitted_value() {
     let dir = tempfile::tempdir().expect("a temp dir is creatable");
-    let url = stub(serde_json::json!({"body": "scrubbed"})).await;
+    let scrubbed = "scrubbed".repeat(1024);
+    let url = stub(serde_json::json!({"body": scrubbed})).await;
     let runtime =
         Runtime::open(narrowing_config(&url), dir.path().join("appa.db"), None).expect("the deployment opens");
     let session = runtime.create_session(root(), None).expect("a fresh id opens");
@@ -335,9 +336,7 @@ async fn a_sanitized_result_replays_its_admitted_value() {
     let outcome = ToolOutcome::Success {
         body: OutcomeBody::Available("raw with pii".to_string()),
     };
-    let admitted = ToolResultDecision::Deliver {
-        value: "scrubbed".to_string(),
-    };
+    let admitted = ToolResultDecision::Deliver { value: scrubbed };
     assert_eq!(
         session
             .on_tool_result_identified(leak(), Some("toolu-1".to_string()), outcome.clone())
@@ -523,7 +522,7 @@ async fn a_spawn_call_replays_its_fork_binding() {
         .on_tool_call_identified(
             call.clone().proposed(),
             Some("spawn-1".to_string()),
-            Some(SpawnKind::Single),
+            Some(SpawnKind::Single(SpawnNaming::Unnamed)),
             None,
         )
         .await
@@ -536,7 +535,7 @@ async fn a_spawn_call_replays_its_fork_binding() {
         .on_tool_call_identified(
             call.proposed(),
             Some("spawn-1".to_string()),
-            Some(SpawnKind::Single),
+            Some(SpawnKind::Single(SpawnNaming::Unnamed)),
             None,
         )
         .await

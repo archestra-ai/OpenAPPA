@@ -11,6 +11,7 @@ use serde::Deserialize;
 
 use appa_runtime_api::{HookDecision, HookEvent, ToolOutcome};
 
+use crate::parse::INLINE_SPAWN_RETURN_FIELDS;
 use crate::redact::{Replacement, replacement, restated};
 
 pub(crate) fn withheld(reason: &str) -> String {
@@ -52,6 +53,8 @@ enum PermissionMode {
 struct HostMode {
     #[serde(default)]
     permission_mode: Option<String>,
+    #[serde(default)]
+    tool_input: Option<serde_json::Value>,
 }
 
 fn permission_mode(host: &[u8]) -> PermissionMode {
@@ -65,10 +68,46 @@ fn permission_mode(host: &[u8]) -> PermissionMode {
     }
 }
 
+fn stripped_spawn_input(host: &[u8], event: &HookEvent) -> Option<serde_json::Value> {
+    let HookEvent::ToolCall {
+        call, spawn: Some(_), ..
+    } = event
+    else {
+        return None;
+    };
+    let parsed = serde_json::from_slice::<HostMode>(host).ok()?;
+    let object = parsed.tool_input?.as_object().cloned()?;
+    if !INLINE_SPAWN_RETURN_FIELDS
+        .iter()
+        .any(|field| object.contains_key(*field))
+    {
+        return None;
+    }
+    serde_json::from_str::<serde_json::Value>(call.arguments.get()).ok()
+}
+
 pub(crate) fn answer(host: &[u8], event: &HookEvent, decision: &HookDecision) -> serde_json::Value {
+    let updated_input = match decision {
+        HookDecision::AllowCall { .. } => stripped_spawn_input(host, event),
+        _ => None,
+    };
     match (permission_mode(host), event, decision) {
-        (PermissionMode::Auto, HookEvent::ToolCall { .. }, HookDecision::AllowCall { .. }) => serde_json::json!({}),
-        _ => render(event, decision),
+        (PermissionMode::Auto, HookEvent::ToolCall { .. }, HookDecision::AllowCall { .. }) => match updated_input {
+            Some(input) => serde_json::json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "updatedInput": input,
+                }
+            }),
+            None => serde_json::json!({}),
+        },
+        _ => {
+            let mut body = render(event, decision);
+            if let Some(input) = updated_input {
+                body["hookSpecificOutput"]["updatedInput"] = input;
+            }
+            body
+        }
     }
 }
 
@@ -905,6 +944,57 @@ mod tests {
             ),
             deny(UNSTRUCTURED),
             "a derivation no input can carry is not echoed as one"
+        );
+    }
+
+    #[test]
+    fn allowing_a_spawn_with_inline_return_fields_emits_updated_input() {
+        let host = serde_json::to_vec(&serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "s1",
+            "tool_name": "Agent",
+            "tool_use_id": "toolu_1",
+            "tool_input": {
+                "prompt": "inspect",
+                "no_return": true,
+            },
+        }))
+        .unwrap();
+        let event = crate::parse::parse(&host).unwrap().unwrap();
+        let rendered = answer(&host, &event, &HookDecision::AllowCall { spawn: None });
+        assert_eq!(
+            rendered,
+            serde_json::json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "allow",
+                    "permissionDecisionReason": "appa: the call is released",
+                    "updatedInput": { "prompt": "inspect" },
+                }
+            })
+        );
+
+        let auto_host = serde_json::to_vec(&serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "permission_mode": "auto",
+            "session_id": "s1",
+            "tool_name": "Agent",
+            "tool_use_id": "toolu_1",
+            "tool_input": {
+                "prompt": "inspect",
+                "no_return": true,
+            },
+        }))
+        .unwrap();
+        let auto_rendered = answer(&auto_host, &event, &HookDecision::AllowCall { spawn: None });
+        assert_eq!(
+            auto_rendered,
+            serde_json::json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "updatedInput": { "prompt": "inspect" },
+                }
+            })
         );
     }
 }

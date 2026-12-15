@@ -97,6 +97,7 @@ fn a_report_after_an_indeterminate_close_is_refused_on_its_own_ground() {
         .handle(
             &view,
             EngineEvent::Proposals(ProposalBatch {
+                occurrence: None,
                 id: crate::transition::ProposalBatchId::new("b1"),
                 trajectory: traj(),
                 provider_results: Vec::new(),
@@ -162,6 +163,7 @@ fn an_unavailable_success_is_no_abandonment() {
         .handle(
             &view,
             EngineEvent::Proposals(ProposalBatch {
+                occurrence: None,
                 id: crate::transition::ProposalBatchId::new("b1"),
                 trajectory: traj(),
                 provider_results: Vec::new(),
@@ -221,6 +223,7 @@ fn a_reported_outcome_closes_once_and_repeats_answer_from_the_record() {
         .handle(
             &view,
             EngineEvent::Proposals(ProposalBatch {
+                occurrence: None,
                 id: crate::transition::ProposalBatchId::new("b1"),
                 trajectory: traj(),
                 provider_results: Vec::new(),

@@ -1703,6 +1703,7 @@ fn forwards_loads_as_a_literal_and_its_sources_are_consulted() {
     let asked = engine.handle(
         &view,
         appa_engine::transition::EngineEvent::Proposals(appa_engine::transition::ProposalBatch {
+            occurrence: None,
             id: appa_engine::transition::ProposalBatchId::new("b1"),
             trajectory: trajectory.clone(),
             provider_results: Vec::new(),

@@ -23,6 +23,9 @@ const TRAJECTORY: Rule = Rule::Token(Class::Trajectory);
 /// output bytes this export promises not to carry, and a recipient who guesses them can
 /// confirm the guess. The correlation is what a reader needs; the oracle is not.
 const DIGEST: Rule = Rule::Token(Class::Digest);
+/// The harness's id for one tool call: tokenized, so a reader still pairs an approval with
+/// the proposal that spent it.
+const CALL_OCCURRENCE: Rule = Rule::Token(Class::CallOccurrence);
 /// A counter, a rank, a version, a boolean: engine arithmetic with no name in it.
 const NUMBER: Rule = Rule::Keep;
 
@@ -127,6 +130,7 @@ static DECIDED_ACT: Table = Table {
         ("ChildReturn", Rule::Table(&CHILD_RETURN_ID)),
         ("Binding", Rule::Table(&FORK_ID)),
         ("Offer", DIGEST),
+        ("Import", TRAJECTORY),
     ],
 };
 
@@ -388,12 +392,28 @@ static PROVENANCE_PROVIDER_RUN: Table = Table {
     ],
 };
 
+static IMPORT_SESSION: Table = Table {
+    name: "ImportSource::Session",
+    entries: &[("root", TRAJECTORY), ("trajectory", TRAJECTORY)],
+};
+
+static IMPORT_SOURCE: Table = Table {
+    name: "ImportSource",
+    entries: &[("Session", Rule::Table(&IMPORT_SESSION)), ("Floor", Rule::Keep)],
+};
+
+static PROVENANCE_IMPORTED: Table = Table {
+    name: "Provenance::Imported",
+    entries: &[("source", Rule::Table(&IMPORT_SOURCE))],
+};
+
 static PROVENANCE: Table = Table {
     name: "Provenance",
     entries: &[
         ("ToolResult", Rule::Table(&PROVENANCE_TOOL_RESULT)),
         ("ChildReturn", Rule::Table(&PROVENANCE_CHILD_RETURN)),
         ("ProviderRun", Rule::Table(&PROVENANCE_PROVIDER_RUN)),
+        ("Imported", Rule::Table(&PROVENANCE_IMPORTED)),
     ],
 };
 
@@ -732,6 +752,7 @@ static PROPOSAL_BATCH_DECIDED: Table = Table {
         ("spawn", Rule::Table(&SPAWN_MARK)),
         ("released", Rule::Each(&Rule::Table(&DISPATCH_ID))),
         ("evidence", Rule::Table(&EVIDENCE)),
+        ("occurrence", CALL_OCCURRENCE),
     ],
 };
 
@@ -781,6 +802,8 @@ static CALL_APPROVED: Table = Table {
         ("return_policy", Rule::Table(&RETURN_POLICY)),
         ("basis", Rule::Table(&POLICY_BASIS)),
         ("evidence", Rule::Table(&EVIDENCE)),
+        ("occurrence", CALL_OCCURRENCE),
+        ("carries", DIGEST),
     ],
 };
 
@@ -910,6 +933,7 @@ static NO_ANSWER_CLASS: Table = Table {
         ("dismissed", Rule::Keep),
         ("non_success", Rule::Table(&NON_SUCCESS)),
         ("timeout", Rule::Keep),
+        ("saturated", Rule::Keep),
         ("transport", Rule::Keep),
         ("malformed", Rule::Keep),
         ("oversized", Rule::Keep),
@@ -982,6 +1006,43 @@ external_table!(
     Class::Context
 );
 
+/// As with the external tables, the role says which registry `name` belongs to.
+macro_rules! unobtained_table {
+    ($ident:ident, $name:literal, $class:expr) => {
+        static $ident: Table = Table {
+            name: $name,
+            entries: &[
+                ("kind", Rule::Keep),
+                ("role", Rule::Keep),
+                ("name", Rule::Token($class)),
+                ("class", Rule::Table(&NO_ANSWER_CLASS)),
+                ("retry", Rule::Keep),
+            ],
+        };
+    };
+}
+
+unobtained_table!(
+    UNOBTAINED_ANNOTATOR,
+    "RuntimeEvent::Unobtained(annotator)",
+    Class::Annotator
+);
+unobtained_table!(
+    UNOBTAINED_SOURCE,
+    "RuntimeEvent::Unobtained(audience_source)",
+    Class::Source
+);
+unobtained_table!(
+    UNOBTAINED_SANITIZER,
+    "RuntimeEvent::Unobtained(sanitizer)",
+    Class::Sanitizer
+);
+
+static UNOBTAINED_UNNAMED: Table = Table {
+    name: "RuntimeEvent::Unobtained",
+    entries: &[("kind", Rule::Keep), ("role", Rule::Keep), ("retry", Rule::Keep)],
+};
+
 static CONTROL_CALL: Table = Table {
     name: "ControlCall",
     entries: &[
@@ -1012,6 +1073,19 @@ static POLICY_PUBLISHED_EVENT: Table = Table {
     ],
 };
 
+/// A block's cause, through the same gap and narrowing tables as the facts.
+static NO_REMEDY_EVENT: Table = Table {
+    name: "RuntimeEvent::NoRemedy",
+    entries: &[
+        ("kind", Rule::Keep),
+        ("tool", Rule::VouchedTool),
+        ("gaps", Rule::Each(&Rule::Table(&GAP))),
+        ("narrowing", Rule::Table(&NARROWING)),
+        // A closed set the engine defines: `self`, `internal`.
+        ("unanswerable", Rule::Keep),
+    ],
+};
+
 static STORE_ERROR_EVENT: Table = Table {
     name: "RuntimeEvent::StoreError",
     entries: &[("kind", Rule::Keep), ("operation", Rule::Keep), ("class", Rule::Keep)],
@@ -1033,6 +1107,14 @@ pub(crate) fn event_table(event: &Value) -> Option<&'static Table> {
         "control" => Some(&CONTROL_EVENT),
         "policy_published" => Some(&POLICY_PUBLISHED_EVENT),
         "store_error" => Some(&STORE_ERROR_EVENT),
+        "no_remedy" => Some(&NO_REMEDY_EVENT),
+        "unobtained" => match event.get("role")?.as_str()? {
+            "annotator" => Some(&UNOBTAINED_ANNOTATOR),
+            "audience_source" => Some(&UNOBTAINED_SOURCE),
+            "sanitizer" => Some(&UNOBTAINED_SANITIZER),
+            "audience_evidence" | "session_busy" => Some(&UNOBTAINED_UNNAMED),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -1045,7 +1127,7 @@ mod tests {
 
     use crate::events::{
         ControlCall, ControlOutcome, ExternalOutcome, ExternalRole, HookKind, HookOutcome, NoAnswerClass, RuntimeEvent,
-        StoreOperation,
+        StoreOperation, Unobtained,
     };
     use crate::yell::strip::strip;
     use crate::yell::tokens::{Mode, Tokens};
@@ -1116,6 +1198,23 @@ mod tests {
                 operation: StoreOperation::Append,
                 class: appa_eventlog::StoreErrorClass::Conflict,
             },
+            Unobtained::Annotator {
+                name: "the-name".to_string(),
+                class: NoAnswerClass::Saturated,
+            }
+            .event(),
+            Unobtained::AudienceSource {
+                name: "the-name".to_string(),
+                class: NoAnswerClass::NonSuccess { status: 404 },
+            }
+            .event(),
+            Unobtained::Sanitizer {
+                name: "the-name".to_string(),
+                class: None,
+            }
+            .event(),
+            Unobtained::AudienceEvidence.event(),
+            Unobtained::SessionBusy.event(),
         ]
     }
 

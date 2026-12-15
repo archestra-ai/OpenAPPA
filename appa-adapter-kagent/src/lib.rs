@@ -38,7 +38,8 @@
 //! [`names_children`] is always empty.
 
 use appa_runtime_api::{
-    Actor, Adapter, AdapterName, CanonicalTool, IdentifiedTool, ParseRefusal, ProposedCall, SpawnKind, TrajectoryId,
+    Actor, Adapter, AdapterName, CanonicalTool, IdentifiedTool, ParseRefusal, ProposedCall, SpawnKind, SpawnNaming,
+    TrajectoryId,
 };
 
 /// The server-side identification the runtime applies to every kagent call. kagent's spawns
@@ -111,7 +112,9 @@ fn identify_tool(raw: &str) -> Result<IdentifiedTool, ParseRefusal> {
         ("appa", _) => return Err(refused(format!("appa: names one tool, {CONTROL_TOOL_NAME}"))),
         ("mcp", Some((toolset, tool))) => ("mcp", toolset, tool, None),
         ("mcp", None) => return Err(refused("mcp: takes <toolset>/<tool>".to_string())),
-        ("agent", Some((namespace, agent))) => ("agent", namespace, agent, Some(SpawnKind::Single)),
+        ("agent", Some((namespace, agent))) => {
+            ("agent", namespace, agent, Some(SpawnKind::Single(SpawnNaming::Unnamed)))
+        }
         ("agent", None) => return Err(refused("agent: takes <namespace>/<agent>".to_string())),
         ("builtin", _) => ("host", "kagent", rest, None),
         ("gate", _) => ("host", "kagent-gate", rest, None),
@@ -171,7 +174,7 @@ mod tests {
             (
                 "agent:kagent/log-analyst",
                 "agent/kagent/log-analyst",
-                Some(SpawnKind::Single),
+                Some(SpawnKind::Single(SpawnNaming::Unnamed)),
             ),
             ("builtin:memory_persist", "host/kagent/memory_persist", None),
             ("gate:outer", "host/kagent-gate/outer", None),

@@ -32,6 +32,29 @@ const DECLARATION_ROUNDS: u32 = 3;
 /// moved; each round proposes again and reads the block that stands then.
 const AUTO_APPLY_ROUNDS: usize = 3;
 
+/// The host call occurrence a spawn's proposal is: the approvals its own declaration makes are
+/// spent by it alone. Every non-spawn or unidentified proposal is bound to none.
+pub(super) fn occurrence_of(
+    spawn: Option<SpawnKind>,
+    call_id: Option<&str>,
+) -> Option<appa_engine::value::CallOccurrence> {
+    match (spawn, call_id) {
+        (Some(SpawnKind::Single(_) | SpawnKind::FanOut), Some(call_id)) => {
+            Some(appa_engine::value::CallOccurrence::new(call_id))
+        }
+        _ => None,
+    }
+}
+
+/// The spawn a declaration or auto-applied plan is applied for.
+fn applying(proposal: &Proposal) -> Option<Applying> {
+    Some(Applying {
+        occurrence: occurrence_of(proposal.spawn, proposal.call_id.as_deref()),
+        spawn: proposal.spawn?,
+        prompt: proposal.prompt.clone(),
+    })
+}
+
 /// One proposed tool call and what came with it: the host's call id, the spawn it starts, the
 /// prompt a fan-out spawn is keyed by, the return a single spawn declares, and the held peer
 /// message a held read delivers.
@@ -45,6 +68,83 @@ struct Proposal {
 }
 
 impl Session {
+    pub(crate) async fn on_tool_calls(
+        &self,
+        calls: &[(String, ProposedCall)],
+    ) -> Result<Vec<Result<ToolCallDecision, EventError>>, EventError> {
+        let mut ids = std::collections::HashSet::new();
+        if calls.iter().any(|(id, _)| id.is_empty() || !ids.insert(id)) {
+            return Err(EventError::CallIdReused);
+        }
+        let mut auto_apply = appa_runtime_api::AutoApply::default();
+        let mut raw_floor = false;
+        let record_missing = |error: &EventError| {
+            if let Some(fact) = error.missing_fact() {
+                self.inner.record(Some(&self.root), fact.event());
+            }
+        };
+        let decision = self
+            .drive_with_evidence(
+                |context, evidence| {
+                    auto_apply = crate::api::pinned_settings(context.log).auto_apply;
+                    raw_floor = context.raw_return_floor();
+                    let mut proposals = Vec::with_capacity(calls.len());
+                    for (id, call) in calls {
+                        let singleton = call.tool == crate::do_something::NAME
+                            || crate::api::peer::held_read(call).is_some()
+                            || !matches!(context.replay_batch(call, Some(id)), Ok(None));
+                        proposals.push((id.clone(), call.clone(), singleton));
+                    }
+                    Ok(EngineEvent::ToolCalls {
+                        calls: proposals,
+                        evidence,
+                        entropy: fresh_entropy(),
+                    })
+                },
+                None,
+                None,
+                Occasion::Batch(calls),
+            )
+            .await
+            .inspect_err(record_missing)?;
+        let Next::ToolCalls { answers, .. } = decision.then else {
+            return Err(EventError::UnexpectedDecision);
+        };
+        let mut decisions = Vec::with_capacity(calls.len());
+        for ((id, call), answer) in calls.iter().zip(answers) {
+            use crate::engine::BatchAnswer;
+            let one = || self.on_tool_call_identified(call.clone(), Some(id.clone()), None, None);
+            let decision = match answer {
+                BatchAnswer::Singleton => one().await,
+                BatchAnswer::Refused(error) => Err(EventError::from(error)).inspect_err(record_missing),
+                BatchAnswer::Allowed(release) => Ok(ToolCallDecision::Allow {
+                    spawn: release.fork,
+                    dispatch: release.dispatch,
+                }),
+                BatchAnswer::Denied(entry) => {
+                    match self.proposal_auto_applied_offer(&entry.offers, auto_apply, raw_floor) {
+                        Ok(Some(_)) => one().await,
+                        Err(error) => Err(error),
+                        Ok(None) => {
+                            if let Some(event) = entry.recorded {
+                                self.inner.record(Some(&self.root), event);
+                            }
+                            Ok(ToolCallDecision::Deny {
+                                feedback: entry.text,
+                                outcomes: entry.outcomes,
+                                offers: entry.offers,
+                                display: entry.display.into_iter().collect(),
+                                review: reviews(&entry.review, &self.deployment().externals),
+                            })
+                        }
+                    }
+                }
+            };
+            decisions.push(decision);
+        }
+        Ok(decisions)
+    }
+
     pub async fn on_tool_call_identified(
         &self,
         call: ProposedCall,
@@ -64,20 +164,37 @@ impl Session {
     }
 
     /// A single spawn proposed with the return it declares for its subagent.
+    #[cfg(test)]
     pub(crate) async fn on_spawn_declaring(
         &self,
         call: ProposedCall,
         call_id: Option<String>,
+        naming: SpawnNaming,
         prompt: Option<PromptKey>,
         declares: DeclaredReturn,
     ) -> Result<ToolCallDecision, EventError> {
+        self.on_spawn_declaring_as(call, call_id, SpawnKind::Single(naming), prompt, declares)
+            .await
+    }
+
+    pub(crate) async fn on_spawn_declaring_as(
+        &self,
+        call: ProposedCall,
+        call_id: Option<String>,
+        kind: SpawnKind,
+        prompt: Option<PromptKey>,
+        declares: DeclaredReturn,
+    ) -> Result<ToolCallDecision, EventError> {
+        if kind == SpawnKind::FanOut && (call_id.is_none() || prompt.is_none()) {
+            return Err(EventError::FanOutUnkeyed);
+        }
         if declares == DeclaredReturn::Deferred && call_id.is_none() {
             return Err(EventError::DeferralUnkeyed);
         }
         self.on_proposal(Proposal {
             call,
             call_id,
-            spawn: Some(SpawnKind::Single),
+            spawn: Some(kind),
             prompt,
             declares: Some(declares),
             held_message: None,
@@ -96,9 +213,19 @@ impl Session {
         appa.policy.narrowing = tracing::field::Empty,
     ))]
     async fn on_proposal(&self, proposal: Proposal) -> Result<ToolCallDecision, EventError> {
+        // A named spawn is told apart from its siblings in flight by the call id its record
+        // binds, so one without an id is refused before anything is written.
+        if proposal.spawn == Some(SpawnKind::Single(SpawnNaming::Named)) && proposal.call_id.is_none() {
+            return Err(EventError::NamedSpawnUnkeyed);
+        }
         let started = std::time::Instant::now();
         let tool = proposal.call.tool.clone();
         let result = self.check_tool_call(proposal).await;
+        // A fact the engine went without is recorded where its denial is formed; one an
+        // error carries is recorded here, the one exit every proposal leaves through.
+        if let Some(fact) = result.as_ref().err().and_then(EventError::missing_fact) {
+            self.inner.record(Some(&self.root), fact.event());
+        }
         crate::telemetry::policy(&result, &tool, started.elapsed().as_secs_f64());
         result
     }
@@ -193,11 +320,23 @@ impl Session {
                     continue;
                 }
             };
-            match self.apply_ahead(&offer, &claim, arguments).await {
+            match self
+                .apply_ahead(
+                    &offer,
+                    &claim,
+                    arguments,
+                    applying(&proposal).expect("took is Some only on a spawn proposal"),
+                )
+                .await
+            {
                 Ok(RemedyDecision::Authorized { .. }) => {
                     return Ok(self.propose_resolving(&proposal, Some(invocation)).await?.0);
                 }
                 Ok(_) => {}
+                // A spawn that would wait applies nothing; the host holds it and proposes again.
+                Err(
+                    error @ (EventError::SpawnOutstanding | EventError::FanOutOutstanding | EventError::FanOutUnkeyed),
+                ) => return Err(error),
                 Err(error) if error.is_operational() => return Err(error),
                 // The next round's commit decides what an application the engine refused means.
                 Err(error) => {
@@ -238,21 +377,21 @@ impl Session {
             }
             let fit = self.with_view(|context| {
                 Ok(match declares {
-                    // Arguments the policy does not accept here are refused by every application.
-                    DeclaredReturn::Arguments(arguments) => {
-                        match context
-                            .engine()
-                            .declare_ahead(context.view, &self.trajectory, arguments)
-                        {
-                            Err(_) => Fit::Unfit,
-                            Ok(_) => context.fitting_offer(offers, arguments),
-                        }
-                    }
+                    DeclaredReturn::Arguments(arguments) => context.fitting_offer(offers, arguments),
                     // A deferred return rides the plan that takes the return as spoken.
-                    DeclaredReturn::Deferred => context.fitting_offer(offers, &RemedyArguments::default()),
+                    DeclaredReturn::Deferred => {
+                        context.offer_for_route(offers, &appa_runtime_api::OfferedReturn::AsSpoken)
+                    }
                 })
             })?;
             let live = match fit {
+                Fit::Invalid(detail) => {
+                    let detail = crate::engine::terminal_safe(&detail);
+                    return Ok(noted(
+                        &decision,
+                        &format!("[appa] Return declaration refused. {detail}."),
+                    ));
+                }
                 Fit::Unfit => return Ok(noted(&decision, UNFIT_DECLARED)),
                 Fit::Stale | Fit::Ended => None,
                 Fit::Live(offer) => Some(offer),
@@ -265,8 +404,16 @@ impl Session {
                 });
             }
             if let Some(offer) = live {
-                match self.apply_declared_return(&offer, declares.clone()).await {
+                match self
+                    .apply_declared_return_for(&offer, declares.clone(), applying(proposal))
+                    .await
+                {
                     Ok(_) => {}
+                    Err(
+                        error @ (EventError::SpawnOutstanding
+                        | EventError::FanOutOutstanding
+                        | EventError::FanOutUnkeyed),
+                    ) => return Err(error),
                     Err(error) if error.is_operational() => return Err(error),
                     // The next proposal reads what the family holds after the refusal.
                     Err(error) => {
@@ -297,29 +444,53 @@ impl Session {
         proposal: &Proposal,
         invocation: Option<appa_eventlog::InvocationNonce>,
     ) -> Result<(ToolCallDecision, Option<appa_eventlog::AheadAttempt>), EventError> {
-        let (mut decision, took, mut auto_apply) = self.propose_once(proposal, invocation).await?;
+        let (mut decision, took, mut auto_apply, mut raw_floor) = self.propose_once(proposal, invocation).await?;
+        // With no stock approve, only an acceptance within a raw floor declared on this
+        // trajectory's return can qualify under `RulingsOnly`: without one, the denial stands
+        // as decided, with no second read of the store.
         for _ in 0..AUTO_APPLY_ROUNDS {
             let ToolCallDecision::Deny { offers, .. } = &decision else {
                 break;
             };
-            let Some(offer) = self.auto_applied_offer(offers, auto_apply)? else {
+            let Some(offer) = self.proposal_auto_applied_offer(offers, auto_apply, raw_floor)? else {
                 break;
             };
-            match self.auto_apply(offer).await {
+            // A spawn's own gaps applied in its hook are its own: the approval is kept for its
+            // occurrence, and is not applied while the spawn would wait or be refused.
+            match self.auto_apply(offer, applying(proposal)).await {
                 Ok(RemedyDecision::Authorized { .. }) => {}
+                Err(
+                    error @ (EventError::SpawnOutstanding | EventError::FanOutOutstanding | EventError::FanOutUnkeyed),
+                ) => return Err(error),
                 Err(error) if error.is_operational() => return Err(error),
                 applied => {
                     tracing::debug!(trajectory = %self.trajectory.0, ?applied, "an auto-applied plan was not applied");
                 }
             }
-            (decision, _, auto_apply) = self.propose_once(proposal, took.as_ref().and(invocation)).await?;
+            (decision, _, auto_apply, raw_floor) = self.propose_once(proposal, took.as_ref().and(invocation)).await?;
         }
         Ok((decision, took))
     }
 
+    fn proposal_auto_applied_offer(
+        &self,
+        offers: &[appa_runtime_api::OfferedRemedy],
+        auto_apply: appa_runtime_api::AutoApply,
+        raw_floor: bool,
+    ) -> Result<Option<OfferId>, EventError> {
+        if auto_apply == appa_runtime_api::AutoApply::RulingsOnly
+            && !raw_floor
+            && !self.deployment().externals.has_stock_approve()
+        {
+            return Ok(None);
+        }
+        self.auto_applied_offer(offers, auto_apply)
+    }
+
     /// The offered plan the runtime applies itself under `auto_apply`, the family's pinned
     /// setting as the snapshot that decided the block read it, if the block has one: stock
-    /// `approve` rulings, and the acceptance of a narrowing where the family allows it. Of
+    /// `approve` rulings, and the acceptance of a narrowing where the family or the raw floor
+    /// declared on this child's return allows it. Of
     /// several, the one whose most demanding step asks the least, and the first of those in
     /// offer order.
     pub(super) fn auto_applied_offer(
@@ -334,27 +505,19 @@ impl Session {
             .filter(|offer| offer.returns.is_none() && offer.input_sanitizer.is_none())
             .map(|offer| OfferId(offer.id.clone()))
             .collect();
-        match (auto_apply, eligible.is_empty()) {
-            (_, true) => return Ok(None),
-            (appa_runtime_api::AutoApply::RulingsOnly, _) if !deployment.externals.has_stock_approve() => {
-                return Ok(None);
-            }
-            _ => {}
+        if eligible.is_empty() {
+            return Ok(None);
         }
         self.with_view(|context| {
-            Ok(crate::engine::resolve_rendered_all(context.log, &eligible)
+            let resolved: Vec<OfferId> = crate::engine::resolve_rendered_all(context.log, &eligible)
                 .into_iter()
                 .flatten()
-                .filter_map(|offer| {
-                    context
-                        .engine()
-                        .auto_applied(context.view, &self.trajectory, &offer, auto_apply, |authority| {
-                            deployment.externals.is_stock_approve(authority)
-                        })
-                        .map(|asks| (asks, offer))
-                })
-                .min_by_key(|(asks, _)| std::cmp::Reverse(*asks))
-                .map(|(_, offer)| offer))
+                .collect();
+            Ok(context
+                .engine()
+                .auto_applied(context.view, &self.trajectory, &resolved, auto_apply, |authority| {
+                    deployment.externals.is_stock_approve(authority)
+                }))
         })
     }
 
@@ -381,8 +544,8 @@ impl Session {
         })
     }
 
-    /// One proposal, with the auto-apply its family pinned as the snapshot that decided it read
-    /// it.
+    /// One proposal, with the auto-apply its family pinned and whether this trajectory's return
+    /// declares a raw floor, as the snapshot that decided it read them.
     async fn propose_once(
         &self,
         proposal: &Proposal,
@@ -392,6 +555,7 @@ impl Session {
             ToolCallDecision,
             Option<appa_eventlog::AheadAttempt>,
             appa_runtime_api::AutoApply,
+            bool,
         ),
         EventError,
     > {
@@ -406,8 +570,9 @@ impl Session {
         } = proposal;
         let spawn = *spawn;
         let mark = spawn.map(|kind| match (kind, declares) {
-            (SpawnKind::Single, Some(DeclaredReturn::Deferred)) => SpawnMark::deferred(0),
-            (SpawnKind::Single, _) => SpawnMark::at(0),
+            (SpawnKind::Single(_), Some(DeclaredReturn::Deferred)) => SpawnMark::deferred(0),
+            (SpawnKind::Single(_), _) => SpawnMark::at(0),
+            (SpawnKind::FanOut, Some(DeclaredReturn::Deferred)) => SpawnMark::deferred_fan_out(0),
             (SpawnKind::FanOut, _) => SpawnMark::fan_out(0),
         });
         self.inner.note_working_directory(&self.root, call.cwd.as_deref());
@@ -421,10 +586,21 @@ impl Session {
             });
         }
         let mut auto_apply = appa_runtime_api::AutoApply::default();
+        let mut raw_floor = false;
         let decision = self
             .drive_with_evidence(
                 |context, mut evidence| {
+                    if spawn == Some(SpawnKind::FanOut) && declares.is_some() {
+                        match (call_id.as_deref(), prompt.as_ref()) {
+                            (Some(_), Some(prompt)) if context.open_fan_out(prompt).is_some() => {
+                                return Err(EventError::FanOutOutstanding);
+                            }
+                            (Some(_), Some(_)) => {}
+                            _ => return Err(EventError::FanOutUnkeyed),
+                        }
+                    }
                     auto_apply = crate::api::pinned_settings(context.log).auto_apply;
+                    raw_floor = context.raw_return_floor();
                     if let Some(message) = held_message {
                         evidence.push(ExternalEvidence::Held {
                             message: message.clone(),
@@ -436,6 +612,7 @@ impl Session {
                         entropy: fresh_entropy(),
                         spawn: mark,
                         replay: context.replay_batch(call, call_id.as_deref())?,
+                        occurrence: occurrence_of(spawn, call_id.as_deref()),
                     })
                 },
                 None,
@@ -467,6 +644,9 @@ impl Session {
                 }
                 ([], [entry]) => {
                     tracing::debug!(trajectory = %self.trajectory.0, "call blocked");
+                    if let Some(event) = &entry.recorded {
+                        self.inner.record(Some(&self.root), event.clone());
+                    }
                     Ok(ToolCallDecision::Deny {
                         feedback: entry.text.clone(),
                         outcomes: entry.outcomes,
@@ -479,7 +659,7 @@ impl Session {
             },
             _ => Err(EventError::UnexpectedDecision),
         };
-        decision.map(|decision| (decision, took, auto_apply))
+        decision.map(|decision| (decision, took, auto_apply, raw_floor))
     }
 
     /// Whether the serving policy writes a contract for this tool's exact name — the

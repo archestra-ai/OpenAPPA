@@ -201,6 +201,7 @@ fn a_failed_close_after_a_success_checkpoint_is_refused() {
 fn a_spawn_mark_past_the_batchs_proposals_is_refused() {
     let e = releasing_engine();
     let decided = Fact::ProposalBatchDecided {
+        occurrence: None,
         trajectory: traj(),
         batch: crate::transition::ProposalBatchId::new("marked"),
         proposals: vec![ticket()],
@@ -633,4 +634,28 @@ fn an_invalid_payload_refuses_before_a_digest_mismatch() {
         Err(TransitionRefusal::DigestMismatch),
         "and a digest mismatch before a wrong occurrence"
     );
+}
+
+#[test]
+fn a_spend_recorded_under_another_trajectory_than_its_dispatch_is_refused() {
+    let e = engine(vec![crm_tool()]);
+    let child = TrajectoryId::new("child");
+    let log = spawn_family(&e, &child);
+    let blocked = appended_facts(blocked_batch(&e, &log, "t1", nonce()));
+    let offer = opened_offers(&blocked)[0].0;
+    let log = [log, blocked].concat();
+    let approval =
+        appended_facts(execute_offer(&e, &log, offer, OfferOutcome::Approved(Vec::new())).expect("the offer executes"));
+    let log = [log, approval].concat();
+    let release = appended_facts(proposed(&e, &log, "t2", nonce(), ticket()).expect("the approval releases"));
+    assert_eq!(e.validate_replay(&[log.clone(), release.clone()].concat()), Ok(()));
+
+    // The child stands open at the parent's flow: only the record's own trajectory is wrong.
+    let mut forged = release;
+    let at = position(&forged, |fact| matches!(fact, Fact::CallApprovalConsumed { .. }));
+    let Fact::CallApprovalConsumed { trajectory, .. } = &mut forged[at] else {
+        unreachable!("the position names a consumption")
+    };
+    *trajectory = child;
+    assert!(e.validate_replay(&[log, forged].concat()).is_err());
 }

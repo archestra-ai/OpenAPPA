@@ -114,6 +114,7 @@ fn a_return_declaration_is_held_to_its_plan_and_to_the_parents_label() {
         e.handle(
             &viewing(&e, &log),
             EngineEvent::ExecuteOffer(OfferExecution {
+                occurrence: None,
                 initiator: appa_runtime_api::Initiator::Agent,
                 trajectory: traj(),
                 offer,
@@ -221,6 +222,7 @@ fn an_approval_declaring_a_return_policy_spends_only_at_the_marked_spawn() {
         .handle(
             &viewing(&e, &log),
             EngineEvent::ExecuteOffer(OfferExecution {
+                occurrence: None,
                 initiator: appa_runtime_api::Initiator::Agent,
                 trajectory: traj(),
                 offer,
@@ -289,12 +291,14 @@ fn the_floor_removes_acceptances_below_it_from_the_childs_menu() {
     assert_eq!(
         block.block.fork_advice,
         Some(crate::plan::ForkAdvice::Narrowing {
-            standing: crate::plan::FloorStanding::Below,
+            standing: crate::plan::FloorStanding::Below {
+                redeclare: Some(Label::new(SUSPICIOUS, Audience::public())),
+            },
             sanitized_return: true,
             preserving_output: true,
         }),
         "the child is told a grandchild under the bare floor cannot take the drop either, but one with a \
-         return sanitizer can"
+         return sanitizer can, and which floor its parent could declare instead"
     );
 
     // Under a sanitizer that raises trust, the trust dimension is unbound: the child may
@@ -354,11 +358,14 @@ fn the_floor_removes_acceptances_below_it_from_the_childs_menu() {
     assert_eq!(
         block.block.fork_advice,
         Some(crate::plan::ForkAdvice::Narrowing {
-            standing: crate::plan::FloorStanding::Below,
+            standing: crate::plan::FloorStanding::Below {
+                redeclare: Some(Label::new(TRUSTED, Audience::restricted([ReaderId::new("insider")]))),
+            },
             sanitized_return: false,
             preserving_output: false,
         }),
-        "a trust-raising sanitizer lifts no audience drop, so no sanitized delegation is advised"
+        "a trust-raising sanitizer lifts no audience drop, so no sanitized delegation is advised; a floor \
+         at the narrowed audience would hold"
     );
 }
 
@@ -457,6 +464,7 @@ fn a_void_declaration_answers_only_the_void_plan() {
         e.handle(
             &viewing(&e, &log),
             EngineEvent::ExecuteOffer(OfferExecution {
+                occurrence: None,
                 initiator: appa_runtime_api::Initiator::Agent,
                 trajectory: traj(),
                 offer,
@@ -501,11 +509,47 @@ fn a_child_boxed_by_its_floor_with_no_return_sanitizer_is_told_not_to_delegate()
     assert_eq!(
         block.block.fork_advice,
         Some(crate::plan::ForkAdvice::Narrowing {
-            standing: crate::plan::FloorStanding::Below,
+            standing: crate::plan::FloorStanding::Below {
+                redeclare: Some(Label::new(SUSPICIOUS, Audience::public())),
+            },
             sanitized_return: false,
             preserving_output: false,
         }),
         "with no return sanitizer registered, no grandchild can take the drop either"
+    );
+
+    // A grandchild's parent stands under its own floor, which refuses the lower declaration:
+    // there is no floor to name.
+    let grandchild = TrajectoryId::new("grandchild");
+    let log = [
+        log.clone(),
+        spawn_family_marked(
+            &e,
+            &log,
+            &child,
+            &grandchild,
+            floor_policy(&e, &log),
+            crate::transition::SpawnMark::at(0),
+        ),
+    ]
+    .concat();
+    let blocked = e
+        .handle(
+            &viewing(&e, &log),
+            batch_on(&grandchild, "read", Vec::new(), vec![raw(&read)], None),
+        )
+        .expect("a narrowing read blocks");
+    let ([], [block]) = answered(&blocked) else {
+        panic!("the read blocks, got {:?}", answered(&blocked))
+    };
+    assert_eq!(
+        block.block.fork_advice,
+        Some(crate::plan::ForkAdvice::Narrowing {
+            standing: crate::plan::FloorStanding::Below { redeclare: None },
+            sanitized_return: false,
+            preserving_output: false,
+        }),
+        "the child's own floor refuses a lower declaration, so none is advised"
     );
 }
 
@@ -748,13 +792,13 @@ fn the_attestation_is_offered_only_where_the_parent_covers_its_rank() {
     let e = open_engine(returning_registry(vec![lifting_sanitizer("attest-schema")]));
     let attest = ReturnRoute::Sanitized(SanitizerName::new(SanitizerName::ATTEST_SCHEMA));
     let routes = |log: &[Fact]| {
+        let view = viewing(&e, log);
         let blocked = e
-            .handle(
-                &viewing(&e, log),
-                spawn_batch("marked", Some(crate::transition::SpawnMark::at(0))),
-            )
+            .handle(&view, spawn_batch("marked", Some(crate::transition::SpawnMark::at(0))))
             .expect("a marked spawn blocks");
-        return_steps(&appended_facts(blocked))
+        let offered = return_steps(&appended_facts(blocked));
+        assert_eq!(e.return_routes_ahead(&view.views(&traj()).unwrap()), offered);
+        offered
     };
     let mut log = vec![opened(&e)];
     assert!(
@@ -800,6 +844,7 @@ fn the_reserved_route_is_declared_only_with_its_shape() {
         e.handle(
             &viewing(&e, &log),
             EngineEvent::ExecuteOffer(OfferExecution {
+                occurrence: None,
                 initiator: appa_runtime_api::Initiator::Agent,
                 trajectory: traj(),
                 offer,
@@ -1186,6 +1231,7 @@ fn executed_by(
     e.handle(
         &viewing(e, log),
         EngineEvent::ExecuteOffer(OfferExecution {
+            occurrence: None,
             initiator: appa_runtime_api::Initiator::Agent,
             trajectory: trajectory.clone(),
             offer,
@@ -1240,6 +1286,7 @@ fn a_child_stop_carries_its_parents_declared_floor_to_a_grandchild() {
     );
     // The child spawning its own child may declare no floor below the one it stands under.
     let batch = EngineEvent::Proposals(ProposalBatch {
+        occurrence: None,
         id: crate::transition::ProposalBatchId::new("grandchild"),
         trajectory: child.clone(),
         provider_results: Vec::new(),
@@ -1260,6 +1307,7 @@ fn a_child_stop_carries_its_parents_declared_floor_to_a_grandchild() {
         e.handle(
             &viewing(&e, &log),
             EngineEvent::ExecuteOffer(OfferExecution {
+                occurrence: None,
                 initiator: appa_runtime_api::Initiator::Agent,
                 trajectory: child.clone(),
                 offer,
@@ -1321,6 +1369,7 @@ pub(super) fn gapped_spawn_engine() -> Engine {
 
 fn marked(id: &str, tool: &str) -> EngineEvent {
     EngineEvent::Proposals(ProposalBatch {
+        occurrence: None,
         id: crate::transition::ProposalBatchId::new(id),
         trajectory: traj(),
         provider_results: Vec::new(),
@@ -1364,6 +1413,7 @@ pub(super) fn execute_offer_declaring(
     e.handle(
         &viewing(e, log),
         EngineEvent::ExecuteOffer(OfferExecution {
+            occurrence: None,
             initiator: appa_runtime_api::Initiator::Agent,
             trajectory: traj(),
             offer,

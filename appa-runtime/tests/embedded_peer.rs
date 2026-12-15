@@ -4,13 +4,13 @@
 //! recipient trajectory.
 
 use appa_runtime::api::{
-    EmbeddedPeerArrival, EmbeddedPeerError, LabelSpelling, OfferId, RemedyArguments, RemedyOutcome, Runtime,
-    TrajectoryId,
+    EmbeddedPeerArrival, EmbeddedPeerError, LabelSpelling, OfferId, PeerReceive, RemedyArguments, RemedyOutcome,
+    Runtime, TrajectoryId,
 };
 use appa_runtime::config::Config;
 use appa_runtime::hooks;
 use appa_runtime_api::{
-    Actor, HookDecision, HookEvent, OutcomeBody, PeerDigest, ProposedCall, SpawnKind, SpawnRef, ToolOutcome,
+    Actor, HookDecision, HookEvent, OutcomeBody, ProposedCall, SpawnKind, SpawnNaming, SpawnRef, ToolOutcome,
 };
 use serde_json::{json, value::RawValue};
 
@@ -136,14 +136,31 @@ async fn result(runtime: &Runtime, who: Option<&TrajectoryId>, tool: &str, call_
     .await
 }
 
+/// Release the spawn with its child's return crossing as spoken, floored at this session's label.
 async fn release_spawn(runtime: &Runtime) -> appa_runtime_api::SpawnBinding {
+    release_spawn_declaring(
+        runtime,
+        RemedyArguments {
+            label: Some(LabelSpelling::default()),
+            return_schema: None,
+            no_return: false,
+        },
+    )
+    .await
+}
+
+async fn release_spawn_declaring(runtime: &Runtime, arguments: RemedyArguments) -> appa_runtime_api::SpawnBinding {
+    let route = match arguments.no_return {
+        true => Some(appa_runtime_api::OfferedReturn::Void),
+        false => Some(appa_runtime_api::OfferedReturn::AsSpoken),
+    };
     let first = hooks::handle(
         runtime,
         HookEvent::ToolCall {
             actor: actor(None),
             call: call("spawn", json!({})),
             call_id: Some("spawn-1".to_string()),
-            spawn: Some(SpawnKind::Single),
+            spawn: Some(SpawnKind::Single(SpawnNaming::Unnamed)),
             prompt: None,
             ruling: None,
             declares: None,
@@ -155,19 +172,11 @@ async fn release_spawn(runtime: &Runtime) -> appa_runtime_api::SpawnBinding {
     };
     let offer = offers
         .iter()
-        .find(|offer| matches!(offer.returns, Some(appa_runtime_api::OfferedReturn::AsSpoken) | None))
+        .find(|offer| offer.returns == route || offer.returns.is_none())
         .or_else(|| offers.first())
         .expect("the spawn offers a return");
     let declared = runtime
-        .execute_remedy_with(
-            &actor(None),
-            OfferId(offer.id.clone()),
-            RemedyArguments {
-                label: Some(LabelSpelling::default()),
-                return_schema: None,
-                no_return: false,
-            },
-        )
+        .execute_remedy_with(&actor(None), OfferId(offer.id.clone()), arguments)
         .await;
     let RemedyOutcome::Authorized { call: authorized, .. } = declared else {
         panic!("the declaration releases the spawn, got {declared:?}");
@@ -178,7 +187,7 @@ async fn release_spawn(runtime: &Runtime) -> appa_runtime_api::SpawnBinding {
             actor: actor(None),
             call: authorized,
             call_id: Some("spawn-1".to_string()),
-            spawn: Some(SpawnKind::Single),
+            spawn: Some(SpawnKind::Single(SpawnNaming::Unnamed)),
             prompt: None,
             ruling: None,
             declares: None,
@@ -249,13 +258,7 @@ async fn a_send_does_not_fold_and_an_unstarted_child_stays_held() {
     );
     assert!(matches!(changed, Err(EmbeddedPeerError::Refused(_))));
     let arrival = runtime
-        .receive_embedded_peer(
-            &family(),
-            &child(),
-            &notice.id,
-            &family(),
-            &PeerDigest::of_body("hello"),
-        )
+        .receive_embedded_peer(&family(), &child(), &notice.id, PeerReceive::Take)
         .expect("arrival answers");
     assert!(matches!(arrival, EmbeddedPeerArrival::Held(_)));
     assert_eq!(
@@ -370,11 +373,34 @@ async fn one_call_id_cannot_read_two_messages_and_changed_arguments_refuse() {
     );
 }
 
+/// A child that returns nothing stands under no floor, so a narrowing read reaches its agent.
+async fn open_child_returning_nothing(runtime: &Runtime) {
+    let binding = release_spawn_declaring(
+        runtime,
+        RemedyArguments {
+            label: None,
+            return_schema: None,
+            no_return: true,
+        },
+    )
+    .await;
+    let started = hooks::handle(
+        runtime,
+        HookEvent::ChildStart {
+            root: family(),
+            child: child(),
+            spawn: SpawnRef::Binding(binding),
+        },
+    )
+    .await;
+    assert!(matches!(started, HookDecision::Context { .. }), "{started:?}");
+}
+
 #[tokio::test]
 async fn a_denied_read_stays_listed_and_a_new_call_can_finish_it() {
     let (_dir, runtime) = runtime();
     start(&runtime).await;
-    open_child(&runtime).await;
+    open_child_returning_nothing(&runtime).await;
     let blocked = release(&runtime, None, "narrow", "narrow-new").await;
     let HookDecision::DenyCall { offers, .. } = &blocked else {
         panic!("narrowing blocks until accepted, got {blocked:?}");
@@ -485,13 +511,7 @@ async fn a_sibling_cannot_take_another_childs_message() {
     let notice = runtime
         .send_embedded_peer(&family(), &family(), &child(), None, "send-iso", "private")
         .expect("the send records");
-    let sibling = runtime.receive_embedded_peer(
-        &family(),
-        &family(),
-        &notice.id,
-        &family(),
-        &PeerDigest::of_body("private"),
-    );
+    let sibling = runtime.receive_embedded_peer(&family(), &family(), &notice.id, PeerReceive::Take);
     assert!(matches!(sibling, Err(EmbeddedPeerError::Refused(_))));
     let read = runtime
         .read_embedded_peer(
@@ -503,6 +523,46 @@ async fn a_sibling_cannot_take_another_childs_message() {
         .await;
     assert!(matches!(read, Err(EmbeddedPeerError::Refused(_))));
     assert_eq!(runtime.list_embedded_peer(&family(), &child()).expect("list").len(), 1);
+}
+
+#[tokio::test]
+async fn a_replay_arrival_never_takes_an_unread_message_but_replays_a_direct_one() {
+    let (_dir, runtime) = runtime();
+    start(&runtime).await;
+    open_child(&runtime).await;
+    assert!(matches!(
+        release(&runtime, None, "send", "send-replay").await,
+        HookDecision::AllowCall { .. }
+    ));
+    let notice = runtime
+        .send_embedded_peer(&family(), &family(), &child(), None, "send-replay", "plain")
+        .expect("the send records");
+    let replay = runtime
+        .receive_embedded_peer(&family(), &child(), &notice.id, PeerReceive::Replay)
+        .expect("a replay arrival answers");
+    assert!(matches!(replay, EmbeddedPeerArrival::Held(_)), "{replay:?}");
+    assert_eq!(runtime.list_embedded_peer(&family(), &child()).expect("list").len(), 1);
+    // The sender's own label covers the message, so only the recipient check refuses it.
+    let wrong_recipient =
+        |runtime: &Runtime| runtime.receive_embedded_peer(&family(), &family(), &notice.id, PeerReceive::Replay);
+    assert!(matches!(wrong_recipient(&runtime), Err(EmbeddedPeerError::Refused(_))));
+    let direct = EmbeddedPeerArrival::Direct {
+        id: notice.id.clone(),
+        body: "plain".to_string(),
+    };
+    assert_eq!(
+        runtime
+            .receive_embedded_peer(&family(), &child(), &notice.id, PeerReceive::Take)
+            .expect("the covered arrival is taken"),
+        direct
+    );
+    assert_eq!(
+        runtime
+            .receive_embedded_peer(&family(), &child(), &notice.id, PeerReceive::Replay)
+            .expect("a direct message replays"),
+        direct
+    );
+    assert!(matches!(wrong_recipient(&runtime), Err(EmbeddedPeerError::Refused(_))));
 }
 
 #[tokio::test]
@@ -518,7 +578,7 @@ async fn a_noop_arrival_returns_the_body_and_a_narrowing_read_folds_only_the_chi
         .send_embedded_peer(&family(), &family(), &child(), None, "send-top", "plain")
         .expect("the top send records");
     let direct = runtime
-        .receive_embedded_peer(&family(), &child(), &top.id, &family(), &PeerDigest::of_body("plain"))
+        .receive_embedded_peer(&family(), &child(), &top.id, PeerReceive::Take)
         .expect("arrival rechecks");
     assert!(matches!(direct, EmbeddedPeerArrival::Direct { .. }));
     assert!(
@@ -549,13 +609,7 @@ async fn a_noop_arrival_returns_the_body_and_a_narrowing_read_folds_only_the_chi
         .send_embedded_peer(&family(), &family(), &child(), None, "send-narrow", "secret")
         .expect("the narrowing send records");
     let held = runtime
-        .receive_embedded_peer(
-            &family(),
-            &child(),
-            &narrow.id,
-            &family(),
-            &PeerDigest::of_body("secret"),
-        )
+        .receive_embedded_peer(&family(), &child(), &narrow.id, PeerReceive::Take)
         .expect("arrival holds");
     assert!(matches!(held, EmbeddedPeerArrival::Held(_)));
 
@@ -896,7 +950,7 @@ delta = {}"#,
 async fn an_unscoped_output_sanitizer_leaves_a_peer_read_its_stored_body_and_label() {
     let (_dir, runtime) = scrubbed_runtime("");
     start(&runtime).await;
-    open_child(&runtime).await;
+    open_child_returning_nothing(&runtime).await;
     let blocked = release(&runtime, None, "narrow", "narrow-1").await;
     let HookDecision::DenyCall { offers, .. } = &blocked else {
         panic!("narrowing blocks until accepted, got {blocked:?}");

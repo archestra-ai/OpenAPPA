@@ -1105,7 +1105,6 @@ def _native_result_payload(result: object) -> dict[str, object]:
 
 
 async def _run_guarded_typed_child(
-    parent: NativeSession,
     child: NativeChildSession,
     task: str,
     return_schema: dict[str, object],
@@ -1722,7 +1721,6 @@ def complete_agent_loop(audit_dir: Path | None = None, agent_prompt_profile: str
                             }
                         )
                         returned, failure = await _run_guarded_typed_child(
-                            session,
                             child,
                             delegate_arguments.task,
                             return_schema,
@@ -1817,7 +1815,6 @@ def complete_agent_loop(audit_dir: Path | None = None, agent_prompt_profile: str
                             }
                         )
                         returned, failure = await _run_guarded_typed_child(
-                            session,
                             child,
                             "Triage every opaque inbox index using the frozen bounded record schema.",
                             return_schema,

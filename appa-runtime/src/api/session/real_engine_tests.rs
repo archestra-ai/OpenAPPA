@@ -1,6 +1,8 @@
 use super::super::{OpenError, OutcomeBody, Runtime};
 use super::*;
-use crate::api::{Actor, RemedyDecision, SpawnBinding, ToolCallDecision, ToolOutcome, ToolResultDecision};
+use crate::api::{
+    Actor, ImportSource, RemedyDecision, SpawnBinding, ToolCallDecision, ToolOutcome, ToolResultDecision,
+};
 use crate::config::Config;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12,8 +14,13 @@ impl Session {
     }
 
     pub async fn on_tool_call(&self, call: ProposedCall, spawn: bool) -> Result<ToolCallDecision, EventError> {
-        self.on_tool_call_identified(call, None, spawn.then_some(SpawnKind::Single), None)
-            .await
+        self.on_tool_call_identified(
+            call,
+            None,
+            spawn.then_some(SpawnKind::Single(SpawnNaming::Unnamed)),
+            None,
+        )
+        .await
     }
 
     pub async fn on_tool_result(&self, call: ProposedCall, o: ToolOutcome) -> Result<ToolResultDecision, EventError> {
@@ -149,7 +156,14 @@ async fn authorize_spawn(
             sanitizer: sanitizer.to_string(),
         },
     };
-    authorize_spawn_as(session, spawn, SpawnKind::Single, route, Some(label)).await
+    authorize_spawn_as(
+        session,
+        spawn,
+        SpawnKind::Single(SpawnNaming::Unnamed),
+        route,
+        Some(label),
+    )
+    .await
 }
 
 async fn authorize_spawn_as(
@@ -387,6 +401,123 @@ async fn an_allowed_call_is_released_with_canonical_bytes() {
 }
 
 #[tokio::test]
+async fn ordinary_batch_binds_identical_calls_and_replays_each_position_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("batch.db");
+    let runtime = Runtime::open(config_with(FETCH_AND_SEND, None), db.clone(), None).unwrap();
+    let session = runtime.create_session(root(), None).unwrap();
+    let mut calls: Vec<_> = (0..8)
+        .map(|i| (format!("read-{i}"), fetch(serde_json::json!({"a":1}))))
+        .collect();
+    calls.insert(
+        2,
+        (
+            "blocked".into(),
+            ProposedCall {
+                tool: "taint".into(),
+                ..fetch(serde_json::json!({}))
+            },
+        ),
+    );
+    calls.insert(
+        4,
+        (
+            "unknown".into(),
+            ProposedCall {
+                tool: "unknown".into(),
+                ..fetch(serde_json::json!({}))
+            },
+        ),
+    );
+    let before = runtime.log_basis(&root());
+    let answers = session.on_tool_calls(&calls).await.unwrap();
+    assert_eq!(runtime.log_basis(&root()), before + 1);
+    assert_eq!(runtime.open_dispatches(&root(), &root()).len(), 8);
+    assert!(matches!(&answers[2], Ok(ToolCallDecision::Deny {offers,..}) if !offers.is_empty()));
+    assert!(matches!(&answers[4], Err(EventError::UndeclaredTool { .. })));
+    drop(session);
+    drop(runtime);
+    let runtime = Runtime::open(config_with(FETCH_AND_SEND, None), db, None).unwrap();
+    let session = runtime.session(&root(), &root()).unwrap();
+    for ((id, call), answer) in calls.iter().zip(&answers).rev() {
+        if let Ok(expected) = answer {
+            let replay = session
+                .on_tool_call_identified(call.clone(), Some(id.clone()), None, None)
+                .await
+                .unwrap();
+            assert_eq!(&replay, expected);
+        }
+    }
+    assert_eq!(runtime.log_basis(&root()), before + 1);
+    for ((id, call), answer) in calls.iter().zip(answers).rev() {
+        if matches!(answer, Ok(ToolCallDecision::Allow { .. })) {
+            session
+                .on_tool_result_identified(
+                    call.clone(),
+                    Some(id.clone()),
+                    ToolOutcome::Success {
+                        body: OutcomeBody::Available(id.clone()),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+    }
+    assert!(runtime.open_dispatches(&root(), &root()).is_empty());
+}
+
+#[tokio::test]
+async fn a_batch_preserves_the_blocked_calls_remedy_presentation() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::open(config_with(FETCH_AND_SEND, None), dir.path().join("batch.db"), None).unwrap();
+    runtime.create_session(root(), None).unwrap();
+    let actor = Actor {
+        root: root(),
+        child: None,
+    };
+    let calls = [
+        ("allowed".into(), fetch(serde_json::json!({}))),
+        ("blocked".into(), taint(serde_json::json!({}))),
+    ];
+    let answers = crate::hooks::handle_embedded_tool_calls(
+        &runtime,
+        &actor,
+        &calls,
+        &crate::api::EmbeddedPresentationOptions {
+            include_display_plan: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(answers[0].presentation.is_none());
+    let shown = answers[1].presentation.as_ref().unwrap();
+    assert!(!shown.offers.is_empty());
+    assert!(
+        matches!(&answers[1].decision, appa_runtime_api::HookDecision::DenyCall { feedback, offers, review, .. } if (&shown.feedback, &shown.offers, &shown.review) == (feedback, offers, review))
+    );
+}
+
+#[tokio::test]
+async fn reusing_a_call_id_with_new_arguments_does_not_refuse_its_fresh_sibling() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::open(config_with(FETCH_AND_SEND, None), dir.path().join("batch.db"), None).unwrap();
+    let session = runtime.create_session(root(), None).unwrap();
+    session
+        .on_tool_call_identified(fetch(serde_json::json!({"a":1})), Some("first".into()), None, None)
+        .await
+        .unwrap();
+    let calls = [
+        ("first".into(), fetch(serde_json::json!({"a":2}))),
+        ("second".into(), fetch(serde_json::json!({"a":3}))),
+    ];
+    let answers = session.on_tool_calls(&calls).await.unwrap();
+    assert!(matches!(
+        answers.as_slice(),
+        [Err(EventError::CallIdReused), Ok(ToolCallDecision::Allow { .. })]
+    ));
+}
+
+#[tokio::test]
 async fn identified_calls_run_in_parallel_and_report_after_restart_in_any_order() {
     let dir = tempfile::tempdir().expect("a temp dir is creatable");
     let db = dir.path().join("appa.db");
@@ -608,7 +739,7 @@ async fn ordinary_calls_overlap_an_unbound_spawn_but_a_second_spawn_does_not() {
             .on_tool_call_identified(
                 first.proposed(),
                 Some("spawn-1".to_string()),
-                Some(SpawnKind::Single),
+                Some(SpawnKind::Single(SpawnNaming::Unnamed)),
                 None
             )
             .await
@@ -632,7 +763,7 @@ async fn ordinary_calls_overlap_an_unbound_spawn_but_a_second_spawn_does_not() {
         .on_tool_call_identified(
             fetch(serde_json::json!({"a": 3})),
             Some("spawn-2".to_string()),
-            Some(SpawnKind::Single),
+            Some(SpawnKind::Single(SpawnNaming::Unnamed)),
             None,
         )
         .await
@@ -663,7 +794,7 @@ async fn ordinary_calls_overlap_an_unbound_spawn_but_a_second_spawn_does_not() {
         .on_tool_call_identified(
             second.proposed(),
             Some("spawn-2".to_string()),
-            Some(SpawnKind::Single),
+            Some(SpawnKind::Single(SpawnNaming::Unnamed)),
             None,
         )
         .await;
@@ -1454,6 +1585,7 @@ async fn a_subject_a_concurrent_event_moved_reads_as_lifecycle_not_a_fault() {
     let error = refuse(
         &child,
         crate::engine::EngineEvent::ModelResponse {
+            occurrence: None,
             call: fetch(serde_json::json!({"a": 2})),
             evidence: Vec::new(),
             entropy: fresh_entropy(),
@@ -1575,7 +1707,7 @@ async fn a_void_child_narrows_freely_and_leaves_the_parent_unchanged() {
     let call = authorize_spawn_as(
         &session,
         spawn.clone(),
-        SpawnKind::Single,
+        SpawnKind::Single(SpawnNaming::Unnamed),
         appa_runtime_api::OfferedReturn::Void,
         None,
     )
@@ -1848,6 +1980,47 @@ async fn an_authority_approval_authorizes_the_exact_call() {
 }
 
 #[tokio::test]
+async fn batch_retries_a_prepared_approval_separately_from_fresh_siblings() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = stub(serde_json::json!({"ruling":"approve"})).await;
+    let policy = format!("{ATTENTION}\n[[policy.tool]]\nname = \"read\"\ndelta = {{}}\n");
+    let runtime = Runtime::open(config_with(&policy, Some(&url)), dir.path().join("batch.db"), None).unwrap();
+    let session = runtime.create_session(root(), None).unwrap();
+    let mut calls = vec![
+        ("first".into(), bare("read")),
+        ("approved".into(), wire(500)),
+        ("last".into(), bare("read")),
+    ];
+    let first = session.on_tool_calls(&calls).await.unwrap();
+    assert!(matches!(&first[1],Ok(ToolCallDecision::Deny { offers,.. }) if offers.len()==1));
+    let offer = surfaced_offer(&runtime);
+    assert!(matches!(
+        session
+            .on_remedy(offer, RemedyArguments::default(), None, None)
+            .await
+            .unwrap(),
+        RemedyDecision::Authorized { .. }
+    ));
+    calls[0].0 = "new-first".into();
+    calls[2].0 = "new-last".into();
+    let before = runtime.log_basis(&root());
+    let resumed = session.on_tool_calls(&calls).await.unwrap();
+    assert!(
+        resumed.iter().all(|d| matches!(d, Ok(ToolCallDecision::Allow { .. }))),
+        "{resumed:?}"
+    );
+    assert_eq!(runtime.log_basis(&root()), before + 2);
+    assert_eq!(
+        runtime
+            .log_facts(&root())
+            .iter()
+            .filter(|fact| matches!(fact, appa_engine::fact::Fact::CallApprovalConsumed { .. }))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn a_denial_retires_plans_naming_the_denier_and_sticks() {
     let dir = tempfile::tempdir().expect("a temp dir is creatable");
     let url = stub(serde_json::json!({"ruling": "deny", "reason": "no"})).await;
@@ -1984,10 +2157,10 @@ async fn a_denial_names_the_authority_that_denied_the_plan() {
         .split_once('\n')
         .expect("the call's block follows the denial");
     assert_eq!(lead, "[appa] authority approver denied this plan.");
-    assert!(
-        block.starts_with("[appa] Blocked: wire cannot run."),
-        "the call's block follows: {block}"
-    );
+    let Ok(ToolCallDecision::Deny { feedback, .. }) = session.on_tool_call(wire(500), false).await else {
+        panic!("the call stays blocked after the denial");
+    };
+    assert_eq!(block, feedback, "the call's own block follows the denial");
 }
 
 #[tokio::test]
@@ -2272,32 +2445,53 @@ fn substituted_send(decision: &RemedyDecision) -> ProposedCall {
     }
 }
 
-async fn narrowed_and_blocked(runtime: &Runtime, session: &mut Session) -> OfferId {
-    narrowed_and_blocked_on(runtime, session, &root()).await
+/// Who accepts a narrowing: the agent, executing the offer its block shows, or the runtime at
+/// the block, where a floor declared on the child's return holds it.
+#[derive(Clone, Copy, Debug)]
+enum Accepted {
+    ByAgent,
+    AtBlock,
 }
 
-async fn narrowed_and_blocked_on(runtime: &Runtime, session: &mut Session, trajectory: &TrajectoryId) -> OfferId {
+async fn narrowed_and_blocked(runtime: &Runtime, session: &mut Session) -> OfferId {
+    narrowed_and_blocked_on(runtime, session, &root(), Accepted::ByAgent).await
+}
+
+async fn narrowed_and_blocked_on(
+    runtime: &Runtime,
+    session: &mut Session,
+    trajectory: &TrajectoryId,
+    accepted: Accepted,
+) -> OfferId {
     let read = ProposedCall {
         tool: "read_hr".to_string(),
         arguments: raw(serde_json::json!({})),
         cwd: None,
     };
-    assert!(matches!(
-        session.on_tool_call(read.clone(), false).await,
-        Ok(ToolCallDecision::Deny { .. }),
-    ));
-    let accept = surfaced_offer_for(runtime, &root(), trajectory);
-    assert!(matches!(
-        session.on_remedy(accept, RemedyArguments::default(), None, None).await,
-        Ok(RemedyDecision::Authorized { .. }),
-    ));
-    assert!(matches!(
+    match (
+        accepted,
         session
             .on_tool_call(read.clone(), false)
             .await
-            .expect("the read releases"),
-        ToolCallDecision::Allow { spawn: None, .. }
-    ));
+            .expect("the read is judged"),
+    ) {
+        (Accepted::AtBlock, ToolCallDecision::Allow { spawn: None, .. }) => {}
+        (Accepted::ByAgent, ToolCallDecision::Deny { .. }) => {
+            let accept = surfaced_offer_for(runtime, &root(), trajectory);
+            assert!(matches!(
+                session.on_remedy(accept, RemedyArguments::default(), None, None).await,
+                Ok(RemedyDecision::Authorized { .. }),
+            ));
+            assert!(matches!(
+                session
+                    .on_tool_call(read.clone(), false)
+                    .await
+                    .expect("the read releases"),
+                ToolCallDecision::Allow { spawn: None, .. }
+            ));
+        }
+        (accepted, decision) => panic!("the narrowing is accepted {accepted:?}, got {decision:?}"),
+    }
     session
         .on_tool_result(
             read,
@@ -4188,6 +4382,129 @@ async fn a_root_fork_starts_at_its_parents_label() {
     );
 }
 
+/// The records `family`'s log holds after its first `from`.
+fn records_after(runtime: &Runtime, family: &TrajectoryId, from: usize) -> Vec<appa_engine::fact::Fact> {
+    runtime.inner.log(family).expect("the family reads").facts()[from..].to_vec()
+}
+
+/// An import into a root fork joins another session's label as one logged import that releases
+/// nothing, keeps the origin the fork opened with, and survives a restart. A repeat appends
+/// nothing.
+#[tokio::test]
+async fn an_import_joins_another_sessions_label_and_keeps_the_fork_origin() {
+    let dir = tempfile::tempdir().expect("a temp dir is creatable");
+    let db = dir.path().join("appa.db");
+    let runtime = Runtime::open(config_with(FETCH_AND_SEND, None), db.clone(), None).expect("the deployment opens");
+    runtime.create_session(root(), None).expect("a fresh id opens");
+    let other = root_fork_id("other");
+    let mut tainted = runtime.create_session(other.clone(), None).expect("a fresh id opens");
+    taint_in(&runtime, &other, &mut tainted).await;
+    let fork = root_fork_id("fork");
+    let forked = open_root_fork_session(&runtime, &root(), &fork);
+    assert!(sends(&forked).await, "the fork starts trusted");
+
+    let acting = Actor {
+        root: fork.clone(),
+        child: None,
+    };
+    let sources = [ImportSource::Session {
+        root: other.clone(),
+        trajectory: other.clone(),
+    }];
+    let before = runtime.inner.log(&fork).expect("the fork reads").facts().len();
+    runtime
+        .import_context(&acting, &sources)
+        .await
+        .expect("the import decides");
+    match records_after(&runtime, &fork, before).as_slice() {
+        [
+            appa_engine::fact::Fact::BasisAdvanced { .. },
+            appa_engine::fact::Fact::ValueAdmitted {
+                provenance: appa_engine::value::Provenance::Imported { source },
+                ..
+            },
+        ] => assert_eq!(source, &sources[0]),
+        other => panic!("an import appends its declaration and its value alone, got {other:?}"),
+    }
+    assert_eq!(runtime.status(&fork).expect("the fork answers").trust, "suspicious");
+    assert!(!sends(&forked).await, "the imported taint blocks the trusted-only sink");
+    assert_eq!(
+        runtime.status(&root()).expect("the origin answers").trust,
+        "trusted",
+        "an import never reaches the origin's family"
+    );
+
+    let after = runtime.inner.log(&fork).expect("the fork reads").facts().len();
+    runtime
+        .import_context(&acting, &sources)
+        .await
+        .expect("a repeat import decides");
+    assert_eq!(
+        records_after(&runtime, &fork, after),
+        Vec::new(),
+        "a repeat appends nothing"
+    );
+
+    runtime
+        .open_root_fork(&root(), &root(), &fork, Default::default())
+        .expect("the fork still names its origin");
+    assert_eq!(
+        runtime.open_root_fork(&other, &other, &fork, Default::default()),
+        Err(crate::api::RootForkRefusal::RootIdConflict),
+        "the imported source is no origin"
+    );
+
+    drop(runtime);
+    let reopened = Runtime::open(config_with(FETCH_AND_SEND, None), db, None).expect("the deployment reopens");
+    assert_eq!(
+        reopened.status(&fork).expect("the fork replays").trust,
+        "suspicious",
+        "a replay rebuilds the import from the log"
+    );
+}
+
+/// A floor source imports the bottom label, and so does a session source whose label this
+/// family cannot read: one the store does not hold, or one acting for another principal.
+#[tokio::test]
+async fn a_floor_or_unreadable_source_imports_the_bottom_label() {
+    let session = |name: &str| ImportSource::Session {
+        root: root_fork_id(name),
+        trajectory: root_fork_id(name),
+    };
+    for source in [ImportSource::Floor, session("gone"), session("elsewhere")] {
+        let dir = tempfile::tempdir().expect("a temp dir is creatable");
+        let runtime = Runtime::open(config_with(FETCH_AND_SEND, None), dir.path().join("appa.db"), None)
+            .expect("the deployment opens");
+        runtime
+            .create_session(root_fork_id("elsewhere"), Some(ReaderId::new("alice@example.com")))
+            .expect("a family for another principal opens");
+        let session = runtime.create_session(root(), None).expect("a fresh id opens");
+        let acting = Actor {
+            root: root(),
+            child: None,
+        };
+        runtime
+            .import_context(&acting, std::slice::from_ref(&source))
+            .await
+            .expect("the import decides");
+        match records_after(&runtime, &root(), 1).as_slice() {
+            [
+                appa_engine::fact::Fact::BasisAdvanced { .. },
+                appa_engine::fact::Fact::ValueAdmitted {
+                    value,
+                    provenance: appa_engine::value::Provenance::Imported { source },
+                    ..
+                },
+            ] => {
+                assert_eq!(source, &ImportSource::Floor);
+                assert_eq!(value.label, appa_engine::label::Label::bottom());
+            }
+            other => panic!("the floor import appends its declaration and its value alone, got {other:?}"),
+        }
+        assert!(!sends(&session).await, "the floor blocks the trusted-only sink");
+    }
+}
+
 #[tokio::test]
 async fn root_forks_and_their_parent_continue_apart() {
     let dir = tempfile::tempdir().expect("a temp dir is creatable");
@@ -4777,7 +5094,7 @@ async fn a_second_fan_out_under_one_prompt_waits_for_the_first_to_settle() {
                 .on_tool_call_identified(
                     agent.proposed(),
                     Some("agent-1".to_string()),
-                    Some(SpawnKind::Single),
+                    Some(SpawnKind::Single(SpawnNaming::Unnamed)),
                     None
                 )
                 .await,
@@ -5177,7 +5494,7 @@ async fn a_second_unbound_spawn_is_refused_across_the_family() {
         .on_tool_call_identified(
             second.proposed(),
             Some("spawn-2".to_string()),
-            Some(SpawnKind::Single),
+            Some(SpawnKind::Single(SpawnNaming::Unnamed)),
             None,
         )
         .await
@@ -5870,7 +6187,7 @@ async fn release_identified_spawn(session: &Session, spawn: ProposedCall, call_i
             .on_tool_call_identified(
                 call.proposed(),
                 Some(call_id.to_string()),
-                Some(SpawnKind::Single),
+                Some(SpawnKind::Single(SpawnNaming::Unnamed)),
                 None
             )
             .await
@@ -6234,7 +6551,7 @@ async fn a_childs_end_leaves_its_untaken_derivation_and_returns() {
         floor_audience(&["hr"]),
     )
     .await;
-    let hop = narrowed_and_blocked_on(&runtime, &mut child_session, &child("c1")).await;
+    let hop = narrowed_and_blocked_on(&runtime, &mut child_session, &child("c1"), Accepted::AtBlock).await;
     assert!(matches!(
         child_session
             .on_remedy(hop, RemedyArguments::default(), None, None)
@@ -6499,6 +6816,128 @@ async fn a_permanently_contended_proposal_is_denied_on_a_missing_fact() {
             }
         ),
         "{decision:?}"
+    );
+    #[cfg(feature = "daemon")]
+    assert_eq!(
+        unobtained(&runtime),
+        vec![(
+            crate::events::Unobtained::SessionBusy,
+            appa_runtime_api::RetryHint::Later
+        )]
+    );
+}
+
+/// The facts this family's calls were refused without, as its runtime events recorded them.
+/// Reading the recorded events back needs the daemon's report surface.
+#[cfg(feature = "daemon")]
+fn unobtained(runtime: &Runtime) -> Vec<(crate::events::Unobtained, appa_runtime_api::RetryHint)> {
+    runtime
+        .inner
+        .events(&root())
+        .entries
+        .into_iter()
+        .filter_map(|entry| match entry.event {
+            crate::events::RuntimeEvent::Unobtained { fact, retry } => Some((fact, retry)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// An endpoint that answers every request with `status`.
+async fn failing(status: u16) -> String {
+    use axum::routing::post;
+    let status = axum::http::StatusCode::from_u16(status).expect("a valid status");
+    let app = axum::Router::new().route("/", post(move || async move { status }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a loopback stub binds");
+    let addr = listener.local_addr().expect("the stub has an address");
+    tokio::spawn(async move { axum::serve(listener, app).await.expect("the stub serves") });
+    format!("http://{addr}/")
+}
+
+/// An Annotator that answers 404 denies the call on a fact only a repair obtains, and the
+/// record names the Annotator and the class.
+#[tokio::test]
+async fn an_unanswered_annotator_is_named_in_the_denial_and_the_record() {
+    let url = failing(404).await;
+    let dir = tempfile::tempdir().expect("a temp dir is creatable");
+    let runtime = Runtime::open(
+        annotated(dir.path(), &format!("url = \"{url}\"")),
+        dir.path().join("appa.db"),
+        None,
+    )
+    .expect("the deployment opens");
+    let session = runtime.create_session(root(), None).expect("a fresh id opens");
+    let error = session
+        .on_tool_call(fetch(serde_json::json!({"a": 1})), false)
+        .await
+        .expect_err("the call cannot be judged");
+    let fact = crate::events::Unobtained::Annotator {
+        name: "gatekeeper".to_string(),
+        class: crate::events::NoAnswerClass::NonSuccess { status: 404 },
+    };
+    assert_eq!(error.missing_fact(), Some(fact.clone()));
+    assert!(matches!(
+        ToolCallDecision::missing_fact(&error),
+        Some(ToolCallDecision::Deny {
+            outcomes: appa_runtime_api::Outcomes::MissingFact(appa_runtime_api::RetryHint::AfterRepair),
+            ..
+        })
+    ));
+    #[cfg(feature = "daemon")]
+    assert_eq!(
+        unobtained(&runtime),
+        vec![(fact, appa_runtime_api::RetryHint::AfterRepair)]
+    );
+}
+
+/// An audience source that answers 503 denies the call on a fact a later try may obtain,
+/// and the record names the source by its policy name.
+#[tokio::test]
+async fn an_unanswered_audience_source_is_named_in_the_denial_and_the_record() {
+    let source = failing(503).await;
+    let text = format!(
+        "[policy]\nversion = 2\n\n[policy.audience.group.team]\nfrom = [\"slack:user-group/team\"]\n\n\
+         [[policy.tool]]\nname = \"send\"\nrequires = {{ audience = {{ contains = [\"@team\"] }} }}\ndelta = {{}}\n\n\
+         [policy.deployment]\nstarting_label = {{ audience = [\"alice@corp.example\"] }}\n\n\
+         [externals]\ntimeout_ms = 2000\nmax_body_bytes = 65536\n[externals.audience.slack]\nurl = \"{source}\"\n\
+         selectors = [{{ template = \"user-group/<handle>\" }}]\n"
+    );
+    let dir = tempfile::tempdir().expect("a temp dir is creatable");
+    let path = dir.path().join("appa.toml");
+    std::fs::write(&path, text).expect("the fixture writes");
+    let runtime = Runtime::open(
+        Config::load(&path).expect("the fixture validates"),
+        dir.path().join("appa.db"),
+        None,
+    )
+    .expect("the deployment opens");
+    let session = runtime.create_session(root(), None).expect("a fresh id opens");
+    let decision = session
+        .on_tool_call(bare("send"), false)
+        .await
+        .expect("the denial is delivered");
+    assert!(
+        matches!(
+            decision,
+            ToolCallDecision::Deny {
+                outcomes: appa_runtime_api::Outcomes::MissingFact(appa_runtime_api::RetryHint::Later),
+                ..
+            }
+        ),
+        "{decision:?}"
+    );
+    #[cfg(feature = "daemon")]
+    assert_eq!(
+        unobtained(&runtime),
+        vec![(
+            crate::events::Unobtained::AudienceSource {
+                name: "slack".to_string(),
+                class: crate::events::NoAnswerClass::NonSuccess { status: 503 },
+            },
+            appa_runtime_api::RetryHint::Later
+        )]
     );
 }
 

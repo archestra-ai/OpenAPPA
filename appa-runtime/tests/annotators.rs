@@ -15,7 +15,7 @@ use appa_eventlog::{Backend, LogStore};
 use appa_runtime::api::{AuditEntry, AuditEvent, RemedyOutcome, Runtime};
 use appa_runtime::config::{Config, HostDefaults};
 use appa_runtime::hooks;
-use appa_runtime_api::{Actor, HookDecision, HookEvent, ProposedCall, RetryHint, TrajectoryId};
+use appa_runtime_api::{Actor, HookDecision, HookEvent, Outcomes, ProposedCall, RetryHint, TrajectoryId};
 use axum::Router;
 use axum::extract::State;
 use axum::routing::post;
@@ -188,6 +188,54 @@ max_body_bytes = 65536
 command = ["/bin/sh", "{script}"]
 "#
     )
+}
+
+#[tokio::test]
+async fn batch_consults_overlap_and_one_failed_answer_only_refuses_its_call() {
+    let barrier = Arc::new(tokio::sync::Barrier::new(3));
+    let router = Router::new().route(
+        "/annotate",
+        post(move |body: String| {
+            let barrier = barrier.clone();
+            async move {
+                barrier.wait().await;
+                if body.contains("down.example") {
+                    (axum::http::StatusCode::BAD_GATEWAY, String::new())
+                } else {
+                    (axum::http::StatusCode::OK, produced("trusted").to_string())
+                }
+            }
+        }),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = open_runtime(&dir, &http_policy(&format!("{}/annotate", serve(router).await))).await;
+    let store = LogStore::open(Backend::Sqlite {
+        path: dir.path().join("appa.db"),
+    })
+    .unwrap();
+    let before = store.log(&root()).unwrap().basis();
+    let calls =
+        ["a.example", "down.example", "b.example"].map(|name| (name.to_owned(), fetch(&format!("https://{name}"))));
+    let decisions = hooks::handle_embedded_tool_calls(&runtime, &actor(), &calls, &Default::default()).await;
+    assert!(
+        matches!(&decisions[0].decision, HookDecision::AllowCall { .. }),
+        "{decisions:?}"
+    );
+    assert!(
+        matches!(
+            &decisions[1].decision,
+            HookDecision::DenyCall {
+                outcomes: Some(Outcomes::MissingFact(_)),
+                ..
+            }
+        ),
+        "{decisions:?}"
+    );
+    assert!(
+        matches!(&decisions[2].decision, HookDecision::AllowCall { .. }),
+        "{decisions:?}"
+    );
+    assert_eq!(store.log(&root()).unwrap().basis(), before + 1);
 }
 
 #[tokio::test]

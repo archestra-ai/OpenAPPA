@@ -60,6 +60,17 @@
 //! but those naming an authority that denied it is offered no declaration. Like any approval, a
 //! declaration stops being current when the parent's label moves.
 //!
+//! An approval the host applies for its own proposal of the call is kept for the same call:
+//! it records that proposal's [`value::CallOccurrence`], and only a proposal of that occurrence
+//! spends it or stands on it. Two identical spawns under different host call ids so declare
+//! and spend apart, and a proposal that owns a declaration releases on it or on an approval that
+//! carries it, and on nothing else. An
+//! approval the agent makes by executing an offer records none, and any proposal of its exact
+//! call spends it. An approval of a spawn's other gaps names the declaration it carries
+//! ([`fact::Fact::CallApproved`]'s `carries`), and spending it retires exactly that one: the
+//! agent's approval on an answered call's block hands that call's declaration on to the call
+//! proposed again.
+//!
 //! A declaration may **defer** the return ([`fact::ReturnPolicy::Deferred`]). The child then
 //! stands under its parent's own floor rather than one the declaration sets, and the return is
 //! decided at the child's stop. A value that leaves the parent's label where it is crosses as
@@ -86,6 +97,14 @@
 //! reading the parent log; later activity on either side does not update the other.
 //! No spawn dispatch or child-return contract is created. The new family belongs to the
 //! source family's deployment.
+//!
+//! An **import** ([`engine::Engine::import_context`]) joins into a trajectory the labels of
+//! context its harness carries from other trajectories. Each source and label pair not already
+//! imported is admitted as a value with [`value::Provenance::Imported`], at the label the
+//! runtime read for it and with no body, under its own act ([`basis::DecidedAct::Import`]).
+//! Replay trusts a session source's recorded label, as it trusts a root fork's origin, and
+//! checks that a [`value::ImportSource::Floor`] source stands at [`label::Label::bottom`], which
+//! it stays at across trust chains. An import only narrows, releases nothing, and leaves the family's opening unchanged.
 //!
 //! ## Recorders: what a call publishes
 //!
@@ -179,6 +198,7 @@ pub mod basis;
 pub mod branch;
 pub mod candidate;
 pub mod check;
+pub mod checkpoint;
 pub mod contract;
 pub mod engine;
 pub mod execute;

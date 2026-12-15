@@ -108,7 +108,7 @@ def prepare_bundle(run_dir: Path, benchmark: str, git_commit: str | None, output
 
     temporary = destination / f".{run_id}.tar.zst.tmp"
     try:
-        _write_archive(temporary, run_dir, run_id, entries)
+        _write_archive(temporary, run_id, entries)
         _scan_archive(temporary)
         digest = _sha256(temporary)
         archive = destination / f"{run_id}-{digest}.tar.zst"
@@ -280,7 +280,7 @@ def _run_entries(run_dir: Path) -> Iterator[tuple[Path, str]]:
         yield path, relative
 
 
-def _write_archive(destination: Path, run_dir: Path, run_id: str, entries: list[tuple[Path, str]]) -> None:
+def _write_archive(destination: Path, run_id: str, entries: list[tuple[Path, str]]) -> None:
     compressor = zstandard.ZstdCompressor(level=19, write_checksum=True, write_content_size=False, threads=0)
     with destination.open("wb") as raw, compressor.stream_writer(raw, closefd=False) as compressed:
         with tarfile.open(fileobj=compressed, mode="w|") as archive:

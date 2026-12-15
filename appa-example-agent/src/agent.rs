@@ -7,8 +7,8 @@ use std::sync::Arc;
 use appa_runtime::api::{EmbeddedPresentationOptions, RemedyAttempt, RemedyOutcome, Runtime};
 use appa_runtime::hooks;
 use appa_runtime_api::{
-    ADVERTISED_CONTROL_TOOL, Actor, HookDecision, HookEvent, OpenCalls, OutcomeBody, Outcomes, ProposedCall,
-    SpawnBinding, SpawnKind, SpawnRef, ToolOutcome, TrajectoryId, canonical_tool_name, is_reserved_tool_name,
+    Actor, HookDecision, HookEvent, OpenCalls, OutcomeBody, Outcomes, ProposedCall, SpawnBinding, SpawnKind,
+    SpawnNaming, SpawnRef, ToolOutcome, TrajectoryId, canonical_tool_name, is_reserved_tool_name,
 };
 use serde_json::value::RawValue;
 use thiserror::Error;
@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use crate::budget::{Exhausted, ForkUnavailable, Limits, RunBudget};
 use crate::provider::{OpenAiCompatible, ProviderError};
 use crate::record::{CallId, Record, Recorded};
-use crate::tools::{CatalogueError, ToolCatalogue, ToolShim};
+use crate::tools::{CatalogueError, ToolCatalogue, ToolShim, take_inline_return};
 use crate::wire::{ChatCompletionRequest, WireMessage, WireToolCall};
 
 /// A void child return is a control result, not an information-bearing value.
@@ -72,6 +72,10 @@ impl ArgumentKey {
 /// It is an ordinary registered contract — the runtime
 /// checks it like any call — and this names which one the agent acts
 /// on, and which argument carries the errand.
+///
+/// On a closed tool with no conflicting fields the harness accepts `return_label`,
+/// `return_schema` and `no_return` alongside the errand. Omitting them leaves the
+/// return to a declaration made ahead or to the spawn's own remedy plans.
 ///
 /// The name is validated at construction, exactly as [`ToolCatalogue::new`] validates the
 /// advertised inventory: a spawn tool under either control tool name would be canonicalized
@@ -432,7 +436,7 @@ impl Run<'_> {
                     .to_string(),
             ));
         };
-        let proposed = ProposedCall {
+        let mut proposed = ProposedCall {
             tool: canonical_tool_name(&call.function.name).to_string(),
             arguments,
             cwd: None,
@@ -448,21 +452,29 @@ impl Run<'_> {
             },
         )
         .await;
-        if self.marks_spawn(&proposed).is_some() {
+        let spawn = self.marks_spawn(&proposed);
+        let mut declares = None;
+        if spawn.is_some() {
             // A spawn this harness cannot open is refused here: the runtime's return
             // menu would only cost the model a round for a child that never starts.
             if let Err(unavailable) = self.budget.fork_availability(frame.depth) {
                 return Ok(Answered::Reply(unopened_child(unavailable).to_string()));
+            }
+            if self.agent.catalogue.supports_inline_returns(&proposed.tool) {
+                declares = match take_inline_return(&mut proposed) {
+                    Ok(declaration) => declaration,
+                    Err(detail) => return Ok(Answered::Reply(detail)),
+                };
             }
         }
         let event = HookEvent::ToolCall {
             actor: self.actor(frame),
             call: proposed.clone(),
             call_id: Some(id.0.clone()),
-            spawn: self.marks_spawn(&proposed),
+            spawn,
             prompt: None,
             ruling: None,
-            declares: None,
+            declares,
         };
         // A block advises delegating only when this frame can open a child.
         let presentation = EmbeddedPresentationOptions {
@@ -499,7 +511,7 @@ impl Run<'_> {
             .spawn
             .as_ref()
             .filter(|spawn| spawn.name.0 == call.tool)
-            .map(|_| SpawnKind::Single)
+            .map(|_| SpawnKind::Single(SpawnNaming::Unnamed))
     }
 
     async fn refuse_call(&self, frame: &Frame, call: CallId, tool: &str, detail: String) -> Answered {
@@ -765,9 +777,7 @@ impl Run<'_> {
     ) -> Result<Answered, StopReason> {
         let (offer, arguments) = match appa_runtime::api::parse_control_arguments(call.arguments.get()) {
             Ok(parsed) => parsed,
-            Err(_) => {
-                let feedback =
-                    format!("{ADVERTISED_CONTROL_TOOL} needs an offer_id, quoted exactly as the feedback surfaced it.");
+            Err(feedback) => {
                 self.record(
                     frame,
                     Record::OfferRefused {
@@ -859,16 +869,15 @@ impl Run<'_> {
         }
         let mut messages = self.agent.head.0.clone();
         messages.extend(frame.transcript.iter().cloned());
-        let unavailable_spawn = self
-            .agent
-            .spawn
-            .as_ref()
-            .filter(|_| self.budget.fork_availability(frame.depth).is_err())
-            .map(|spawn| spawn.name.0.as_str());
+        let spawn = self.agent.spawn.as_ref().map(|spawn| spawn.name.0.as_str());
         let request = ChatCompletionRequest {
             model: String::new(),
             messages,
-            tools: Some(self.agent.catalogue.advertised_without(unavailable_spawn)),
+            tools: Some(
+                self.agent
+                    .catalogue
+                    .advertised(spawn, self.budget.fork_availability(frame.depth).is_ok()),
+            ),
         };
         tokio::select! {
             biased;
@@ -1009,7 +1018,10 @@ mod tests {
     /// is its own canonical name.
     #[test]
     fn a_spawn_tool_is_named_what_the_runtime_will_call_it() {
-        for reserved in [ADVERTISED_CONTROL_TOOL, appa_runtime_api::CONTROL_TOOL] {
+        for reserved in [
+            appa_runtime_api::ADVERTISED_CONTROL_TOOL,
+            appa_runtime_api::CONTROL_TOOL,
+        ] {
             assert_eq!(
                 SpawnTool::new(ToolName::new(reserved), ArgumentKey::new("errand")).err(),
                 Some(CatalogueError::ReservedToolName(reserved.to_string())),

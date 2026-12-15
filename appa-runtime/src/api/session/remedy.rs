@@ -77,16 +77,66 @@ impl Session {
         call_id: &str,
     ) -> Result<Option<crate::api::DeferredReturnNotice>, EventError> {
         self.with_view(|context| {
-            let deferred = context.spawn_dispatch(call_id).and_then(|dispatch| {
-                context
-                    .engine()
-                    .deferred_return_of(context.view, &self.trajectory, &dispatch)
-            });
-            Ok(deferred.map(|deferred| crate::api::DeferredReturnNotice {
+            let Some(dispatch) = context.spawn_dispatch(call_id) else {
+                return Ok(None);
+            };
+            if context
+                .engine()
+                .prepared_spawn_kind(context.view, &self.trajectory, &dispatch)
+                == Some(appa_engine::transition::SpawnKind::FanOut)
+            {
+                return Err(EventError::FanOutDeferredReturn);
+            }
+            let Some(deferred) = context
+                .engine()
+                .deferred_return_of(context.view, &self.trajectory, &dispatch)
+            else {
+                return Ok(None);
+            };
+            Ok(Some(crate::api::DeferredReturnNotice {
                 feedback: context.engine().deferral_notice(&deferred, &self.presentation),
                 accept: ReturnReference::of(&deferred.id, ReturnDecision::Accept),
                 discard: ReturnReference::of(&deferred.id, ReturnDecision::Discard),
             }))
+        })
+    }
+
+    pub(in crate::api) fn deferred_returns(&self) -> Result<Vec<crate::api::OwnedDeferredReturn>, EventError> {
+        self.with_view(|context| {
+            Ok(context
+                .engine()
+                .deferred_returns(context.view, &self.trajectory)
+                .into_iter()
+                .map(|deferred| {
+                    let call_id = context
+                        .engine()
+                        .child_spawn_dispatch(context.view, &self.trajectory, deferred.id.child())
+                        .and_then(|dispatch| context.spawn_call_id(&dispatch));
+                    crate::api::OwnedDeferredReturn {
+                        call_id,
+                        child: deferred.id.child().clone(),
+                        feedback: context.engine().deferral_notice(&deferred, &self.presentation),
+                        accept: ReturnReference::of(&deferred.id, ReturnDecision::Accept),
+                        discard: ReturnReference::of(&deferred.id, ReturnDecision::Discard),
+                    }
+                })
+                .collect())
+        })
+    }
+
+    pub(in crate::api) fn clear_ahead(&self) -> Result<(), EventError> {
+        self.append_host_judged(|context| {
+            let ahead = AheadState::fold(context.log.host_records());
+            let observation =
+                ahead
+                    .live(&self.trajectory)
+                    .cloned()
+                    .map(|attempt| appa_eventlog::HostObservation::AheadSettled {
+                        trajectory: self.trajectory.clone(),
+                        attempt,
+                        outcome: appa_eventlog::AheadOutcome::Ended,
+                    });
+            Ok((observation, ()))
         })
     }
 
@@ -96,6 +146,16 @@ impl Session {
                 context
                     .engine()
                     .defers_return(context.view, &self.trajectory, &dispatch)
+            }))
+        })
+    }
+
+    pub(in crate::api) fn takes_no_return(&self, call_id: &str) -> Result<bool, EventError> {
+        self.with_view(|context| {
+            Ok(context.spawn_dispatch(call_id).is_some_and(|dispatch| {
+                context
+                    .engine()
+                    .takes_no_return(context.view, &self.trajectory, &dispatch)
             }))
         })
     }
@@ -151,6 +211,7 @@ impl Session {
             elicitation,
             ruling,
             Occasion::Remedy { offer: &offer },
+            None,
         )
         .await
     }
@@ -158,7 +219,11 @@ impl Session {
     /// Execute an offer the runtime takes itself under the family's
     /// [`appa_runtime_api::AutoApply`], through the execution an agent's takes, recorded as
     /// the runtime's.
-    pub(super) async fn auto_apply(&self, offer: OfferId) -> Result<RemedyDecision, EventError> {
+    pub(super) async fn auto_apply(
+        &self,
+        offer: OfferId,
+        applying: Option<Applying>,
+    ) -> Result<RemedyDecision, EventError> {
         self.on_remedy_at(
             &offer,
             Initiator::AutoApply,
@@ -166,15 +231,28 @@ impl Session {
             None,
             None,
             Occasion::Remedy { offer: &offer },
+            applying,
         )
         .await
     }
 
-    /// Apply the return a blocked spawn's own proposal declares through its block's offer.
+    /// Apply the return a blocked single spawn's own proposal declares through its block's offer.
+    #[cfg(test)]
     pub(super) async fn apply_declared_return(
         &self,
         offer: &OfferId,
         declared: DeclaredReturn,
+        applying: Applying,
+    ) -> Result<RemedyDecision, EventError> {
+        self.apply_declared_return_for(offer, declared, Some(applying)).await
+    }
+
+    /// Apply the return a blocked spawn's own proposal declares through its block's offer.
+    pub(super) async fn apply_declared_return_for(
+        &self,
+        offer: &OfferId,
+        declared: DeclaredReturn,
+        applying: Option<Applying>,
     ) -> Result<RemedyDecision, EventError> {
         self.on_remedy_at(
             offer,
@@ -183,6 +261,7 @@ impl Session {
             None,
             None,
             Occasion::Remedy { offer },
+            applying,
         )
         .await
     }
@@ -195,6 +274,7 @@ impl Session {
         offer: &OfferId,
         claim: &AheadClaim<'_>,
         arguments: RemedyArguments,
+        applying: Applying,
     ) -> Result<RemedyDecision, EventError> {
         self.on_remedy_at(
             offer,
@@ -203,10 +283,12 @@ impl Session {
             None,
             None,
             Occasion::AheadApply { offer, claim },
+            Some(applying),
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn on_remedy_at(
         &self,
         offer: &OfferId,
@@ -215,6 +297,7 @@ impl Session {
         elicitation: Option<&Elicitation>,
         ruling: Option<appa_runtime_api::Ruling>,
         occasion: Occasion<'_>,
+        applying: Option<Applying>,
     ) -> Result<RemedyDecision, EventError> {
         let trajectory = self.trajectory.clone();
         let decision = self
@@ -234,6 +317,30 @@ impl Session {
                             return Err(EventError::AheadMoved);
                         }
                     }
+                    // A declaration applied for a spawn that would wait is not applied: its
+                    // approval would stand for a release that does not happen. An offer no
+                    // longer live records nothing, and the engine refuses it as before, so a
+                    // delivery that lost the race still reads the release the other one made.
+                    if let Some(applying) = &applying
+                        && matches!(
+                            context.engine().offer_standing(context.view, &trajectory, offer),
+                            crate::api::OfferStanding::Live(_)
+                        )
+                    {
+                        match applying.spawn {
+                            SpawnKind::Single(naming) if context.single_spawn_waits(naming) => {
+                                return Err(EventError::SpawnOutstanding);
+                            }
+                            SpawnKind::FanOut => match (&applying.occurrence, &applying.prompt) {
+                                (Some(_), Some(prompt)) if context.open_fan_out(prompt).is_some() => {
+                                    return Err(EventError::FanOutOutstanding);
+                                }
+                                (Some(_), Some(_)) => {}
+                                _ => return Err(EventError::FanOutUnkeyed),
+                            },
+                            SpawnKind::Single(_) => {}
+                        }
+                    }
                     Ok(EngineEvent::ExecuteOffer {
                         trajectory: trajectory.clone(),
                         offer: offer.clone(),
@@ -242,6 +349,7 @@ impl Session {
                         evidence,
                         entropy: fresh_entropy(),
                         cwd: self.inner.working_directory(&self.root),
+                        occurrence: applying.as_ref().and_then(|applying| applying.occurrence.clone()),
                     })
                 },
                 elicitation,

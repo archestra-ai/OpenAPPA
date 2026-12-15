@@ -435,8 +435,29 @@ pub enum SpawnRef {
 /// member fork of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SpawnKind {
-    Single,
+    Single(SpawnNaming),
     FanOut,
+}
+
+/// How a single spawn's child names the spawn when it starts.
+///
+/// `Unnamed`: the child may name no spawn ([`SpawnRef::InFlight`]), so it binds as the
+/// family's one single spawn in flight, and the spawn is released only while no other waits
+/// for its child. `Named`: the host has the child present the [`SpawnBinding`] the spawn's
+/// release handed out, so several such spawns wait for their children at once. A named
+/// spawn carries a host call id.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpawnNaming {
+    #[default]
+    Unnamed,
+    Named,
+}
+
+impl SpawnNaming {
+    pub fn is_unnamed(&self) -> bool {
+        *self == SpawnNaming::Unnamed
+    }
 }
 
 /// The host's opaque identity for one user prompt. A fan-out spawn's
@@ -491,16 +512,12 @@ pub enum ReviewScopeItem {
         requirement: ReviewRequirement,
         text: String,
     },
-    Narrowing {
-        narrowing: ReviewNarrowing,
-        text: String,
-    },
 }
 
 impl ReviewScopeItem {
     pub fn text(&self) -> &str {
         match self {
-            Self::Attention { text, .. } | Self::Requirement { text, .. } | Self::Narrowing { text, .. } => text,
+            Self::Attention { text, .. } | Self::Requirement { text, .. } => text,
         }
     }
 }
@@ -514,24 +531,6 @@ pub enum ReviewRequirement {
     Audience { readers: Vec<String> },
     Effect { excludes: String },
     Prior { contains: String },
-}
-
-/// What approving also does to the rest of the conversation.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ReviewNarrowing {
-    Blocked {
-        tools: Vec<String>,
-    },
-    SignOff {
-        tools: Vec<String>,
-    },
-    RecipientChecked {
-        tools: Vec<String>,
-    },
-    PerCall,
-    /// The narrowing is known but its impact on each tool is not.
-    Unjudged,
 }
 
 /// What a stop (a turn end or a child's end) does with a call still open
@@ -603,6 +602,7 @@ pub enum HookEvent {
         /// The host's opaque identity for this call occurrence. A host
         /// that supplies one can have several ordinary calls open at once.
         call_id: Option<String>,
+        /// The children this call starts; for a single spawn, also how its child names it.
         spawn: Option<SpawnKind>,
         /// The host prompt this call serves. On a child's call it is set
         /// only for a fan-out spawn's child, and names that spawn's prompt.

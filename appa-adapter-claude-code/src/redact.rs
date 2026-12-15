@@ -67,7 +67,7 @@ enum Restatement {
 impl Restatement {
     fn of(tool: &str) -> Self {
         match (spawn_kind(tool), is_mcp_tool(tool)) {
-            (Some(SpawnKind::Single), _) => Self::Spawn,
+            (Some(SpawnKind::Single(_)), _) => Self::Spawn,
             (Some(SpawnKind::FanOut) | None, true) => Self::TextBlock,
             (Some(SpawnKind::FanOut) | None, false) => Self::Leaves,
         }

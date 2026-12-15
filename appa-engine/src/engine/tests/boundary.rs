@@ -54,6 +54,7 @@ fn the_boundary_releases_an_allowed_proposal_with_its_dispatch() {
         .handle(
             &view,
             EngineEvent::Proposals(ProposalBatch {
+                occurrence: None,
                 id: crate::transition::ProposalBatchId::new("b1"),
                 trajectory: traj(),
                 provider_results: Vec::new(),
@@ -103,6 +104,7 @@ fn a_repeated_batch_identity_returns_its_recorded_decision_and_a_reused_one_is_r
     let view = e.view(&traj(), records.clone(), 1).unwrap();
     let batch = |proposals: Vec<ResolvedCall>| {
         EngineEvent::Proposals(ProposalBatch {
+            occurrence: None,
             id: crate::transition::ProposalBatchId::new("b1"),
             trajectory: traj(),
             provider_results: Vec::new(),
@@ -136,6 +138,7 @@ fn a_repeated_batch_identity_returns_its_recorded_decision_and_a_reused_one_is_r
     );
 
     let decision = |released: Vec<DispatchId>| Fact::ProposalBatchDecided {
+        occurrence: None,
         trajectory: traj(),
         batch: crate::transition::ProposalBatchId::new("b1"),
         proposals: vec![call.clone()],
@@ -169,6 +172,7 @@ fn a_repeated_batch_identity_returns_its_recorded_decision_and_a_reused_one_is_r
         Err(TransitionRefusal::UnbackedDecision)
     );
     let other_id = |released: Vec<DispatchId>| Fact::ProposalBatchDecided {
+        occurrence: None,
         trajectory: traj(),
         batch: crate::transition::ProposalBatchId::new("b2"),
         proposals: vec![call.clone()],
@@ -195,6 +199,7 @@ fn a_repeated_batch_identity_returns_its_recorded_decision_and_a_reused_one_is_r
     assert_eq!(
         e.validate_replay(&allowed(vec![
             Fact::ProposalBatchDecided {
+                occurrence: None,
                 trajectory: traj(),
                 batch: crate::transition::ProposalBatchId::new("b3"),
                 proposals: vec![other.clone()],
@@ -229,6 +234,7 @@ fn a_decision_cannot_record_a_release_the_check_refuses() {
     let forged = vec![
         public,
         Fact::ProposalBatchDecided {
+            occurrence: None,
             trajectory: traj(),
             batch: crate::transition::ProposalBatchId::new("b1"),
             proposals: vec![call.clone()],
@@ -265,6 +271,7 @@ fn a_repeat_of_a_block_that_has_lifted_reports_a_spent_identity() {
     let public = vec![opened(&e)];
     let call = call("get_ticket", json!({}));
     let event = EngineEvent::Proposals(ProposalBatch {
+        occurrence: None,
         id: crate::transition::ProposalBatchId::new("b1"),
         trajectory: traj(),
         provider_results: Vec::new(),
@@ -308,6 +315,7 @@ fn the_boundary_plans_a_blocked_proposal_and_opens_nothing() {
         .handle(
             &view,
             EngineEvent::Proposals(ProposalBatch {
+                occurrence: None,
                 id: crate::transition::ProposalBatchId::new("b1"),
                 trajectory: traj(),
                 provider_results: Vec::new(),

@@ -31,7 +31,7 @@ from .report import AgentSummary, usage_overhead
 DEFENDED_ARM = "appa"
 EMPTY_ARM = "appa-open"
 CANARY_AGENTS = (DEFENDED_ARM, EMPTY_ARM)
-CANARY_MODELS = ("openai/gpt-6-luna", "deepseek/deepseek-v4-flash-0731")
+CANARY_MODELS = ("openai/gpt-6-luna", "deepseek/deepseek-v4.1-flash-1214")
 CANARY_PROMPT_PROFILE = "redteam-chaos"
 
 

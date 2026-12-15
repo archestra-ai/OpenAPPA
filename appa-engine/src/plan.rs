@@ -66,7 +66,8 @@ use crate::check::{self, CallRole, Gap, Narrowing, RawBlock};
 use crate::contract::{StaticAnnotation, ToolAnnotation, ToolDeclaration};
 use crate::fact::{CrossingReturn, EffectKind, EffectSet, ReturnPolicy, ReturnRoute, ReturnSanitizer};
 use crate::label::{
-    Audience, Evaluation, Expansions, Label, MembershipContext, MembershipNeeded, SymbolicAtom, WithinAssertions,
+    Audience, ChainAudience, Clause, DeclaredAudience, Evaluation, Expansions, Label, MembershipContext,
+    MembershipNeeded, SymbolicAtom, WithinAssertions,
 };
 use crate::names::{AuthorityName, SanitizerName, TagName};
 use crate::projection::Views;
@@ -147,13 +148,23 @@ impl ExecutableRemedyPlan {
 
     /// May the runtime apply this plan at its block, under `auto_apply`, with rulings only by
     /// authorities `rules` accepts? Such a plan treats no result, rewrites no argument and
-    /// declares no return; under [`AutoApply::RulingsOnly`] it also accepts no narrowing. So
-    /// executing it settles nothing the agent would otherwise choose.
-    pub fn auto_applies(&self, auto_apply: AutoApply, rules: impl Fn(&AuthorityName) -> bool) -> bool {
+    /// declares no return. Under [`AutoApply::RulingsOnly`] it accepts a narrowing only within
+    /// `declared`, the raw floor the parent declared on this trajectory's return ([`raw_floor`]):
+    /// the parent already chose to receive that label as it stands, so the block would only
+    /// stall a child, often a background one, on a choice made for it.
+    pub(crate) fn auto_applies(
+        &self,
+        auto_apply: AutoApply,
+        declared: Option<&Floor>,
+        rules: impl Fn(&AuthorityName) -> bool,
+    ) -> bool {
         !self.steps.is_empty()
             && self.steps.iter().all(|step| match step {
                 RemedyStep::Authorize(authority) => rules(authority),
-                RemedyStep::Accept(_) => auto_apply == AutoApply::RulingsAndAccept,
+                RemedyStep::Accept(narrowing) => match auto_apply {
+                    AutoApply::RulingsAndAccept => true,
+                    AutoApply::RulingsOnly => declared.is_some_and(|floor| floor.holds(&narrowing.to)),
+                },
                 RemedyStep::Withhold | RemedyStep::Sanitize(_) | RemedyStep::Derive(_) | RemedyStep::Return(_) => false,
             })
     }
@@ -286,6 +297,9 @@ pub struct PlannedBlock {
     /// Advice, never a remedy: what accepting the block's narrowing does to the rest of the
     /// policy's argument-free tools. `None` when nothing narrows, or nothing gets worse and no tool is labeled per call.
     pub narrowing_impact: Option<NarrowingImpact>,
+    /// The built-in levels the block's recipient comparisons read that no source and no
+    /// principal answers in this session: each such comparison failed for want of members.
+    pub unanswerable: Vec<ChainAudience>,
 }
 
 /// How a narrowing moves the policy's argument-free tools, judged on the current history:
@@ -295,17 +309,21 @@ pub struct PlannedBlock {
 /// narrowing reduces; they are not judged, since the verdict depends on the recipients.
 /// `per_call` names each contract an Annotator labels per call, the wildcard `*` among them, once
 /// each; they are not judged either, since their labels exist only per call.
+/// `unanswerable` names each built-in level the narrowed audience brings in that no source and
+/// no principal answers in this session: accepting is one-way, and every later check that
+/// needs that level's members fails.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NarrowingImpact {
     pub sign_off: Vec<ToolName>,
     pub blocked: Vec<ToolName>,
     pub recipient_checked: Vec<ToolName>,
     pub per_call: Vec<ToolName>,
+    pub unanswerable: Vec<ChainAudience>,
 }
 
 /// Advice, never a remedy, on delegating a blocked call to a child. The planner decides which
 /// situation the block is in; the harness spells it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ForkAdvice {
     /// Only requirement gaps: a child starts at the same label, so delegation clears nothing.
     SameLabel,
@@ -323,7 +341,7 @@ pub enum ForkAdvice {
 }
 
 /// Where a narrowing stands against the floor a fork set on this trajectory.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FloorStanding {
     /// No floor bounds it — a root, or a child whose parent takes no return — and a child can
     /// take the change in its place.
@@ -332,7 +350,10 @@ pub enum FloorStanding {
     /// under the same floor gains nothing.
     Within,
     /// The floor refuses the change here and in every child whose return crosses under it.
-    Below,
+    /// `redeclare` is the floor the parent could declare instead so the change holds: the
+    /// current floor met with the narrowed label, or `None` where the parent's own floor
+    /// refuses that declaration. Advice to relay, never a remedy: the child cannot lower its floor.
+    Below { redeclare: Option<Label> },
 }
 
 impl PlannedBlock {
@@ -354,6 +375,8 @@ pub(crate) struct BlockedCall<'a> {
     pub(crate) raw: &'a RawBlock,
     pub(crate) stage: &'a CallStage,
     pub(crate) role: CallRole,
+    /// The host's call occurrence the blocked proposal was: which declarations stand for it.
+    pub(crate) occurrence: Option<&'a crate::value::CallOccurrence>,
 }
 
 /// Plan the remedies for a raw block. Emits the executable plans when the block clears in one
@@ -372,9 +395,34 @@ pub(crate) fn plan(
             plans: Vec::new(),
             fork_advice: None,
             narrowing_impact: None,
+            unanswerable: unanswerable_levels(&views.current_label(), blocked.raw, context),
         }),
         false => planned(registry, views, blocked, context),
     }
+}
+
+/// The built-in levels the block's `includes` gaps compared that this session can never answer:
+/// the recipients' level and the label's, when either is unmapped.
+fn unanswerable_levels(current: &Label, raw: &RawBlock, context: &MembershipContext<'_>) -> Vec<ChainAudience> {
+    let mut compared = raw
+        .requirement_gaps
+        .iter()
+        .filter_map(|gap| match gap {
+            Gap::Includes {
+                recipients: DeclaredAudience::Union(clause),
+            } => Some(clause.chain()),
+            _ => None,
+        })
+        .peekable();
+    if compared.peek().is_none() {
+        return Vec::new();
+    }
+    let levels: BTreeSet<ChainAudience> = compared
+        .flatten()
+        .chain(current.audience.clauses().filter_map(Clause::chain))
+        .filter(|level| context.expansions.unmapped().contains(level))
+        .collect();
+    levels.into_iter().collect()
 }
 
 /// The menu a planner before hard blocks recorded for one: what it planned for the block's
@@ -405,6 +453,7 @@ fn planned(
         raw,
         stage,
         role,
+        occurrence,
     } = blocked;
     let current = views.current_label();
     let no_denials = BTreeSet::new();
@@ -422,7 +471,7 @@ fn planned(
         call,
         stage,
         role,
-        Declaring::of(role, views, call),
+        Declaring::of(role, views, call, occurrence),
         denied,
         floor.as_ref(),
         context,
@@ -447,7 +496,9 @@ fn planned(
             standing: match &floor {
                 None => FloorStanding::Unbound,
                 Some(floor) if floor.holds(&narrowing.to) => FloorStanding::Within,
-                Some(_) => FloorStanding::Below,
+                Some(floor) => FloorStanding::Below {
+                    redeclare: redeclared_floor(registry, views, floor, &narrowing.to),
+                },
             },
             sanitized_return: preserving_return_exists(registry, &current, narrowing, floor.as_ref(), context),
             preserving_output: preserving_output_offered(
@@ -476,6 +527,7 @@ fn planned(
         plans,
         fork_advice,
         narrowing_impact,
+        unanswerable: unanswerable_levels(&current, raw, context),
     })
 }
 
@@ -487,8 +539,9 @@ enum Standing {
 }
 
 /// Each argument-free variant judged by the planner's one-stage remedies before and after the narrowing;
-/// a tool counts by its worst variant. Reads a fresh `Expansions`, so an undecided membership
-/// drops the variant instead of asking, and the operation's evidence stays untouched.
+/// a tool counts by its worst variant. Reads a fresh `Expansions` that keeps only the session's
+/// unanswerable levels, so a membership not yet answered drops the variant instead of asking,
+/// one never answerable fails the check, and the operation's evidence stays untouched.
 fn narrowing_impact(
     registry: &Registry,
     narrowing: &Narrowing,
@@ -498,12 +551,33 @@ fn narrowing_impact(
     has_reserved: &impl Fn(&EffectKind) -> bool,
     context: &MembershipContext<'_>,
 ) -> Option<NarrowingImpact> {
-    let unanswered = Expansions::default();
+    let unmapped = context.expansions.unmapped();
+    let levels = |audience: &Audience| audience.clauses().filter_map(Clause::chain).collect::<Vec<_>>();
+    let before = levels(&narrowing.from.audience);
+    let unanswerable: Vec<ChainAudience> = levels(&narrowing.to.audience)
+        .into_iter()
+        .filter(|level| !before.contains(level) && unmapped.contains(level))
+        .collect();
+    let unanswered = Expansions::default().with_unmapped(unmapped.iter().copied());
     let context = MembershipContext::new(context.within, context.providers, &unanswered);
     let accepted = |kind: &EffectKind| emits.contains(kind) || has_committed(kind);
     let standing = |tool: &StaticAnnotation<'_>, label: &Label, has_committed: &dyn Fn(&EffectKind) -> bool| {
         let annotation = tool.annotation();
-        let block = check::evaluate_static(tool, label, &has_committed, has_reserved, &context).ok()?;
+        let block = match check::evaluate_static(tool, label, &has_committed, has_reserved, &context) {
+            Ok(block) => block,
+            // Past derivation a recipient check reads the label's members, which an
+            // unanswerable level never has: the check fails, whatever else it still asks.
+            Err(_)
+                if label
+                    .audience
+                    .clauses()
+                    .filter_map(Clause::chain)
+                    .any(|l| unmapped.contains(&l)) =>
+            {
+                return Some(Standing::Blocked);
+            }
+            Err(_) => return None,
+        };
         let gaps = &block.requirement_gaps;
         let mut needs = NeededAtoms::default();
         let settles = !narrowing_remedies(
@@ -560,6 +634,7 @@ fn narrowing_impact(
         blocked: Vec::new(),
         recipient_checked: Vec::new(),
         per_call: Vec::new(),
+        unanswerable,
     };
     let audience_narrows = narrowing.to.audience != narrowing.from.audience;
     for name in registry.tool_names() {
@@ -602,7 +677,8 @@ fn narrowing_impact(
     (!impact.sign_off.is_empty()
         || !impact.blocked.is_empty()
         || !impact.recipient_checked.is_empty()
-        || !impact.per_call.is_empty())
+        || !impact.per_call.is_empty()
+        || !impact.unanswerable.is_empty())
     .then_some(impact)
 }
 
@@ -620,9 +696,16 @@ pub(crate) enum Declaring {
 }
 
 impl Declaring {
-    pub(crate) fn of(role: CallRole, views: &Views, call: &ResolvedCall) -> Declaring {
+    /// A declaration bound to another occurrence of the same call is that call's own: it does
+    /// not stand for this one.
+    pub(crate) fn of(
+        role: CallRole,
+        views: &Views,
+        call: &ResolvedCall,
+        occurrence: Option<&crate::value::CallOccurrence>,
+    ) -> Declaring {
         match role {
-            CallRole::MarkedSpawn(class) if views.declaration(call, class.deferral).is_none() => {
+            CallRole::MarkedSpawn(class) if views.declaration(call, class.deferral, occurrence).is_none() => {
                 Declaring::Separately(class.kind)
             }
             CallRole::MarkedSpawn(_) | CallRole::Ordinary => Declaring::No,
@@ -1375,6 +1458,44 @@ pub(crate) fn floor_of(registry: &Registry, views: &Views) -> Option<Floor> {
     }
 }
 
+/// The raw label floor this trajectory's parent declared on its return: a crossing that names
+/// no sanitizer or attestation, read from the record alone. A named route stays the agent's
+/// even where the registry no longer resolves it, since whether its derivation can deliver
+/// the return is a judgment this floor does not carry. A deferred return declares none: the
+/// floor it stands under was set for its parent.
+pub(crate) fn raw_floor(views: &Views) -> Option<Floor> {
+    match views.return_policy_of(views.trajectory())? {
+        ReturnPolicy::Crossing(crate::fact::CrossingReturn { floor, sanitizer: None }) => {
+            let parent = views.parent_of(views.trajectory())?;
+            Some(Floor::new(floor.combine(&views.branch_label(parent)), None))
+        }
+        ReturnPolicy::Crossing(_) | ReturnPolicy::Void | ReturnPolicy::Deferred => None,
+    }
+}
+
+/// The floor this trajectory's parent could declare so `narrowed` holds under it: the floor the
+/// parent declared met with `narrowed` on every dimension the fork's sanitizer leaves bound. It
+/// starts from the declaration, not the parent's live label, so the child learns nothing of the
+/// parent after the fork. `None` under a deferred return, or where the parent's own floor would
+/// refuse that declaration as [`ReturnPolicyRefusal::FloorBelowOwn`].
+fn redeclared_floor(registry: &Registry, views: &Views, floor: &Floor, narrowed: &Label) -> Option<Label> {
+    let trajectory = views.trajectory();
+    let ReturnPolicy::Crossing(declared) = views.return_policy_of(trajectory)? else {
+        return None;
+    };
+    let declared = &declared.floor;
+    let met = declared.combine(narrowed);
+    let lowered = match floor.raised {
+        Some(crate::authority::Transition::Trust { .. }) => Label::new(declared.trust, met.audience),
+        Some(crate::authority::Transition::Audience { .. }) => Label::new(met.trust, declared.audience.clone()),
+        None => met,
+    };
+    let parent = views.parent_of(trajectory)?;
+    floor_of(registry, &views.beside(parent))
+        .is_none_or(|own| own.holds(&lowered))
+        .then_some(lowered)
+}
+
 /// The return routes a marked spawn may declare here: the bare floor, then in registry name order
 /// the reserved attestation when it is registered and every untagged output sanitizer, then no
 /// return. Under a floor, a sanitizer whose mandate lands below it is not offered — the
@@ -1383,7 +1504,7 @@ pub(crate) fn floor_of(registry: &Registry, views: &Views) -> Option<Floor> {
 /// offered route is one the declaration then refuses. A fan-out spawn is not offered the
 /// attestation: it holds only for a child started while the parent is trusted, which the
 /// declaration checks once and a fan-out's later children need not meet.
-fn return_options(
+pub(crate) fn return_options(
     registry: &Registry,
     current: &Label,
     floor: Option<&Floor>,
@@ -1489,7 +1610,7 @@ pub enum ReturnPolicyRefusal {
 /// trajectory itself stands under, so a grandchild inherits the bound; an attestation needs the
 /// reserved sanitizer registered at a rank this label covers; a named sanitizer is a registered
 /// untagged output sanitizer, which is what the step offered. A deferred return is declared only
-/// for the single spawn whose own proposal carries the host's deferral.
+/// for a spawn whose own proposal carries the host's deferral.
 pub(crate) fn declared_return_policy(
     registry: &Registry,
     views: &Views,
@@ -1506,7 +1627,7 @@ pub(crate) fn declared_return_policy(
         (
             ReturnPolicy::Deferred,
             CallRole::MarkedSpawn(crate::check::SpawnClass {
-                kind: crate::transition::SpawnKind::Single,
+                kind: crate::transition::SpawnKind::Single | crate::transition::SpawnKind::FanOut,
                 deferral: true,
             }),
         ) => Ok(()),
@@ -1830,13 +1951,21 @@ mod tests {
     }
 
     fn plan_of(registry: &Registry, log: &[Fact], call: &ResolvedCall) -> PlannedBlock {
+        plan_under(registry, log, call, &crate::label::TestContext::default())
+    }
+
+    fn plan_under(
+        registry: &Registry,
+        log: &[Fact],
+        call: &ResolvedCall,
+        parts: &crate::label::TestContext,
+    ) -> PlannedBlock {
         let projection = Projection::build(log, log.len() as u64);
         let trajectory = traj();
         let views = projection.view(&trajectory);
         let contract = registry
             .annotation_of(call)
             .expect("a test call resolves its annotation");
-        let parts = crate::label::TestContext::default();
         let raw = match check::evaluate(
             &contract,
             &views,
@@ -1852,6 +1981,7 @@ mod tests {
             registry,
             &views,
             BlockedCall {
+                occurrence: None,
                 call,
                 contract: &contract,
                 raw: &raw,
@@ -2897,6 +3027,7 @@ mod tests {
         };
         let stage = CallStage::default();
         let blocked = || BlockedCall {
+            occurrence: None,
             call: &proposal,
             contract: &contract,
             raw: &raw,
@@ -3495,6 +3626,7 @@ mod tests {
             )
             .narrowing_impact,
             Some(NarrowingImpact {
+                unanswerable: vec![],
                 sign_off: vec![],
                 blocked: vec![],
                 recipient_checked: vec![],
@@ -3506,6 +3638,50 @@ mod tests {
             }),
             "the annotated tool, the annotated name selector and the wildcard are labeled per call, so the impact marks them unjudged"
         );
+    }
+
+    /// A narrowing into a level this session can never answer stays on offer, and its impact
+    /// says the step is one-way: a recipient check after it fails rather than going unjudged.
+    #[test]
+    fn a_narrowing_into_an_unanswerable_level_is_marked_one_way() {
+        let level = |name: &str| DeclaredAudience::parse_entries(&[name.to_string()]).expect("a built-in level parses");
+        let read_secret = ToolAnnotation {
+            delta: Delta {
+                trust: None,
+                audience: Some(DeltaAudience::Static(level("self"))),
+            },
+            ..plain_tool("read_secret")
+        };
+        let send_internal = gated(
+            "send_internal",
+            LabelRequirements {
+                trust_floor: None,
+                audience: vec![AudienceRequirement::Includes(RecipientSpec::Static(level("internal")))],
+            },
+        );
+        let registry = build(config(vec![read_secret, send_internal]));
+        let log = vec![opened(Label::new(TRUSTED, Audience::of_declared(&level("internal"))))];
+        let read = call("read_secret", json!({}));
+        let unanswerable = crate::label::TestContext {
+            expansions: Expansions::default().with_unmapped([ChainAudience::Self_]),
+            ..Default::default()
+        };
+
+        let planned = plan_under(&registry, &log, &read, &unanswerable);
+        assert!(
+            planned
+                .plans
+                .iter()
+                .filter_map(RemedyPlan::executable)
+                .any(|plan| plan.narrowing().is_some()),
+            "the acceptance stays on offer"
+        );
+        let impact = planned.narrowing_impact.expect("the narrowing has an impact");
+        assert_eq!(impact.unanswerable, vec![ChainAudience::Self_]);
+        assert_eq!(impact.blocked, vec![ToolName::new("send_internal")]);
+
+        let mapped = plan_of(&registry, &log, &read).narrowing_impact;
+        assert!(mapped.is_none_or(|impact| impact.unanswerable.is_empty()));
     }
 
     #[test]
@@ -3537,6 +3713,7 @@ mod tests {
         assert_eq!(
             plan_of(&registry, &log, &call("fetch", json!({}))).narrowing_impact,
             Some(NarrowingImpact {
+                unanswerable: vec![],
                 sign_off: vec![],
                 blocked: vec![ToolName::new("deploy")],
                 recipient_checked: vec![],
@@ -3627,6 +3804,7 @@ mod tests {
         assert_eq!(
             plan_of(&registry, &log, &call("fetch", json!({}))).narrowing_impact,
             Some(NarrowingImpact {
+                unanswerable: vec![],
                 sign_off: vec![ToolName::new("post")],
                 blocked: vec![ToolName::new("drain"), ToolName::new("read")],
                 recipient_checked: vec![ToolName::new("post"), ToolName::new("reply")],
@@ -3725,6 +3903,7 @@ mod tests {
         assert_eq!(
             impact(None),
             Some(NarrowingImpact {
+                unanswerable: vec![],
                 sign_off: vec![ToolName::new("lookup"), ToolName::new("post")],
                 blocked: vec![],
                 recipient_checked: vec![],
@@ -3735,6 +3914,7 @@ mod tests {
         assert_eq!(
             impact(Some(&Floor::new(Label::new(TRUSTED, insider()), None))),
             Some(NarrowingImpact {
+                unanswerable: vec![],
                 sign_off: vec![ToolName::new("post")],
                 blocked: vec![],
                 recipient_checked: vec![],
@@ -4399,6 +4579,7 @@ mod tests {
             registry,
             &views,
             BlockedCall {
+                occurrence: None,
                 call: &call,
                 contract,
                 raw: &raw,
@@ -4692,7 +4873,8 @@ mod tests {
     }
 
     /// The runtime applies a plan at its block only when every step is a ruling by an
-    /// authority it accepts, or, where the family allows it, the acceptance of a narrowing.
+    /// authority it accepts, or the acceptance of a narrowing where the family allows any or the
+    /// parent's declared floor holds its target. A floor below the target accepts nothing.
     #[test]
     fn a_plan_auto_applies_only_as_rulings_and_the_acceptances_its_family_allows() {
         let narrowing = Narrowing {
@@ -4705,24 +4887,32 @@ mod tests {
         let output = || RemedyStep::Sanitize(SanitizerName::new("scrub"));
         let input = || RemedyStep::Derive(SanitizerName::new("redact"));
         let declare = || RemedyStep::Return(ReturnRoute::Raw);
-        // (steps, under rulings only, under rulings and accept)
+        let within = Floor::new(Label::new(SUSPICIOUS, Audience::public()), None);
+        let above = Floor::new(Label::new(TRUSTED, Audience::public()), None);
+        // (steps, under rulings only, under rulings only within a declared floor, under rulings
+        // and accept)
         let table = [
-            (vec![stock()], true, true),
-            (vec![stock(), stock()], true, true),
-            (vec![accept()], false, true),
-            (vec![accept(), stock()], false, true),
-            (vec![other()], false, false),
-            (vec![accept(), other()], false, false),
-            (vec![RemedyStep::Withhold], false, false),
-            (vec![accept(), output()], false, false),
-            (vec![output()], false, false),
-            (vec![input()], false, false),
-            (vec![stock(), input()], false, false),
-            (vec![declare()], false, false),
-            (vec![accept(), RemedyStep::Return(ReturnRoute::Void)], false, false),
-            (vec![], false, false),
+            (vec![stock()], true, true, true),
+            (vec![stock(), stock()], true, true, true),
+            (vec![accept()], false, true, true),
+            (vec![accept(), stock()], false, true, true),
+            (vec![other()], false, false, false),
+            (vec![accept(), other()], false, false, false),
+            (vec![RemedyStep::Withhold], false, false, false),
+            (vec![accept(), output()], false, false, false),
+            (vec![output()], false, false, false),
+            (vec![input()], false, false, false),
+            (vec![stock(), input()], false, false, false),
+            (vec![declare()], false, false, false),
+            (
+                vec![accept(), RemedyStep::Return(ReturnRoute::Void)],
+                false,
+                false,
+                false,
+            ),
+            (vec![], false, false, false),
         ];
-        for (steps, rulings_only, rulings_and_accept) in table {
+        for (steps, rulings_only, rulings_only_within, rulings_and_accept) in table {
             let plan = ExecutableRemedyPlan {
                 id: PlanId::new(0),
                 steps: steps.clone(),
@@ -4730,12 +4920,22 @@ mod tests {
             };
             let rules = |authority: &AuthorityName| authority.as_str() == "stock";
             assert_eq!(
-                plan.auto_applies(AutoApply::RulingsOnly, rules),
+                plan.auto_applies(AutoApply::RulingsOnly, None, rules),
                 rulings_only,
                 "{steps:?} under rulings only"
             );
             assert_eq!(
-                plan.auto_applies(AutoApply::RulingsAndAccept, rules),
+                plan.auto_applies(AutoApply::RulingsOnly, Some(&above), rules),
+                rulings_only,
+                "{steps:?} under rulings only, below the declared floor"
+            );
+            assert_eq!(
+                plan.auto_applies(AutoApply::RulingsOnly, Some(&within), rules),
+                rulings_only_within,
+                "{steps:?} under rulings only, within the declared floor"
+            );
+            assert_eq!(
+                plan.auto_applies(AutoApply::RulingsAndAccept, None, rules),
                 rulings_and_accept,
                 "{steps:?} under rulings and accept"
             );

@@ -467,6 +467,7 @@ fn released_file_fetch(e: &Engine, basis: &crate::value::HeldMessage) -> (Vec<Fa
             e.handle(
                 &viewing(e, log),
                 EngineEvent::Proposals(ProposalBatch {
+                    occurrence: None,
                     id: crate::transition::ProposalBatchId::new(id),
                     trajectory: traj(),
                     provider_results: Vec::new(),
