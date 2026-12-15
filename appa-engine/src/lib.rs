@@ -147,7 +147,7 @@
 //! it seals with its revision, on the `BasisAdvanced` record the batch begins with, so the family's
 //! next decision is always made at the deployment's head and a family's stamps never decrease.
 //!
-//! [`engine::Engine::replay`] judges each batch under the engine of the revision stamped on it,
+//! [`engine::Engine::replay`] reads each batch under the engine of the revision stamped on it,
 //! so a later revision never changes what an earlier record meant. An earlier revision's engine
 //! only validates; replay consults nothing. Only a batch of host observations alone carries no
 //! stamp; a batch that holds engine records and names no revision is refused. No decision is made

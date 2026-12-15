@@ -659,8 +659,7 @@ pub struct MembershipNeeded {
 /// The membership answers one operation reads: one exact reader set per group or chain
 /// atom, post-lookup and post-closure, and one principal per canonicalized reader. Built
 /// by the operation's driver from pinned primitive evidence — source answers and member
-/// lookups — and rebuilt identically on replay, so a live decision and
-/// its replay read the same directory answers. An empty set is a valid answer.
+/// lookups. An empty set is a valid answer.
 ///
 /// Every ask — answered or not — lands in the reads log, so after a decision runs the log
 /// names exactly the atoms the operation deterministically requested. The log is

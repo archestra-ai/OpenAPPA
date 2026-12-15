@@ -1270,7 +1270,7 @@ impl RuntimeEngine {
     /// A family's last view is held, and a later log that still holds that view's records is
     /// validated only from where the view stands, batch by batch, through the validator a sealed
     /// batch passes. That view equals the one a replay of the whole log builds; anything the
-    /// advance refuses is judged by that whole replay instead.
+    /// advance refuses is rebuilt by that whole replay instead.
     pub(crate) fn rebuild_view(
         &self,
         log: &Log,

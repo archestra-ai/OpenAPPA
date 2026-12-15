@@ -229,7 +229,7 @@ pub fn neutral_starting_label(chain: &TrustChain) -> Label {
 
 /// Where one policy stands in its deployment's sequence. A deployment's first published policy
 /// is revision 1, and every publish moves the head to the next revision. A family log stamps each
-/// batch with the revision that decided it, and replay judges the batch under that revision's
+/// batch with the revision that decided it, and replay reads the batch under that revision's
 /// policy, so a later publish never changes what an earlier record meant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]

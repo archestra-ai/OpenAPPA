@@ -633,8 +633,8 @@ pub struct AnnotatorDeclaration {
 
 /// One Annotator's compiled mandate: the closed vocabulary a produced annotation may use, with
 /// every omitted bound resolved to the whole policy vocabulary at load. The engine holds the
-/// answer to it at the check and again on replay; the runtime restates it to the Annotator so an
-/// implementation knows the vocabulary before it answers. `public` is always an admissible
+/// answer to it at the check; the runtime restates it to the Annotator so an implementation
+/// knows the vocabulary before it answers. `public` is always an admissible
 /// audience state — the audience vocabulary names what a restricted answer may draw on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AnnotatorMandate {

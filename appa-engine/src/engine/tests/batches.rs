@@ -1242,6 +1242,9 @@ fn a_repeat_answers_identical_siblings_by_their_own_positions() {
     let first = e.handle(&viewing(&e, &log), twins()).expect("the batch decides");
     let (released, blocked) = answered(&first);
     assert_eq!((released.len(), blocked.len()), (1, 1));
+    // The marked first sibling is blocked as the spawn; its unmarked twin runs as an ordinary call.
+    assert!(blocked[0].spawn.is_some());
+    assert_eq!(released[0].fork, None);
     let ran = released[0].dispatch.clone();
     let log = [log, appended_facts(first)].concat();
 
@@ -1256,4 +1259,5 @@ fn a_repeat_answers_identical_siblings_by_their_own_positions() {
         [ran]
     );
     assert_eq!(blocked.len(), 1);
+    assert!(blocked[0].spawn.is_some());
 }

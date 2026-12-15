@@ -182,15 +182,25 @@ fn a_recorded_answer_persists_on_a_candidate_and_an_opening_restates_its_decisio
 
     let mut forged = log.clone();
     let Some(Fact::CandidateDerived {
+        subject,
         derived: DerivedCandidate::Call { call, .. },
         ..
     }) = forged.last_mut()
     else {
         panic!("the hop's batch ends with its candidate")
     };
+    let subject = subject.clone();
     let substituted = call.clone();
     *call = call.clone().with_annotation(Some(answer()));
-    assert_eq!(e.validate_replay(&forged), Ok(()));
+    let annotated = call.clone();
+    // The recorded candidate stands as recorded: the view holds the annotated call.
+    assert_eq!(
+        viewing(&e, &forged)
+            .views(&traj())
+            .expect("the trajectory is opened")
+            .call_candidate(&subject),
+        Some(&annotated)
+    );
 
     // The opening the taking proposal earns names the call its decision released.
     let log = [log.clone(), taken(&e, &log, "b2", &substituted)].concat();

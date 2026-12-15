@@ -4,9 +4,9 @@
 //! shipped by batteries). A source reports each member as a reader: the address the
 //! provider verified for that account, or the provider-qualified id. The record pins the
 //! PRIMITIVES — per-selector member answers and per-member lookups. Union, principal
-//! substitution, and the `within` closure are recomputed deterministically from those
-//! primitives at replay, so a live decision and its replay read the same answers, and
-//! cross-audience invariants (`@finance ⊆ internal`) hold by construction.
+//! substitution, and the `within` closure are computed deterministically from those primitives
+//! by each act that reads them, so cross-audience invariants (`@finance ⊆ internal`) hold by
+//! construction. Replay reads the pins a record carries and decides nothing from them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -914,7 +914,7 @@ impl AudienceRegistry {
     /// The lookups a redirected provider's pinned answers owe: every qualified member it
     /// reports, under the member's own provider. Evidence-derived, not atom-derived — the
     /// members are known only once the source has answered — and deterministic in the
-    /// pinned answers, so live and replay derive the same set.
+    /// pinned answers.
     fn owed_lookups(&self, evidence: &AudienceEvidence) -> BTreeSet<LookupSpec> {
         evidence
             .sources
