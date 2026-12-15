@@ -342,8 +342,8 @@ impl Sanitizer {
     /// The label this sanitizer's derivation of `raw` would carry at an output point, or `None`
     /// where it does not apply there: it must be registered for output, its scope must
     /// cover the tags of the contract the value originates from, and the source must
-    /// satisfy its declared `from`. The one predicate live admission, the child crossing
-    /// and the transition validator share, so none of them can drift from the others.
+    /// satisfy its declared `from`. The one predicate live admission and the child crossing
+    /// share, so neither can drift from the other.
     pub(crate) fn derive_output(
         &self,
         raw: &crate::label::Label,

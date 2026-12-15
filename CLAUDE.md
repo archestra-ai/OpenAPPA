@@ -43,7 +43,10 @@ surfaces may break without shims or deprecation paths. Stored event logs
 are the exception: within the store's supported upgrade path, a later
 build must still decode the records an earlier build wrote, so an
 in-flight trajectory survives an upgrade. Families below an explicit
-cutoff (such as `LegacyFamily`) are refused, not shimmed.
+cutoff (such as `LegacyFamily`) are refused, not shimmed. Reading a log
+does not decide its records again: a fixed decision rule applies to new
+proposals only. A fix that must retire families an older build decided
+declares a cutoff for them.
 
 ## Policy & Algebra: IFC Monoids First
 

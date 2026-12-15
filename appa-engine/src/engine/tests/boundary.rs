@@ -146,16 +146,14 @@ fn a_repeated_batch_identity_returns_its_recorded_decision_and_a_reused_one_is_r
     let allowed = |records: Vec<Fact>| [vec![opened(&e)], records].concat();
     assert_eq!(
         e.validate_replay(&allowed(vec![decision(vec![]), decision(vec![])])),
-        Err(TransitionRefusal::MisdecidedBatch)
+        Err(TransitionRefusal::BatchIdentityConflict)
     );
     let FollowUp::Proposals { released, .. } = &first.follow_up else {
         panic!("a proposal batch answers with proposals")
     };
     let dispatch = released[0].dispatch.clone();
-    assert_eq!(
-        e.validate_replay(&allowed(vec![decision(vec![])])),
-        Err(TransitionRefusal::MisdecidedBatch)
-    );
+    // What the decision released is the record's: one that released nothing reads.
+    assert_eq!(e.validate_replay(&allowed(vec![decision(vec![])])), Ok(()));
     assert_eq!(
         e.validate_replay(&allowed(vec![
             decision(vec![dispatch.clone()]),
@@ -190,7 +188,7 @@ fn a_repeated_batch_identity_returns_its_recorded_decision_and_a_reused_one_is_r
             decision(vec![dispatch.clone(), dispatch.clone()]),
             opening.clone()
         ])),
-        Err(TransitionRefusal::MisdecidedBatch)
+        Err(TransitionRefusal::UnbackedDecision)
     );
     assert_eq!(
         e.validate_replay(&allowed(vec![
@@ -204,7 +202,7 @@ fn a_repeated_batch_identity_returns_its_recorded_decision_and_a_reused_one_is_r
             },
             opening
         ])),
-        Err(TransitionRefusal::MisdecidedBatch)
+        Err(TransitionRefusal::UnbackedDecision)
     );
 }
 
@@ -221,12 +219,15 @@ fn opening_of(decision: &EngineDecision) -> Fact {
 }
 
 #[test]
-fn a_decision_cannot_record_a_release_the_check_refuses() {
+fn a_recorded_release_the_check_would_refuse_reads_as_released() {
     let e = engine(vec![crm_tool()]);
     let call = call("get_ticket", json!({}));
     let public = opened(&e);
+    let live = Projection::build(std::slice::from_ref(&public), 1)
+        .view(&traj())
+        .current_label();
     let dispatch = DispatchId::new(traj(), call.digest(), 0);
-    let forged = vec![
+    let recorded = vec![
         public,
         Fact::ProposalBatchDecided {
             trajectory: traj(),
@@ -238,25 +239,91 @@ fn a_decision_cannot_record_a_release_the_check_refuses() {
         },
         Fact::DispatchOpened {
             trajectory: traj(),
-            dispatch,
+            dispatch: dispatch.clone(),
             tool: call.tool().clone(),
             arguments: call.canonical_arguments().clone(),
             proposed_label: Label::new(TRUSTED, Audience::restricted([ReaderId::new("insider")])),
-            receiving: Label::new(TRUSTED, Audience::restricted([ReaderId::new("insider")])),
+            receiving: live,
             proposed_effects: crate::fact::EffectSet::default(),
             annotation: None,
             held: None,
-            subject: crate::basis::fixture_subject(&traj()),
+            subject: crate::basis::SubjectKey::Call {
+                trajectory: traj(),
+                batch: crate::transition::ProposalBatchId::new("b1"),
+                position: 0,
+            },
             evidence: crate::audience::AudienceEvidence::default(),
             terms: crate::fact::ReleaseTerms::none(),
         },
     ];
-    assert_eq!(e.validate_replay(&forged), Err(TransitionRefusal::MisdecidedBatch));
+    // The check refuses this call on a public label, yet the log says it was released: the
+    // decision is the record's, and the dispatch stands open.
+    assert_eq!(e.validate_replay(&recorded), Ok(()));
+    let view = viewing(&e, &recorded);
+    assert!(view.views(&traj()).is_some_and(|views| views.is_open(&dispatch)));
+    // The next proposal of the same call is the current check's to judge.
+    let next = e
+        .handle(&view, batch_on(&traj(), "b2", Vec::new(), vec![raw(&call)], None))
+        .expect("the next batch decides");
+    assert!(matches!(answered(&next), ([], [_])));
 
+    // An opening no decision record released stands on nothing.
     assert_eq!(
-        e.validate_replay(&[forged[0].clone(), forged[2].clone()]),
+        e.validate_replay(&[recorded[0].clone(), recorded[2].clone()]),
         Err(TransitionRefusal::UnbackedDecision)
     );
+}
+
+/// The other way round: a recorded block of a call the current check would release reads as
+/// blocked. No release stands, so an opening of it stands on nothing, while the next proposal
+/// is this build's to judge, and releases.
+#[test]
+fn a_recorded_block_the_check_would_release_reads_as_blocked() {
+    let e = engine(vec![plain_tool("ping")]);
+    let ping = call("ping", json!({}));
+    let recorded = vec![
+        opened(&e),
+        Fact::ProposalBatchDecided {
+            trajectory: traj(),
+            batch: crate::transition::ProposalBatchId::new("b1"),
+            proposals: vec![ping.clone()],
+            spawn: None,
+            released: Vec::new(),
+            evidence: crate::audience::AudienceEvidence::default(),
+        },
+    ];
+    assert_eq!(e.validate_replay(&recorded), Ok(()));
+    let dispatch = DispatchId::new(traj(), ping.digest(), 0);
+    let view = viewing(&e, &recorded);
+    assert!(view.views(&traj()).is_some_and(|views| !views.is_open(&dispatch)));
+
+    let opening = Fact::DispatchOpened {
+        trajectory: traj(),
+        dispatch,
+        tool: ping.tool().clone(),
+        arguments: ping.canonical_arguments().clone(),
+        proposed_label: view.views(&traj()).expect("the root is open").current_label(),
+        receiving: view.views(&traj()).expect("the root is open").current_label(),
+        proposed_effects: crate::fact::EffectSet::default(),
+        annotation: None,
+        held: None,
+        subject: crate::basis::SubjectKey::Call {
+            trajectory: traj(),
+            batch: crate::transition::ProposalBatchId::new("b1"),
+            position: 0,
+        },
+        evidence: crate::audience::AudienceEvidence::default(),
+        terms: crate::fact::ReleaseTerms::none(),
+    };
+    assert_eq!(
+        e.validate_replay(&[recorded.clone(), vec![opening]].concat()),
+        Err(TransitionRefusal::UnbackedDecision)
+    );
+
+    let next = e
+        .handle(&view, batch("b2", Vec::new(), vec![raw(&ping)]))
+        .expect("the next batch decides");
+    assert_eq!(tool_names(answered(&next).0), ["ping"]);
 }
 
 #[test]
@@ -482,9 +549,9 @@ fn forwarded_content_bounds_the_recipients_a_call_reaches() {
 }
 
 /// A log written before a release pinned `forwards` records none for a call that forwards, and
-/// replays. A record pinning forwards the declaration does not hold was never written here.
+/// replays. The terms a release pins are the record's, whatever the declaration holds now.
 #[test]
-fn a_release_recorded_without_its_forwards_replays() {
+fn a_release_replays_with_the_forwards_it_recorded() {
     let forwards = Delta {
         trust: Some(SUSPICIOUS),
         audience: None,
@@ -514,7 +581,7 @@ fn a_release_recorded_without_its_forwards_replays() {
             trust: None,
             audience: Some(DeltaAudience::Static(readers(&["a"]))),
         })),
-        Err(TransitionRefusal::ForgedLabel)
+        Ok(())
     );
 }
 

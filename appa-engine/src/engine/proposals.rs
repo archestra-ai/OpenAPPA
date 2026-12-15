@@ -176,16 +176,7 @@ impl Engine {
                     .map(|(offer, _)| offer)
                     .collect()
             },
-            &|views, call, taken| {
-                views
-                    .call_candidates_for(call)
-                    .filter(|(subject, recorded)| {
-                        !taken.contains(*subject)
-                            && recorded.generation == views.basis_after(&admissions, subject).subject
-                    })
-                    .map(|(subject, _)| subject.clone())
-                    .collect()
-            },
+            &|views, subject, at| views.basis_after(&admissions, subject).subject == at,
             act,
         )
         .map_err(|refusal| match refusal {
@@ -213,7 +204,7 @@ impl Engine {
             released: released.iter().map(|release| release.dispatch.clone()).collect(),
             // The act's own pinned answers: batch payload, compared on repeat. A release that
             // spends an approval reads under the approval's pins too, but those are the
-            // approval record's — replay re-merges them from it.
+            // approval record's, and its opening persists them.
             evidence: act.pinned().clone(),
         });
         facts.extend(composed.iter().flatten().flat_map(|release| release.facts.clone()));
@@ -466,7 +457,10 @@ impl Engine {
         let mut settled = Vec::new();
         let mut next = recorded.iter().peekable();
         for (position, call) in proposals.iter().enumerate() {
-            match next.next_if(|dispatch| views.dispatch_call(dispatch) == Some(call)) {
+            // Each release names the position it opened for: identical siblings can be decided
+            // apart, so the call alone does not say whose dispatch it is.
+            let subject = composing.subject(position);
+            match next.next_if(|dispatch| views.subject_dispatch(&subject) == Some(*dispatch)) {
                 // Only a dispatch still awaiting its result may be handed back for invocation.
                 Some(dispatch) if views.is_open(dispatch) && !views.is_succeeded(dispatch) => released.push(Released {
                     dispatch: dispatch.clone(),
@@ -481,7 +475,6 @@ impl Engine {
                     });
                 }
                 None => {
-                    let subject = composing.subject(position);
                     // An input hop the agent has since run replaced this proposal, so the call
                     // this position is about now is the candidate, and the check reads its
                     // substitution. Its offers are the ones already pending on

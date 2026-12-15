@@ -84,24 +84,6 @@ fn a_marked_spawn_is_offered_no_input_hop_while_its_identical_sibling_is() {
     assert!(repeat.append.is_none());
     let (_, blocked) = answered(&repeat);
     assert_eq!(hops(blocked), vec![vec![true, false], vec![false, false]]);
-
-    let (unmarked_hop, marked_offer) = {
-        let mut opened = facts.iter().filter(|fact| matches!(fact, Fact::OfferOpened { .. }));
-        (
-            opened.next().expect("the sibling's hop").clone(),
-            opened.nth(1).expect("the marked plan").clone(),
-        )
-    };
-    let mut forged = marked_offer;
-    if let (Fact::OfferOpened { plan, offer, block, .. }, Fact::OfferOpened { plan: hop, .. }) =
-        (&mut forged, &unmarked_hop)
-    {
-        *plan = hop.clone();
-        *offer = crate::value::OfferId::of_plan(block, 9, b"forged");
-    }
-    let mut with_hop = log.clone();
-    with_hop.push(forged);
-    assert_eq!(e.validate_replay(&with_hop), Err(TransitionRefusal::UnbackedOffer));
 }
 
 #[test]
@@ -181,8 +163,10 @@ fn a_substitution_that_clears_the_last_gap_approves_the_call_the_model_then_prop
     );
 }
 
+/// A candidate records the annotation its hop derived it under, and reads as recorded; the
+/// opening that takes it must still carry the call its decision released.
 #[test]
-fn a_forged_answer_neither_persists_on_a_candidate_nor_releases_one() {
+fn a_recorded_answer_persists_on_a_candidate_and_an_opening_restates_its_decision() {
     let e = substituting_engine(TRUSTED);
     let proposal = call("post", json!({ "body": "ssn 123" }));
     let log = internal_log(&e);
@@ -198,21 +182,27 @@ fn a_forged_answer_neither_persists_on_a_candidate_nor_releases_one() {
 
     let mut forged = log.clone();
     let Some(Fact::CandidateDerived {
+        subject,
         derived: DerivedCandidate::Call { call, .. },
         ..
     }) = forged.last_mut()
     else {
         panic!("the hop's batch ends with its candidate")
     };
+    let subject = subject.clone();
     let substituted = call.clone();
     *call = call.clone().with_annotation(Some(answer()));
+    let annotated = call.clone();
+    // The recorded candidate stands as recorded: the view holds the annotated call.
     assert_eq!(
-        e.validate_replay(&forged),
-        Err(crate::transition::TransitionRefusal::ForgedEvidence),
-        "a static declaration is its own annotation: a pinned candidate under it is forged"
+        viewing(&e, &forged)
+            .views(&traj())
+            .expect("the trajectory is opened")
+            .call_candidate(&subject),
+        Some(&annotated)
     );
 
-    // The opening the taking proposal earns is held to the same rule.
+    // The opening the taking proposal earns names the call its decision released.
     let log = [log.clone(), taken(&e, &log, "b2", &substituted)].concat();
     assert_eq!(e.validate_replay(&log), Ok(()));
     let mut forged = log.clone();
@@ -503,16 +493,25 @@ fn an_opening_names_the_position_the_decision_released_it_for() {
     );
 }
 
-#[test]
-fn a_substitution_that_leaves_a_gap_re_plans_over_the_derived_call() {
-    let e = substituting_engine(SUSPICIOUS);
-    let proposal = call("post", json!({ "body": "ssn 123" }));
-    let log = internal_log(&e);
-    let facts = appended_facts(proposed(&e, &log, "b1", nonce(), proposal.clone()).expect("the batch decides"));
+/// The hop clears the recipients and leaves the trust gap, and the officer approves the
+/// successor's offer: the log, the derived call, the hop's candidate subject and the label the
+/// derivation carries.
+fn approved_after_a_hop(
+    e: &Engine,
+    proposal: &ResolvedCall,
+) -> (
+    Vec<Fact>,
+    ResolvedCall,
+    crate::basis::SubjectKey,
+    Label,
+    crate::value::OfferId,
+) {
+    let log = internal_log(e);
+    let facts = appended_facts(proposed(e, &log, "b1", nonce(), proposal.clone()).expect("the batch decides"));
     let hop = opened_offers(&facts)[0].0;
     let log = [log, facts].concat();
 
-    let hopped = execute_offer(&e, &log, hop, substitution(&proposal, REDACTED)).expect("the hop runs");
+    let hopped = execute_offer(e, &log, hop, substitution(proposal, REDACTED)).expect("the hop runs");
     let block = match offer_answer(&hopped) {
         OfferFollowUp::Substituted { block } => (**block).clone(),
         other => panic!("a substitution that still blocks re-plans, got {other:?}"),
@@ -527,6 +526,17 @@ fn a_substitution_that_leaves_a_gap_re_plans_over_the_derived_call() {
         "the substitution cleared the recipients its `to` declared, and nothing else"
     );
     let facts = appended_facts(hopped);
+    let (subject, sent) = facts
+        .iter()
+        .find_map(|fact| match fact {
+            Fact::CandidateDerived {
+                subject,
+                derived: DerivedCandidate::Call { label, .. },
+                ..
+            } => Some((subject.clone(), label.clone())),
+            _ => None,
+        })
+        .expect("the hop stages its derived call");
     let stage = opened_offers(&facts);
     assert_eq!(
         stage.len(),
@@ -543,7 +553,7 @@ fn a_substitution_that_leaves_a_gap_re_plans_over_the_derived_call() {
         "post",
         Label::new(SUSPICIOUS, Audience::restricted([ReaderId::new("insider")])),
     );
-    let approved = execute_offer(&e, &log, offer, OfferOutcome::Approved(evidence)).expect("the officer answers");
+    let approved = execute_offer(e, &log, offer, OfferOutcome::Approved(evidence)).expect("the officer answers");
     assert_eq!(
         offer_answer(&approved),
         &OfferFollowUp::Approved {
@@ -551,14 +561,50 @@ fn a_substitution_that_leaves_a_gap_re_plans_over_the_derived_call() {
         }
     );
     let log = [log, appended_facts(approved)].concat();
+    (log, block.call, subject, sent, offer)
+}
 
-    let released = proposed(&e, &log, "b2", nonce(), block.call).expect("the approved call releases");
-    match &released.follow_up {
-        FollowUp::Proposals { released, .. } => assert_eq!(released.len(), 1),
+/// The approval covers only trust, so it releases at the derivation it was approved at: the
+/// release takes that candidate, the dispatch carries its sent label, and the approval is spent.
+#[test]
+fn a_substitution_that_leaves_a_gap_re_plans_over_the_derived_call() {
+    let e = substituting_engine(SUSPICIOUS);
+    let proposal = call("post", json!({ "body": "ssn 123" }));
+    let (log, derived, subject, sent, offer) = approved_after_a_hop(&e, &proposal);
+
+    let position = log.len() as u64;
+    let mut held = viewing(&e, &log);
+    let released = e
+        .handle(&held, batch("b2", Vec::new(), vec![raw(&derived)]))
+        .expect("the approved call releases");
+    let dispatch = match answered(&released) {
+        ([release], []) => release.dispatch.clone(),
         other => panic!("the approved proposal releases, got {other:?}"),
-    }
-    let log = [log, appended_facts(released)].concat();
+    };
+    let batch_released = released.append.clone().expect("the release appends");
+    let facts = appended_facts(released);
+    assert!(facts.iter().any(|fact| matches!(
+        fact,
+        Fact::CandidateConsumed { subject: taken, dispatch: on, .. } if *taken == subject && *on == dispatch
+    )));
+    assert!(facts.iter().any(|fact| matches!(
+        fact,
+        Fact::CallApprovalConsumed { offer: spent, .. } if *spent == offer
+    )));
+    held.advance(&batch_released).expect("the held view advances");
+    assert_eq!(
+        held.views(&traj())
+            .expect("the trajectory is opened")
+            .sent_label(&dispatch),
+        Some(&sent)
+    );
+    let log = [log, facts].concat();
     assert_eq!(e.validate_replay(&log), Ok(()));
+    assert_eq!(
+        Ok(held),
+        e.view(&traj(), log.clone(), position + 1),
+        "the advanced view is the whole replay"
+    );
     match &proposed(&e, &log, "b3", nonce(), proposal)
         .expect("the batch decides")
         .follow_up
@@ -569,6 +615,149 @@ fn a_substitution_that_leaves_a_gap_re_plans_over_the_derived_call() {
         }
         other => panic!("a fresh proposal decides as proposals, got {other:?}"),
     }
+}
+
+/// A later revision retires the approval, and with it the derivation it was bound to: the
+/// derived call is judged at its own bytes and blocks on the recipients again.
+#[test]
+fn an_approval_bound_to_a_derivation_lapses_with_any_other_advance() {
+    let first = substituting_engine(SUSPICIOUS);
+    let second = substituting_engine(SUSPICIOUS).at(DeploymentName::new("default"), PolicyRevision::new(2));
+    let proposal = call("post", json!({ "body": "ssn 123" }));
+    let (log, derived, ..) = approved_after_a_hop(&first, &proposal);
+    let view = second
+        .replay(
+            &traj(),
+            &[StampedBatch {
+                revision: Some(PolicyRevision::FIRST),
+                facts: &log,
+            }],
+            &[&first],
+        )
+        .expect("the log replays");
+    let decided = second
+        .handle(&view, batch("b2", Vec::new(), vec![raw(&derived)]))
+        .expect("the batch decides");
+    let ([], [blocked]) = answered(&decided) else {
+        panic!("the derived call blocks")
+    };
+    assert!(
+        blocked
+            .block
+            .raw
+            .requirement_gaps
+            .iter()
+            .any(|gap| matches!(gap, Gap::Includes { .. }))
+    );
+    assert!(
+        !appended_facts(decided)
+            .iter()
+            .any(|fact| matches!(fact, Fact::CandidateConsumed { .. } | Fact::CallApprovalConsumed { .. }))
+    );
+}
+
+/// A read that raises the family's label moves the approval's basis: the approval lapses and
+/// the derived call is judged afresh, taking and spending nothing.
+#[test]
+fn an_approval_bound_to_a_derivation_lapses_when_the_family_label_rises() {
+    let e = substituting_engine(SUSPICIOUS);
+    let proposal = call("post", json!({ "body": "ssn 123" }));
+    let (mut log, derived, ..) = approved_after_a_hop(&e, &proposal);
+    let before = viewing(&e, &log)
+        .views(&traj())
+        .expect("the trajectory is opened")
+        .current_label();
+    reads(&e, &mut log, &traj(), "ping");
+    let after = viewing(&e, &log)
+        .views(&traj())
+        .expect("the trajectory is opened")
+        .current_label();
+    assert_ne!(after, before, "the read raised the family's label");
+    let decided = e
+        .handle(&viewing(&e, &log), batch("b2", Vec::new(), vec![raw(&derived)]))
+        .expect("the batch decides");
+    assert!(matches!(answered(&decided), ([], [_])), "the derived call blocks");
+    assert!(
+        !appended_facts(decided)
+            .iter()
+            .any(|fact| matches!(fact, Fact::CandidateConsumed { .. } | Fact::CallApprovalConsumed { .. }))
+    );
+}
+
+/// A take bound to an approval is backed only by spending that approval: the release with its
+/// spend, its remedy records and the approval's advance struck is refused at the opening.
+#[test]
+fn a_bound_take_without_its_spend_is_unbacked() {
+    let e = substituting_engine(SUSPICIOUS);
+    let proposal = call("post", json!({ "body": "ssn 123" }));
+    let (log, derived, _, _, offer) = approved_after_a_hop(&e, &proposal);
+    let released = appended_facts(
+        e.handle(&viewing(&e, &log), batch("b2", Vec::new(), vec![raw(&derived)]))
+            .expect("the approved call releases"),
+    );
+    let stripped: Vec<Fact> = released
+        .into_iter()
+        .filter(|fact| {
+            !matches!(
+                fact,
+                Fact::CallApprovalConsumed { .. }
+                    | Fact::Acceptance { .. }
+                    | Fact::Ruling { .. }
+                    | Fact::OutputWithheld { .. }
+                    | Fact::OutputSanitizerBound { .. }
+            )
+        })
+        .map(|fact| match fact {
+            Fact::BasisAdvanced {
+                trajectory,
+                act,
+                mut advance,
+                revision,
+            } => {
+                advance
+                    .subjects
+                    .retain(|subject| *subject != crate::basis::SubjectKey::Approval(offer));
+                Fact::BasisAdvanced {
+                    trajectory,
+                    act,
+                    advance,
+                    revision,
+                }
+            }
+            other => other,
+        })
+        .collect();
+    assert!(matches!(stripped.last(), Some(Fact::DispatchOpened { .. })));
+    assert_eq!(
+        e.validate_replay(&[log, stripped].concat()),
+        Err(TransitionRefusal::UnbackedDecision)
+    );
+}
+
+/// What an earlier build recorded for that release — the approval spent, the derivation left
+/// untaken — reads as recorded.
+#[test]
+fn a_hop_approval_release_an_earlier_build_recorded_reads_as_recorded() {
+    let e = substituting_engine(SUSPICIOUS);
+    let recorded: Vec<Fact> = serde_json::from_str(include_str!("fixtures/hop-approval-release-log.json"))
+        .expect("a log recorded before the fix decodes");
+    assert!(
+        !recorded
+            .iter()
+            .any(|fact| matches!(fact, Fact::CandidateConsumed { .. }))
+    );
+    assert_eq!(e.validate_replay(&recorded), Ok(()));
+    let dispatch = recorded
+        .iter()
+        .find_map(|fact| match fact {
+            Fact::DispatchOpened { dispatch, .. } => Some(dispatch.clone()),
+            _ => None,
+        })
+        .expect("the release opened its dispatch");
+    let view = viewing(&e, &recorded);
+    let root = traj();
+    let views = view.views(&root).expect("the trajectory is opened");
+    assert!(views.is_open(&dispatch));
 }
 
 /// An approval is admitted only as what an accepted offer owes. A hop offer owes its
@@ -836,14 +1025,12 @@ fn with_pinned_held(mut hopped: Vec<Fact>) -> Vec<Fact> {
 }
 
 #[test]
-fn a_same_declaration_rewrite_carrying_a_held_is_refused() {
+fn a_same_declaration_rewrite_carrying_a_held_reads_as_recorded() {
     let e = substituting_engine(TRUSTED);
     let (log, hopped) = redacted_hop(&e, &call("post", json!({ "body": "ssn 123" })));
     assert_eq!(e.validate_replay(&[log.clone(), hopped.clone()].concat()), Ok(()));
-    assert_eq!(
-        e.validate_replay(&[log, with_pinned_held(hopped)].concat()),
-        Err(TransitionRefusal::ForgedLabel)
-    );
+    // What the rewrite carries was the hop's judgment: the derivation reads as recorded.
+    assert_eq!(e.validate_replay(&[log, with_pinned_held(hopped)].concat()), Ok(()));
 }
 
 #[test]
@@ -863,8 +1050,9 @@ fn a_rewrite_that_selects_another_declaration_may_carry_a_held() {
             _ => None,
         })
         .expect("the hop derives a call candidate");
-    assert!(
-        !e.registry.selects_alike(&derived, &proposal),
+    assert_ne!(
+        e.registry.selected(&derived),
+        e.registry.selected(&proposal),
         "the rewrite selects the other declaration"
     );
     assert_eq!(e.validate_replay(&[log.clone(), hopped.clone()].concat()), Ok(()));
@@ -1014,10 +1202,10 @@ fn a_hop_an_earlier_planner_offered_a_blocked_call_replays_and_is_offered_no_mor
 }
 
 /// The same recorded hop, under a revision whose blocked call also needs `@board`'s members,
-/// which nothing in the log answers. The `blocked` mark closes the check without them, but an
-/// earlier planner planned only a check it answered in full, so the offer replays as unbacked.
+/// which nothing in the log answers. The current planner would not offer the hop, but the
+/// offer was the earlier planner's judgment: the log replays as recorded.
 #[test]
-fn a_hop_offered_beside_an_unanswered_comparison_does_not_replay() {
+fn a_hop_offered_beside_an_unanswered_comparison_replays_as_recorded() {
     let mut config = substituting_config();
     for tool in &mut config.tools {
         if let crate::contract::ToolDeclaration::Declared(annotation) = tool
@@ -1039,5 +1227,118 @@ fn a_hop_offered_beside_an_unanswered_comparison_does_not_replay() {
     );
     let recorded: Vec<Fact> = serde_json::from_str(include_str!("fixtures/hard-block-hop-log.json"))
         .expect("a log recorded at the base commit decodes");
-    assert_eq!(e.validate_replay(&recorded), Err(TransitionRefusal::UnbackedOffer));
+    assert_eq!(e.validate_replay(&recorded), Ok(()));
+}
+
+/// `post` requires `@team` and `@leads`; the officer can cover any recipient and `redact`
+/// relabels the arguments from alice to alice and carol.
+fn team_posting_engine() -> Engine {
+    let group = |name: &str| AudienceRequirement::Includes(RecipientSpec::Static(group_audience(name)));
+    let mut post = post_tool("post", vec![crate::names::TagName::new("outbound")]);
+    post.requires.label.audience = vec![group("team"), group("leads")];
+    open_engine_at(
+        RegistryConfig {
+            recorders: Default::default(),
+            authorities: vec![crate::authority::Authority {
+                except: Vec::new(),
+                name: AuthorityName::new("officer"),
+                mandate: crate::authority::Mandate {
+                    reader_ceiling: Some(DeclaredAudience::literal(Audience::public())),
+                    ..crate::authority::Mandate::default()
+                },
+                scope: crate::authority::Scope::default(),
+                hint: None,
+            }],
+            sanitizers: vec![crate::authority::Sanitizer {
+                name: crate::names::SanitizerName::new("redact"),
+                on: crate::authority::SanitizerPoints {
+                    input: true,
+                    output: false,
+                },
+                transition: crate::authority::DeclaredTransition::Audience {
+                    from_includes: DeclaredAudience::restricted([corp_reader("alice")]),
+                    to: DeclaredAudience::restricted([corp_reader("alice"), corp_reader("carol")]),
+                },
+                scope: crate::authority::Scope {
+                    tags: vec![crate::names::TagName::new("outbound")],
+                },
+                hint: None,
+            }],
+            audience: slack_groups(&["team", "leads"]),
+            ..test_config(vec![post])
+        },
+        Label::new(TRUSTED, Audience::restricted([corp_reader("alice")])),
+    )
+}
+
+/// The officer approved the redacted post while `@team` was alice and carol and `@leads`
+/// carol. Once dave joined `@team`, a hop stages the same post at alice and carol. Retrying
+/// the post spends the standing approval at the stage it was judged at, under its own pins, and
+/// asks for no membership they answer. The staged derivation, which those pins would clear, is
+/// not released under them: it stays untaken.
+#[test]
+fn a_standing_approval_lends_its_pins_to_no_release_that_does_not_spend_it() {
+    let e = team_posting_engine();
+    let team = |members: &[&str]| {
+        source_evidence(vec![
+            user_group("team", members.iter().map(|member| corp_reader(member)).collect()),
+            user_group("leads", vec![corp_reader("carol")]),
+        ])
+    };
+    let derived = call("post", json!({ "body": "[redacted]" }));
+    let original = call("post", json!({ "body": "ssn 123" }));
+    let log = vec![opened(&e)];
+
+    let facts = appended_facts(
+        proposed_with(&e, &log, "b1", nonce(), derived.clone(), team(&["alice", "carol"])).expect("the batch decides"),
+    );
+    let (offer, plan) = opened_offers(&facts)
+        .into_iter()
+        .find(|(_, plan)| plan.hop().is_none())
+        .expect("the officer's plan is offered");
+    let log = [log, facts].concat();
+    let evidence = evidence_for(
+        offer,
+        &plan,
+        "post",
+        Label::new(TRUSTED, Audience::restricted([corp_reader("alice")])),
+    );
+    let approved =
+        appended_facts(execute_offer(&e, &log, offer, OfferOutcome::Approved(evidence)).expect("the officer answers"));
+    let log = [log, approved].concat();
+
+    let facts = appended_facts(
+        proposed_with(
+            &e,
+            &log,
+            "b2",
+            nonce(),
+            original.clone(),
+            team(&["alice", "carol", "dave"]),
+        )
+        .expect("the batch decides"),
+    );
+    let hop = opened_offers(&facts)
+        .into_iter()
+        .find(|(_, plan)| plan.hop().is_some())
+        .expect("the redaction is offered")
+        .0;
+    let log = [log, facts].concat();
+    let hopped = execute_offer(&e, &log, hop, substitution(&original, REDACTED)).expect("the hop runs");
+    assert!(matches!(offer_answer(&hopped), OfferFollowUp::Substituted { .. }));
+    let log = [log, appended_facts(hopped)].concat();
+
+    let released = proposed_with(&e, &log, "b3", nonce(), derived, Default::default())
+        .expect("the standing approval releases the post");
+    let facts = appended_facts(released);
+    assert!(facts.iter().any(|fact| matches!(
+        fact,
+        Fact::CallApprovalConsumed { offer: spent, .. } if *spent == offer
+    )));
+    assert!(
+        !facts.iter().any(|fact| matches!(fact, Fact::CandidateConsumed { .. })),
+        "the derivation is not taken under the approval's pins"
+    );
+    let log = [log, facts].concat();
+    assert_eq!(e.validate_replay(&log), Ok(()));
 }

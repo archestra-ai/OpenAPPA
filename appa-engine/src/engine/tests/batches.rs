@@ -44,10 +44,10 @@ fn a_proposal_naming_a_provider_run_tool_is_malformed_at_every_fresh_entry_point
 }
 
 /// A released tool nothing covers is refused by name on replay. Under a wildcard the name
-/// is covered, but the wildcard prescribes its annotator's mandate: a record carrying a
-/// static pin for it is forged, and so is a record naming any other ordinal.
+/// is covered, and which annotation the release read under was the releasing act's judgment:
+/// the record reads with the pin it carries.
 #[test]
-fn replay_refuses_a_released_tool_nothing_covers_and_a_forged_wildcard_record() {
+fn replay_refuses_a_released_tool_nothing_covers_and_reads_a_covered_one() {
     let e = engine(vec![crm_tool()]);
     let ghost = call("ghost", json!({}));
     let forged = |proposal: ResolvedCall| {
@@ -72,7 +72,11 @@ fn replay_refuses_a_released_tool_nothing_covers_and_a_forged_wildcard_record() 
                 proposed_effects: EffectSet::default(),
                 annotation: None,
                 held: None,
-                subject: crate::basis::fixture_subject(&traj()),
+                subject: crate::basis::SubjectKey::Call {
+                    trajectory: traj(),
+                    batch: crate::transition::ProposalBatchId::new("b1"),
+                    position: 0,
+                },
                 evidence: crate::audience::AudienceEvidence::default(),
                 terms: crate::fact::ReleaseTerms::none(),
             },
@@ -94,10 +98,7 @@ fn replay_refuses_a_released_tool_nothing_covers_and_a_forged_wildcard_record() 
         log[0] = opened(&covered);
         log
     };
-    assert_eq!(
-        covered.validate_replay(&forged_static),
-        Err(TransitionRefusal::ForgedEvidence)
-    );
+    assert_eq!(covered.validate_replay(&forged_static), Ok(()));
 }
 
 #[test]
@@ -854,9 +855,10 @@ fn a_repeat_matches_each_sibling_to_the_dispatch_its_own_annotation_opened() {
 }
 
 /// A produced `forwards` is held to the annotator's mandate exactly as its `delta` is: live,
-/// the proposal is refused; on replay, a record carrying it is forged evidence.
+/// the proposal is refused. A record carrying one reads as recorded: the mandate was the
+/// releasing act's to hold.
 #[test]
-fn a_produced_forwards_outside_the_mandate_is_refused_live_and_on_replay() {
+fn a_produced_forwards_outside_the_mandate_is_refused_live() {
     let notify = plain_tool("notify");
     let mut cfg = test_config(vec![]);
     cfg.tools.push(annotated(notify.clone(), "acl"));
@@ -902,10 +904,7 @@ fn a_produced_forwards_outside_the_mandate_is_refused_live_and_on_replay() {
             _ => {}
         }
     }
-    assert_eq!(
-        e.validate_replay(&[log, facts].concat()),
-        Err(TransitionRefusal::ForgedEvidence)
-    );
+    assert_eq!(e.validate_replay(&[log, facts].concat()), Ok(()));
 }
 
 #[test]
@@ -1028,7 +1027,7 @@ fn replay_refuses_a_decision_whose_own_declaration_is_missing() {
 }
 
 #[test]
-fn a_decision_releases_exactly_what_the_ordered_composition_allows() {
+fn a_decision_record_backs_each_opening_once_in_proposal_order() {
     let e = batch_engine();
     let log = opening_log(&e);
     let decided = appended_facts(
@@ -1057,27 +1056,29 @@ fn a_decision_releases_exactly_what_the_ordered_composition_allows() {
         }
         e.validate_replay(&[log.clone(), facts].concat())
     };
+    // A dispatch the decision record does not release opens on no release.
     assert_eq!(
         rewritten(&|released| {
             released.pop();
         }),
-        Err(TransitionRefusal::MisdecidedBatch)
+        Err(TransitionRefusal::UnbackedDecision)
     );
+    // Each release names the next proposal of its call, in proposal order, once.
     assert_eq!(
         rewritten(&|released| released.swap(0, 1)),
-        Err(TransitionRefusal::MisdecidedBatch)
+        Err(TransitionRefusal::UnbackedDecision)
     );
     assert_eq!(
         rewritten(&|released| {
             let first = released[0].clone();
             released.push(first);
         }),
-        Err(TransitionRefusal::MisdecidedBatch)
+        Err(TransitionRefusal::UnbackedDecision)
     );
 }
 
 #[test]
-fn replay_refuses_a_rewritten_provider_admission() {
+fn replay_holds_a_rewritten_provider_admission_to_its_declared_advance() {
     let e = batch_engine();
     let log = opening_log(&e);
     let decided = appended_facts(
@@ -1104,7 +1105,8 @@ fn replay_refuses_a_rewritten_provider_admission() {
                 value.label = Label::new(TRUSTED, Audience::restricted([ReaderId::new("forged")]));
             }
         }),
-        Err(TransitionRefusal::ForgedLabel)
+        // The label is the record's, but it moves a flow the decision did not declare.
+        Err(TransitionRefusal::UndeclaredAdvance)
     );
     assert_eq!(
         rewritten(&|fact| {
@@ -1116,7 +1118,8 @@ fn replay_refuses_a_rewritten_provider_admission() {
                 *effects = EffectSet::default();
             }
         }),
-        Err(TransitionRefusal::EffectsMismatch)
+        // The effects are the record's, but the decision declared the advance they would make.
+        Err(TransitionRefusal::UnbackedAdvance)
     );
     assert_eq!(
         rewritten(&|fact| {
@@ -1211,4 +1214,46 @@ fn a_batch_admits_every_result_it_exposed() {
         e.validate_replay(&[forked, elsewhere].concat()),
         Err(TransitionRefusal::ForeignAdmission)
     );
+}
+
+/// Two identical calls of one batch can be decided apart: the marked one blocks as an
+/// undeclared spawn while its unmarked twin releases. A repeat answers each position with
+/// what its own position decided, never the twin's dispatch twice.
+#[test]
+fn a_repeat_answers_identical_siblings_by_their_own_positions() {
+    let e = engine(vec![]);
+    let log = vec![opened(&e)];
+    let twins = || {
+        EngineEvent::Proposals(ProposalBatch {
+            id: crate::transition::ProposalBatchId::new("b1"),
+            trajectory: traj(),
+            provider_results: Vec::new(),
+            proposals: vec![raw(&call("spawn", json!({}))), raw(&call("spawn", json!({})))],
+            spawn: Some(crate::transition::SpawnMark::at(0)),
+            offer_nonce: nonce(),
+            evidence: Vec::new(),
+            audience: crate::audience::AudienceEvidence::default(),
+        })
+    };
+    let first = e.handle(&viewing(&e, &log), twins()).expect("the batch decides");
+    let (released, blocked) = answered(&first);
+    assert_eq!((released.len(), blocked.len()), (1, 1));
+    // The marked first sibling is blocked as the spawn; its unmarked twin runs as an ordinary call.
+    assert!(blocked[0].spawn.is_some());
+    assert_eq!(released[0].fork, None);
+    let ran = released[0].dispatch.clone();
+    let log = [log, appended_facts(first)].concat();
+
+    let repeat = e.handle(&viewing(&e, &log), twins()).expect("the repeat answers");
+    assert!(repeat.append.is_none(), "a repeat appends nothing");
+    let (released, blocked) = answered(&repeat);
+    assert_eq!(
+        released
+            .iter()
+            .map(|release| release.dispatch.clone())
+            .collect::<Vec<_>>(),
+        [ran]
+    );
+    assert_eq!(blocked.len(), 1);
+    assert!(blocked[0].spawn.is_some());
 }

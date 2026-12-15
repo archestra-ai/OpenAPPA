@@ -612,41 +612,47 @@ fn a_file_basis_that_is_not_a_read_does_not_decode() {
     let edited = include_str!("fixtures/held_read_before_recorders.json").replace(r#""Read":"#, r#""Edit":"#);
     assert!(serde_json::from_str::<Vec<Fact>>(&edited).is_err());
 }
-
 /// A log that bound a file read's sanitizer, or derived its first hop, from the tool's
-/// declared output alone dropped the file's audience; replay refuses both records.
+/// declared output alone dropped the file's audience. What a derivation contributes is the
+/// deriving act's judgment, so both records read as recorded.
 #[test]
-fn a_file_derivation_recorded_without_the_files_label_is_refused() {
+fn a_file_derivation_reads_with_the_label_it_recorded() {
     let e = file_redacting_engine();
     let declared_only = Label::new(TRUSTED, Audience::public());
     let (log, dispatch) = released_file_fetch(&e, &insider_file());
     let mut forged = log.clone();
-    for fact in forged.iter_mut() {
-        if let Fact::OutputSanitizerBound { contribution, .. } = fact {
-            *contribution = declared_only.clone();
-        }
-    }
-    assert_eq!(e.validate_replay(&forged), Err(TransitionRefusal::UnbackedApproval));
+    let bound = forged
+        .iter_mut()
+        .find_map(|fact| match fact {
+            Fact::OutputSanitizerBound { contribution, .. } => Some(contribution),
+            _ => None,
+        })
+        .expect("the release binds the output sanitizer");
+    *bound = declared_only.clone();
+    assert_eq!(e.validate_replay(&forged), Ok(()));
 
     let (log, derived) = redacted_result(&e, log, &dispatch);
     let mut facts = appended_facts(derived);
-    let at = facts
-        .iter()
-        .position(|fact| matches!(fact, Fact::CandidateDerived { .. }))
-        .expect("the derivation records its candidate");
-    facts.truncate(at + 1);
-    if let Some(Fact::CandidateDerived {
-        derived: DerivedCandidate::Result { value, residual, .. },
-        ..
-    }) = facts.last_mut()
-    {
-        value.label = declared_only.clone();
-        *residual = None;
-    }
-    assert_eq!(
-        e.validate_replay(&[log, facts].concat()),
-        Err(TransitionRefusal::ForgedLabel)
-    );
+    let derived = facts
+        .iter_mut()
+        .find_map(|fact| match fact {
+            Fact::CandidateDerived {
+                derived: DerivedCandidate::Result { value, .. },
+                ..
+            } => Some(&mut value.label),
+            _ => None,
+        })
+        .expect("the derivation records its result candidate");
+    *derived = declared_only.clone();
+    let log = [log, facts].concat();
+    assert_eq!(e.validate_replay(&log), Ok(()));
+    assert!(matches!(
+        viewing(&e, &log)
+            .views(&traj())
+            .expect("the trajectory is opened")
+            .candidate(&crate::basis::SubjectKey::ConfinedResult(dispatch)),
+        Some(DerivedCandidate::Result { value, .. }) if value.label == declared_only
+    ));
 }
 
 fn confined_of(follow_up: &FollowUp) -> &Confined {

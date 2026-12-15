@@ -413,22 +413,6 @@ fn unanswerable_levels(current: &Label, raw: &RawBlock, context: &MembershipCont
     levels.into_iter().collect()
 }
 
-/// The menu a planner before hard blocks recorded for one: what it planned for the block's
-/// other gaps. Replay reads it for offers such a log carries; no block offers it.
-pub(crate) fn hard_block_menu(
-    registry: &Registry,
-    views: &Views,
-    blocked: BlockedCall<'_>,
-    context: &MembershipContext<'_>,
-) -> Result<Vec<ExecutableRemedyPlan>, MembershipNeeded> {
-    Ok(planned(registry, views, blocked, context)?
-        .plans
-        .iter()
-        .filter_map(RemedyPlan::executable)
-        .cloned()
-        .collect())
-}
-
 fn planned(
     registry: &Registry,
     views: &Views,
@@ -677,9 +661,6 @@ pub(crate) enum Declaring {
     /// A marked spawn with no declaration: each plan is one return route, with no authority
     /// and no settlement. The retry is planned on whatever else blocks it.
     Separately(crate::transition::SpawnKind),
-    /// Every gap plan with every return route: the menu an earlier planner recorded for a
-    /// marked spawn. Read only to replay those offers.
-    Bundled(crate::transition::SpawnKind),
 }
 
 impl Declaring {
@@ -691,39 +672,6 @@ impl Declaring {
             CallRole::MarkedSpawn(_) | CallRole::Ordinary => Declaring::No,
         }
     }
-}
-
-/// The menu an earlier planner recorded for a marked spawn with no declaration: each gap plan
-/// bundled with each return route. Replay reads it for offers recorded under that planner; no
-/// block offers it.
-pub(crate) fn bundled_spawn_menu(
-    registry: &Registry,
-    views: &Views,
-    blocked: BlockedCall<'_>,
-    context: &MembershipContext<'_>,
-) -> Result<Vec<ExecutableRemedyPlan>, MembershipNeeded> {
-    let Some(kind) = blocked.role.spawn() else {
-        return Ok(Vec::new());
-    };
-    let no_denials = BTreeSet::new();
-    let denied = views.denied_authorities(&blocked.call.digest()).unwrap_or(&no_denials);
-    Ok(enumerate_plans(
-        registry,
-        blocked.contract,
-        &views.current_label(),
-        &|kind| views.has_effect(kind),
-        &|kind| views.has_reservation(kind),
-        blocked.call,
-        blocked.stage,
-        blocked.role,
-        Declaring::Bundled(kind),
-        denied,
-        floor_of(registry, views).as_ref(),
-        context,
-    )?
-    .into_iter()
-    .filter(|plan| !denied.iter().any(|authority| plan.names_authority(authority)))
-    .collect())
 }
 
 /// The executable plans of one stage over an explicit state: the branch's label and the
@@ -792,34 +740,21 @@ pub(crate) fn enumerate_plans(
             context,
             &mut needs,
         );
-        // Only the bundled menu declares beside a gap plan.
-        let returns: Vec<Option<ReturnRoute>> = match declaring {
-            Declaring::No | Declaring::Separately(_) => vec![None],
-            Declaring::Bundled(kind) => return_options(registry, current, floor, kind)
-                .into_iter()
-                .map(Some)
-                .collect(),
-        };
         for required in assignments {
             for settlement in &settlements {
-                for declares in &returns {
-                    let mut steps: Vec<RemedyStep> = match settlement {
-                        NarrowingSettlement::Accept(narrowing) => vec![RemedyStep::Accept(narrowing.clone())],
-                        NarrowingSettlement::Withhold => vec![RemedyStep::Withhold],
-                        NarrowingSettlement::Nothing | NarrowingSettlement::Sanitize(_) => Vec::new(),
-                    };
-                    steps.extend(required.iter().map(|r| RemedyStep::Authorize(r.authority.clone())));
-                    if let NarrowingSettlement::Sanitize(sanitizer) = settlement {
-                        steps.push(RemedyStep::Sanitize(sanitizer.clone()));
-                    }
-                    if let Some(route) = declares {
-                        steps.push(RemedyStep::Return(route.clone()));
-                    }
-                    candidates.push(PlanCandidate {
-                        steps,
-                        required: required.clone(),
-                    });
+                let mut steps: Vec<RemedyStep> = match settlement {
+                    NarrowingSettlement::Accept(narrowing) => vec![RemedyStep::Accept(narrowing.clone())],
+                    NarrowingSettlement::Withhold => vec![RemedyStep::Withhold],
+                    NarrowingSettlement::Nothing | NarrowingSettlement::Sanitize(_) => Vec::new(),
+                };
+                steps.extend(required.iter().map(|r| RemedyStep::Authorize(r.authority.clone())));
+                if let NarrowingSettlement::Sanitize(sanitizer) = settlement {
+                    steps.push(RemedyStep::Sanitize(sanitizer.clone()));
                 }
+                candidates.push(PlanCandidate {
+                    steps,
+                    required: required.clone(),
+                });
             }
         }
     }
@@ -1179,6 +1114,7 @@ fn enumerate_assignments(
 /// residual its relabel cannot shed. These choices are mutually exclusive. A block with no
 /// narrowing settles nothing. The settlement carries *what* is settled; [`enumerate_plans`]
 /// composes it into the canonical step order.
+#[derive(PartialEq)]
 enum NarrowingSettlement {
     Nothing,
     Accept(Narrowing),
@@ -1223,6 +1159,42 @@ fn narrowing_remedies(
         settlements.push(NarrowingSettlement::Sanitize(sanitizer.name.clone()));
     }
     settlements
+}
+
+/// Is a prepared approval's settlement of the call's narrowing — its acceptance, or the output
+/// remedy it binds — one the current rules offer for `narrowing` now? An offer that still awaits
+/// membership answers asks for them.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn settles_narrowing(
+    registry: &Registry,
+    views: &Views,
+    contract: &ToolAnnotation,
+    call: &ResolvedCall,
+    narrowing: Option<&Narrowing>,
+    acceptance: Option<&Narrowing>,
+    output: Option<&OutputRemedy>,
+    context: &MembershipContext<'_>,
+) -> Result<bool, MembershipNeeded> {
+    let settlement = match (acceptance, output) {
+        (None, None) => NarrowingSettlement::Nothing,
+        (Some(accepted), None) => NarrowingSettlement::Accept(accepted.clone()),
+        (None, Some(OutputRemedy::Withhold)) => NarrowingSettlement::Withhold,
+        (None, Some(OutputRemedy::Sanitize(sanitizer))) => NarrowingSettlement::Sanitize(sanitizer.clone()),
+        (Some(_), Some(_)) => return Ok(false),
+    };
+    let mut needs = NeededAtoms::default();
+    let offered = narrowing_remedies(
+        registry,
+        &views.current_label(),
+        contract,
+        &call.output_label(contract),
+        narrowing,
+        floor_of(registry, views).as_ref(),
+        context,
+        &mut needs,
+    );
+    needs.refuse_if_any()?;
+    Ok(offered.contains(&settlement))
 }
 
 /// Every input-substitution progress hop this call stage offers, in registry name order. A
@@ -1720,10 +1692,9 @@ pub(crate) fn block_atoms(registry: &Registry, contract: &ToolAnnotation, raw: &
     }
 }
 
-/// The atoms any planner's gate may have asked for this block, a hard one included.
-/// Replay counts them as asked, so a log whose act gathered a blocked call's mandates
-/// still settles.
-pub(crate) fn gate_atoms(registry: &Registry, contract: &ToolAnnotation, raw: &RawBlock) -> Vec<SymbolicAtom> {
+/// The atoms the gate asks for a block that is not hard: each in-scope authority's mandate
+/// over its gaps.
+fn gate_atoms(registry: &Registry, contract: &ToolAnnotation, raw: &RawBlock) -> Vec<SymbolicAtom> {
     let providers = registry.audience().providers();
     let mut atoms: Vec<SymbolicAtom> = Vec::new();
     let has = |wanted: fn(&Gap) -> bool| raw.requirement_gaps.iter().any(wanted);

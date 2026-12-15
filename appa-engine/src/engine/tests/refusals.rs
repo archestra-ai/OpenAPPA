@@ -116,8 +116,8 @@ fn opening_as(log: &[Fact], dispatch: DispatchId) -> Fact {
 }
 
 fn with_forged_label(mut opening: Fact) -> Fact {
-    if let Fact::DispatchOpened { proposed_label, .. } = &mut opening {
-        *proposed_label = Label::top();
+    if let Fact::DispatchOpened { receiving, .. } = &mut opening {
+        *receiving = Label::top();
     }
     opening
 }
@@ -277,7 +277,7 @@ fn a_fork_whose_spawn_failed_binds_no_child() {
 }
 
 #[test]
-fn an_attested_crossing_in_non_canonical_form_is_refused() {
+fn an_attested_crossing_reads_in_the_form_it_was_recorded() {
     let e = open_engine(returning_registry(vec![lifting_sanitizer("attest-schema")]));
     let child = TrajectoryId::new("child");
     let parent = vec![opened(&e)];
@@ -302,16 +302,41 @@ fn an_attested_crossing_in_non_canonical_form_is_refused() {
     let whole = [log.clone(), crossing].concat();
     assert_eq!(e.validate_replay(&whole), Ok(()));
 
+    // Bytes the shape admits but the current build would canonicalize: which form crossed was
+    // the crossing act's judgment, so the log reads with the form it recorded.
+    let spaced = ValueBody::new(r#"{ "verdict": "allow", "confidence": 97 }"#);
     let mut forged = whole;
-    let Fact::ChildReturn { value, .. } = &mut forged[log.len() + 1] else {
-        panic!("the crossing leads with its return record")
+    for fact in &mut forged[log.len()..] {
+        match fact {
+            Fact::ChildReturn { value, .. }
+            | Fact::ValueAdmitted {
+                value,
+                provenance: Provenance::ChildReturn { .. },
+                ..
+            } => *value = LabeledValue::new(spaced.clone(), value.label.clone()),
+            _ => {}
+        }
+    }
+    assert_eq!(e.validate_replay(&forged), Ok(()));
+    // The parent's admission restates the crossing; one that departs from it is refused.
+    let mut departed = forged.clone();
+    let at = position(&departed, |fact| {
+        matches!(
+            fact,
+            Fact::ValueAdmitted {
+                provenance: Provenance::ChildReturn { .. },
+                ..
+            }
+        )
+    });
+    let Fact::ValueAdmitted { value, .. } = &mut departed[at] else {
+        unreachable!("the position names an admission")
     };
-    // The shape admits these bytes; only their canonical form crosses.
     *value = LabeledValue::new(
-        ValueBody::new(r#"{ "verdict": "allow", "confidence": 97 }"#),
+        ValueBody::new(r#"{"verdict":"deny","confidence":1}"#),
         value.label.clone(),
     );
-    assert_eq!(e.validate_replay(&forged), Err(TransitionRefusal::ReturnShapeViolation));
+    assert_eq!(e.validate_replay(&departed), Err(TransitionRefusal::ForgedLabel));
 }
 
 #[test]
@@ -550,15 +575,19 @@ fn a_released_opening_that_departs_from_its_decision_refuses_before_its_digest_c
 }
 
 #[test]
-fn an_incomplete_menu_refuses_before_an_unknown_authority() {
+fn a_partial_menu_reads_and_an_unknown_authority_refuses() {
     let e = two_officer_engine();
     let log = vec![opened(&e)];
     let blocked =
         appended_facts(proposed(&e, &log, "b1", nonce(), call("wire", json!({}))).expect("the batch decides"));
     assert!(opened_offers(&blocked).len() > 1, "the block offers more than one plan");
     let first = position(&blocked, |fact| matches!(fact, Fact::OfferOpened { .. }));
-    let truncated = [log, blocked[..=first].to_vec(), vec![ghost_denial(&traj())]].concat();
-    assert_eq!(e.validate_replay(&truncated), Err(TransitionRefusal::IncompleteMenu));
+    let truncated = [log, blocked[..=first].to_vec()].concat();
+    assert_eq!(e.validate_replay(&truncated), Ok(()));
+    assert_eq!(
+        e.validate_replay(&[truncated, vec![ghost_denial(&traj())]].concat()),
+        Err(TransitionRefusal::UnknownAuthority("ghost".to_string()))
+    );
 }
 
 #[test]
@@ -607,7 +636,7 @@ fn an_opening_fault_refuses_before_the_opening_records_own_label_check() {
 }
 
 #[test]
-fn an_invalid_payload_refuses_before_a_digest_mismatch() {
+fn a_payload_digest_mismatch_refuses_whatever_its_schema() {
     let e = engine(vec![strict_tool("send")]);
     let mut log = vec![opened(&e)];
     let valid = call("send", json!({ "to": "someone" }));
@@ -622,12 +651,12 @@ fn an_invalid_payload_refuses_before_a_digest_mismatch() {
     };
     let invalid = call("send", json!({}));
     let elsewhere = call("send", json!({ "to": "elsewhere" })).digest();
-    assert!(matches!(
+    // Whether the payload fits its schema was the releasing act's judgment; its digest is the
+    // record's own consistency.
+    assert_eq!(
         e.validate_replay(&addressed(&invalid, elsewhere, 1)),
-        Err(TransitionRefusal::InvalidPayload(crate::params::ArgumentError::Schema(
-            _
-        )))
-    ));
+        Err(TransitionRefusal::DigestMismatch)
+    );
     assert_eq!(
         e.validate_replay(&addressed(&valid, elsewhere, 7)),
         Err(TransitionRefusal::DigestMismatch),
