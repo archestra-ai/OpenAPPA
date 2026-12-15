@@ -582,6 +582,11 @@ pub(crate) fn approval_stands(
     if prepared.declares_only() {
         return Ok(Standing::Stands(None));
     }
+    if let Some(carried) = &prepared.carries
+        && !views.declaration_stands_beside(carried, &prepared.evidence, stands_at)
+    {
+        return Ok(Standing::Lapsed);
+    }
     let Some(posed) = views.offer(offer).map(|recorded| &recorded.subject) else {
         return Ok(Standing::Lapsed);
     };

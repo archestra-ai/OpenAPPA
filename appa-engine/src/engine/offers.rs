@@ -32,6 +32,21 @@ impl Engine {
         let contract = self.validated_contract(&call)?;
         let stage = views.call_stage(&recorded.subject);
         let role = views.call_role(&recorded.subject);
+        // A marked spawn's gap offer is spent with the declaration it was framed beside: once no
+        // declaration standing for the spawn agrees with the pins it recorded, it answers nothing
+        // current.
+        if let crate::check::CallRole::MarkedSpawn(class) = role
+            && recorded.plan.return_step().is_none()
+            && !views
+                .declaration(&call, class.deferral, views.call_occurrence(&recorded.subject))
+                .is_some_and(|(declared, _)| {
+                    views.declaration_stands_beside(&declared, &recorded.evidence, |subject, at| {
+                        views.basis_for(subject).subject == at
+                    })
+                })
+        {
+            return Err(TransitionError::StaleOffer);
+        }
         let live = match check::evaluate(&contract, &views, &call, &stage, role, &self.context(act))? {
             // An earlier planner's offer on a block nothing lifts gathers nothing on its way out.
             CheckOutcome::Block(raw) if raw.is_hard() => None,

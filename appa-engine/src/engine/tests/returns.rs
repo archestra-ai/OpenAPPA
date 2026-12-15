@@ -1908,6 +1908,77 @@ fn team_engine_with_provider_run() -> Engine {
     )
 }
 
+fn marked_in(id: &str, occurrence: Option<&str>, audience: crate::audience::AudienceEvidence) -> EngineEvent {
+    match marked_under(id, audience) {
+        EngineEvent::Proposals(batch) => EngineEvent::Proposals(ProposalBatch {
+            occurrence: occurrence.map(crate::value::CallOccurrence::new),
+            ..batch
+        }),
+        _ => unreachable!("a marked spawn is a proposal batch"),
+    }
+}
+
+fn execute_in(
+    e: &Engine,
+    log: &[Fact],
+    offer: crate::value::OfferId,
+    outcome: OfferOutcome,
+    return_policy: Option<ReturnPolicy>,
+    occurrence: Option<&str>,
+) -> Result<EngineDecision, TransitionError> {
+    e.handle(
+        &viewing(e, log),
+        EngineEvent::ExecuteOffer(OfferExecution {
+            occurrence: occurrence.map(crate::value::CallOccurrence::new),
+            initiator: appa_runtime_api::Initiator::Agent,
+            trajectory: traj(),
+            offer,
+            outcome,
+            return_policy,
+            offer_nonce: nonce(),
+            audience: crate::audience::AudienceEvidence::default(),
+        }),
+    )
+}
+
+/// The one gap offer a declared spawn's retry opens, appended to `log`.
+fn gap_offered(
+    e: &Engine,
+    log: Vec<Fact>,
+    retry: EngineEvent,
+) -> (Vec<Fact>, crate::value::OfferId, plan::ExecutableRemedyPlan) {
+    let retried = appended_facts(e.handle(&viewing(e, &log), retry).expect("the retry decides"));
+    let (offer, plan) = match opened_offers(&retried).as_slice() {
+        [(offer, plan)] => (*offer, plan.clone()),
+        other => panic!("the gap alone is planned, got {other:?}"),
+    };
+    assert_eq!(plan.return_step(), None, "the declaration stands");
+    ([log, retried].concat(), offer, plan)
+}
+
+/// The officer's ruling on a gap offer, for `occurrence`.
+fn gap_approved(
+    e: &Engine,
+    log: Vec<Fact>,
+    offer: crate::value::OfferId,
+    plan: &plan::ExecutableRemedyPlan,
+    occurrence: Option<&str>,
+) -> Vec<Fact> {
+    let label = viewing(e, &log).views(&traj()).unwrap().current_label();
+    let approved = appended_facts(
+        execute_in(
+            e,
+            &log,
+            offer,
+            OfferOutcome::Approved(evidence_for(offer, plan, "spawn", label)),
+            None,
+            occurrence,
+        )
+        .expect("the officer's ruling covers the gap"),
+    );
+    [log, approved].concat()
+}
+
 /// A framed retry is read from its record: an unrelated admission that lapses its declaration
 /// before the identical batch repeats leaves the repeat answering under the pins its block
 /// recorded, asking nothing. The admission moved the family, so the gap offer itself is stale
@@ -1968,6 +2039,97 @@ fn recovery_routes_for_a_framed_position_read_its_offers_pins() {
         )
         .expect("the position's records answer its membership");
     assert!(!routes.is_empty(), "the surfaced plan is a route");
+}
+
+/// One unbound declaration beside two occurrences' gap approvals: spending the first consumes
+/// the declaration, so the second, which carries it, no longer stands and its retry is judged
+/// plainly, offered a declaration again.
+#[test]
+fn a_gap_approval_lapses_once_the_declaration_it_carries_is_spent() {
+    let e = gapped_spawn_engine();
+    let log = vec![opened(&e)];
+    let blocked = appended_facts(e.handle(&viewing(&e, &log), marked("first", "spawn")).unwrap());
+    let offered = opened_offers(&blocked);
+    let log = [log, blocked].concat();
+    let log = [log.clone(), declare_bare(&e, &log, &offered)].concat();
+    let none = crate::audience::AudienceEvidence::default;
+    let (log, one, one_plan) = gap_offered(&e, log, marked_in("one-1", Some("one"), none()));
+    let (log, two, two_plan) = gap_offered(&e, log, marked_in("two-1", Some("two"), none()));
+    let log = gap_approved(&e, log, one, &one_plan, Some("one"));
+    let log = gap_approved(&e, log, two, &two_plan, Some("two"));
+    let released = e
+        .handle(&viewing(&e, &log), marked_in("one-2", Some("one"), none()))
+        .unwrap();
+    assert!(matches!(answered(&released), ([release], []) if release.fork.is_some()));
+    let log = [log, appended_facts(released)].concat();
+
+    let retried = e
+        .handle(&viewing(&e, &log), marked_in("two-2", Some("two"), none()))
+        .expect("the second occurrence's retry decides");
+    assert!(
+        matches!(answered(&retried), ([], [_])),
+        "the second approval carries a spent declaration"
+    );
+    let retried = appended_facts(retried);
+    assert!(
+        !retried
+            .iter()
+            .any(|fact| matches!(fact, Fact::CallApprovalConsumed { .. }))
+    );
+    assert!(
+        opened_offers(&retried)
+            .iter()
+            .any(|(_, plan)| plan.return_step().is_some()),
+        "a declaration is offered again"
+    );
+    assert_eq!(e.validate_replay(&[log, retried].concat()), Ok(()));
+}
+
+/// A gap offer opened beside one declaration is stale once its spawn is declared anew under
+/// another roster: executing it is refused rather than approved with the new declaration and
+/// the old pins. Until then a repeat of its batch answers from its record, though the
+/// declaration it was framed by is spent.
+#[test]
+fn a_gap_offer_opened_beside_a_spent_declaration_is_stale_under_a_new_one() {
+    let e = team_gapped_spawn_engine();
+    let log = declared_under_partner(&e);
+    let none = crate::audience::AudienceEvidence::default;
+    let (log, first, first_plan) = gap_offered(&e, log, marked_under("gap-a", none()));
+    let (log, second, _) = gap_offered(&e, log, marked_under("gap-b", none()));
+    let log = gap_approved(&e, log, first, &first_plan, None);
+    let released = e.handle(&viewing(&e, &log), marked("gap-c", "spawn")).unwrap();
+    assert!(matches!(answered(&released), ([release], []) if release.fork.is_some()));
+    let log = [log, appended_facts(released)].concat();
+
+    let repeated = e
+        .handle(&viewing(&e, &log), marked_under("gap-b", none()))
+        .expect("the repeat answers from its record");
+    assert!(matches!(answered(&repeated), ([], [blocked]) if blocked.offers.iter().any(|(offer, _)| *offer == second)));
+
+    let blocked = appended_facts(
+        e.handle(&viewing(&e, &log), marked_under("carol-1", team_answered("carol")))
+            .expect("the spawn decides under carol"),
+    );
+    let offered = opened_offers(&blocked);
+    let log = [log, blocked].concat();
+    let log = [log.clone(), declare_bare(&e, &log, &offered)].concat();
+    let label = viewing(&e, &log).views(&traj()).unwrap().current_label();
+    let (_, second_plan) = opened_offers(&log)
+        .into_iter()
+        .find(|(offer, _)| *offer == second)
+        .expect("the second gap offer was opened");
+    assert_eq!(
+        execute_in(
+            &e,
+            &log,
+            second,
+            OfferOutcome::Approved(evidence_for(second, &second_plan, "spawn", label)),
+            None,
+            None,
+        )
+        .map(|decision| decision.follow_up),
+        Err(TransitionError::StaleOffer)
+    );
 }
 
 /// A provider-run result committing an effect in the spawn's own retry stales its declaration

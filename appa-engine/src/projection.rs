@@ -1592,6 +1592,26 @@ impl<'a> Views<'a> {
         self.projection.approvals.get(offer)
     }
 
+    /// Does the declaration `declared` still stand beside a record of a marked spawn's other gaps
+    /// pinned to `evidence`? A gap's offer or approval stands only together with the declaration
+    /// it is spent with: that one unspent at the generation it was approved at, by `stands_at`,
+    /// and its pins agreeing with `evidence`, which its frame recorded.
+    pub(crate) fn declaration_stands_beside(
+        &self,
+        declared: &crate::value::OfferId,
+        evidence: &AudienceEvidence,
+        stands_at: impl Fn(&crate::basis::SubjectKey, crate::basis::SubjectGeneration) -> bool,
+    ) -> bool {
+        self.approval(declared).is_some_and(|declaration| {
+            declaration.declares_only()
+                && stands_at(
+                    &crate::basis::SubjectKey::Approval(*declared),
+                    declaration.basis.subject,
+                )
+                && evidence.contains(&declaration.evidence)
+        })
+    }
+
     /// Every current approval in this trajectory, found through the unspent set.
     #[cfg(test)]
     pub(crate) fn current_approvals(&self) -> Vec<crate::value::OfferId> {
