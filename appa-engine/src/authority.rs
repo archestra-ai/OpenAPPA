@@ -381,10 +381,9 @@ impl Sanitizer {
         let transition = self.transition.applied();
         match transition.admits(raw, context) {
             Evaluation::Holds => Ok(Some(transition.derive(raw))),
-            Evaluation::Fails => Ok(None),
-            // A `from` no source can ever settle is unproven for good: the sanitizer does not
+            // A `from` no source can ever settle fails here, never asks: the sanitizer does not
             // apply, rather than turning every plan beside it into an ask nobody can answer.
-            Evaluation::Needs(needed) if context.expansions.unanswerable(&needed) => Ok(None),
+            Evaluation::Fails => Ok(None),
             Evaluation::Needs(needed) => Err(needed),
         }
     }
