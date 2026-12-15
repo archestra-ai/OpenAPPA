@@ -375,6 +375,59 @@ fn the_floor_removes_acceptances_below_it_from_the_childs_menu() {
     );
 }
 
+/// A declared sanitizer that cannot take the narrowed value is not advised again: the parent
+/// is told the bare floor met with the narrowed label, which a raw return of it crosses.
+#[test]
+fn a_redeclaration_drops_a_sanitizer_the_narrowed_value_fails() {
+    let trusted_only = crate::authority::Sanitizer {
+        transition: crate::authority::DeclaredTransition::Trust {
+            from_floor: TRUSTED,
+            to: TRUSTED,
+        },
+        ..lifting_sanitizer("trusted-only")
+    };
+    let e = open_engine(returning_registry(vec![trusted_only]));
+    let child = TrajectoryId::new("child");
+    let parent = vec![opened(&e)];
+    let declared = crate::fact::CrossingReturn {
+        sanitizer: named("trusted-only"),
+        ..floor_crossing(&e, &parent)
+    };
+    let log = [
+        parent.clone(),
+        spawn_family_at(&e, &parent, &child, ReturnPolicy::Crossing(declared.clone())),
+    ]
+    .concat();
+    let read = call("read_suspicious_internal", json!({ "who": "someone" }));
+    let blocked = e
+        .handle(
+            &viewing(&e, &log),
+            batch_on(&child, "read", Vec::new(), vec![raw(&read)], None),
+        )
+        .expect("a narrowing read blocks");
+    let ([], [block]) = answered(&blocked) else {
+        panic!("the read blocks, got {:?}", answered(&blocked))
+    };
+    let Some(crate::plan::ForkAdvice::Narrowing {
+        standing: crate::plan::FloorStanding::Below { redeclare },
+        ..
+    }) = &block.block.fork_advice
+    else {
+        panic!(
+            "the audience drop is below the floor, got {:?}",
+            block.block.fork_advice
+        );
+    };
+    let narrowed = block.block.raw.narrowing.as_ref().expect("the read narrows").to.clone();
+    assert_eq!(
+        redeclare,
+        &Some(crate::fact::CrossingReturn {
+            floor: declared.floor.combine(&narrowed),
+            sanitizer: None,
+        })
+    );
+}
+
 #[test]
 fn a_void_child_accepts_any_narrowing_and_ends_only_with_an_empty_stop() {
     let e = open_engine(returning_registry(vec![]));

@@ -486,7 +486,7 @@ fn planned(
                 None => FloorStanding::Unbound,
                 Some(floor) if floor.holds(&narrowing.to) => FloorStanding::Within,
                 Some(floor) => FloorStanding::Below {
-                    redeclare: redeclared_floor(registry, views, floor, &narrowing.to),
+                    redeclare: redeclared_floor(registry, views, floor, &narrowing.to, context),
                 },
             },
             sanitized_return: preserving_return_exists(registry, &current, narrowing, floor.as_ref(), context),
@@ -1441,31 +1441,53 @@ pub(crate) fn raw_floor(views: &Views) -> Option<Floor> {
     }
 }
 
-/// The floor this trajectory's parent could declare so `narrowed` holds under it: the floor the
-/// parent declared met with `narrowed` on every dimension the fork's sanitizer leaves bound. It
-/// starts from the declaration, not the parent's live label, so the child learns nothing of the
-/// parent after the fork. `None` under a deferred return, or where the parent's own floor would
-/// refuse that declaration as [`ReturnPolicyRefusal::FloorBelowOwn`]. The declared sanitizer
-/// rides along: a dimension it raises stays at the declared floor, which only it lifts.
-fn redeclared_floor(registry: &Registry, views: &Views, floor: &Floor, narrowed: &Label) -> Option<CrossingReturn> {
+/// The return this trajectory's parent could declare so `narrowed` crosses under it. It starts
+/// from the declaration, not the parent's live label, so the child learns nothing of the parent
+/// after the fork. Where the declared sanitizer still takes `narrowed`, it rides along and the
+/// dimension it raises stays at the declared floor, which only it lifts; otherwise the advice is
+/// the bare floor met with `narrowed` on both dimensions. `None` under a deferred return, or
+/// where the parent's own floor would refuse that declaration as
+/// [`ReturnPolicyRefusal::FloorBelowOwn`].
+fn redeclared_floor(
+    registry: &Registry,
+    views: &Views,
+    floor: &Floor,
+    narrowed: &Label,
+    context: &MembershipContext<'_>,
+) -> Option<CrossingReturn> {
     let trajectory = views.trajectory();
     let ReturnPolicy::Crossing(crossing) = views.return_policy_of(trajectory)? else {
         return None;
     };
     let declared = &crossing.floor;
     let met = declared.combine(narrowed);
-    let lowered = match floor.raised {
-        Some(crate::authority::Transition::Trust { .. }) => Label::new(declared.trust, met.audience),
-        Some(crate::authority::Transition::Audience { .. }) => Label::new(met.trust, declared.audience.clone()),
-        None => met,
+    let takes_narrowed = |sanitizer: &ReturnSanitizer| {
+        registry
+            .sanitizer(&sanitizer.name())
+            .is_some_and(|registered| matches!(registered.derive_output(narrowed, &[], context), Ok(Some(_))))
+    };
+    let advised = match crossing
+        .sanitizer
+        .as_ref()
+        .filter(|sanitizer| takes_narrowed(sanitizer))
+    {
+        Some(sanitizer) => CrossingReturn {
+            floor: match floor.raised {
+                Some(crate::authority::Transition::Trust { .. }) => Label::new(declared.trust, met.audience),
+                Some(crate::authority::Transition::Audience { .. }) => Label::new(met.trust, declared.audience.clone()),
+                None => met,
+            },
+            sanitizer: Some(sanitizer.clone()),
+        },
+        None => CrossingReturn {
+            floor: met,
+            sanitizer: None,
+        },
     };
     let parent = views.parent_of(trajectory)?;
     floor_of(registry, &views.beside(parent))
-        .is_none_or(|own| own.holds(&lowered))
-        .then(|| CrossingReturn {
-            floor: lowered,
-            sanitizer: crossing.sanitizer.clone(),
-        })
+        .is_none_or(|own| own.holds(&advised.floor))
+        .then_some(advised)
 }
 
 /// The return routes a marked spawn may declare here: the bare floor, then in registry name order
