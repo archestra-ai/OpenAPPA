@@ -4029,6 +4029,9 @@ impl RuntimeEngine {
                     AudienceConsult::Unconfigured(level) => Ok(AudienceRound::Presented(
                         unresolved.present_unconfigured(level, self.naming),
                     )),
+                    AudienceConsult::Unroutable(unroutable) => Ok(AudienceRound::Presented(
+                        unresolved.present_unroutable(&unroutable, self.naming),
+                    )),
                 }
             }
             Err(error) => Ok(AudienceRound::Failed(error)),
@@ -4167,14 +4170,14 @@ impl RuntimeEngine {
             // A built-in level the policy maps to no sources is a static gap the policy
             // loads with: the check needs its members and can never obtain them.
             Err(Unroutable::UnmappedChain(level)) => return Ok(AudienceConsult::Unconfigured(level)),
-            // A dynamically supplied reference no source serves: an operational failure,
-            // never a policy state. (A statically written one refuses at policy load.)
-            Err(unroutable) => {
-                return Ok(AudienceConsult::Unresolved(unobtained_logged(
-                    Unobtained::AudienceEvidence,
-                    format_args!("{unroutable}"),
-                )));
-            }
+            // A reference no source serves. The policy refuses a statically written one at
+            // load, and every argument-filled selector fits a source's template there, so this
+            // is an audience a call's argument spells: the call's fault, not the deployment's.
+            Err(
+                unroutable @ (Unroutable::UnknownGroup(_)
+                | Unroutable::UnknownProvider(_)
+                | Unroutable::UnknownSelector { .. }),
+            ) => return Ok(AudienceConsult::Unroutable(unroutable)),
         };
         let mut requests: Vec<ExternalRequest> = Vec::new();
         let mut failed: Vec<NoAnswer> = Vec::new();
@@ -4431,6 +4434,9 @@ enum AudienceConsult {
     /// A built-in level the loaded policy maps to no sources; proposing again cannot
     /// change the answer.
     Unconfigured(ChainAudience),
+    /// An audience a call's argument spells that no registered source serves; the same call
+    /// proposed again cannot change the answer, one naming a configured audience can.
+    Unroutable(Unroutable),
 }
 
 /// How an act presents an audience answer it cannot obtain: a failed or inadmissible
@@ -4484,6 +4490,27 @@ impl UnresolvedAudience<'_> {
                     Outcomes::Integrity,
                 )))
             }
+            UnresolvedAudience::OfferStands => declined(format!("[appa] {detail}; the offer is declined")),
+        }
+    }
+
+    /// The same act, where a call's argument names an audience no registered source serves.
+    /// A value's label holds only audiences the policy configures, so a value meeting one
+    /// keeps the operational cause.
+    fn present_unroutable(self, unroutable: &Unroutable, naming: ToolNaming) -> EngineDecision {
+        let detail = terminal_safe(&unroutable.to_string());
+        match self {
+            UnresolvedAudience::Denied { tool } => deny(
+                format!(
+                    "[appa] {}: {detail}; the call is denied. Name a configured audience instead.",
+                    naming.model_spelling(tool)
+                ),
+                Outcomes::HardBlock,
+            ),
+            UnresolvedAudience::Withheld(_) => self.present(unobtained_logged(
+                Unobtained::AudienceEvidence,
+                format_args!("{unroutable}"),
+            )),
             UnresolvedAudience::OfferStands => declined(format!("[appa] {detail}; the offer is declined")),
         }
     }

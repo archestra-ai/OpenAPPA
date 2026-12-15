@@ -6950,6 +6950,46 @@ async fn an_unanswered_audience_source_is_named_in_the_denial_and_the_record() {
     );
 }
 
+/// An argument naming an audience the policy does not configure is the call's fault: the
+/// call is blocked outright, and no fact is recorded as missing from the deployment.
+#[tokio::test]
+async fn an_argument_naming_an_unconfigured_audience_blocks_the_call_without_a_missing_fact() {
+    let text = "[policy]\nversion = 2\n\n[[policy.tool]]\nname = \"send\"\n\
+                requires = { audience = { contains = [\"$to\"] } }\ndelta = {}\n\n\
+                [policy.deployment]\nstarting_label = { audience = [\"alice@corp.example\"] }\n";
+    let dir = tempfile::tempdir().expect("a temp dir is creatable");
+    let path = dir.path().join("appa.toml");
+    std::fs::write(&path, text).expect("the fixture writes");
+    let runtime = Runtime::open(
+        Config::load(&path).expect("the fixture validates"),
+        dir.path().join("appa.db"),
+        None,
+    )
+    .expect("the deployment opens");
+    let session = runtime.create_session(root(), None).expect("a fresh id opens");
+    let call = ProposedCall {
+        tool: "send".to_string(),
+        arguments: raw(serde_json::json!({ "to": "@offsite" })),
+        cwd: None,
+    };
+    let decision = session
+        .on_tool_call(call, false)
+        .await
+        .expect("the denial is delivered");
+    assert!(
+        matches!(
+            decision,
+            ToolCallDecision::Deny {
+                outcomes: appa_runtime_api::Outcomes::HardBlock,
+                ..
+            }
+        ),
+        "{decision:?}"
+    );
+    #[cfg(feature = "daemon")]
+    assert_eq!(unobtained(&runtime), Vec::new());
+}
+
 /// So does the inventory a contended proposal carries: it cannot land, and the call is
 /// denied on the same missing fact rather than refused as a fault.
 #[tokio::test]
