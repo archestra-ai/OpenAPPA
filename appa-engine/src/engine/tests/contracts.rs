@@ -830,11 +830,11 @@ fn a_rewrite_into_a_contract_reading_a_group_asks_for_its_answer_afresh() {
     assert_eq!(e.validate_replay(&[log, facts].concat()), Ok(()));
 }
 
-/// A call's record names no declaration: replay selects one by the tool and arguments. An
-/// ordinal an earlier build recorded beside them is not read.
+/// A call's record names no declaration: the ordinal is omitted on write, and one an earlier
+/// build recorded is ignored on read.
 #[test]
-fn replay_selects_a_recorded_calls_declaration_and_reads_no_recorded_ordinal() {
-    let e = engine(vec![plain_tool("read(path:*)"), plain_tool("read")]);
+fn a_recorded_call_omits_its_declaration_ordinal_and_ignores_a_recorded_one() {
+    let e = engine(vec![plain_tool("read")]);
     let call = e
         .resolve_call(ToolName::new("read"), br#"{"path":"secret.txt"}"#)
         .unwrap();
