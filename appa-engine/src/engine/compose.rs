@@ -157,7 +157,7 @@ pub(crate) fn compose_batch<'a>(
             stands_at,
             act,
             &mut needed,
-        )?,
+        ),
         _ => None,
     };
     if !needed.is_empty() {
@@ -194,7 +194,8 @@ pub(crate) fn compose_batch<'a>(
             // A derivation's label is a claim about the bytes, so where several stand for the same
             // bytes the call clears if any of them covers it: it is judged under each in subject
             // order and takes the first that clears. Failing those, it releases at the default
-            // stage if that clears, taking none, else it blocks under the first.
+            // stage if that clears, taking none; else only spending a standing approval releases
+            // it.
             let stages: Vec<(crate::basis::SubjectKey, CallStage)> = match role {
                 CallRole::MarkedSpawn(_) => Vec::new(),
                 CallRole::Ordinary => views
@@ -213,47 +214,30 @@ pub(crate) fn compose_batch<'a>(
             // The plain release is judged under the act's own evidence alone: an approval
             // affects a release only by being spent on it.
             let context = membership_context(registry, act);
-            let mut judged: Option<(crate::basis::SubjectKey, CheckOutcome)> = None;
+            let clears = |stage: &CallStage| {
+                check::evaluate(&contract, &views, call, stage, role, &context)
+                    .map(|outcome| matches!(outcome, CheckOutcome::Allow))
+                    .map_err(ComposeRefusal::MembershipNeeded)
+            };
+            let mut chosen = None;
             for (subject, stage) in stages {
-                let outcome = check::evaluate(&contract, &views, call, &stage, role, &context)
-                    .map_err(ComposeRefusal::MembershipNeeded)?;
-                let clears = matches!(outcome, CheckOutcome::Allow);
-                if clears || judged.is_none() {
-                    judged = Some((subject, outcome));
-                }
-                if clears {
+                if clears(&stage)? {
+                    chosen = Some(Release::Plain { takes: Some(subject) });
                     break;
                 }
             }
-            let (takes, outcome) = match judged {
-                Some((subject, CheckOutcome::Allow)) => (Some(subject), CheckOutcome::Allow),
-                blocked => {
-                    let unstaged = check::evaluate(&contract, &views, call, &CallStage::default(), role, &context)
-                        .map_err(ComposeRefusal::MembershipNeeded)?;
-                    match (blocked, unstaged) {
-                        (_, CheckOutcome::Allow) => (None, CheckOutcome::Allow),
-                        (Some((subject, outcome)), CheckOutcome::Block(_)) => (Some(subject), outcome),
-                        (None, outcome) => (None, outcome),
-                    }
-                }
+            let chosen = match chosen {
+                Some(plain) => Some(plain),
+                None if clears(&CallStage::default())? => Some(Release::Plain { takes: None }),
+                None => match &spend {
+                    Some(spend) => spend.release(registry, &contract, &views, call, role, act)?,
+                    None => None,
+                },
             };
-            let chosen = match (outcome, &spend) {
-                (CheckOutcome::Allow, _) => Release::Plain { takes },
-                (CheckOutcome::Block(_), Some(spend)) => {
-                    match spend.release(registry, &contract, &views, call, role, act)? {
-                        Some(spent) => spent,
-                        None => {
-                            refused = true;
-                            composed.push(None);
-                            continue;
-                        }
-                    }
-                }
-                (CheckOutcome::Block(_), None) => {
-                    refused = true;
-                    composed.push(None);
-                    continue;
-                }
+            let Some(chosen) = chosen else {
+                refused = true;
+                composed.push(None);
+                continue;
             };
             let subject = batch.subject(position);
             let (dispatch, opening) = opened_dispatch(&contract, &views, call, subject, chosen.under(act));
@@ -434,10 +418,10 @@ fn prepared_spend(
     stands_at: &impl Fn(&Views, &crate::basis::SubjectKey, crate::basis::SubjectGeneration) -> bool,
     act: &ActEvidence,
     needed: &mut Vec<SymbolicAtom>,
-) -> Result<Option<Spend>, ComposeRefusal> {
+) -> Option<Spend> {
     // A malformed call is reported by the composition, at its position.
     let Ok(contract) = contract_for_call(registry, call) else {
-        return Ok(None);
+        return None;
     };
     // An approval declaring a child's return policy spends only at the marked spawn's position,
     // and one declaring none only at an ordinary one.
@@ -509,26 +493,26 @@ fn prepared_spend(
                     .offer(&offer)
                     .expect("an approval stands only on the offer it was posed by")
                     .subject;
-                return Ok(Some(Spend {
+                return Some(Spend {
                     offer,
                     at: Some(SpendStage {
                         stage: views.call_stage(posed),
                         candidate: views.recorded_candidate(posed).map(|_| posed.clone()),
                     }),
                     contribution,
-                }));
+                });
             }
             Err(more) => {
                 needed.extend(asks.chain(more.needed));
-                return Ok(None);
+                return None;
             }
         }
     }
-    Ok(declaration.map(|offer| Spend {
+    declaration.map(|offer| Spend {
         offer,
         at: None,
         contribution: None,
-    }))
+    })
 }
 
 /// [`approval_stands`] judged under the approval's own pins, the act's answers filling only

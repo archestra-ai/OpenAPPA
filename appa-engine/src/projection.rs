@@ -2028,10 +2028,16 @@ impl<'a> Views<'a> {
         let Some(staged) = self.recorded_candidate(subject).map(|candidate| candidate.generation) else {
             return false;
         };
-        stands(staged)
-            || spending.and_then(|offer| self.offer(offer)).is_some_and(|offer| {
-                &offer.subject == subject && offer.basis.subject == staged && stands(staged.next())
-            })
+        stands(staged) || spending.is_some_and(|offer| self.bound_to(offer, subject)) && stands(staged.next())
+    }
+
+    /// Is `offer`'s approval bound to `subject`'s staged candidate: was the offer opened on that
+    /// subject while it stood at the candidate's generation?
+    pub(crate) fn bound_to(&self, offer: &crate::value::OfferId, subject: &SubjectKey) -> bool {
+        match (self.offer(offer), self.recorded_candidate(subject)) {
+            (Some(offer), Some(candidate)) => &offer.subject == subject && offer.basis.subject == candidate.generation,
+            _ => false,
+        }
     }
 
     /// The unspent approvals of offers opened on `subject`.

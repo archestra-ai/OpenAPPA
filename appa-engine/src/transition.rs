@@ -1143,12 +1143,10 @@ enum ReleasePart {
 }
 
 /// A take whose subject one offer acceptance has moved since the candidate landed: the spend
-/// that follows must be of an approval bound to that candidate ([`Views::takeable`]).
+/// that follows must be of an approval bound to that candidate ([`Views::bound_to`]).
 #[derive(Clone, PartialEq, Eq)]
 struct BoundTake {
     subject: crate::basis::SubjectKey,
-    /// The generation the subject stands at where the release is decided.
-    at: crate::basis::SubjectGeneration,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1597,7 +1595,6 @@ impl<'a> Sequence<'a> {
             (true, _) => Ok(None),
             (false, true) => Ok(Some(BoundTake {
                 subject: subject.clone(),
-                at: staged.next(),
             })),
             (false, false) => Err(TransitionRefusal::StaleSpend),
         }
@@ -2188,11 +2185,11 @@ impl<'a> Sequence<'a> {
             // One move since the candidate landed is an offer acceptance only where an approval
             // stands bound to it; a take's own move is not one. Which approval backs the take is
             // the following spend's to show.
-            Some(bound) => {
+            Some(_) => {
                 let views = self.projection.view(trajectory);
                 views
                     .approvals_on(subject)
-                    .any(|offer| views.takeable(subject, Some(&offer), |at| at == bound.at))
+                    .any(|offer| views.bound_to(&offer, subject))
                     .then_some(())
                     .ok_or(TransitionRefusal::StaleSpend)
             }
@@ -2380,10 +2377,7 @@ impl<'a> Sequence<'a> {
             ) if dispatch == &next.dispatch && trajectory == dispatch.trajectory() => {
                 // A take bound to an approval is backed only by spending that approval.
                 if let ReleasePart::Taken(Some(bound)) = &next.next
-                    && !self
-                        .projection
-                        .view(trajectory)
-                        .takeable(&bound.subject, Some(offer), |at| at == bound.at)
+                    && !self.projection.view(trajectory).bound_to(offer, &bound.subject)
                 {
                     return Err(TransitionRefusal::UnbackedDecision);
                 }
