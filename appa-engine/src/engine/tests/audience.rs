@@ -403,9 +403,11 @@ fn evidence_is_scoped_to_the_asked_atoms_and_the_registered_sources() {
             &viewing(&e, &log),
             evidenced_batch("b3", vec![send_to("@team")], surplus),
         ),
-        Err(TransitionError::Invalid(TransitionRefusal::UnrequestedEvidence {
-            entry: "source slack:user-group/nobody".to_string()
-        }))
+        Err(TransitionError::ForeignEvidence(
+            crate::audience::EvidenceRefusal::UnrequestedEvidence {
+                entry: "source slack:user-group/nobody".to_string()
+            }
+        ))
     );
     let exact = source_evidence(vec![user_group(
         "team",
@@ -418,7 +420,7 @@ fn evidence_is_scoped_to_the_asked_atoms_and_the_registered_sources() {
 }
 
 #[test]
-fn replay_refuses_pinned_evidence_no_operation_requested() {
+fn replay_keeps_the_evidence_a_recorded_decision_pinned() {
     let e = audience_engine(
         vec![],
         Label::new(TRUSTED, Audience::restricted([corp_reader("alice")])),
@@ -433,8 +435,8 @@ fn replay_refuses_pinned_evidence_no_operation_requested() {
         .expect("the asked answers decide");
     let mut facts = appended_facts(decision);
     assert_eq!(e.validate_replay(&[log.clone(), facts.clone()].concat()), Ok(()));
-    // Tamper: a routable-but-unrequested answer smuggled consistently into every pinned
-    // evidence field of the act, so only the operation-scope audit can catch it.
+    // A decision whose records pin an answer the current build would not ask for: which
+    // answers the act consumed was that act's judgment, so the log reads with them.
     for fact in &mut facts {
         match fact {
             Fact::ProposalBatchDecided { evidence, .. } | Fact::DispatchOpened { evidence, .. } => {
@@ -443,12 +445,14 @@ fn replay_refuses_pinned_evidence_no_operation_requested() {
             _ => {}
         }
     }
-    assert_eq!(
-        e.validate_replay(&[log, facts].concat()),
-        Err(TransitionRefusal::UnrequestedEvidence {
-            entry: "source slack:user-group/nobody".to_string()
-        })
-    );
+    let log = [log, facts].concat();
+    assert_eq!(e.validate_replay(&log), Ok(()));
+    let view = viewing(&e, &log);
+    let decided = view
+        .views(&traj())
+        .and_then(|views| views.decided_batch(&ProposalBatchId::new("b1")).cloned())
+        .expect("the decision folds");
+    assert!(decided.evidence.sources.contains(&user_group("nobody", vec![])));
 }
 
 #[test]
@@ -497,7 +501,7 @@ fn audience_evidence_is_batch_payload() {
 }
 
 #[test]
-fn replay_refuses_tampered_audience_evidence() {
+fn replay_refuses_audience_evidence_its_records_disagree_on() {
     let e = audience_engine(
         vec![],
         Label::new(TRUSTED, Audience::restricted([corp_reader("alice")])),
@@ -534,7 +538,7 @@ fn replay_refuses_tampered_audience_evidence() {
         }),
         Err(TransitionRefusal::ForgedEvidence)
     );
-    // A decision recorded under answers that cannot back it is refused.
+    // An opening that drops an answer its decision pinned disagrees with that decision.
     assert_eq!(
         tampered(&|fact| {
             if let Fact::ProposalBatchDecided { evidence, .. } = fact {
@@ -544,26 +548,24 @@ fn replay_refuses_tampered_audience_evidence() {
                 )]);
             }
         }),
-        Err(TransitionRefusal::MisdecidedBatch),
-        "the recorded release does not follow from the substituted answer"
+        Err(TransitionRefusal::ForgedEvidence)
     );
+    // Whether the pinned answers back the release was the deciding act's judgment: a decision
+    // that pins fewer answers than the current build would ask for still reads.
     assert_eq!(
         tampered(&|fact| {
             if let Fact::ProposalBatchDecided { evidence, .. } = fact {
                 *evidence = crate::audience::AudienceEvidence::default();
             }
         }),
-        Err(TransitionRefusal::UnansweredDecision {
-            needed: vec![group_atom("team")]
-        }),
-        "a decision over an unanswered symbolic audience claims answers it does not pin"
+        Ok(())
     );
 }
 
 /// A symbolic audience an annotation produces is the act's membership question, exactly
 /// as a declaration writing it: the check asks for the atoms, decides under the pinned
-/// answers, and replay reads the pin — a record without the answers, or with answers the
-/// decision does not follow from, is refused.
+/// answers, and replay reads the recorded release whatever the pin says; the next act is
+/// judged under its own answers.
 #[test]
 fn a_produced_symbolic_audience_reads_membership_per_act_and_replays_from_the_pin() {
     let notify = plain_tool("notify");
@@ -615,33 +617,42 @@ fn a_produced_symbolic_audience_reads_membership_per_act_and_replays_from_the_pi
     );
     assert_eq!(e.validate_replay(&[log.clone(), facts.clone()].concat()), Ok(()));
 
-    let tampered = |mutate: &dyn Fn(&mut Fact)| {
+    // Replay reads the recorded release, never a source: a membership the directory would
+    // report today does not rewrite the recorded decision.
+    let rewritten = |evidence: crate::audience::AudienceEvidence| {
         let mut facts = facts.clone();
         for fact in &mut facts {
-            mutate(fact);
+            if let Fact::ProposalBatchDecided { evidence: pinned, .. } | Fact::DispatchOpened { evidence: pinned, .. } =
+                fact
+            {
+                *pinned = evidence.clone();
+            }
         }
-        e.validate_replay(&[log.clone(), facts].concat())
+        [log.clone(), facts].concat()
     };
+    let bob = rewritten(team(vec![slack_member("slack:UB", Some("bob@corp.com"))]));
+    assert_eq!(e.validate_replay(&bob), Ok(()));
+    assert_eq!(e.validate_replay(&rewritten(Default::default())), Ok(()));
     assert_eq!(
-        tampered(&|fact| {
-            if let Fact::ProposalBatchDecided { evidence, .. } = fact {
-                *evidence = crate::audience::AudienceEvidence::default();
-            }
-        }),
-        Err(TransitionRefusal::UnansweredDecision {
-            needed: vec![group_atom("team")]
-        }),
-        "replay reads the pin, never a source: without it the decision is unanswered"
+        viewing(&e, &bob)
+            .views(&traj())
+            .and_then(|views| views.decided_batch(&ProposalBatchId::new("b1")).cloned())
+            .map(|decided| decided.released.len()),
+        Some(1),
+        "the recorded release stands"
     );
-    assert_eq!(
-        tampered(&|fact| {
-            if let Fact::ProposalBatchDecided { evidence, .. } = fact {
-                *evidence = team(vec![slack_member("slack:UB", Some("bob@corp.com"))]);
-            }
-        }),
-        Err(TransitionRefusal::MisdecidedBatch),
-        "a membership the directory would report today does not rewrite the recorded decision"
-    );
+    // A later decision under bob's answer is judged by the current check, and blocks.
+    let later = e
+        .handle(
+            &viewing(&e, &bob),
+            evidenced_batch(
+                "b2",
+                vec![requiring.clone()],
+                team(vec![slack_member("slack:UB", Some("bob@corp.com"))]),
+            ),
+        )
+        .expect("the later batch decides");
+    assert!(answered(&later).0.is_empty());
 }
 
 /// A produced delta that narrows to a symbolic audience narrows symbolically: no `requires`
@@ -744,10 +755,11 @@ fn a_call_approval_extends_the_offered_calls_pins() {
     );
 }
 
-/// A record pinning evidence the act could not have consumed names why: a selector
-/// answered twice is the duplicate, not an unspecified forgery.
+/// Whether a record's pinned evidence was admissible was the recording act's judgment: a pin
+/// the current build would refuse — a selector answered twice — still reads, and only a new
+/// act that reads it is judged.
 #[test]
-fn replay_names_the_refusal_of_a_duplicated_pin() {
+fn replay_reads_a_pin_the_current_build_would_refuse() {
     let officer = crate::authority::Authority {
         except: Vec::new(),
         name: AuthorityName::new("officer"),
@@ -780,15 +792,7 @@ fn replay_names_the_refusal_of_a_duplicated_pin() {
             evidence.sources.push(again);
         }
     }
-    assert_eq!(
-        e.validate_replay(&[opening, blocked].concat()),
-        Err(TransitionRefusal::ForeignEvidence(
-            crate::audience::EvidenceRefusal::DuplicateSelector {
-                provider: "slack".to_string(),
-                selector: "user-group/wide".to_string(),
-            }
-        ))
-    );
+    assert_eq!(e.validate_replay(&[opening, blocked].concat()), Ok(()));
 }
 
 fn wide_as_reported() -> Vec<ReaderId> {
@@ -1470,11 +1474,12 @@ mod symbolic_audiences {
         serde_json::from_str(&wire).expect("facts deserialize")
     }
 
-    /// A derivation record names its sanitizer and the transition it applied is the
-    /// registry's: the same policy replays the record from its wire form, and a policy
-    /// whose sanitizer transitions differ is another policy, refused as a whole.
+    /// A derivation record names its sanitizer, and the transition it applied is the
+    /// registry's: a policy whose sanitizer transitions differ is another policy identity, so
+    /// another revision. The record reads from its wire form with the label it carries, under
+    /// either: which transition applied was the deriving act's judgment.
     #[test]
-    fn a_sanitizers_transition_is_policy_identity_not_a_records_claim() {
+    fn a_sanitizers_transition_is_policy_identity_and_its_record_reads_as_recorded() {
         let identity = |cfg: &RegistryConfig| {
             let profile = crate::profile::DeploymentProfile::declare(crate::profile::covering_declaration(cfg))
                 .expect("the covering declaration declares");
@@ -1496,11 +1501,7 @@ mod symbolic_audiences {
             }
         )));
         assert_eq!(e.validate_replay(&log), Ok(()));
-        assert_ne!(
-            open_engine(to_alice).validate_replay(&log),
-            Ok(()),
-            "a changed transition is another policy"
-        );
+        assert_eq!(open_engine(to_alice).validate_replay(&log), Ok(()));
     }
 
     fn child_report_with(
@@ -2067,4 +2068,382 @@ fn a_mandate_placeholder_admits_the_collection_each_call_spells() {
     assert!(parameters.validate(&serde_json::json!({ "channel": "C1" })).is_ok());
     assert!(parameters.validate(&serde_json::json!({})).is_err());
     assert!(parameters.validate(&serde_json::json!({ "channel": 1 })).is_err());
+}
+
+/// A log the engine wrote before an unsourced `internal` stopped answering as the session
+/// principal: it released `share_org` on that answer. The family resumes with the release as
+/// recorded and its dispatch open, while the next proposal of the same call is this build's to
+/// judge, and blocks.
+#[test]
+fn a_release_an_earlier_build_recorded_stays_released_and_the_next_proposal_is_judged_now() {
+    let mut share = plain_tool("share_org");
+    share.requires.label.audience = vec![AudienceRequirement::Includes(RecipientSpec::Static(chain_audience(
+        crate::label::ChainAudience::Internal,
+    )))];
+    let e = open_engine_at(
+        test_config(vec![share]),
+        Label::new(TRUSTED, Audience::restricted([corp_reader("alice")])),
+    );
+    let recorded: Vec<Fact> = serde_json::from_str(include_str!("fixtures/unsourced-internal-release-log.json"))
+        .expect("a log recorded before the fix decodes");
+    let released = recorded
+        .iter()
+        .find_map(|fact| match fact {
+            Fact::ProposalBatchDecided { released, .. } => released.first().cloned(),
+            _ => None,
+        })
+        .expect("the earlier build released the call");
+    assert_eq!(e.validate_replay(&recorded), Ok(()));
+    let view = viewing(&e, &recorded);
+    assert!(view.views(&traj()).is_some_and(|views| views.is_open(&released)));
+
+    let next = e
+        .handle(&view, batch("b2", vec![], vec![raw(&call("share_org", json!({})))]))
+        .expect("the next batch decides");
+    assert!(matches!(answered(&next), ([], [_])), "this build blocks the call");
+    let decided = appended_facts(next);
+    assert!(decided.iter().any(|fact| matches!(
+        fact,
+        Fact::ProposalBatchDecided { batch, released, .. }
+            if batch == &crate::transition::ProposalBatchId::new("b2") && released.is_empty()
+    )));
+    assert_eq!(e.validate_replay(&[recorded, decided].concat()), Ok(()));
+}
+
+/// The engine of the stale-approval fixtures: `get_ticket` needs trusted input and, now that an
+/// unsourced `internal` no longer answers as the principal, an `internal` recipient the session
+/// cannot show, beside the static recipients `extra` names. The recorded ruling covers only the
+/// trust gap; the officer can cover both.
+fn stale_approval_engine() -> Engine {
+    stale_approval_engine_with(Vec::new())
+}
+
+fn stale_approval_engine_with(extra: Vec<AudienceRequirement>) -> Engine {
+    stale_approval_engine_of(|tool| {
+        tool.requires.label.audience = [AudienceRequirement::Includes(RecipientSpec::Static(chain_audience(
+            crate::label::ChainAudience::Internal,
+        )))]
+        .into_iter()
+        .chain(extra)
+        .collect();
+    })
+}
+
+fn stale_approval_engine_of(ticket: impl FnOnce(&mut ToolAnnotation)) -> Engine {
+    let mut ticket_tool = crm_tool();
+    ticket(&mut ticket_tool);
+    let officer = crate::authority::Authority {
+        except: Vec::new(),
+        name: AuthorityName::new("officer"),
+        mandate: crate::authority::Mandate {
+            trust_ceiling: Some(TRUSTED),
+            reader_ceiling: Some(DeclaredAudience::Public),
+            ..crate::authority::Mandate::default()
+        },
+        scope: crate::authority::Scope::default(),
+        hint: None,
+    };
+    open_engine_at(
+        RegistryConfig {
+            authorities: vec![officer],
+            audience: slack_groups(&["team"]),
+            ..test_config(vec![ticket_tool])
+        },
+        Label::new(SUSPICIOUS, Audience::restricted([corp_reader("alice")])),
+    )
+}
+
+/// An approval an earlier build prepared reads as recorded, but spending it on a new proposal
+/// is a new decision: the signoff covers only the trust gap, so the recipient gap this build
+/// raises keeps the call blocked.
+#[test]
+fn an_approval_an_earlier_build_prepared_spends_only_where_it_covers_the_block_raised_now() {
+    let e = stale_approval_engine();
+    let recorded: Vec<Fact> = serde_json::from_str(include_str!("fixtures/stale-approval-log.json"))
+        .expect("a log recorded before the fix decodes");
+    assert_eq!(e.validate_replay(&recorded), Ok(()));
+    let decided = e
+        .handle(
+            &viewing(&e, &recorded),
+            batch("b2", vec![], vec![raw(&call("get_ticket", json!({})))]),
+        )
+        .expect("the next batch decides");
+    assert!(
+        matches!(answered(&decided), ([], [_])),
+        "the stale approval does not release the call"
+    );
+    let facts = appended_facts(decided);
+    assert!(
+        !facts
+            .iter()
+            .any(|fact| matches!(fact, Fact::CallApprovalConsumed { .. }))
+    );
+    released_on_the_replacement(
+        &e,
+        recorded,
+        facts,
+        &call("get_ticket", json!({})),
+        Label::new(SUSPICIOUS, Audience::restricted([corp_reader("alice")])),
+        Default::default(),
+    );
+}
+
+/// An output-sanitizer approval an earlier build prepared while an unsourced `internal`
+/// answered as the principal. This build cannot apply `mask`'s `from` any more, so the
+/// approval lands nothing it could bind: it is not spent, and the call blocks again.
+#[test]
+fn an_output_sanitizer_approval_that_no_longer_applies_is_not_spent() {
+    let e = open_engine_at(
+        masking_config(chain_audience(crate::label::ChainAudience::Internal), &[]),
+        internal_session(),
+    );
+    let recorded: Vec<Fact> = serde_json::from_str(include_str!("fixtures/stale-sanitizer-approval-log.json"))
+        .expect("a log recorded before the fix decodes");
+    assert_eq!(e.validate_replay(&recorded), Ok(()));
+    let decided = e
+        .handle(
+            &viewing(&e, &recorded),
+            batch("san-release", vec![], vec![raw(&call("read", json!({})))]),
+        )
+        .expect("the next batch decides");
+    assert!(
+        matches!(answered(&decided), ([], [_])),
+        "the stale approval does not release the call"
+    );
+    let facts = appended_facts(decided);
+    assert!(
+        !facts
+            .iter()
+            .any(|fact| matches!(fact, Fact::CallApprovalConsumed { .. }))
+    );
+    released_on_the_replacement(
+        &e,
+        recorded,
+        facts,
+        &call("read", json!({})),
+        internal_session(),
+        Default::default(),
+    );
+}
+
+/// After this build declined a standing approval, the remedy its block offers now approves, and
+/// the next proposal, carrying `audience`, releases on that approval, never the declined one.
+fn released_on_the_replacement(
+    e: &Engine,
+    log: Vec<Fact>,
+    blocked: Vec<Fact>,
+    proposal: &ResolvedCall,
+    fold: Label,
+    audience: crate::audience::AudienceEvidence,
+) {
+    let (offer, plan) = opened_offers(&blocked)
+        .into_iter()
+        .next()
+        .expect("the block offers a remedy");
+    let log = [log, blocked].concat();
+    assert_eq!(e.validate_replay(&log), Ok(()));
+    let evidence = evidence_for(offer, &plan, proposal.tool().as_str(), fold);
+    let approved = appended_facts(
+        execute_offer(e, &log, offer, OfferOutcome::Approved(evidence)).expect("the replacement approves"),
+    );
+    let log = [log, approved].concat();
+    let released = proposed_with(e, &log, "b3", nonce(), proposal.clone(), audience).expect("the batch decides");
+    assert_eq!(tool_names(answered(&released).0), [proposal.tool().as_str()]);
+    let facts = appended_facts(released);
+    assert!(facts.iter().any(|fact| matches!(
+        fact,
+        Fact::CallApprovalConsumed { offer: spent, .. } if *spent == offer
+    )));
+    assert_eq!(e.validate_replay(&[log, facts].concat()), Ok(()));
+}
+
+/// An approval an earlier build prepared over `@team` answered as alice no longer stands. Its
+/// pin contributes nothing to the retry, which reads `@team` as the provider answers now: the
+/// call blocks on the changed membership and offers the replacement, which then releases it.
+#[test]
+fn an_approval_that_no_longer_stands_leaves_the_retry_its_fresh_membership() {
+    let team = group_audience("team");
+    let e = stale_approval_engine_with(vec![AudienceRequirement::Includes(RecipientSpec::Static(team.clone()))]);
+    let recorded: Vec<Fact> = serde_json::from_str(include_str!("fixtures/stale-team-approval-log.json"))
+        .expect("a log recorded before the fix decodes");
+    assert_eq!(e.validate_replay(&recorded), Ok(()));
+    let now = source_evidence(vec![user_group("team", vec![corp_reader("bob")])]);
+    let decided = e
+        .handle(
+            &viewing(&e, &recorded),
+            evidenced_batch("b2", vec![raw(&call("get_ticket", json!({})))], now.clone()),
+        )
+        .expect("the retry decides under the fresh answer");
+    let (released, blocked) = answered(&decided);
+    assert!(released.is_empty());
+    let [blocked] = blocked else {
+        panic!("the call blocks once")
+    };
+    // Alice, as the pin answered `@team`, met it; bob, as the provider answers now, does not.
+    assert!(
+        blocked
+            .block
+            .raw
+            .requirement_gaps
+            .contains(&crate::check::Gap::Includes { recipients: team })
+    );
+    let facts = appended_facts(decided);
+    assert!(facts.iter().any(|fact| matches!(
+        fact,
+        Fact::ProposalBatchDecided { evidence, .. } if evidence.contains(&now)
+    )));
+    released_on_the_replacement(
+        &e,
+        recorded,
+        facts,
+        &call("get_ticket", json!({})),
+        Label::new(SUSPICIOUS, Audience::restricted([corp_reader("alice")])),
+        now,
+    );
+}
+
+fn recipient_officer(name: &str, reader: &str) -> crate::authority::Authority {
+    crate::authority::Authority {
+        except: Vec::new(),
+        name: AuthorityName::new(name),
+        mandate: crate::authority::Mandate {
+            reader_ceiling: Some(DeclaredAudience::literal(Audience::restricted([
+                corp_reader("alice"),
+                ReaderId::new(reader),
+            ]))),
+            ..crate::authority::Mandate::default()
+        },
+        scope: crate::authority::Scope::default(),
+        hint: None,
+    }
+}
+
+/// Two offers for one call, opened under `@wide` answered with different members: the first
+/// approval stands under its own pins, so the second is refused rather than armed beside it.
+#[test]
+fn a_standing_approval_is_judged_under_its_own_pins_and_refuses_a_competitor() {
+    let alice = Audience::restricted([corp_reader("alice")]);
+    let e = audience_engine(
+        vec![
+            recipient_officer("carol_officer", "carol@other.com"),
+            recipient_officer("dave_officer", "dave@other.com"),
+        ],
+        Label::new(TRUSTED, alice.clone()),
+    );
+    let offered = |log: &Vec<Fact>, batch: &str, member: &str, authority: &str| {
+        let wide = source_evidence(vec![user_group(
+            "wide",
+            vec![corp_reader("alice"), ReaderId::new(member)],
+        )]);
+        let facts = appended_facts(
+            e.handle(&viewing(&e, log), evidenced_batch(batch, vec![send_to("@wide")], wide))
+                .expect("the batch decides"),
+        );
+        let (offer, plan) = opened_offers(&facts)
+            .into_iter()
+            .find(|(_, plan)| plan.names_authority(&AuthorityName::new(authority)))
+            .expect("the officer's plan is offered");
+        ([log.clone(), facts].concat(), offer, plan)
+    };
+    let (log, carols, carol_plan) = offered(&vec![opened(&e)], "b1", "carol@other.com", "carol_officer");
+    let (log, daves, dave_plan) = offered(&log, "b2", "dave@other.com", "dave_officer");
+    let approve = |log: &Vec<Fact>, offer, plan| {
+        execute_offer(
+            &e,
+            log,
+            offer,
+            OfferOutcome::Approved(evidence_for(offer, plan, "send", Label::new(TRUSTED, alice.clone()))),
+        )
+    };
+    let first = appended_facts(approve(&log, carols, &carol_plan).expect("the first approval arms the call"));
+    let log = [log, first].concat();
+    let second = approve(&log, daves, &dave_plan).map(appended_facts);
+    assert!(matches!(second, Err(TransitionError::ApprovalPending)), "{second:?}");
+}
+
+/// The stale-team approval covered a trust gap that the current rules no longer raise, and
+/// `@team`, pinned as alice, now also has bob. Nothing is left for the approval to cover, so
+/// it lapses: the retry reads `@team` as the provider answers now and blocks on bob, and with
+/// no answer it asks for the group rather than release under the stale pin.
+#[test]
+fn an_approval_whose_block_no_longer_arises_lapses_and_the_retry_reads_current_membership() {
+    let team = group_audience("team");
+    let e = stale_approval_engine_of(|tool| {
+        tool.delta = Delta::default();
+        tool.requires.label = LabelRequirements {
+            trust_floor: None,
+            audience: vec![AudienceRequirement::Includes(RecipientSpec::Static(team.clone()))],
+        };
+    });
+    let recorded: Vec<Fact> = serde_json::from_str(include_str!("fixtures/stale-team-approval-log.json"))
+        .expect("a log recorded before the fix decodes");
+    assert_eq!(e.validate_replay(&recorded), Ok(()));
+    let ticket = || vec![raw(&call("get_ticket", json!({})))];
+    assert_eq!(
+        e.handle(
+            &viewing(&e, &recorded),
+            evidenced_batch("b2", ticket(), Default::default())
+        )
+        .map(|decision| decision.follow_up),
+        Err(TransitionError::MembershipNeeded {
+            needed: vec![group_atom("team")]
+        })
+    );
+    let now = source_evidence(vec![user_group("team", vec![corp_reader("alice"), corp_reader("bob")])]);
+    let decided = e
+        .handle(&viewing(&e, &recorded), evidenced_batch("b2", ticket(), now))
+        .expect("the retry decides under the current answer");
+    let (released, blocked) = answered(&decided);
+    assert!(released.is_empty());
+    assert_eq!(
+        blocked
+            .iter()
+            .map(|blocked| blocked.block.raw.requirement_gaps.clone())
+            .collect::<Vec<_>>(),
+        [vec![crate::check::Gap::Includes { recipients: team }]]
+    );
+    let facts = appended_facts(decided);
+    assert!(
+        !facts
+            .iter()
+            .any(|fact| matches!(fact, Fact::CallApprovalConsumed { .. }))
+    );
+    assert_eq!(e.validate_replay(&[recorded, facts].concat()), Ok(()));
+}
+
+/// Judging the stale sanitizer approval reads `@team`, the `from` of its bound sanitizer, which
+/// neither its pins nor the retry answer: composition asks for exactly that group before any
+/// block is planned.
+#[test]
+fn judging_a_standing_approval_asks_for_the_membership_it_reads() {
+    let e = open_engine_at(masking_config(group_audience("team"), &["team"]), internal_session());
+    let recorded: Vec<Fact> = serde_json::from_str(include_str!("fixtures/stale-sanitizer-approval-log.json"))
+        .expect("a log recorded before the fix decodes");
+    let view = viewing(&e, &recorded);
+    let mut working = std::borrow::Cow::Borrowed(view.projection());
+    let principal = view.projection().principal().cloned();
+    let unanswered = crate::audience::AudienceEvidence::default();
+    let expansions = e
+        .registry
+        .audience()
+        .expansions(&unanswered, principal.as_ref())
+        .expect("no answers expand");
+    let act = crate::engine::ActEvidence::validated(unanswered, expansions, principal);
+    let composed = crate::engine::compose_batch(
+        &e.registry,
+        &mut working,
+        crate::engine::ComposingBatch {
+            trajectory: &traj(),
+            id: &crate::transition::ProposalBatchId::new("san-release"),
+        },
+        &[call("read", json!({}))],
+        None,
+        &|views, call| views.approvals_for(call).map(|(offer, _)| offer).collect(),
+        &|_, _, _| false,
+        &act,
+    );
+    let Err(crate::engine::ComposeRefusal::MembershipNeeded(asked)) = composed else {
+        panic!("judging the approval asks for its sanitizer's members")
+    };
+    assert_eq!(asked.needed, [group_atom("team")]);
 }

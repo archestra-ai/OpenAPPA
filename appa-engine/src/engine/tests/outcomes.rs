@@ -1,7 +1,9 @@
 use super::*;
 
+/// A tool result's label was the releasing act's judgment and reads as recorded; a crossing
+/// restates the child's fold, and one that departs from it is refused.
 #[test]
-fn a_rewritten_admitted_label_is_refused_at_every_provenance() {
+fn an_admitted_label_reads_as_recorded_unless_it_departs_from_the_fold() {
     let internal = Audience::restricted([ReaderId::new("insider")]);
     let e = engine_at(vec![crm_tool()], Label::new(TRUSTED, internal.clone()));
     let call = call("get_ticket", json!({}));
@@ -30,10 +32,7 @@ fn a_rewritten_admitted_label_is_refused_at_every_provenance() {
         };
         e.validate_replay(&forged)
     };
-    assert_eq!(
-        widened(Label::new(TRUSTED, Audience::public())),
-        Err(TransitionRefusal::ForgedLabel)
-    );
+    assert_eq!(widened(Label::new(TRUSTED, Audience::public())), Ok(()));
     let admitted = match log.last() {
         Some(Fact::ValueAdmitted { value, .. }) => value.label.clone(),
         other => panic!("the raw result admits a value, got {other:?}"),

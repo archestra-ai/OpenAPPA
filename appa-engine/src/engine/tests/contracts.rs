@@ -288,7 +288,7 @@ fn wildcard_fallback_does_not_bypass_a_matched_contract_schema() {
         e.registry.selected(&matched).unwrap(),
         crate::value::ToolDeclarationId::default()
     );
-    assert!(!e.registry.selects_alike(&fallback, &matched));
+    assert_ne!(e.registry.selected(&fallback), e.registry.selected(&matched));
 }
 
 #[test]
@@ -311,11 +311,11 @@ fn a_substitution_that_selects_another_ordered_contract_is_a_new_call_under_it()
         crate::value::ToolDeclarationId::new(0).unwrap()
     );
     assert!(fresh.annotation().is_none());
-    assert!(!e.registry.selects_alike(&selected, &fresh));
+    assert_ne!(e.registry.selected(&selected), e.registry.selected(&fresh));
 
     // Arguments that stay in the declaration render the substitution.
     let kept = rewrite(r#"{"path":"other-private.txt"}"#).expect("the substitution");
-    assert!(e.registry.selects_alike(&kept, &selected));
+    assert_eq!(e.registry.selected(&kept), e.registry.selected(&selected));
     assert!(kept.annotation().is_none());
 
     // Arguments no declaration selects, or that fail the selected schema, mint nothing.
@@ -830,11 +830,11 @@ fn a_rewrite_into_a_contract_reading_a_group_asks_for_its_answer_afresh() {
     assert_eq!(e.validate_replay(&[log, facts].concat()), Ok(()));
 }
 
-/// A call's record names no declaration: replay selects one by the tool and arguments. An
-/// ordinal an earlier build recorded beside them is not read.
+/// A call's record stores no declaration ordinal, and one an earlier build wrote beside the
+/// call is ignored on read.
 #[test]
-fn replay_selects_a_recorded_calls_declaration_and_reads_no_recorded_ordinal() {
-    let e = engine(vec![plain_tool("read(path:*)"), plain_tool("read")]);
+fn the_wire_form_omits_and_ignores_a_declaration_ordinal() {
+    let e = engine(vec![plain_tool("read")]);
     let call = e
         .resolve_call(ToolName::new("read"), br#"{"path":"secret.txt"}"#)
         .unwrap();
@@ -885,23 +885,23 @@ fn replay_refuses_a_corrupt_dispatched_call() {
             },
         ]
     };
-    // A record naming a tool nothing covers is refused by name, before any backing check.
+    // A dispatch no decision backs is refused as such, whatever tool or payload it names.
     let ghost_call = call("ghost", json!({}));
     assert_eq!(
         e.validate_replay(&dispatched("ghost", json!({}), &ghost_call)),
-        Err(TransitionRefusal::UnknownTool("ghost".to_string()))
+        Err(TransitionRefusal::UnbackedDecision)
     );
-    // A dispatch no decision backs is refused as such.
     let undecided = call("send", json!({ "to": "hr" }));
     assert_eq!(
         e.validate_replay(&dispatched("send", json!({ "to": "hr" }), &undecided)),
         Err(TransitionRefusal::UnbackedDecision)
     );
     let smuggled = call("send", json!({ "bogus": 1 }));
-    assert!(matches!(
+    assert_eq!(
         e.validate_replay(&dispatched("send", json!({ "bogus": 1 }), &smuggled)),
-        Err(TransitionRefusal::InvalidPayload(_))
-    ));
+        Err(TransitionRefusal::UnbackedDecision)
+    );
+    // A dispatch identity minted from other bytes than its record carries.
     assert!(matches!(
         e.validate_replay(&dispatched("send", json!({ "to": "hr" }), &smuggled)),
         Err(TransitionRefusal::DigestMismatch)

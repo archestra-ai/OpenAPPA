@@ -1,0 +1,114 @@
+[
+  {
+    "TrajectoryOpened": {
+      "trajectory": "t",
+      "profile": {
+        "starting_label": {
+          "trust": 1,
+          "audience": [
+            {
+              "readers": [
+                "alice@corp.com"
+              ]
+            }
+          ]
+        },
+        "context_control": true,
+        "dispatch": "enforced",
+        "executor_exceptions": {},
+        "confined_results": [
+          "share_org",
+          "spawn"
+        ],
+        "provider_surfaces": {},
+        "binding": "harness"
+      },
+      "policy_file_key": "823412d1eacb67956220e532959f0104603057c88704863ca38e7cd188fda812",
+      "deployment": "default",
+      "revision": 1,
+      "principal": "alice@corp.com"
+    }
+  },
+  {
+    "BasisAdvanced": {
+      "trajectory": "t",
+      "act": {
+        "Proposals": "b1"
+      },
+      "advance": {
+        "family": false,
+        "flows": [],
+        "subjects": []
+      },
+      "revision": 1
+    }
+  },
+  {
+    "ProposalBatchDecided": {
+      "trajectory": "t",
+      "batch": "b1",
+      "proposals": [
+        {
+          "tool": "share_org",
+          "arguments": "{}",
+          "annotation": null
+        }
+      ],
+      "spawn": null,
+      "released": [
+        {
+          "trajectory": "t",
+          "digest": "fac0424000adc4401bd43ef9dbffe2a26647e0d44541e99c5d54134e9b8489a1",
+          "occurrence": 0
+        }
+      ]
+    }
+  },
+  {
+    "DispatchOpened": {
+      "trajectory": "t",
+      "dispatch": {
+        "trajectory": "t",
+        "digest": "fac0424000adc4401bd43ef9dbffe2a26647e0d44541e99c5d54134e9b8489a1",
+        "occurrence": 0
+      },
+      "tool": "share_org",
+      "arguments": "{}",
+      "proposed_label": {
+        "trust": 1,
+        "audience": [
+          {
+            "readers": [
+              "alice@corp.com"
+            ]
+          }
+        ]
+      },
+      "receiving": {
+        "trust": 1,
+        "audience": [
+          {
+            "readers": [
+              "alice@corp.com"
+            ]
+          }
+        ]
+      },
+      "proposed_effects": [],
+      "annotation": null,
+      "subject": {
+        "Call": {
+          "trajectory": "t",
+          "batch": "b1",
+          "position": 0
+        }
+      },
+      "terms": {
+        "delta": {
+          "trust": null,
+          "audience": null
+        }
+      }
+    }
+  }
+]

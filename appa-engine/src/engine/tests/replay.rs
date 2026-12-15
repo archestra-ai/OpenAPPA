@@ -66,12 +66,13 @@ fn a_release_replays_only_as_the_records_its_decision_obliged() {
                 *proposed_effects = EffectSet::new([EffectKind::new("email.sent")]).unwrap();
             }
         }),
-        Err(TransitionRefusal::EffectsMismatch)
+        // The effects are the record's, but they advance a family the decision did not declare.
+        Err(TransitionRefusal::UndeclaredAdvance)
     );
     assert_eq!(
         tampered(&|fact| {
-            if let Fact::DispatchOpened { proposed_label, .. } = fact {
-                *proposed_label = Label::top();
+            if let Fact::DispatchOpened { receiving, .. } = fact {
+                *receiving = Label::top();
             }
         }),
         Err(TransitionRefusal::ForgedLabel)
@@ -262,8 +263,10 @@ fn an_admission_after_a_checkpoint_carries_the_bytes_it_observed() {
     );
 }
 
+/// Whether a sanitizer settlement was offered was the blocking act's judgment under its
+/// deployment: the record reads as recorded wherever the result is confined now.
 #[test]
-fn a_sanitizer_settlement_replays_only_where_the_deployment_confines_the_result() {
+fn a_sanitizer_settlement_replays_as_recorded_whatever_the_deployment_confines_now() {
     let declassify = crate::authority::Sanitizer {
         name: crate::names::SanitizerName::new("declassify"),
         on: crate::authority::SanitizerPoints {
@@ -298,10 +301,7 @@ fn a_sanitizer_settlement_replays_only_where_the_deployment_confines_the_result(
     .map(placed)
     .expect("an unconfined deployment opens");
     let forged = [vec![opened(&unconfined)], log[1..].to_vec()].concat();
-    assert_eq!(
-        unconfined.validate_replay(&forged),
-        Err(TransitionRefusal::UnbackedOffer)
-    );
+    assert_eq!(unconfined.validate_replay(&forged), Ok(()));
 }
 
 #[test]

@@ -1709,8 +1709,10 @@ fn a_pending_offer_the_bundled_planner_recorded_shows_its_own_plan() {
     assert_eq!(shown, bundled, "each pending offer shows the plan it recorded");
 }
 
+/// A bundled menu recorded for a proposal marked to defer reads as recorded: which plans the
+/// block offered was the blocking act's judgment.
 #[test]
-fn a_bundled_menu_is_not_backed_for_a_proposal_that_carries_the_deferral() {
+fn a_bundled_menu_reads_as_recorded_for_a_proposal_that_carries_the_deferral() {
     let e = gapped_spawn_engine();
     let mut log: Vec<Fact> = serde_json::from_str(include_str!("fixtures/bundled-spawn-log.json"))
         .expect("a log recorded at the base commit decodes");
@@ -1727,5 +1729,57 @@ fn a_bundled_menu_is_not_backed_for_a_proposal_that_carries_the_deferral() {
         panic!("the bundled block decides a batch");
     };
     *spawn = Some(crate::transition::SpawnMark::deferred(0));
-    assert_eq!(e.validate_replay(&log), Err(TransitionRefusal::UnbackedOffer));
+    assert_eq!(e.validate_replay(&log), Ok(()));
+}
+
+/// `redactor` restates the audience at revision 1, so the floor leaves audience unbound and a
+/// derivation below the parent's audience stages. Revision 2 makes `redactor` a trust lift: the
+/// floor binds audience, and the child's echo of the staged derivation is refused as a fresh
+/// return below it would be.
+#[test]
+fn an_echo_of_a_staged_derivation_is_held_to_the_floor_in_force_now() {
+    let insider = || DeclaredAudience::restricted([ReaderId::new("insider")]);
+    let restating = crate::authority::Sanitizer {
+        transition: crate::authority::DeclaredTransition::Audience {
+            from_includes: insider(),
+            to: insider(),
+        },
+        ..lifting_sanitizer("redactor")
+    };
+    let first = open_engine(returning_registry(vec![restating]));
+    let second = open_engine(returning_registry(vec![lifting_sanitizer("redactor")]))
+        .at(DeploymentName::new("default"), PolicyRevision::new(2));
+    let child = TrajectoryId::new("child");
+    let parent = vec![opened(&first)];
+    let policy = ReturnPolicy::Crossing(crate::fact::CrossingReturn {
+        sanitizer: named("redactor"),
+        ..floor_crossing(&first, &parent)
+    });
+    let mut log = [parent.clone(), spawn_family_at(&first, &parent, &child, policy)].concat();
+    reads(&first, &mut log, &child, "read_internal");
+    let staged = first
+        .handle(
+            &viewing(&first, &log),
+            report_with(&log, &child, "raw", derived_by("redactor", "raw", "clean")),
+        )
+        .expect("the derivation stages under the unbound audience");
+    assert_eq!(
+        staged.follow_up,
+        FollowUp::Child(ChildFollowUp::Staged {
+            derived: ValueBody::new("clean")
+        })
+    );
+    let log = [log, appended_facts(staged)].concat();
+
+    let recorded = StampedBatch {
+        revision: Some(PolicyRevision::FIRST),
+        facts: &log,
+    };
+    let view = second.replay(&traj(), &[recorded], &[&first]).expect("the log replays");
+    let echoed = second.handle(&view, report_with(&log, &child, "clean", vec![]));
+    assert!(
+        matches!(echoed, Err(TransitionError::ReturnBelowFloor { .. })),
+        "{:?}",
+        echoed.map(|decision| decision.follow_up)
+    );
 }

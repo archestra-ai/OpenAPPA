@@ -51,9 +51,9 @@ static NO_INHERITED: BTreeSet<ValueId> = BTreeSet::new();
 pub(crate) struct DecidedBatch {
     pub(crate) trajectory: TrajectoryId,
     pub(crate) payload: CanonicalDigest,
-    /// What the decision was about, in proposal order. An offer names its proposal by position,
-    /// and both a live execution and a replay re-derive the block from that call — so the decision
-    /// record is where the call has to be readable from.
+    /// What the decision was about, in proposal order. An offer and an opening name their
+    /// proposal by position, and a live execution re-derives the block from that call — so the
+    /// decision record is where the call has to be readable from.
     pub(crate) proposals: Vec<ResolvedCall>,
     /// The proposal the runtime marked as the context-controlled spawn, readable by
     /// position: a marked call's block is planned differently on every later read of it.
@@ -89,9 +89,9 @@ pub(crate) struct RecordedCandidate {
     /// The pinned audience evidence the hop that derived this candidate consumed: what a
     /// later read of the candidate under its own contract inherits, as it inherits an offer's.
     pub(crate) evidence: AudienceEvidence,
-    /// What this candidate's own subject stood at when the derivation landed. A proposal may
-    /// take the candidate only while the subject has not moved since, which spending it does —
-    /// so a spent candidate cannot be taken twice. Only the generation is kept, never the whole
+    /// What this candidate's own subject stood at when the derivation landed: what
+    /// [`Views::takeable`] reads. Taking the candidate moves the subject, so a spent candidate
+    /// cannot be taken twice. Only the generation is kept, never the whole
     /// basis: the flow moves on every admitted value, and a narrowing must leave the derivation
     /// takeable so the proposal that takes it is judged against the narrowed label.
     pub(crate) generation: crate::basis::SubjectGeneration,
@@ -1050,7 +1050,7 @@ pub struct Views<'a> {
     trajectory: &'a TrajectoryId,
 }
 
-impl Views<'_> {
+impl<'a> Views<'a> {
     /// The same family, seen from another of its trajectories.
     pub(crate) fn beside<'b>(&'b self, trajectory: &'b TrajectoryId) -> Views<'b> {
         self.projection.view(trajectory)
@@ -1312,10 +1312,22 @@ impl Views<'_> {
     }
 
     /// Would a new approval of this call stand beside the current ones? A call holds one current
-    /// approval, and a marked spawn may hold its declaration beside it.
-    pub(crate) fn approval_pending(&self, call: &ResolvedCall, declares_only: bool, deferral: bool) -> bool {
-        self.current_approvals_for(call, deferral)
-            .any(|(_, standing)| standing.declares_only() == declares_only)
+    /// approval, and a marked spawn may hold its declaration beside it. Only one that `stands` for
+    /// the call under the rules deciding now counts: one that does not is never spent. A judgment
+    /// that needs answers asks for them rather than read as either.
+    pub(crate) fn approval_pending<E>(
+        &self,
+        call: &ResolvedCall,
+        declares_only: bool,
+        deferral: bool,
+        stands: impl Fn(&crate::value::OfferId, &PreparedApproval) -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        for (offer, standing) in self.current_approvals_for(call, deferral) {
+            if standing.declares_only() == declares_only && stands(&offer, standing)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The approvals this exact call may consume right now. Spending one advances its own
@@ -1558,7 +1570,7 @@ impl Views<'_> {
 
     /// The terms this dispatch's release pinned and the effects it reserved; `None` for a
     /// dispatch the family never opened.
-    pub(crate) fn release_terms(&self, dispatch: &DispatchId) -> Option<&(crate::fact::ReleaseTerms, EffectSet)> {
+    pub(crate) fn release_terms(&self, dispatch: &DispatchId) -> Option<&'a (crate::fact::ReleaseTerms, EffectSet)> {
         self.projection.release_terms.get(dispatch)
     }
 
@@ -1580,6 +1592,42 @@ impl Views<'_> {
 
     pub(crate) fn recorded_candidate(&self, subject: &SubjectKey) -> Option<&RecordedCandidate> {
         self.projection.candidates.get(subject)
+    }
+
+    /// May a release take `subject`'s staged candidate? `stands` says whether the subject stands
+    /// at a generation where the release is judged. The candidate is takeable while nothing has
+    /// moved its subject since it landed, or where the release spends the approval of an offer
+    /// opened against it and accepting that offer is the subject's only move since: the approval
+    /// is bound to the candidate it was judged at.
+    pub(crate) fn takeable(
+        &self,
+        subject: &SubjectKey,
+        spending: Option<&crate::value::OfferId>,
+        stands: impl Fn(crate::basis::SubjectGeneration) -> bool,
+    ) -> bool {
+        let Some(staged) = self.recorded_candidate(subject).map(|candidate| candidate.generation) else {
+            return false;
+        };
+        stands(staged) || spending.is_some_and(|offer| self.bound_to(offer, subject)) && stands(staged.next())
+    }
+
+    /// Is `offer`'s approval bound to `subject`'s staged candidate: was the offer opened on that
+    /// subject while it stood at the candidate's generation?
+    pub(crate) fn bound_to(&self, offer: &crate::value::OfferId, subject: &SubjectKey) -> bool {
+        match (self.offer(offer), self.recorded_candidate(subject)) {
+            (Some(offer), Some(candidate)) => &offer.subject == subject && offer.basis.subject == candidate.generation,
+            _ => false,
+        }
+    }
+
+    /// The unspent approvals of offers opened on `subject`.
+    pub(crate) fn approvals_on<'s>(
+        &'s self,
+        subject: &'s SubjectKey,
+    ) -> impl Iterator<Item = crate::value::OfferId> + 's {
+        self.unspent_approvals()
+            .map(|(offer, _)| offer)
+            .filter(move |offer| self.offer(offer).is_some_and(|recorded| &recorded.subject == subject))
     }
 
     /// Where this call subject's candidate stands: the label its substituted bytes

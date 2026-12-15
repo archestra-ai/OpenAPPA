@@ -21,7 +21,7 @@
 //! over policy-declared facts — the chain, `within` assertions — where that suffices, and
 //! otherwise evaluates the exact denotation from the operation's pinned evidence: primitive
 //! source answers and member lookups ([`audience`]), from which principal substitution,
-//! union, and the symmetric `within` closure are recomputed on replay. A failed
+//! union, and the symmetric `within` closure are recomputed by the deciding act. A failed
 //! derivation never denies; a missing answer is a membership ask, never a label state.
 //!
 //! Every released tool call carries one complete concrete annotation
@@ -126,7 +126,7 @@
 //! it seals with its revision, on the `BasisAdvanced` record the batch begins with, so the family's
 //! next decision is always made at the deployment's head and a family's stamps never decrease.
 //!
-//! [`engine::Engine::replay`] judges each batch under the engine of the revision stamped on it,
+//! [`engine::Engine::replay`] reads each batch under the engine of the revision stamped on it,
 //! so a later revision never changes what an earlier record meant. An earlier revision's engine
 //! only validates; replay consults nothing. Only a batch of host observations alone carries no
 //! stamp; a batch that holds engine records and names no revision is refused. No decision is made

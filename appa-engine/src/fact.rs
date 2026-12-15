@@ -354,15 +354,6 @@ impl ReleaseTerms {
             tags: contract.tags.clone(),
         }
     }
-
-    /// Whether these are the terms `contract` releases a call under. A log written before a
-    /// release pinned `forwards` records none, and the label that release publishes reads the
-    /// `forwards` its record holds, so such a record answers for its delta and tags.
-    pub(crate) fn release(&self, contract: &crate::contract::ToolAnnotation) -> bool {
-        self.delta == contract.delta
-            && self.tags == contract.tags
-            && (self.forwards.is_none() || self.forwards == contract.forwards)
-    }
 }
 
 #[cfg(test)]
@@ -488,8 +479,9 @@ pub enum Fact {
         dispatch: DispatchId,
         plan: PlanId,
     },
-    /// One sanitizer's derivation of a subject's value; the transition it applied is the
-    /// registry's, recomputed at replay.
+    /// One sanitizer's derivation of a subject's value, with the label the deriving act gave it.
+    /// Replay checks the sanitizer is registered and the derivation continues its predecessor;
+    /// the label is the record's.
     CandidateDerived {
         trajectory: TrajectoryId,
         subject: SubjectKey,
@@ -520,9 +512,8 @@ pub enum Fact {
     /// content is an identity conflict and is refused.
     ///
     /// The proposals are the payload, so the digest the identity binds is derived from them and
-    /// never stored. A refused proposal persists nowhere else — without it the decision would be
-    /// the one record replay cannot check, and a rewritten log could turn a refusal into a
-    /// release with the payload still agreeing.
+    /// never stored. A refused proposal persists nowhere else: a repeat compares against it, and
+    /// each opening names the proposal it released.
     ProposalBatchDecided {
         trajectory: TrajectoryId,
         batch: crate::transition::ProposalBatchId,

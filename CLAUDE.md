@@ -41,6 +41,10 @@ APPA owes nothing to its own past. Docs describe the current model only
 — no retired rules, no "formerly", no migration notes. Config and wire
 surfaces may break without shims or deprecation paths.
 
+Reading a log does not decide its records again: a fixed decision rule
+applies to new proposals only. A fix that must retire families an older
+build decided declares a cutoff for them.
+
 ## Policy & Algebra: IFC Monoids First
 
 - **IFC monoids over imperative workarounds**: The core of OpenAPPA is two monoids:

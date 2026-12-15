@@ -5,7 +5,10 @@
 //! this root's own policy, and
 //! [`appa_engine::engine::Engine::view`] then admits every record through the
 //! engine's one sequential transition validator, so a log whose records could
-//! not have followed one another never reaches a decision. Because
+//! not have followed one another never reaches a decision. The validator reads
+//! what each record says was decided and does not decide it again: a release an
+//! earlier build recorded stays released, and only the proposals after it are
+//! this build's to judge. Because
 //! this runtime stores no view and rebuilds from the durable log on every
 //! event, that decode step is the store-reopen trust
 //! gate. [`RuntimeEngine::handle`] then translates one runtime event onto
@@ -445,11 +448,9 @@ impl From<&TransitionRefusal> for ReplayRefusalClass {
             TransitionRefusal::Unopened => ReplayRefusalClass("unopened"),
             TransitionRefusal::NoRevision => ReplayRefusalClass("no_revision"),
             TransitionRefusal::ForeignRevision => ReplayRefusalClass("foreign_revision"),
-            TransitionRefusal::UnrequestedEvidence { .. } => ReplayRefusalClass("unrequested_evidence"),
             TransitionRefusal::Opening(opening) => opening.into(),
             TransitionRefusal::ForeignTrajectory => ReplayRefusalClass("foreign_trajectory"),
             TransitionRefusal::UnknownTool(..) => ReplayRefusalClass("unknown_tool"),
-            TransitionRefusal::InvalidPayload(..) => ReplayRefusalClass("invalid_payload"),
             TransitionRefusal::DigestMismatch => ReplayRefusalClass("digest_mismatch"),
             TransitionRefusal::DispatchReopened => ReplayRefusalClass("dispatch_reopened"),
             TransitionRefusal::WrongOccurrence => ReplayRefusalClass("wrong_occurrence"),
@@ -465,8 +466,6 @@ impl From<&TransitionRefusal> for ReplayRefusalClass {
             TransitionRefusal::SplitAdmission => ReplayRefusalClass("split_admission"),
             TransitionRefusal::ForgedLabel => ReplayRefusalClass("forged_label"),
             TransitionRefusal::ForgedEvidence => ReplayRefusalClass("forged_evidence"),
-            TransitionRefusal::ForeignEvidence(evidence) => evidence.into(),
-            TransitionRefusal::UnansweredDecision { .. } => ReplayRefusalClass("unanswered_decision"),
             TransitionRefusal::RepeatAdmission => ReplayRefusalClass("repeat_admission"),
             TransitionRefusal::UnknownDispatch => ReplayRefusalClass("unknown_dispatch"),
             TransitionRefusal::ForeignDispatch => ReplayRefusalClass("foreign_dispatch"),
@@ -480,16 +479,12 @@ impl From<&TransitionRefusal> for ReplayRefusalClass {
             TransitionRefusal::SpawnFailed => ReplayRefusalClass("spawn_failed"),
             TransitionRefusal::BatchIdentityConflict => ReplayRefusalClass("batch_identity_conflict"),
             TransitionRefusal::UnbackedDecision => ReplayRefusalClass("unbacked_decision"),
-            TransitionRefusal::MisdecidedBatch => ReplayRefusalClass("misdecided_batch"),
             TransitionRefusal::UnbackedReturnPolicy => ReplayRefusalClass("unbacked_return_policy"),
-            TransitionRefusal::ReturnShapeViolation => ReplayRefusalClass("return_shape_violation"),
-            TransitionRefusal::ReturnBelowFloor => ReplayRefusalClass("return_below_floor"),
             TransitionRefusal::ReturnVoid => ReplayRefusalClass("return_void"),
             TransitionRefusal::BranchEnded => ReplayRefusalClass("branch_ended"),
             TransitionRefusal::NotForked => ReplayRefusalClass("not_forked"),
             TransitionRefusal::WrongReturnIdentity => ReplayRefusalClass("wrong_return_identity"),
             TransitionRefusal::ReturnNotDeferred => ReplayRefusalClass("return_not_deferred"),
-            TransitionRefusal::DeferralUnneeded => ReplayRefusalClass("deferral_unneeded"),
             TransitionRefusal::NoDeferredReturn => ReplayRefusalClass("no_deferred_return"),
             TransitionRefusal::ReturnRecordMismatch => ReplayRefusalClass("return_record_mismatch"),
             TransitionRefusal::AcceptanceMismatch => ReplayRefusalClass("acceptance_mismatch"),
@@ -507,7 +502,6 @@ impl From<&TransitionRefusal> for ReplayRefusalClass {
             TransitionRefusal::ForeignOffer => ReplayRefusalClass("foreign_offer"),
             TransitionRefusal::UnbackedOffer => ReplayRefusalClass("unbacked_offer"),
             TransitionRefusal::ForgedBasis => ReplayRefusalClass("forged_basis"),
-            TransitionRefusal::IncompleteMenu => ReplayRefusalClass("incomplete_menu"),
             TransitionRefusal::PlanReoffered => ReplayRefusalClass("plan_reoffered"),
             TransitionRefusal::SplitBlock => ReplayRefusalClass("split_block"),
             TransitionRefusal::BlockReused => ReplayRefusalClass("block_reused"),
@@ -544,43 +538,6 @@ impl From<&appa_engine::transition::OpeningTransitionRefusal> for ReplayRefusalC
             }
             appa_engine::transition::OpeningTransitionRefusal::ForkPrincipalMismatch => {
                 ReplayRefusalClass("opening_fork_principal_mismatch")
-            }
-        }
-    }
-}
-
-impl From<&appa_engine::audience::EvidenceRefusal> for ReplayRefusalClass {
-    fn from(refusal: &appa_engine::audience::EvidenceRefusal) -> Self {
-        match refusal {
-            appa_engine::audience::EvidenceRefusal::DuplicateSelector { .. } => {
-                ReplayRefusalClass("evidence_duplicate_selector")
-            }
-            appa_engine::audience::EvidenceRefusal::DuplicateLookup { .. } => {
-                ReplayRefusalClass("evidence_duplicate_lookup")
-            }
-            appa_engine::audience::EvidenceRefusal::MalformedMember { .. } => {
-                ReplayRefusalClass("evidence_malformed_member")
-            }
-            appa_engine::audience::EvidenceRefusal::ForeignLookup { .. } => {
-                ReplayRefusalClass("evidence_foreign_lookup")
-            }
-            appa_engine::audience::EvidenceRefusal::MalformedPrincipal { .. } => {
-                ReplayRefusalClass("evidence_malformed_principal")
-            }
-            appa_engine::audience::EvidenceRefusal::DuplicateMember { .. } => {
-                ReplayRefusalClass("evidence_duplicate_member")
-            }
-            appa_engine::audience::EvidenceRefusal::UnroutableSelector { .. } => {
-                ReplayRefusalClass("evidence_unroutable_selector")
-            }
-            appa_engine::audience::EvidenceRefusal::UnroutableLookup { .. } => {
-                ReplayRefusalClass("evidence_unroutable_lookup")
-            }
-            appa_engine::audience::EvidenceRefusal::UnrequestedEvidence { .. } => {
-                ReplayRefusalClass("evidence_unrequested_evidence")
-            }
-            appa_engine::audience::EvidenceRefusal::ContradictedPin { .. } => {
-                ReplayRefusalClass("evidence_contradicted_pin")
             }
         }
     }
@@ -1047,7 +1004,7 @@ impl RuntimeEngine {
     /// A family's last view is held, and a later log that still holds that view's records is
     /// validated only from where the view stands, batch by batch, through the validator a sealed
     /// batch passes. That view equals the one a replay of the whole log builds; anything the
-    /// advance refuses is judged by that whole replay instead.
+    /// advance refuses is rebuilt by that whole replay instead.
     pub(crate) fn rebuild_view(&self, log: &Log, earlier: &[&Engine]) -> Result<EngineView, EngineRefusal> {
         let view = match self.views.advanced(&self.engine, log, earlier) {
             Some(view) => {
@@ -3378,9 +3335,8 @@ impl RuntimeEngine {
     /// One act's audience evidence, gathered from the consult answers: the source claims and
     /// the member lookups. A failed consult stays runtime-side as a recorded no-answer; an
     /// answer no registered source could have served is dropped rather than carried into an
-    /// act it would refuse. The gathered payload is pre-validated against the same test
-    /// replay applies — the engine's, which is the one rule on duplicate or malformed
-    /// answers — so an inadmissible answer is an operational refusal here, never an engine
+    /// act it would refuse. The gathered payload is pre-validated against the test the act
+    /// applies — the engine's, which is the one rule on duplicate or malformed answers — so an inadmissible answer is an operational refusal here, never an engine
     /// error. Under a redirected provider every qualified member a source reports seats
     /// through its lookup; the lookups still owed are this round's consults, asked before
     /// the act is judged.
