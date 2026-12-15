@@ -194,8 +194,7 @@ pub(crate) fn compose_batch<'a>(
             // A derivation's label is a claim about the bytes, so where several stand for the same
             // bytes the call clears if any of them covers it: it is judged under each in subject
             // order and takes the first that clears. Failing those, it releases at the default
-            // stage if that clears, taking none; else only spending a standing approval releases
-            // it.
+            // stage if that clears, taking none.
             let stages: Vec<(crate::basis::SubjectKey, CallStage)> = match role {
                 CallRole::MarkedSpawn(_) => Vec::new(),
                 CallRole::Ordinary => views
@@ -211,28 +210,35 @@ pub(crate) fn compose_batch<'a>(
                     })
                     .collect(),
             };
-            // The plain release is judged under the act's own evidence alone: an approval
-            // affects a release only by being spent on it.
-            let context = membership_context(registry, act);
-            let clears = |stage: &CallStage| {
-                check::evaluate(&contract, &views, call, stage, role, &context)
-                    .map(|outcome| matches!(outcome, CheckOutcome::Allow))
-                    .map_err(ComposeRefusal::MembershipNeeded)
+            // A standing approval is spent first, at exactly the stage it was judged at and under
+            // its own pins: whether it stands never depends on fresh answers for the keys it
+            // pinned, so none are asked. Only where none is spent is the call judged plainly,
+            // under the act's own evidence alone, which no approval's pins reach.
+            let spent = match &spend {
+                Some(spend) => spend.release(registry, &contract, &views, call, role, act)?,
+                None => None,
             };
-            let mut chosen = None;
-            for (subject, stage) in stages {
-                if clears(&stage)? {
-                    chosen = Some(Release::Plain { takes: Some(subject) });
-                    break;
+            let chosen = match spent {
+                Some(spent) => Some(spent),
+                None => {
+                    let context = membership_context(registry, act);
+                    let clears = |stage: &CallStage| {
+                        check::evaluate(&contract, &views, call, stage, role, &context)
+                            .map(|outcome| matches!(outcome, CheckOutcome::Allow))
+                            .map_err(ComposeRefusal::MembershipNeeded)
+                    };
+                    let mut plain = None;
+                    for (subject, stage) in stages {
+                        if clears(&stage)? {
+                            plain = Some(Release::Plain { takes: Some(subject) });
+                            break;
+                        }
+                    }
+                    match plain {
+                        Some(plain) => Some(plain),
+                        None => clears(&CallStage::default())?.then_some(Release::Plain { takes: None }),
+                    }
                 }
-            }
-            let chosen = match chosen {
-                Some(plain) => Some(plain),
-                None if clears(&CallStage::default())? => Some(Release::Plain { takes: None }),
-                None => match &spend {
-                    Some(spend) => spend.release(registry, &contract, &views, call, role, act)?,
-                    None => None,
-                },
             };
             let Some(chosen) = chosen else {
                 refused = true;
@@ -341,7 +347,7 @@ impl Release<'_> {
     }
 }
 
-/// The approval a single-call batch may spend where nothing releases the call without it.
+/// The standing approval a single-call batch spends before judging the call plainly.
 struct Spend {
     offer: crate::value::OfferId,
     /// The stage the approval was judged at, which its release stands at. `None` for a

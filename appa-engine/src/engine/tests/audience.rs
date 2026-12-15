@@ -1534,17 +1534,15 @@ mod symbolic_audiences {
         let log = [log, facts].concat();
         assert_eq!(e.validate_replay(&log), Ok(()));
 
-        // The release is judged under current membership first; the approval is spent only
-        // where the call still blocks there.
         let released = e
-            .handle(&viewing(&e, &log), act_batch("b2", vec![], send(), covering.clone()))
+            .handle(&viewing(&e, &log), act_batch("b2", vec![], send(), no_answers()))
             .expect("the approved call releases");
         assert_eq!(tool_names(answered(&released).0), ["send"]);
         let log = [log, appended_facts(released)].concat();
         assert_eq!(e.validate_replay(&log), Ok(()));
 
         let repeated = e
-            .handle(&viewing(&e, &log), act_batch("b2", vec![], send(), covering))
+            .handle(&viewing(&e, &log), act_batch("b2", vec![], send(), no_answers()))
             .expect("a decided batch repeats");
         assert!(repeated.append.is_none());
         assert_eq!(tool_names(answered(&repeated).0), ["send"]);

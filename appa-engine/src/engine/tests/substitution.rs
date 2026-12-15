@@ -1288,11 +1288,10 @@ fn team_posting_engine() -> Engine {
 }
 
 /// The officer approved the redacted post while `@team` was alice and carol and `@leads`
-/// carol. Once dave joined `@team`, a hop stages the same post at alice and carol: it clears
-/// `@leads` and still blocks on dave. Retrying the post reads both groups as they stand now:
-/// the approval's pins, under which the staged post would clear, release nothing they are not
-/// spent on. Answered with `@team` back to alice, the staged post clears as a plain release: it
-/// takes the derivation, pins only the fresh answers and leaves the approval unspent.
+/// carol. Once dave joined `@team`, a hop stages the same post at alice and carol. Retrying
+/// the post spends the standing approval at the stage it was judged at, under its own pins, and
+/// asks for no membership they answer. The staged derivation, which those pins would clear, is
+/// not released under them: it stays untaken.
 #[test]
 fn a_standing_approval_lends_its_pins_to_no_release_that_does_not_spend_it() {
     let e = team_posting_engine();
@@ -1345,46 +1344,17 @@ fn a_standing_approval_lends_its_pins_to_no_release_that_does_not_spend_it() {
     assert!(matches!(offer_answer(&hopped), OfferFollowUp::Substituted { .. }));
     let log = [log, appended_facts(hopped)].concat();
 
-    assert_eq!(
-        proposed_with(&e, &log, "b3", nonce(), derived.clone(), Default::default()).map(|decision| decision.follow_up),
-        Err(TransitionError::MembershipNeeded {
-            needed: vec![group_atom("leads"), group_atom("team")]
-        })
-    );
-
-    let staged = log
-        .iter()
-        .rev()
-        .find_map(|fact| match fact {
-            Fact::CandidateDerived { subject, .. } => Some(subject.clone()),
-            _ => None,
-        })
-        .expect("the hop staged the post");
-    let fresh = team(&["alice"]);
-    let released = appended_facts(
-        proposed_with(&e, &log, "b3", nonce(), derived, fresh.clone()).expect("the answered retry decides"),
-    );
-    assert!(released.iter().any(|fact| matches!(
+    let released = proposed_with(&e, &log, "b3", nonce(), derived, Default::default())
+        .expect("the standing approval releases the post");
+    let facts = appended_facts(released);
+    assert!(facts.iter().any(|fact| matches!(
         fact,
-        Fact::CandidateConsumed { subject, .. } if *subject == staged
+        Fact::CallApprovalConsumed { offer: spent, .. } if *spent == offer
     )));
     assert!(
-        !released
-            .iter()
-            .any(|fact| matches!(fact, Fact::CallApprovalConsumed { .. }))
+        !facts.iter().any(|fact| matches!(fact, Fact::CandidateConsumed { .. })),
+        "the derivation is not taken under the approval's pins"
     );
-    let pinned = released
-        .iter()
-        .find_map(|fact| match fact {
-            Fact::DispatchOpened { evidence, .. } => Some(evidence),
-            _ => None,
-        })
-        .expect("the post opens");
-    assert!(pinned.contains(&fresh));
-    assert!(
-        !pinned.contains(&team(&["alice", "carol"])),
-        "the approval's pins stay out"
-    );
-    let log = [log, released].concat();
+    let log = [log, facts].concat();
     assert_eq!(e.validate_replay(&log), Ok(()));
 }
