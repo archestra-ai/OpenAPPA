@@ -717,9 +717,10 @@ async fn the_coding_battery_judges_relative_credentials_and_offers_review_for_pu
     );
 }
 
-/// The Slack battery requires `contains = ["internal"]` on writes: a public session can
-/// post autonomously without human approval, while a session holding `self` secrets cannot
-/// leak them into Slack channels.
+/// The Slack battery requires the channel's members among the readers on writes: a public
+/// session can post autonomously without human approval, while a session holding `self`
+/// secrets is blocked from sending them as they are. Only the policy's public redaction of the
+/// arguments or a human review lifts the block.
 #[cfg(unix)]
 #[tokio::test]
 async fn the_slack_battery_allows_public_writes_and_blocks_leaking_self_secrets() {
@@ -806,12 +807,28 @@ async fn the_slack_battery_allows_public_writes_and_blocks_leaking_self_secrets(
 
     // 3. Narrowed to self: slack write is BLOCKED from leaking secrets
     let blocked_slack = propose(&runtime, slack_send).await;
-    let HookDecision::DenyCall { offers, .. } = blocked_slack else {
+    let HookDecision::DenyCall {
+        offers,
+        review,
+        outcomes,
+        ..
+    } = blocked_slack
+    else {
         panic!("slack write must be blocked when session holds self secrets, got {blocked_slack:?}");
     };
     assert!(
-        offers.is_empty(),
-        "slack write cannot leak self secrets: no remedy plan"
+        matches!(outcomes, Some(appa_runtime_api::Outcomes::Remediable(_))),
+        "a recipient check against `self` fails outright, whatever the channel's members: {outcomes:?}"
+    );
+    let sanitizers: Vec<Option<&str>> = offers
+        .iter()
+        .map(|offer| offer.input_sanitizer.as_ref().map(|sanitizer| sanitizer.name.as_str()))
+        .collect();
+    assert_eq!(sanitizers, vec![Some("redact-for-public"), None]);
+    assert_eq!(
+        review.len(),
+        1,
+        "the offer that sends the arguments as they are asks a human"
     );
 }
 

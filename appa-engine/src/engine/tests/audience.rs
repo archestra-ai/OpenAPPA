@@ -138,7 +138,7 @@ fn a_chain_only_output_sanitizer_is_offered_and_admitted_without_membership() {
 }
 
 #[test]
-fn a_group_from_output_sanitizer_still_asks_for_exactly_the_members_its_derivation_needs() {
+fn a_group_from_output_sanitizer_asks_for_both_sides_of_its_derivation_in_one_round() {
     let mut config = masking_config(group_audience("team"), &["team"]);
     // `self` has a source, so its members are an ask the operation can answer.
     config.audience.self_from = vec![crate::audience::SelectorSpec {
@@ -151,9 +151,12 @@ fn a_group_from_output_sanitizer_still_asks_for_exactly_the_members_its_derivati
     assert_eq!(
         proposed(&e, &log, "b1", nonce(), call.clone()),
         Err(TransitionError::MembershipNeeded {
-            needed: vec![group_atom("team")]
+            needed: vec![
+                crate::label::SymbolicAtom::Chain(crate::label::ChainAudience::Self_),
+                group_atom("team")
+            ]
         }),
-        "`self ⊇ @team` derives from no declared fact, so the enumeration asks for the group"
+        "`self ⊇ @team` derives from no declared fact, so the enumeration asks for both sides at once"
     );
     assert_eq!(
         e.handle(
@@ -167,7 +170,7 @@ fn a_group_from_output_sanitizer_still_asks_for_exactly_the_members_its_derivati
         Err(TransitionError::MembershipNeeded {
             needed: vec![crate::label::SymbolicAtom::Chain(crate::label::ChainAudience::Self_)]
         }),
-        "with the group answered, the exact comparison needs `self`'s members next — one ask at a time"
+        "with only the group answered, the exact comparison still needs `self`'s members"
     );
 }
 
