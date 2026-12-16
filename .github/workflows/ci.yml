@@ -152,6 +152,7 @@ jobs:
               - 'appa-adapter-opencode/**'
               - 'appa-adapter-kagent/**'
               - 'appa-adapter-claude-code/**'
+              - 'appa-temporal/**'
               - 'appa-example-agent/**'
               - 'appa-agent-python/**'
               - 'website-chat-playground/**'
@@ -262,6 +263,7 @@ jobs:
               - 'appa-adapter-opencode/**'
               - 'appa-adapter-kagent/**'
               - 'appa-adapter-claude-code/**'
+              - 'appa-temporal/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
             e2e:
