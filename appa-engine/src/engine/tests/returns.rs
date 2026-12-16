@@ -1591,6 +1591,47 @@ fn a_declaration_lapses_when_the_label_moves_before_the_spawn() {
     );
 }
 
+/// A provider-run result committing an effect in the spawn's own retry stales its declaration
+/// as the batch lands. The spend already judges the declaration at that basis; the menu judges
+/// it there too, so the retry offers the declaration again rather than nothing.
+#[test]
+fn a_declaration_a_same_batch_admission_stales_is_offered_again() {
+    let mut cfg = returning_registry(vec![]);
+    let mut seen = plain_tool("seen");
+    seen.emits = EffectSet::new([EffectKind::new("k")]).unwrap();
+    cfg.tools = declared(vec![plain_tool("spawn"), seen]);
+    let e = provider_run_engine(cfg, &["seen"]);
+    let log = vec![opened(&e)];
+    let blocked = appended_facts(e.handle(&viewing(&e, &log), marked("first", "spawn")).unwrap());
+    let offered = opened_offers(&blocked);
+    let log = [log, blocked].concat();
+    let log = [log.clone(), declare_bare(&e, &log, &offered)].concat();
+
+    let retry = match marked("retry", "spawn") {
+        EngineEvent::Proposals(batch) => EngineEvent::Proposals(ProposalBatch {
+            provider_results: vec![exposed("seen", "result")],
+            ..batch
+        }),
+        _ => unreachable!("a marked spawn is a proposal batch"),
+    };
+    let retried = e.handle(&viewing(&e, &log), retry).unwrap();
+    assert!(
+        matches!(answered(&retried), ([], [_])),
+        "the stale declaration is not spent"
+    );
+    let retried = appended_facts(retried);
+    let offered = opened_offers(&retried);
+    assert!(
+        !offered.is_empty() && offered.iter().all(|(_, plan)| plan.declares_only()),
+        "the declaration is offered again: {offered:?}"
+    );
+    let log = [log, retried].concat();
+    let log = [log.clone(), declare_bare(&e, &log, &offered)].concat();
+    let released = e.handle(&viewing(&e, &log), marked("again", "spawn")).unwrap();
+    assert!(matches!(answered(&released), ([release], []) if release.fork.is_some()));
+    assert_eq!(e.validate_replay(&[log, appended_facts(released)].concat()), Ok(()));
+}
+
 #[test]
 fn a_declaration_ahead_of_the_spawn_is_held_to_the_label_and_the_own_floor() {
     let e = open_engine_at(returning_registry(vec![]), Label::new(SUSPICIOUS, Audience::public()));

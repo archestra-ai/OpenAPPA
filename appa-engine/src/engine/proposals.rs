@@ -349,7 +349,7 @@ impl Engine {
     ) -> Result<(Blocked, Vec<Fact>), TransitionError> {
         let call = blocked.call;
         let spawn = blocked.role.spawn();
-        let planned = plan::plan(&self.registry, views, blocked, &self.context(act))?;
+        let planned = plan::plan_after(&self.registry, views, blocked, opening.advance, &self.context(act))?;
         let (block_id, offers, opened) =
             self.open_offers(views, opening, &call.digest(), &Engine::executable(&planned), act);
         Ok((
