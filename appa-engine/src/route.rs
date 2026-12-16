@@ -267,7 +267,7 @@ impl BlockContext {
         let denied = views.denied_authorities(&call.digest()).cloned().unwrap_or_default();
         let floor = plan::floor_of(registry, views);
         Ok(BlockContext {
-            declaring: plan::Declaring::of(role, views, &call, views.call_occurrence(subject)),
+            declaring: plan::Declaring::of(role, views, &call, views.call_occurrence(subject), &Default::default()),
             contract,
             call,
             stage,

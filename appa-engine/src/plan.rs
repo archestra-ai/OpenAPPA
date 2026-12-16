@@ -389,6 +389,24 @@ pub(crate) fn plan(
     blocked: BlockedCall<'_>,
     context: &MembershipContext<'_>,
 ) -> Result<PlannedBlock, MembershipNeeded> {
+    plan_after(
+        registry,
+        views,
+        blocked,
+        &crate::basis::BasisAdvance::default(),
+        context,
+    )
+}
+
+/// [`plan`] where the deciding act lands, once `advance` has applied: a declaration that act
+/// stales is offered again, as the spend that act makes no longer reads it as current.
+pub(crate) fn plan_after(
+    registry: &Registry,
+    views: &Views,
+    blocked: BlockedCall<'_>,
+    advance: &crate::basis::BasisAdvance,
+    context: &MembershipContext<'_>,
+) -> Result<PlannedBlock, MembershipNeeded> {
     match blocked.raw.is_hard() {
         true => Ok(PlannedBlock {
             raw: blocked.raw.clone(),
@@ -397,7 +415,7 @@ pub(crate) fn plan(
             narrowing_impact: None,
             unanswerable: unanswerable_levels(&views.current_label(), blocked.raw, context),
         }),
-        false => planned(registry, views, blocked, context),
+        false => planned(registry, views, blocked, advance, context),
     }
 }
 
@@ -429,6 +447,7 @@ fn planned(
     registry: &Registry,
     views: &Views,
     blocked: BlockedCall<'_>,
+    advance: &crate::basis::BasisAdvance,
     context: &MembershipContext<'_>,
 ) -> Result<PlannedBlock, MembershipNeeded> {
     let BlockedCall {
@@ -455,7 +474,7 @@ fn planned(
         call,
         stage,
         role,
-        Declaring::of(role, views, call, occurrence),
+        Declaring::of(role, views, call, occurrence, advance),
         denied,
         floor.as_ref(),
         context,
@@ -675,9 +694,14 @@ impl Declaring {
         views: &Views,
         call: &ResolvedCall,
         occurrence: Option<&crate::value::CallOccurrence>,
+        advance: &crate::basis::BasisAdvance,
     ) -> Declaring {
         match role {
-            CallRole::MarkedSpawn(class) if views.declaration(call, class.deferral, occurrence).is_none() => {
+            CallRole::MarkedSpawn(class)
+                if views
+                    .declaration_after(call, class.deferral, occurrence, advance)
+                    .is_none() =>
+            {
                 Declaring::Separately(class.kind)
             }
             CallRole::MarkedSpawn(_) | CallRole::Ordinary => Declaring::No,
