@@ -957,13 +957,21 @@ impl Audience {
         {
             return Evaluation::Holds;
         }
-        let wanted = match recipients.members(context) {
-            Ok(wanted) => wanted,
-            Err(needed) => return context.expansions.undecided(needed),
-        };
-        match self.exact_members(context) {
-            Ok(held) => Evaluation::of_exact(wanted.is_subset(&held)),
-            Err(needed) => context.expansions.undecided(needed),
+        // Both sides are read before either is asked for: a side no source can ever answer
+        // refutes the inclusion whatever the other's members are, so asking for those first
+        // would only put a settled refusal behind a lookup that can fail.
+        match (recipients.members(context), self.exact_members(context)) {
+            (Ok(wanted), Ok(held)) => Evaluation::of_exact(wanted.is_subset(&held)),
+            (wanted, held) => {
+                let mut needed: Vec<SymbolicAtom> = [wanted.err(), held.err()]
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|missing| missing.needed)
+                    .collect();
+                needed.sort();
+                needed.dedup();
+                context.expansions.undecided(MembershipNeeded { needed })
+            }
         }
     }
 
@@ -1479,6 +1487,35 @@ mod tests {
             Evaluation::Fails,
             "an empty member set is a valid answer"
         );
+    }
+
+    #[test]
+    fn a_held_level_no_source_answers_refutes_before_the_recipients_are_asked_for() {
+        let (nothing, providers, _) = context_free();
+        let self_label = Label::new(
+            Trust::new(1),
+            Audience::of_clauses([clause([ChainAudience::Self_], [], [])]),
+        );
+        let finance = DeclaredAudience::Union(clause([], ["finance"], []));
+        let unmapped = Expansions::default().with_unmapped([ChainAudience::Self_]);
+        assert_eq!(
+            self_label.covers(&finance, &MembershipContext::new(&nothing, &providers, &unmapped)),
+            Evaluation::Fails
+        );
+        // Where both sides are answerable, both are asked for in one round.
+        match self_label.covers(
+            &finance,
+            &MembershipContext::new(&nothing, &providers, &Expansions::default()),
+        ) {
+            Evaluation::Needs(MembershipNeeded { needed }) => assert_eq!(
+                needed,
+                vec![
+                    SymbolicAtom::Chain(ChainAudience::Self_),
+                    SymbolicAtom::Group(named("finance"))
+                ]
+            ),
+            other => panic!("expected a membership ask, got {other:?}"),
+        }
     }
 
     #[test]

@@ -568,17 +568,8 @@ fn narrowing_impact(
         let annotation = tool.annotation();
         let block = match check::evaluate_static(tool, label, &has_committed, has_reserved, &context) {
             Ok(block) => block,
-            // Past derivation a recipient check reads the label's members, which an
-            // unanswerable level never has: the check fails, whatever else it still asks.
-            Err(_)
-                if label
-                    .audience
-                    .clauses()
-                    .filter_map(Clause::chain)
-                    .any(|l| unmapped.contains(&l)) =>
-            {
-                return Some(Standing::Blocked);
-            }
+            // A recipient check on a label holding an unanswerable level fails outright, so
+            // what is still asked here is a membership this session could answer.
             Err(_) => return None,
         };
         let gaps = &block.requirement_gaps;
@@ -3677,6 +3668,68 @@ mod tests {
 
         let mapped = plan_of(&registry, &log, &read).narrowing_impact;
         assert!(mapped.is_none_or(|impact| impact.unanswerable.is_empty()));
+    }
+
+    /// A recipient check after a narrowing into an unanswerable level fails outright, so an
+    /// authority whose reader ceiling covers the recipients can still sign the call off.
+    #[test]
+    fn a_recipient_check_failing_on_an_unanswerable_level_counts_its_sign_off() {
+        let audience = |name: &str| DeclaredAudience::parse_entries(&[name.to_string()]).expect("an audience parses");
+        let read_secret = ToolAnnotation {
+            delta: Delta {
+                trust: None,
+                audience: Some(DeltaAudience::Static(audience("self"))),
+            },
+            ..plain_tool("read_secret")
+        };
+        let send_team = gated(
+            "send_team",
+            LabelRequirements {
+                trust_floor: None,
+                audience: vec![AudienceRequirement::Includes(RecipientSpec::Static(audience("@team")))],
+            },
+        );
+        let desk = mandated(
+            "desk",
+            Mandate {
+                reader_ceiling: Some(audience("@team")),
+                ..Mandate::default()
+            },
+        );
+        let registry = build(RegistryConfig {
+            authorities: vec![desk],
+            audience: crate::audience::AudienceConfig {
+                sources: vec![crate::audience::SourceRegistration {
+                    provider: crate::names::ProviderName::new("slack"),
+                    templates: vec![
+                        crate::audience::DeclaredTemplate::named("user-group/<handle>")
+                            .expect("a well-formed template"),
+                    ],
+                }],
+                groups: vec![crate::audience::NamedAudience {
+                    name: crate::names::GroupName::new("team"),
+                    within: None,
+                    from: vec![crate::audience::SelectorSpec {
+                        provider: "slack".to_string(),
+                        selector: "user-group/team".to_string(),
+                    }],
+                }],
+                ..crate::audience::AudienceConfig::default()
+            },
+            ..config(vec![read_secret, send_team])
+        });
+        let log = vec![opened(Label::new(TRUSTED, Audience::public()))];
+        let unanswerable = crate::label::TestContext {
+            expansions: Expansions::default().with_unmapped([ChainAudience::Self_]),
+            ..Default::default()
+        };
+        let impact = plan_under(&registry, &log, &call("read_secret", json!({})), &unanswerable)
+            .narrowing_impact
+            .expect("the narrowing has an impact");
+        assert_eq!(
+            (impact.sign_off, impact.blocked),
+            (vec![ToolName::new("send_team")], vec![])
+        );
     }
 
     #[test]
