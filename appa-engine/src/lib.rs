@@ -126,8 +126,12 @@
 //! trajectory never sees the bytes. The label derives from the dispatch's own record, so it
 //! is the same on every replay; a recorder that loses state rebuilds it from the log.
 //!
-//! An Annotator answer may carry opaque `evidence` ([`contract::AnnotationEvidence`]): the
-//! version of the object it read a label from, for instance. The evidence is pinned and
+//! An Annotator answer's `delta` ([`contract::ProducedDelta`]) may be given as one whole
+//! [`contract::Delta`] or as a list of named [`contract::LabeledPart`]s whose meet is the
+//! call's `delta` — derived on demand, never stored separately, with every part checked
+//! against the Annotator's mandate. An Annotator answer may also carry opaque `evidence`
+//! ([`contract::AnnotationEvidence`]): the version of the object it read a label from, for
+//! instance. The evidence is pinned and
 //! hashed with the answer, so the same rendered call judged over two versions of an object
 //! is two proposal batches, and it reaches the recorder with the call's records.
 //!

@@ -456,7 +456,12 @@ pub(crate) fn validate_annotation(
         DeclaredAudience::Public => true,
         DeclaredAudience::Union(clause) => mandate.permits_clause(clause),
     };
-    for (field, delta) in [("delta", &annotation.delta), ("forwards", &annotation.forwards)] {
+    for (field, delta) in annotation
+        .delta
+        .deltas()
+        .map(|delta| ("delta", delta))
+        .chain(std::iter::once(("forwards", &annotation.forwards)))
+    {
         if delta.trust.is_some_and(|trust| !mandate.permits_trust(trust)) {
             return Err(outside(&format!("the produced {field} trust is outside the mandate")));
         }
@@ -600,7 +605,8 @@ mod tests {
                         delta: Delta {
                             trust: Some(Trust::new(0)),
                             audience: None,
-                        },
+                        }
+                        .into(),
                         forwards: Delta::NONE,
                         emits: EffectSet::default(),
                         requires: Requires {
@@ -655,7 +661,7 @@ mod tests {
     fn produced_of(annotation: ToolAnnotation) -> ProducedAnnotation {
         ProducedAnnotation {
             evidence: None,
-            delta: annotation.delta,
+            delta: annotation.delta.into(),
             forwards: annotation.forwards,
             emits: annotation.emits,
             requires: annotation.requires,
@@ -871,7 +877,7 @@ mod tests {
                 unpinned.digest(),
                 ProducedAnnotation {
                     evidence: None,
-                    delta: Delta::NONE,
+                    delta: Delta::NONE.into(),
                     forwards: Delta::NONE,
                     emits: EffectSet::default(),
                     requires: Requires::default(),
@@ -1114,5 +1120,116 @@ mod tests {
             validate_annotation(&registry, declaration, &pinned_by_classifier(restricted)),
             Err(AnnotationRefusal::OutsidePolicy(_))
         ));
+    }
+
+    /// Mandate validation checks every part of a `ProducedDelta::Parts` pin, so an
+    /// out-of-mandate part is refused even when another part dominates the derived meet.
+    #[test]
+    fn mandate_validation_checks_every_part_of_a_parts_delta() {
+        use crate::contract::{LabeledPart, ProducedDelta};
+
+        let bounded = AnnotatorDeclaration {
+            trust: Some(std::collections::BTreeSet::from([Trust::new(0)])),
+            audiences: Some(AudienceVocabulary::parse_entries(&["self".to_string()]).expect("valid")),
+            ..classifier()
+        };
+        let registry = registry(vec![bounded]);
+        let declaration = registry.tool(&ToolName::new("lookup")).expect("lookup is registered");
+        let self_only = DeclaredAudience::parse_entries(&["self".to_string()]).unwrap();
+        let internal = DeclaredAudience::parse_entries(&["internal".to_string()]).unwrap();
+        let base = call("lookup");
+
+        // `self` ⊆ `internal` meets to `self` (which IS in the mandate), yet `internal` is NOT in the mandate.
+        let bad_audience = base.clone().with_annotation(Some(PinnedAnnotation::new(
+            AnnotatorName::new("classifier"),
+            base.digest(),
+            ProducedAnnotation {
+                evidence: None,
+                delta: ProducedDelta::parts(vec![
+                    LabeledPart {
+                        of: ".env".to_string(),
+                        delta: Delta {
+                            trust: None,
+                            audience: Some(DeltaAudience::Static(self_only.clone())),
+                        },
+                    },
+                    LabeledPart {
+                        of: "notes.md".to_string(),
+                        delta: Delta {
+                            trust: None,
+                            audience: Some(DeltaAudience::Static(internal)),
+                        },
+                    },
+                ])
+                .expect("meets to self"),
+                forwards: Delta::NONE,
+                emits: EffectSet::default(),
+                requires: Requires::default(),
+            },
+        )));
+        assert!(matches!(
+            validate_annotation(&registry, declaration, &bad_audience),
+            Err(AnnotationRefusal::OutsidePolicy(_))
+        ));
+
+        // Rank 0 dominates min(0, 1) = 0 (which IS in the mandate), yet rank 1 is NOT in the mandate.
+        let bad_trust = base.clone().with_annotation(Some(PinnedAnnotation::new(
+            AnnotatorName::new("classifier"),
+            base.digest(),
+            ProducedAnnotation {
+                evidence: None,
+                delta: ProducedDelta::parts(vec![
+                    LabeledPart {
+                        of: "a".to_string(),
+                        delta: Delta {
+                            trust: Some(Trust::new(0)),
+                            audience: None,
+                        },
+                    },
+                    LabeledPart {
+                        of: "b".to_string(),
+                        delta: Delta {
+                            trust: Some(Trust::new(1)),
+                            audience: None,
+                        },
+                    },
+                ])
+                .expect("meets to rank 0"),
+                forwards: Delta::NONE,
+                emits: EffectSet::default(),
+                requires: Requires::default(),
+            },
+        )));
+        assert!(matches!(
+            validate_annotation(&registry, declaration, &bad_trust),
+            Err(AnnotationRefusal::OutsidePolicy(_))
+        ));
+
+        // Every part inside the mandate passes.
+        let good = base.clone().with_annotation(Some(PinnedAnnotation::new(
+            AnnotatorName::new("classifier"),
+            base.digest(),
+            ProducedAnnotation {
+                evidence: None,
+                delta: ProducedDelta::parts(vec![
+                    LabeledPart {
+                        of: ".env".to_string(),
+                        delta: Delta {
+                            trust: Some(Trust::new(0)),
+                            audience: Some(DeltaAudience::Static(self_only)),
+                        },
+                    },
+                    LabeledPart {
+                        of: "README.md".to_string(),
+                        delta: Delta::NONE,
+                    },
+                ])
+                .expect("meets to self"),
+                forwards: Delta::NONE,
+                emits: EffectSet::default(),
+                requires: Requires::default(),
+            },
+        )));
+        assert_eq!(validate_annotation(&registry, declaration, &good), Ok(()));
     }
 }

@@ -45,7 +45,9 @@ export const SAFEBASH = {
     'writes: any other file in your workspace, home or /tmp is hidden from it, so ls and find there ' +
     'show only what the call declares. $TMPDIR is a private directory for this call alone, removed ' +
     'when it ends. To list a directory, declare it in input_files. Declare a socket such as ' +
-    '/var/run/docker.sock or $SSH_AUTH_SOCK in input_files to reach the service behind it.',
+    '/var/run/docker.sock or $SSH_AUTH_SOCK in input_files to reach the service behind it. ' +
+    'A declared loopback or private host is reached through HTTP_PROXY, so clients that ignore ' +
+    'proxy variables (such as psql or raw sockets) need a Unix socket in input_files instead.',
   inputSchema: {
     type: 'object',
     properties: {

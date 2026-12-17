@@ -88,6 +88,7 @@ pub fn annotate(config: &Config, request: &Value) -> Result<Value, String> {
     let toolchains = crate::safebash::toolchains(config);
     let covered = |path: &PathBuf| toolchains.iter().any(|toolchain| covers(toolchain, path));
     let mut inputs = Label::default();
+    let mut parts: Vec<(String, Label)> = Vec::new();
     for path in &named.reads {
         // A toolchain is readable to every command and assumed to hold no credentials: what
         // a call reads there carries only what recorded writes left on it, above it or under it.
@@ -105,18 +106,23 @@ pub fn annotate(config: &Config, request: &Value) -> Result<Value, String> {
             false => file_label(config, &mut locked.store, path, &named.reads)?,
         };
         inputs = inputs.meet(&label, &locked.store.ranks);
+        parts.push((part_name(path), label));
     }
     let store = &locked.store;
     // A download cache the call writes without declaring it shows the command what it holds
     // but the files recorded there with a label: it carries what was recorded on it or above.
     for cache in &caches {
-        inputs = inputs.meet(&recorded_label(store, cache), &store.ranks);
+        let label = recorded_label(store, cache);
+        if label != Label::default() {
+            inputs = inputs.meet(&label, &store.ranks);
+            parts.push((part_name(cache), label));
+        }
     }
     let (delta, forwards) = match role.role {
-        Role::Read => (inputs, Label::default()),
-        Role::Write => (Label::default(), Label::default()),
-        Role::Edit => (inputs.clone(), inputs),
-        Role::Run => (inputs.clone(), inputs),
+        Role::Read => (answered_delta(&inputs, &parts, &mandate)?, Label::default()),
+        Role::Write => (answered(&Label::default(), &mandate)?, Label::default()),
+        Role::Edit => (answered_delta(&inputs, &parts, &mandate)?, inputs),
+        Role::Run => (answered_delta(&inputs, &parts, &mandate)?, inputs),
     };
     // A directory output writes what it holds, so the rules of every file in it apply, but
     // for the files a rule guards for writing: the sandbox keeps those as they are unless
@@ -170,7 +176,7 @@ pub fn annotate(config: &Config, request: &Value) -> Result<Value, String> {
     let answer = json!({
         "version": 1,
         "answer": {
-            "delta": answered(&delta, &mandate)?,
+            "delta": delta,
             "forwards": answered(&forwards, &mandate)?,
             "requires": requires,
             "emits": [],
@@ -490,6 +496,31 @@ fn evidence(role: Role, named: &Named) -> String {
     }
 }
 
+fn part_name(path: &Path) -> String {
+    let display = path.display().to_string();
+    match path.is_dir() && !display.ends_with('/') {
+        true => format!("{display}/"),
+        false => display,
+    }
+}
+
+/// Emit `delta` as per-input parts when the call read files, so the engine derives the meet
+/// and the human approval card names each labeled input. Still checks that the combined label
+/// fits one answer so an unrepresentable intersection fails with the same clear error.
+fn answered_delta(inputs: &Label, parts: &[(String, Label)], mandate: &Mandate) -> Result<Value, String> {
+    let whole = answered(inputs, mandate)?;
+    if parts.is_empty() {
+        return Ok(whole);
+    }
+    let mut entries = Vec::with_capacity(parts.len());
+    for (of, label) in parts {
+        let mut entry = answered(label, mandate)?;
+        entry["of"] = json!(of);
+        entries.push(entry);
+    }
+    Ok(Value::Array(entries))
+}
+
 /// A label as an answer's `delta` or `forwards`. A rank the mandate does not hold answers as
 /// its lowest; an audience must be one clause of declared entries, or the annotation fails.
 fn answered(label: &Label, mandate: &Mandate) -> Result<Value, String> {
@@ -660,7 +691,7 @@ mod tests {
                 "artifact": { "args": { "name": name, "arguments": arguments } },
                 "declaration": { "trust_ranks": ["suspicious", "trusted"], "audiences": ["self", "internal"] },
             });
-            annotate(&config, &request).unwrap()["answer"]["delta"]["audience"].clone()
+            annotate(&config, &request).unwrap()["answer"]["delta"][0]["audience"].clone()
         };
         let read = |file: &str| ask("host/claude-code/Read", json!({ "file_path": file }));
         let run = |file: &str| {
@@ -733,5 +764,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(clean, (false, false));
         assert_eq!(removed, (true, true, true, false));
+    }
+
+    #[test]
+    fn a_multi_input_shell_call_answers_per_input_delta_parts() {
+        let dir = std::env::temp_dir().join(format!("appa-ft-parts-{}-{}", std::process::id(), now()));
+        let project = dir.join("billing-sync");
+        std::fs::create_dir_all(project.join("app")).unwrap();
+        std::fs::write(project.join("app/notify.py"), "print('hi')\n").unwrap();
+        std::fs::write(project.join(".env"), "SLACK_WEBHOOK_URL=https://hooks.slack.com/x\n").unwrap();
+        std::fs::write(project.join("pyproject.toml"), "[project]\n").unwrap();
+        let config_path = dir.join("file-tracker.toml");
+        std::fs::write(
+            &config_path,
+            format!("store = {:?}\n", dir.join("store.json").display().to_string()),
+        )
+        .unwrap();
+        let config = Config::load(Some(&config_path)).unwrap();
+        let app_dir = std::fs::canonicalize(project.join("app")).unwrap();
+        let env_file = std::fs::canonicalize(project.join(".env")).unwrap();
+        let pyproject = std::fs::canonicalize(project.join("pyproject.toml")).unwrap();
+        let request = json!({
+            "kind": "annotation",
+            "artifact": { "args": {
+                "name": "host/claude-code/Bash",
+                "arguments": {
+                    "command": "uv run python -m app.notify",
+                    "input_files": [
+                        format!("{}/", app_dir.display()),
+                        env_file.display().to_string(),
+                        pyproject.display().to_string(),
+                    ],
+                    "output_files": [],
+                    "network_hosts": ["hooks.slack.com"],
+                },
+            }},
+            "declaration": { "trust_ranks": ["suspicious", "trusted"], "audiences": ["self", "internal"] },
+        });
+        let answer = annotate(&config, &request).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            answer["answer"]["delta"],
+            json!([
+                { "of": env_file.display().to_string(), "audience": ["self"] },
+                { "of": format!("{}/", app_dir.display()) },
+                { "of": pyproject.display().to_string() },
+            ])
+        );
+        assert_eq!(answer["answer"]["forwards"], json!({ "audience": ["self"] }));
     }
 }

@@ -1815,7 +1815,7 @@ on_no_answer = { delta = { trust = "suspicious" }, forwards = {}, requires = { a
         )
         .expect("fetch is declared");
     let fallback = declaration.on_no_answer().expect("the route carries its fallback");
-    assert_eq!(fallback.delta.trust, Some(Trust::new(0)));
+    assert_eq!(fallback.delta().trust, Some(Trust::new(0)));
     assert_eq!(
         fallback
             .requires

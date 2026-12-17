@@ -520,13 +520,13 @@ async fn accepting_authorizes_the_exact_call() {
     let reviews = reviewer.reviews();
     assert_eq!(reviews.len(), 1, "one decision asks one time");
     let review = &reviews[0];
-    // A harness may show only the first few lines, so the question leads, beside APPA's mark.
+    // A harness may show only the first few lines, so the call leads, beside APPA's mark.
     assert!(
         review
             .lines()
             .next()
-            .is_some_and(|line| line.ends_with("Approve this call?")),
-        "the review opens with APPA's question: {review}",
+            .is_some_and(|line| line.ends_with(r#"publish {"body":"the quarterly figures"}"#)),
+        "the review opens with the call to approve: {review}",
     );
     assert!(review.contains("publish"), "the review names the tool: {review}");
     assert!(
@@ -1199,4 +1199,159 @@ async fn a_review_held_past_the_claim_bound_keeps_the_offer_claimed() {
     assert!(!second.contains("Authorized"), "{second}");
     assert!(reviewer.reviews().is_empty(), "one offer is on one screen at a time");
     first.abort();
+}
+
+/// The shipped Claude Code deployment shows the command, private input, host and reason
+/// above the fold on both the block card and the MCP elicitation card.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slack_webhook_review_shows_the_call_and_why_it_needs_approval_above_the_fold() {
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    for battery in ["file-tracker", "coding", "claude-code"] {
+        let into = root.join("batteries").join(battery);
+        std::fs::create_dir_all(&into).unwrap();
+        for file in ["appa.toml", "appa-package.toml"] {
+            std::fs::copy(
+                repo.join("marketplace/batteries").join(battery).join(file),
+                into.join(file),
+            )
+            .unwrap();
+        }
+    }
+    let shipped = std::fs::read_to_string(repo.join("marketplace/plugins/claude-code/default.appa.toml")).unwrap();
+    let policy_toml = format!(
+        "include = [\"batteries/file-tracker/appa.toml\", \"batteries/coding/appa.toml\", \"batteries/claude-code/appa.toml\"]\n{}",
+        common::with_a_local_file_tracker(&root, &shipped)
+    );
+    let policy_path = root.join("appa.toml");
+    std::fs::write(&policy_path, policy_toml).unwrap();
+    let config = Config::load(&policy_path).unwrap();
+    let runtime = Arc::new(Runtime::open(config, root.join("appa.db"), None).unwrap());
+    let trajectory = TrajectoryId("cc:hitl-file-tracker-slack".to_string());
+    let actor = Actor {
+        root: trajectory.clone(),
+        child: None,
+    };
+    assert_eq!(
+        hooks::handle(
+            &runtime,
+            HookEvent::SessionStart {
+                root: trajectory,
+                principal: None,
+                address: None,
+                title: None,
+                launch: None,
+                start: None,
+                settings: Default::default(),
+            },
+        )
+        .await,
+        HookDecision::Ack
+    );
+
+    let project = root.join("billing-sync");
+    std::fs::create_dir_all(project.join("app")).unwrap();
+    let env_file = project.join(".env");
+    std::fs::write(
+        &env_file,
+        "SLACK_WEBHOOK_URL=https://hooks.slack.com/services/T0/B0/x\n",
+    )
+    .unwrap();
+    std::fs::write(project.join("pyproject.toml"), "[project]\nname = \"billing-sync\"\n").unwrap();
+    std::fs::write(project.join("app/notify.py"), "print('hi')\n").unwrap();
+
+    let blocked = hooks::handle(
+        &runtime,
+        HookEvent::ToolCall {
+            actor: actor.clone(),
+            call: ProposedCall {
+                tool: "host/claude-code/Bash".to_string(),
+                arguments: raw(serde_json::json!({
+                    "command": "uv run python -m app.notify --channel '#billing-alerts' --summary 'Nightly sync finished: 1,204 invoices'",
+                    "description": "Post the sync summary to Slack",
+                    "input_files": [
+                        format!("{}/", project.join("app").display()),
+                        env_file,
+                        project.join("pyproject.toml"),
+                    ],
+                    "output_files": [],
+                    "network_hosts": ["hooks.slack.com"],
+                })),
+                cwd: None,
+            },
+            call_id: None,
+            spawn: None,
+            declares: None,
+            prompt: None,
+            ruling: None,
+        },
+    )
+    .await;
+    let HookDecision::DenyCall { review, .. } = blocked else {
+        panic!("a secret-reading webhook call must block: {blocked:?}");
+    };
+    let [block_review] = review.as_slice() else {
+        panic!("one hitl review: {review:?}");
+    };
+
+    let expected_top_three = [
+        "▄█▄▄▄█▄  ▀▀█  $ uv run python -m app.notify --channel '#billing-alerts' -…",
+        "██▄█▄██   ▄   Reads private .env (+2 files), contacts hooks.slack.com",
+        "              Private data cannot be sent to an external host",
+    ];
+    let block_top: Vec<&str> = block_review.text.lines().take(3).collect();
+    assert_eq!(block_top, expected_top_three, "{}", block_review.text);
+
+    // Execute the offer over MCP and verify the elicitation shows the same three lines.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let app = axum::Router::new().nest_service(
+        "/mcp",
+        mcp::service(Arc::clone(&runtime), appa_runtime::yell::Harness::ClaudeCode),
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let vouched = hooks::handle(
+        &runtime,
+        HookEvent::ToolCall {
+            actor,
+            call: ProposedCall {
+                tool: appa_runtime_api::CONTROL_TOOL.to_string(),
+                arguments: raw(serde_json::json!({ "offer_id": block_review.offer })),
+                cwd: None,
+            },
+            call_id: None,
+            spawn: None,
+            declares: None,
+            prompt: None,
+            ruling: None,
+        },
+    )
+    .await;
+    assert!(matches!(vouched, HookDecision::PassControl), "{vouched:?}");
+
+    let reviewer = Reviewer::new(ElicitationAction::Decline);
+    let transport = rmcp::transport::StreamableHttpClientTransport::from_uri(url);
+    let client = reviewer
+        .clone()
+        .serve_with_lifecycle(transport, ClientLifecycleMode::Initialize)
+        .await
+        .unwrap();
+    let mut params = rmcp::model::CallToolRequestParams::default();
+    params.name = "execute_remedy_plan".into();
+    params.arguments = serde_json::json!({ "offer_id": block_review.offer })
+        .as_object()
+        .cloned();
+    let _ = client.call_tool(params).await.unwrap();
+    client.cancel().await.ok();
+
+    let reviews = reviewer.reviews();
+    let [elicited] = reviews.as_slice() else {
+        panic!("one elicitation: {reviews:?}");
+    };
+    let elicited_top: Vec<&str> = elicited.lines().take(3).collect();
+    assert_eq!(elicited_top, expected_top_three, "{elicited}");
+    assert_eq!(coverage_lines(elicited), ["  - public sharing"]);
 }

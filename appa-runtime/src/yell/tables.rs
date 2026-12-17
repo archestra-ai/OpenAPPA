@@ -199,6 +199,8 @@ static PRODUCED_ANNOTATION: Table = Table {
     name: "ProducedAnnotation",
     entries: &[
         ("delta", Rule::Table(&DELTA)),
+        // Per-input names (such as file paths) belong to the host; `delta` carries their meet.
+        ("delta_parts", Rule::Never),
         // `EffectSet` is `#[serde(transparent)]` over its vector of names.
         ("emits", Rule::Elements(Class::Effect)),
         ("forwards", Rule::Table(&DELTA)),

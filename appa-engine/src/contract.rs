@@ -504,17 +504,207 @@ impl ToolAnnotation {
     }
 }
 
+/// One named input's contribution to an Annotator's `delta`: an opaque label (`of`) paired
+/// with the [`Delta`] that input carries.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LabeledPart {
+    pub of: String,
+    #[serde(default)]
+    pub delta: Delta,
+}
+
+impl LabeledPart {
+    pub const MAX_OF_BYTES: usize = 1024;
+}
+
+/// Why a list of [`LabeledPart`]s does not form a valid [`ProducedDelta::Parts`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum PartsDeltaError {
+    #[error("a labeled part's `of` cannot be empty")]
+    EmptyName,
+    #[error("a labeled part's `of` is at most {} bytes", LabeledPart::MAX_OF_BYTES)]
+    NameTooLong,
+    #[error("a labeled part's delta names a selector placeholder")]
+    Placeholder,
+    #[error("the parts' audiences intersect to more than one clause, which a single delta cannot carry")]
+    UnrepresentableIntersection,
+}
+
+/// Meet static declared audiences into at most one [`DeclaredAudience`]. Public audiences are
+/// the identity; a non-empty set of union clauses canonicalizes via [`Audience::of_clauses`]
+/// and succeeds only when it collapses to a single clause.
+pub fn meet_declared_audiences<'a>(
+    audiences: impl IntoIterator<Item = &'a DeclaredAudience>,
+) -> Result<Option<DeclaredAudience>, PartsDeltaError> {
+    let mut saw_public = false;
+    let mut clauses = Vec::new();
+    for audience in audiences {
+        match audience {
+            DeclaredAudience::Public => saw_public = true,
+            DeclaredAudience::Union(clause) => clauses.push(clause.clone()),
+        }
+    }
+    if clauses.is_empty() {
+        return Ok(saw_public.then_some(DeclaredAudience::Public));
+    }
+    let met = Audience::of_clauses(clauses);
+    let mut iter = met.clauses();
+    let first = iter
+        .next()
+        .expect("non-empty clauses canonicalize to at least one clause")
+        .clone();
+    if iter.next().is_some() {
+        return Err(PartsDeltaError::UnrepresentableIntersection);
+    }
+    Ok(Some(DeclaredAudience::Union(first)))
+}
+
+fn meet_parts(parts: &[LabeledPart]) -> Result<Delta, PartsDeltaError> {
+    let mut trust: Option<Trust> = None;
+    let mut static_audiences = Vec::new();
+    for part in parts {
+        if part.of.is_empty() {
+            return Err(PartsDeltaError::EmptyName);
+        }
+        if part.of.len() > LabeledPart::MAX_OF_BYTES {
+            return Err(PartsDeltaError::NameTooLong);
+        }
+        trust = [trust, part.delta.trust].into_iter().flatten().min();
+        match part.delta.audience.as_ref() {
+            None => {}
+            Some(DeltaAudience::Static(declared)) => static_audiences.push(declared),
+            Some(DeltaAudience::Selector(_)) => return Err(PartsDeltaError::Placeholder),
+        }
+    }
+    let audience = meet_declared_audiences(static_audiences)?.map(DeltaAudience::Static);
+    Ok(Delta { trust, audience })
+}
+
+/// Validated list of [`LabeledPart`]s guaranteed to meet to a single representable [`Delta`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LabeledParts(Vec<LabeledPart>);
+
+impl LabeledParts {
+    pub fn new(parts: Vec<LabeledPart>) -> Result<Self, PartsDeltaError> {
+        let _ = meet_parts(&parts)?;
+        Ok(LabeledParts(parts))
+    }
+
+    pub fn as_slice(&self) -> &[LabeledPart] {
+        &self.0
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, LabeledPart> {
+        self.0.iter()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The call's [`Delta`]: the meet of every part. Derived on demand, never stored.
+    pub fn meet(&self) -> Delta {
+        meet_parts(&self.0).expect("LabeledParts is validated at construction")
+    }
+
+    pub(crate) fn cross(&mut self, crossing: &crate::label::TrustCrossing) {
+        // Crossing rewrites trust ranks only; the validated audience invariant still holds.
+        for part in &mut self.0 {
+            part.delta.cross(crossing);
+        }
+    }
+}
+
+/// How an Annotator stated a call's `delta`: one whole [`Delta`], or a validated list of
+/// named [`LabeledPart`]s whose meet is the call's [`Delta`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProducedDelta {
+    Whole(Delta),
+    Parts(LabeledParts),
+}
+
+impl Default for ProducedDelta {
+    fn default() -> Self {
+        ProducedDelta::Whole(Delta::NONE)
+    }
+}
+
+impl From<Delta> for ProducedDelta {
+    fn from(delta: Delta) -> Self {
+        ProducedDelta::Whole(delta)
+    }
+}
+
+impl ProducedDelta {
+    pub fn whole(delta: Delta) -> Self {
+        ProducedDelta::Whole(delta)
+    }
+
+    pub fn parts(parts: Vec<LabeledPart>) -> Result<Self, PartsDeltaError> {
+        LabeledParts::new(parts).map(ProducedDelta::Parts)
+    }
+
+    /// The effective [`Delta`] enforced for the call: either the whole delta, or the meet of
+    /// every part. Derived on demand so the parts and the enforced delta cannot disagree.
+    pub fn delta(&self) -> Delta {
+        match self {
+            ProducedDelta::Whole(delta) => delta.clone(),
+            ProducedDelta::Parts(parts) => parts.meet(),
+        }
+    }
+
+    /// The named parts when the Annotator gave a breakdown, or empty for a whole delta.
+    pub fn parts_slice(&self) -> &[LabeledPart] {
+        match self {
+            ProducedDelta::Whole(_) => &[],
+            ProducedDelta::Parts(parts) => parts.as_slice(),
+        }
+    }
+
+    /// Every [`Delta`] the Annotator stated: the one whole delta, or each part's delta.
+    /// Mandate validation checks every entry so an out-of-mandate part is refused even when
+    /// another part dominates the meet.
+    pub fn deltas(&self) -> ProducedDeltas<'_> {
+        match self {
+            ProducedDelta::Whole(delta) => ProducedDeltas::Whole(std::iter::once(delta)),
+            ProducedDelta::Parts(parts) => ProducedDeltas::Parts(parts.iter()),
+        }
+    }
+
+    pub(crate) fn cross(&mut self, crossing: &crate::label::TrustCrossing) {
+        match self {
+            ProducedDelta::Whole(delta) => delta.cross(crossing),
+            ProducedDelta::Parts(parts) => parts.cross(crossing),
+        }
+    }
+}
+
+pub enum ProducedDeltas<'a> {
+    Whole(std::iter::Once<&'a Delta>),
+    Parts(std::slice::Iter<'a, LabeledPart>),
+}
+
+impl<'a> Iterator for ProducedDeltas<'a> {
+    type Item = &'a Delta;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            ProducedDeltas::Whole(iter) => iter.next(),
+            ProducedDeltas::Parts(iter) => iter.next().map(|part| &part.delta),
+        }
+    }
+}
+
 /// The semantic fields an Annotator produces for one call: the annotation minus the
 /// operational metadata, which is the declaration's to state and is never repeated in an
 /// answer or a record.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProducedAnnotation {
-    /// An omitted `delta` is [`Delta::NONE`]: the call is annotated, so its unwritten
-    /// dimensions restrict nothing.
-    #[serde(default)]
-    pub delta: Delta,
+    /// An omitted `delta` is [`ProducedDelta::Whole(Delta::NONE)`]: the call is annotated, so
+    /// its unwritten dimensions restrict nothing. When given as [`ProducedDelta::Parts`], the
+    /// enforced [`Delta`] is derived as the meet of the parts.
+    pub delta: ProducedDelta,
     /// An omitted `forwards` is [`Delta::NONE`]: the call sends only its arguments.
-    #[serde(default, skip_serializing_if = "Delta::is_none")]
     pub forwards: Delta,
     pub emits: EffectSet,
     pub requires: Requires,
@@ -523,8 +713,92 @@ pub struct ProducedAnnotation {
     /// call judged over two versions of an object is two proposal batches; and carried to the
     /// recorder with the call's records, so the recorder can tell which version a release is
     /// for. The engine never reads it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<AnnotationEvidence>,
+}
+
+impl ProducedAnnotation {
+    /// The call's effective [`Delta`], derived from [`Self::delta`].
+    pub fn delta(&self) -> Delta {
+        self.delta.delta()
+    }
+
+    /// The named input parts of [`Self::delta`], when the Annotator answered with parts.
+    pub fn delta_parts(&self) -> &[LabeledPart] {
+        self.delta.parts_slice()
+    }
+}
+
+impl Serialize for ProducedAnnotation {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // On the wire, always emit the derived `delta` so older binaries rolling back read the
+        // exact enforced meet; emit `delta_parts` only for the `Parts` variant so existing
+        // `Whole` pins and policy identity digests keep their exact JSON shape.
+        #[derive(Serialize)]
+        struct Wire<'a> {
+            delta: Delta,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            delta_parts: Option<&'a [LabeledPart]>,
+            #[serde(skip_serializing_if = "Delta::is_none")]
+            forwards: &'a Delta,
+            emits: &'a EffectSet,
+            requires: &'a Requires,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            evidence: Option<&'a AnnotationEvidence>,
+        }
+        let delta_parts = match &self.delta {
+            ProducedDelta::Whole(_) => None,
+            ProducedDelta::Parts(parts) => Some(parts.as_slice()),
+        };
+        Wire {
+            delta: self.delta.delta(),
+            delta_parts,
+            forwards: &self.forwards,
+            emits: &self.emits,
+            requires: &self.requires,
+            evidence: self.evidence.as_ref(),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ProducedAnnotation {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Wire {
+            #[serde(default)]
+            delta: Option<Delta>,
+            #[serde(default)]
+            delta_parts: Option<Vec<LabeledPart>>,
+            #[serde(default)]
+            forwards: Delta,
+            emits: EffectSet,
+            requires: Requires,
+            #[serde(default)]
+            evidence: Option<AnnotationEvidence>,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        let delta = match wire.delta_parts {
+            None => ProducedDelta::Whole(wire.delta.unwrap_or_default()),
+            Some(raw_parts) => {
+                let parts = LabeledParts::new(raw_parts).map_err(serde::de::Error::custom)?;
+                if let Some(written) = wire.delta
+                    && written != parts.meet()
+                {
+                    return Err(serde::de::Error::custom(
+                        "pinned delta disagrees with the meet of delta_parts",
+                    ));
+                }
+                ProducedDelta::Parts(parts)
+            }
+        };
+        Ok(ProducedAnnotation {
+            delta,
+            forwards: wire.forwards,
+            emits: wire.emits,
+            requires: wire.requires,
+            evidence: wire.evidence,
+        })
+    }
 }
 
 /// An Annotator's opaque evidence: at most [`AnnotationEvidence::MAX_BYTES`] bytes of text.
@@ -739,7 +1013,7 @@ impl PinnedAnnotation {
     /// Derived on demand — never stored — so a record cannot disagree with its own registry.
     pub(crate) fn tool_annotation(&self, declaration: &ToolDeclaration, called: &ToolName) -> ToolAnnotation {
         let produced = self.produced();
-        let mut delta = produced.delta.clone();
+        let mut delta = produced.delta();
         let mut requires = produced.requires.clone();
         if let ToolDeclaration::Annotated {
             requires: floor,
@@ -1035,7 +1309,8 @@ mod tests {
             delta: Delta {
                 trust: Some(Trust::new(1)),
                 audience: None,
-            },
+            }
+            .into(),
             forwards: Delta {
                 trust: Some(Trust::new(0)),
                 audience: Some(DeltaAudience::Static(DeclaredAudience::restricted([
@@ -1058,7 +1333,7 @@ mod tests {
         );
         assert_eq!(materialized.tags, declaration.tags());
         assert_eq!(materialized.description.as_deref(), declaration.description());
-        assert_eq!(materialized.delta, produced.delta);
+        assert_eq!(materialized.delta, produced.delta());
         assert_eq!(materialized.forwards, produced.forwards);
         assert_eq!(materialized.emits, produced.emits);
         assert_eq!(materialized.requires, produced.requires);
@@ -1089,7 +1364,8 @@ mod tests {
             delta: Delta {
                 trust: Some(Trust::new(delta)),
                 audience: None,
-            },
+            }
+            .into(),
             forwards: Delta::default(),
             emits: EffectSet::default(),
             requires: Requires {
@@ -1138,7 +1414,8 @@ mod tests {
                 delta: Delta {
                     trust: Some(Trust::new(1)),
                     audience: Some(DeltaAudience::Static(DeclaredAudience::Public)),
-                },
+                }
+                .into(),
                 forwards: Delta {
                     trust: None,
                     audience: Some(DeltaAudience::Static(DeclaredAudience::restricted([
@@ -1183,7 +1460,7 @@ mod tests {
         );
         let produced = ProducedAnnotation {
             evidence: None,
-            delta: Delta::NONE,
+            delta: Delta::NONE.into(),
             forwards: Delta::NONE,
             emits: EffectSet::default(),
             requires: Requires::default(),
@@ -1237,7 +1514,8 @@ mod tests {
             delta: Delta {
                 trust: Some(Trust::new(1)),
                 audience: None,
-            },
+            }
+            .into(),
             forwards: Delta::NONE,
             emits: EffectSet::default(),
             requires: Requires::default(),
@@ -1270,5 +1548,154 @@ mod tests {
             read(stored(r#""surprise":true,"#)).is_err(),
             "an untagged pin with a field no earlier log wrote is refused"
         );
+    }
+
+    #[test]
+    fn produced_delta_parts_derives_its_meet_round_trips_and_rejects_mismatch() {
+        let self_only = DeclaredAudience::parse_entries(&["self".to_string()]).unwrap();
+        let internal = DeclaredAudience::parse_entries(&["internal".to_string()]).unwrap();
+        let finance = DeclaredAudience::parse_entries(&["@finance".to_string()]).unwrap();
+
+        let parts = ProducedDelta::parts(vec![
+            LabeledPart {
+                of: "/repo/app/".to_string(),
+                delta: Delta {
+                    trust: Some(Trust::new(1)),
+                    audience: Some(DeltaAudience::Static(internal.clone())),
+                },
+            },
+            LabeledPart {
+                of: "/repo/.env".to_string(),
+                delta: Delta {
+                    trust: Some(Trust::new(0)),
+                    audience: Some(DeltaAudience::Static(self_only.clone())),
+                },
+            },
+            LabeledPart {
+                of: "/repo/pyproject.toml".to_string(),
+                delta: Delta::NONE,
+            },
+        ])
+        .expect("self ⊆ internal meets to self");
+
+        // Derived meet takes minimum trust and narrowest audience.
+        assert_eq!(
+            parts.delta(),
+            Delta {
+                trust: Some(Trust::new(0)),
+                audience: Some(DeltaAudience::Static(self_only.clone())),
+            }
+        );
+
+        // Wire emits both the derived `delta` (for older binaries rolling back) and `delta_parts`.
+        let produced = ProducedAnnotation {
+            delta: parts.clone(),
+            forwards: Delta::NONE,
+            emits: EffectSet::default(),
+            requires: Requires::default(),
+            evidence: None,
+        };
+        let mut wire = serde_json::to_value(&produced).expect("serializes");
+        assert_eq!(wire["delta"], serde_json::to_value(parts.delta()).unwrap());
+        assert_eq!(wire["delta_parts"].as_array().map(Vec::len), Some(3));
+        assert_eq!(
+            serde_json::from_value::<ProducedAnnotation>(wire.clone()).expect("round-trips"),
+            produced
+        );
+
+        // Tampering with `delta` so it disagrees with `delta_parts` is refused on deserialize.
+        wire["delta"] = serde_json::to_value(Delta::NONE).unwrap();
+        assert!(serde_json::from_value::<ProducedAnnotation>(wire).is_err());
+
+        // Whole variant omits `delta_parts` on the wire.
+        let whole = ProducedAnnotation {
+            delta: ProducedDelta::whole(Delta::NONE),
+            forwards: Delta::NONE,
+            emits: EffectSet::default(),
+            requires: Requires::default(),
+            evidence: None,
+        };
+        let whole_wire = serde_json::to_value(&whole).expect("serializes");
+        assert!(whole_wire.get("delta_parts").is_none());
+        assert_eq!(
+            serde_json::from_value::<ProducedAnnotation>(whole_wire).expect("reads back"),
+            whole
+        );
+
+        // Unrepresentable intersection (self ∩ @finance), empty name, overlong name, and placeholder fail.
+        assert_eq!(
+            ProducedDelta::parts(vec![
+                LabeledPart {
+                    of: "a".to_string(),
+                    delta: Delta {
+                        trust: None,
+                        audience: Some(DeltaAudience::Static(self_only)),
+                    },
+                },
+                LabeledPart {
+                    of: "b".to_string(),
+                    delta: Delta {
+                        trust: None,
+                        audience: Some(DeltaAudience::Static(finance)),
+                    },
+                },
+            ]),
+            Err(PartsDeltaError::UnrepresentableIntersection)
+        );
+        assert_eq!(
+            ProducedDelta::parts(vec![LabeledPart {
+                of: String::new(),
+                delta: Delta::NONE,
+            }]),
+            Err(PartsDeltaError::EmptyName)
+        );
+        assert_eq!(
+            ProducedDelta::parts(vec![LabeledPart {
+                of: "x".repeat(LabeledPart::MAX_OF_BYTES + 1),
+                delta: Delta::NONE,
+            }]),
+            Err(PartsDeltaError::NameTooLong)
+        );
+    }
+
+    #[test]
+    fn crossing_a_parts_pin_crosses_every_part() {
+        let crossing =
+            crate::label::TrustCrossing::between(["low", "high"], &["low", "mid", "high"]).expect("chains differ");
+        let digest = crate::value::CanonicalDigest::of_call(
+            &ToolName::new("Bash"),
+            &crate::params::test_arguments(&serde_json::json!({ "command": "ls" })),
+        );
+        let mut pinned = PinnedAnnotation::new(
+            AnnotatorName::new("file-tracker"),
+            digest,
+            ProducedAnnotation {
+                delta: ProducedDelta::parts(vec![
+                    LabeledPart {
+                        of: "a".to_string(),
+                        delta: Delta {
+                            trust: Some(Trust::new(1)),
+                            audience: None,
+                        },
+                    },
+                    LabeledPart {
+                        of: "b".to_string(),
+                        delta: Delta {
+                            trust: Some(Trust::new(0)),
+                            audience: None,
+                        },
+                    },
+                ])
+                .expect("valid parts"),
+                forwards: Delta::NONE,
+                emits: EffectSet::default(),
+                requires: Requires::default(),
+                evidence: None,
+            },
+        );
+        pinned.cross(&crossing);
+        assert_eq!(pinned.produced().delta_parts()[0].delta.trust, Some(Trust::new(2)));
+        assert_eq!(pinned.produced().delta_parts()[1].delta.trust, Some(Trust::new(0)));
+        assert_eq!(pinned.produced().delta().trust, Some(Trust::new(0)));
     }
 }
