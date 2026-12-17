@@ -1,0 +1,12 @@
+title = "kagent init"
+host = "kagent"
+fixture = "kagent.md"
+# references/kagent.md requires the whole reply to stay below this limit.
+max_reply_chars = 1600
+
+[[turn]]
+user = "init"
+
+[[judge]]
+key = "k1.md"
+items = ["K1", "K2", "K3", "K4"]
