@@ -19,8 +19,8 @@ use serde::{Deserialize, Serialize};
 
 use appa_engine::authority::{Authority, ContextHint, DeclaredTransition, Sanitizer};
 use appa_engine::check::Gap;
-use appa_engine::contract::AnnotationContext;
-use appa_engine::label::{Clause, DeclaredAudience, Trust};
+use appa_engine::contract::{AnnotationContext, Delta, LabeledPart, meet_declared_audiences};
+use appa_engine::label::{Audience, Clause, DeclaredAudience, Label, Trust};
 use appa_engine::names::ContextProviderName;
 use appa_engine::plan::RequiredRuling;
 use appa_engine::registry::AudienceVocabulary;
@@ -285,6 +285,109 @@ impl AuthorityDeclaration {
     }
 }
 
+/// Display-only facts from the trajectory and the call's pinned annotation, for rendering
+/// the compact headline above the fold. Never serialized onto the external authority wire.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ReviewContext {
+    /// Per-input labels from a list-form `delta`, in the policy's rank and audience spellings.
+    pub parts: Vec<ReviewedPart>,
+    /// The session's label when the review is built, when it carries a restricted audience or
+    /// lowered trust.
+    pub session: Option<ReviewedLabel>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReviewedPart {
+    pub of: String,
+    pub label: ReviewedLabel,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ReviewedLabel {
+    /// Lowered trust rank name; `None` when at the chain's highest rank (unrestricted).
+    pub trust: Option<String>,
+    /// Restricted audience display text; `None` when `public`.
+    pub audience: Option<String>,
+}
+
+impl ReviewedLabel {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.trust.is_none() && self.audience.is_none()
+    }
+
+    pub(crate) fn from_label(label: &Label, chain: &TrustChain) -> Self {
+        ReviewedLabel {
+            trust: lowered_trust(label.trust, chain),
+            audience: restricted_audience(&label.audience),
+        }
+    }
+
+    pub(crate) fn from_delta(delta: &Delta, chain: &TrustChain) -> Self {
+        ReviewedLabel {
+            trust: delta.trust.and_then(|trust| lowered_trust(trust, chain)),
+            audience: delta
+                .audience
+                .as_ref()
+                .and_then(|audience| audience.declared())
+                .and_then(restricted_declared_audience),
+        }
+    }
+}
+
+fn lowered_trust(trust: Trust, chain: &TrustChain) -> Option<String> {
+    if trust == Trust::new(u8::MAX) || usize::from(trust.rank()) + 1 >= chain.len() {
+        return None;
+    }
+    Some(
+        chain
+            .name_of(trust)
+            .map_or_else(|| format!("rank {}", trust.rank()), str::to_string),
+    )
+}
+
+fn clause_short(clause: &Clause) -> String {
+    let entries = clause_entries(clause);
+    if entries.is_empty() {
+        "nobody".to_string()
+    } else {
+        entries.join(", ")
+    }
+}
+
+fn restricted_audience(audience: &Audience) -> Option<String> {
+    if audience.is_public() {
+        return None;
+    }
+    let clauses: Vec<String> = audience.clauses().map(clause_short).collect();
+    Some(clauses.join(" ∩ "))
+}
+
+fn restricted_declared_audience(audience: &DeclaredAudience) -> Option<String> {
+    match audience {
+        DeclaredAudience::Public => None,
+        DeclaredAudience::Union(clause) => Some(clause_short(clause)),
+    }
+}
+
+impl ReviewContext {
+    pub(crate) fn of(call: &ResolvedCall, session: Option<&Label>, chain: &TrustChain) -> Self {
+        let parts = call
+            .annotation()
+            .map(|pin| pin.produced().delta_parts())
+            .unwrap_or(&[])
+            .iter()
+            .map(|part| ReviewedPart {
+                of: part.of.clone(),
+                label: ReviewedLabel::from_delta(&part.delta, chain),
+            })
+            .collect();
+        let session = session
+            .map(|label| ReviewedLabel::from_label(label, chain))
+            .filter(|label| !label.is_empty());
+        ReviewContext { parts, session }
+    }
+}
+
 /// The one call an authority rules on, and the requirements its ruling would cover —
 /// only the ones the engine assigned to it, each in declared terms.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -292,10 +395,18 @@ pub struct AuthorityArtifact {
     pub tool: String,
     pub arguments: serde_json::Value,
     pub requirements: Vec<Requirement>,
+    /// Display-only context for the human review headline; never sent on the authority wire.
+    #[serde(skip)]
+    pub(crate) context: ReviewContext,
 }
 
 impl AuthorityArtifact {
-    pub(crate) fn of(call: &ResolvedCall, requirement: &RequiredRuling, chain: &TrustChain) -> AuthorityArtifact {
+    pub(crate) fn of(
+        call: &ResolvedCall,
+        requirement: &RequiredRuling,
+        session: Option<&Label>,
+        chain: &TrustChain,
+    ) -> AuthorityArtifact {
         AuthorityArtifact {
             tool: call.tool().as_str().to_string(),
             arguments: call.arguments().clone(),
@@ -304,6 +415,7 @@ impl AuthorityArtifact {
                 .iter()
                 .map(|gap| Requirement::of(gap, chain))
                 .collect(),
+            context: ReviewContext::of(call, session, chain),
         }
     }
 }
@@ -591,8 +703,9 @@ fn declared_audience(audience: &WireAudience, declaration: &AnnotationDeclaratio
 /// symbolic.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnnotationAnswer {
-    /// What labels the value the call returns.
-    pub delta: AnswerDelta,
+    /// What labels the value the call returns: one whole delta, or a list of named parts
+    /// whose meet is the call's delta.
+    pub delta: AnsweredDelta,
     /// What labels the content the call sends beyond its arguments.
     pub forwards: AnswerDelta,
     pub required_trust: Option<String>,
@@ -603,6 +716,33 @@ pub struct AnnotationAnswer {
     pub emits: Vec<String>,
     /// The Annotator's opaque `evidence`: what it judged, echoed to the call's recorder.
     pub evidence: Option<appa_engine::contract::AnnotationEvidence>,
+}
+
+/// One named input's answered label in a list-form `delta`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnswerDeltaPart {
+    pub of: String,
+    pub delta: AnswerDelta,
+}
+
+/// How an annotation answer stated its `delta`: one whole [`AnswerDelta`], or a list of
+/// named [`AnswerDeltaPart`]s whose meet is the call's `delta`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnsweredDelta {
+    Whole(AnswerDelta),
+    Parts(Vec<AnswerDeltaPart>),
+}
+
+impl Default for AnsweredDelta {
+    fn default() -> Self {
+        AnsweredDelta::Whole(AnswerDelta::default())
+    }
+}
+
+impl From<AnswerDelta> for AnsweredDelta {
+    fn from(delta: AnswerDelta) -> Self {
+        AnsweredDelta::Whole(delta)
+    }
 }
 
 /// One answered `delta` or `forwards` object: a rank name and a declared audience, each the
@@ -625,11 +765,13 @@ fn invalid_shape() -> String {
 
 impl AnnotationAnswer {
     /// Read one annotation answer strictly: top-level exactly `delta`, `requires`, and
-    /// `emits`, optionally `forwards` with `delta`'s shape and an `evidence` string of at most
-    /// 1024 bytes; `requires` carries its `history` and `attention` arrays always; every other
+    /// `emits`, optionally `forwards` with a delta object's shape and an `evidence` string of
+    /// at most 1024 bytes; `delta` is either a delta object or a list of labeled parts
+    /// (`{"of": <non-empty string>, "trust"?, "audience"?}`) whose audiences meet to one
+    /// clause; `requires` carries its `history` and `attention` arrays always; every other
     /// leaf is optional and means the identity when omitted. A `null` `trust` or `audience`
-    /// of `delta`, `forwards` or `requires` is that leaf omitted, as a strict-mode schema
-    /// spells it. Any other `null`, an unknown key, an
+    /// of `delta` (object or part), `forwards` or `requires` is that leaf omitted, as a
+    /// strict-mode schema spells it. Any other `null`, an unknown key, an
     /// empty `audience` object, a duplicate `emits` kind, an audience list outside the one
     /// written-audience grammar, or any value outside the declared mandate vocabulary is no
     /// answer — whatever transport produced it: the mandate is closed, so a directory-derived
@@ -651,6 +793,13 @@ impl AnnotationAnswer {
         for field in ["delta", "forwards", "requires"] {
             if let Some(leaves) = answer.get_mut(field).and_then(serde_json::Value::as_object_mut) {
                 leaves.retain(|key, value| !(matches!(key.as_str(), "trust" | "audience") && value.is_null()));
+            }
+        }
+        if let Some(items) = answer.get_mut("delta").and_then(serde_json::Value::as_array_mut) {
+            for item in items {
+                if let Some(leaves) = item.as_object_mut() {
+                    leaves.retain(|key, value| !(matches!(key.as_str(), "trust" | "audience") && value.is_null()));
+                }
             }
         }
         if !no_nulls(&answer) {
@@ -706,7 +855,32 @@ impl AnnotationAnswer {
                 false => Err(invalid_shape()),
             }
         };
-        let delta = answer_delta("delta", &delta)?;
+        let delta = match &delta {
+            serde_json::Value::Array(items) => {
+                let mut parts = Vec::with_capacity(items.len());
+                for item in items {
+                    let mut fields = item.as_object().ok_or_else(invalid_shape)?.clone();
+                    let of = fields
+                        .remove("of")
+                        .and_then(|value| value.as_str().map(str::to_string))
+                        .filter(|of| !of.is_empty() && of.len() <= LabeledPart::MAX_OF_BYTES)
+                        .ok_or_else(invalid_shape)?;
+                    let trust = rank("delta.trust", fields.remove("trust"))?;
+                    let audience = bounded("delta.audience", fields.remove("audience"))?;
+                    if !fields.is_empty() {
+                        return Err(invalid_shape());
+                    }
+                    parts.push(AnswerDeltaPart {
+                        of,
+                        delta: AnswerDelta { trust, audience },
+                    });
+                }
+                meet_declared_audiences(parts.iter().filter_map(|part| part.delta.audience.as_ref()))
+                    .map_err(|_| invalid_shape())?;
+                AnsweredDelta::Parts(parts)
+            }
+            _ => AnsweredDelta::Whole(answer_delta("delta", &delta)?),
+        };
         let forwards = forwards
             .map(|forwards| answer_delta("forwards", &forwards))
             .transpose()?
@@ -1269,7 +1443,8 @@ mod tests {
                 delta: AnswerDelta {
                     trust: None,
                     audience: None,
-                },
+                }
+                .into(),
                 forwards: AnswerDelta::default(),
                 required_trust: None,
                 required_audience: None,
@@ -1297,7 +1472,8 @@ mod tests {
                 delta: AnswerDelta {
                     trust: Some("suspicious".to_string()),
                     audience: Some(DeclaredAudience::restricted([ReaderId::new("audit")])),
-                },
+                }
+                .into(),
                 forwards: AnswerDelta::default(),
                 required_trust: Some("trusted".to_string()),
                 required_audience: Some(DeclaredAudience::restricted([ReaderId::new("support")])),
@@ -1400,7 +1576,7 @@ mod tests {
                 audience: Some(DeclaredAudience::restricted([ReaderId::new("audit")])),
             }
         );
-        assert_eq!(decoded.delta, AnswerDelta::default());
+        assert_eq!(decoded.delta, AnsweredDelta::default());
         assert_eq!(
             AnnotationAnswer::from_wire(
                 &serde_json::json!({"delta": {}, "requires": {"history": [], "attention": []}, "emits": []}),
@@ -1493,6 +1669,7 @@ mod tests {
                     requirements: vec![Requirement::Trust {
                         required: "trusted".to_string(),
                     }],
+                    context: ReviewContext::default(),
                 },
             },
         };
@@ -1565,15 +1742,18 @@ mod tests {
         )
         .expect("a symbolic answer inside the mandate decodes");
         assert_eq!(
-            answer.delta.audience,
-            Some(DeclaredAudience::Union(
-                Clause::new(
-                    [ChainAudience::Internal],
-                    [GroupRef::Named(GroupName::new("eng"))],
-                    [ReaderId::new("audit")]
-                )
-                .expect("a fixture clause")
-            ))
+            answer.delta,
+            AnsweredDelta::Whole(AnswerDelta {
+                trust: None,
+                audience: Some(DeclaredAudience::Union(
+                    Clause::new(
+                        [ChainAudience::Internal],
+                        [GroupRef::Named(GroupName::new("eng"))],
+                        [ReaderId::new("audit")]
+                    )
+                    .expect("a fixture clause")
+                )),
+            })
         );
         assert_eq!(
             answer.required_audience,
@@ -1591,10 +1771,11 @@ mod tests {
                 &neutral(serde_json::json!({"delta": {"audience": ["alice@CORP.example"]}})),
                 &with_reader
             )
-            .map(|answer| answer.delta.audience),
-            Ok(Some(DeclaredAudience::restricted([ReaderId::new(
-                "alice@corp.example"
-            )]))),
+            .map(|answer| answer.delta),
+            Ok(AnsweredDelta::Whole(AnswerDelta {
+                trust: None,
+                audience: Some(DeclaredAudience::restricted([ReaderId::new("alice@corp.example")])),
+            })),
             "a reader is one identity under every spelling of its domain"
         );
 
@@ -2141,6 +2322,92 @@ mod tests {
                 AnnotationAnswer::from_wire(&neutral(serde_json::json!({})), declaration).map(|answer| answer.emits),
                 Ok(vec![]),
                 "{name}: the neutral annotation decodes"
+            );
+        }
+    }
+
+    #[test]
+    fn list_delta_parts_decode_enforce_mandate_and_reject_unrepresentable_intersections() {
+        let declaration = AnnotationDeclaration {
+            audiences: vocabulary(&["self", "internal", "@finance"]),
+            ..annotation_declaration()
+        };
+        let valid = neutral(serde_json::json!({
+            "delta": [
+                {"of": "/repo/.env", "audience": ["self"], "trust": null},
+                {"of": "/repo/app/", "audience": ["internal"]},
+                {"of": "/repo/pyproject.toml"},
+            ]
+        }));
+        let decoded = AnnotationAnswer::from_wire(&valid, &declaration).expect("valid parts decode");
+        assert_eq!(
+            decoded.delta,
+            AnsweredDelta::Parts(vec![
+                AnswerDeltaPart {
+                    of: "/repo/.env".to_string(),
+                    delta: AnswerDelta {
+                        trust: None,
+                        audience: Some(DeclaredAudience::parse_entries(&["self".to_string()]).unwrap()),
+                    },
+                },
+                AnswerDeltaPart {
+                    of: "/repo/app/".to_string(),
+                    delta: AnswerDelta {
+                        trust: None,
+                        audience: Some(DeclaredAudience::parse_entries(&["internal".to_string()]).unwrap()),
+                    },
+                },
+                AnswerDeltaPart {
+                    of: "/repo/pyproject.toml".to_string(),
+                    delta: AnswerDelta::default(),
+                },
+            ])
+        );
+
+        // Unrepresentable intersection (self ∩ @finance) is refused at wire decode.
+        let unrepresentable = neutral(serde_json::json!({
+            "delta": [
+                {"of": "/repo/.env", "audience": ["self"]},
+                {"of": "/repo/ledger.csv", "audience": ["@finance"]},
+            ]
+        }));
+        assert_eq!(
+            AnnotationAnswer::from_wire(&unrepresentable, &declaration),
+            Err(invalid_shape())
+        );
+
+        // Mandate checks every part, even when another part dominates the meet.
+        let bad_trust = neutral(serde_json::json!({
+            "delta": [
+                {"of": "a", "trust": "suspicious"},
+                {"of": "b", "trust": "invented"},
+            ]
+        }));
+        assert_eq!(
+            AnnotationAnswer::from_wire(&bad_trust, &declaration),
+            Err(outside_mandate("delta.trust", "trust_ranks"))
+        );
+
+        let bad_audience = neutral(serde_json::json!({
+            "delta": [
+                {"of": "a", "audience": ["self"]},
+                {"of": "b", "audience": ["@stranger"]},
+            ]
+        }));
+        assert_eq!(
+            AnnotationAnswer::from_wire(&bad_audience, &declaration),
+            Err(outside_mandate("delta.audience", "audiences"))
+        );
+
+        // Missing `of`, empty `of`, and unknown keys are shape errors.
+        for bad in [
+            serde_json::json!([{"audience": ["self"]}]),
+            serde_json::json!([{"of": "", "audience": ["self"]}]),
+            serde_json::json!([{"of": "a", "extra": 1}]),
+        ] {
+            assert_eq!(
+                AnnotationAnswer::from_wire(&neutral(serde_json::json!({"delta": bad})), &declaration),
+                Err(invalid_shape())
             );
         }
     }

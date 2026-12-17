@@ -126,7 +126,7 @@ pub(crate) fn pin(registry: &Registry, call: &ResolvedCall) -> Result<PinnedAnno
     }
     let produced = ProducedAnnotation {
         evidence: None,
-        delta: Delta::NONE,
+        delta: Delta::NONE.into(),
         forwards: Delta::NONE,
         emits: EffectSet::default(),
         requires,

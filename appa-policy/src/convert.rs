@@ -237,7 +237,7 @@ impl RawAnnotationFallback {
             }
         })?;
         Ok(ProducedAnnotation {
-            delta,
+            delta: delta.into(),
             forwards,
             emits,
             requires,

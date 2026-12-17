@@ -2158,7 +2158,7 @@ mod tests {
             unpinned.digest(),
             ProducedAnnotation {
                 evidence: None,
-                delta: annotation.delta,
+                delta: annotation.delta.into(),
                 forwards: annotation.forwards,
                 emits: annotation.emits,
                 requires: annotation.requires,
@@ -2337,7 +2337,7 @@ mod tests {
             unpinned.digest(),
             ProducedAnnotation {
                 evidence: None,
-                delta: pinned.delta,
+                delta: pinned.delta.into(),
                 forwards: pinned.forwards,
                 emits: pinned.emits,
                 requires: pinned.requires,

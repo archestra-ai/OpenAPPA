@@ -1195,7 +1195,7 @@ mod tests {
             "declaration": { "trust_ranks": ["suspicious", "trusted"], "audiences": ["self"] },
         });
         let answer = crate::annotate::annotate(&config, &request).unwrap();
-        assert_eq!(answer["answer"]["delta"]["audience"], json!(["self"]));
+        assert_eq!(answer["answer"]["delta"][0]["audience"], json!(["self"]));
 
         // Past the mounts a cache may take, it stays closed to a call that does not declare it.
         let mut locked = Locked::open(&config.store).unwrap();

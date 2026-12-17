@@ -616,7 +616,7 @@ async fn a_replay_keeps_each_calls_annotation_from_the_revision_that_recorded_it
                             pin.annotator()
                                 .expect("the dispatch pin came from an annotator")
                                 .as_str(),
-                            pin.produced().delta.trust,
+                            pin.produced().delta().trust,
                         ))
                     }
                     _ => None,

@@ -2242,7 +2242,7 @@ mod tests {
             call.digest(),
             crate::contract::ProducedAnnotation {
                 evidence: None,
-                delta: crate::contract::Delta::NONE,
+                delta: crate::contract::Delta::NONE.into(),
                 forwards: crate::contract::Delta::NONE,
                 emits: EffectSet::default(),
                 requires: crate::contract::Requires::default(),
@@ -2278,7 +2278,8 @@ mod tests {
                     delta: crate::contract::Delta {
                         trust: Some(Trust::new(rank)),
                         audience: None,
-                    },
+                    }
+                    .into(),
                     forwards: crate::contract::Delta::NONE,
                     emits: EffectSet::default(),
                     requires: crate::contract::Requires::default(),

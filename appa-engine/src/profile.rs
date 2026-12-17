@@ -414,7 +414,7 @@ fn identity_document_from_registry(registry: &Registry) -> serde_json::Value {
             }
             if let Some(fallback) = on_no_answer {
                 rendered["on_no_answer"] = serde_json::json!({
-                    "delta": fallback.delta,
+                    "delta": fallback.delta(),
                     "forwards": fallback.forwards,
                     "emits": fallback.emits,
                     "requires": {
@@ -1439,7 +1439,7 @@ mod tests {
             };
             *on_no_answer = Some(crate::contract::ProducedAnnotation {
                 evidence: None,
-                delta: Delta::NONE,
+                delta: Delta::NONE.into(),
                 forwards,
                 emits: EffectSet::default(),
                 requires: Requires {

@@ -2225,23 +2225,23 @@ fn check_fallback(
     if fallback.requires.attention_marks().is_empty() {
         return Err(LoadError::FallbackWithoutAttention { tool: tool.to_string() });
     }
-    check_rank(chain, fallback.delta.trust, || {
-        format!("tool {tool} on_no_answer delta")
-    })?;
+    for delta in fallback.delta.deltas() {
+        check_rank(chain, delta.trust, || format!("tool {tool} on_no_answer delta"))?;
+        match delta.audience.as_ref() {
+            Some(DeltaAudience::Static(declared)) => {
+                direct.extend(check_declared(audience, declared, || {
+                    format!("tool {tool} on_no_answer delta")
+                })?);
+            }
+            Some(DeltaAudience::Selector(_)) => {
+                return Err(LoadError::FallbackPlaceholder { tool: tool.to_string() });
+            }
+            None => {}
+        }
+    }
     check_rank(chain, fallback.requires.trust_floor(), || {
         format!("tool {tool} on_no_answer trust floor")
     })?;
-    match fallback.delta.audience.as_ref() {
-        Some(DeltaAudience::Static(declared)) => {
-            direct.extend(check_declared(audience, declared, || {
-                format!("tool {tool} on_no_answer delta")
-            })?);
-        }
-        Some(DeltaAudience::Selector(_)) => {
-            return Err(LoadError::FallbackPlaceholder { tool: tool.to_string() });
-        }
-        None => {}
-    }
     check_rank(chain, fallback.forwards.trust, || {
         format!("tool {tool} on_no_answer forwards")
     })?;
@@ -2451,16 +2451,24 @@ fn configured_audience_vocabulary(
     );
     vocabulary.add_audience(&profile.starting_label().audience);
     for declaration in &config.tools {
-        let (delta, forwards, audience_requirements) = match declaration {
-            ToolDeclaration::Declared(tool) => (&tool.delta, &tool.forwards, &tool.requires.label.audience),
+        let (deltas, forwards, audience_requirements): (
+            Vec<&crate::contract::Delta>,
+            &crate::contract::Delta,
+            &Vec<AudienceRequirement>,
+        ) = match declaration {
+            ToolDeclaration::Declared(tool) => (vec![&tool.delta], &tool.forwards, &tool.requires.label.audience),
             ToolDeclaration::Annotated {
                 on_no_answer: Some(fallback),
                 ..
-            } => (&fallback.delta, &fallback.forwards, &fallback.requires.label.audience),
+            } => (
+                fallback.delta.deltas().collect(),
+                &fallback.forwards,
+                &fallback.requires.label.audience,
+            ),
             ToolDeclaration::Annotated { on_no_answer: None, .. } => continue,
         };
         // A placeholder names no audience until a call does; the omitted bound stays static.
-        for delta in [delta, forwards] {
+        for delta in deltas.into_iter().chain(std::iter::once(forwards)) {
             if let Some(DeltaAudience::Static(audience)) = &delta.audience {
                 vocabulary.add_declared(audience);
             }
@@ -4730,7 +4738,7 @@ mod tests {
     fn produced_fallback(delta: Delta, emits: EffectSet, requires: Requires) -> crate::contract::ProducedAnnotation {
         crate::contract::ProducedAnnotation {
             evidence: None,
-            delta,
+            delta: delta.into(),
             forwards: Delta::NONE,
             emits,
             requires,

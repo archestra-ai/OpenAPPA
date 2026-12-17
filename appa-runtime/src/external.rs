@@ -1116,6 +1116,7 @@ mod tests {
                     tool: "send_message".to_string(),
                     arguments,
                     requirements: vec![],
+                    context: crate::consult::ReviewContext::default(),
                 },
             },
         }

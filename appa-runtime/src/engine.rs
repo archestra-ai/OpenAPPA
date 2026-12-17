@@ -2455,7 +2455,7 @@ impl RuntimeEngine {
             presentation,
             prior,
         );
-        let review = self.pending_reviews(block, &offers);
+        let review = self.pending_reviews(block, views, &offers);
         let outcomes = block_outcomes(block);
         Feedback {
             text: rendered.text,
@@ -2513,7 +2513,8 @@ impl RuntimeEngine {
     /// The reviews the offered plans would raise: for each plan element that consults an
     /// authority, the consult artifact rendered as the person reads it. Built here, at the
     /// block, so a harness with its own review channel can show it before the execution.
-    fn pending_reviews(&self, block: &CoreBlocked, offers: &[(OfferId, PlanId)]) -> Vec<PendingReview> {
+    fn pending_reviews(&self, block: &CoreBlocked, views: &Views, offers: &[(OfferId, PlanId)]) -> Vec<PendingReview> {
+        let session = views.current_label();
         let mut reviews = Vec::new();
         for plan in &block.block.plans {
             let RemedyPlan::Executable(plan) = plan else {
@@ -2522,7 +2523,7 @@ impl RuntimeEngine {
             let Some((offer, _)) = offers.iter().find(|(_, planned)| *planned == plan.id) else {
                 continue;
             };
-            reviews.extend(self.reviews_of(offer, &block.call, &plan.required));
+            reviews.extend(self.reviews_of(offer, &block.call, &plan.required, Some(&session)));
         }
         reviews
     }
@@ -2539,20 +2540,29 @@ impl RuntimeEngine {
         let Some(engine_offer) = parse_offer(offer) else {
             return Vec::new();
         };
+        let session = view.views(trajectory).map(|views| views.current_label());
         match self.engine.offer_consults(view, trajectory, &engine_offer) {
-            Ok(OfferConsult::Authorities { call, required }) => self.reviews_of(offer, &call, &required),
+            Ok(OfferConsult::Authorities { call, required }) => {
+                self.reviews_of(offer, &call, &required, session.as_ref())
+            }
             _ => Vec::new(),
         }
     }
 
-    fn reviews_of(&self, offer: &OfferId, call: &ResolvedCall, required: &[RequiredRuling]) -> Vec<PendingReview> {
+    fn reviews_of(
+        &self,
+        offer: &OfferId,
+        call: &ResolvedCall,
+        required: &[RequiredRuling],
+        session: Option<&Label>,
+    ) -> Vec<PendingReview> {
         let registry = self.engine.registry();
         let chain = registry.trust_chain();
         required
             .iter()
             .filter_map(|requirement| {
                 let declaration = AuthorityDeclaration::of(registry.authority(&requirement.authority)?, chain);
-                let artifact = AuthorityArtifact::of(call, requirement, chain);
+                let artifact = AuthorityArtifact::of(call, requirement, session, chain);
                 Some(PendingReview {
                     offer: offer.clone(),
                     authority: requirement.authority.as_str().to_string(),
@@ -2840,6 +2850,7 @@ impl RuntimeEngine {
     ) -> AuthorityOutcome {
         let registry = self.engine.registry();
         let chain = registry.trust_chain();
+        let session = views.current_label();
         let mut approvals = Vec::new();
         let mut requests = Vec::new();
         let mut abstained = None;
@@ -2853,10 +2864,10 @@ impl RuntimeEngine {
                     requests.push(ExternalRequest::Authority {
                         authority: name,
                         declaration: AuthorityDeclaration::of(registered, chain),
-                        artifact: AuthorityArtifact::of(call, requirement, chain),
+                        artifact: AuthorityArtifact::of(call, requirement, Some(&session), chain),
                         review: AuthorityReview {
                             tool: call.tool().clone(),
-                            trajectory_label: views.current_label(),
+                            trajectory_label: session.clone(),
                         },
                     });
                 }
@@ -3854,9 +3865,24 @@ impl RuntimeEngine {
             trust: answered.trust.as_deref().map(rank),
             audience: answered.audience.clone().map(DeltaAudience::Static),
         };
+        let produced_delta = match &answer.delta {
+            crate::consult::AnsweredDelta::Whole(answered) => {
+                appa_engine::contract::ProducedDelta::whole(delta(answered))
+            }
+            crate::consult::AnsweredDelta::Parts(parts) => appa_engine::contract::ProducedDelta::parts(
+                parts
+                    .iter()
+                    .map(|part| appa_engine::contract::LabeledPart {
+                        of: part.of.clone(),
+                        delta: delta(&part.delta),
+                    })
+                    .collect(),
+            )
+            .expect("a decoded annotation answer's parts meet to one delta"),
+        };
         ProducedAnnotation {
             evidence: answer.evidence.clone(),
-            delta: delta(&answer.delta),
+            delta: produced_delta,
             forwards: delta(&answer.forwards),
             emits: EffectSet::new(answer.emits.iter().map(|kind| EffectKind::new(kind.as_str())))
                 .expect("a decoded annotation answer holds no duplicate effect"),
@@ -6861,7 +6887,8 @@ mod tests {
             delta: AnswerDelta {
                 trust: Some("trusted".to_string()),
                 audience: Some(DeclaredAudience::Public),
-            },
+            }
+            .into(),
             forwards: AnswerDelta::default(),
             required_trust: None,
             required_audience: None,
@@ -6915,7 +6942,8 @@ mod tests {
                 delta: AnswerDelta {
                     trust: Some("suspicious".to_string()),
                     audience: None,
-                },
+                }
+                .into(),
                 forwards: AnswerDelta::default(),
                 required_trust: None,
                 required_audience: None,
@@ -7033,7 +7061,8 @@ mod tests {
             delta: AnswerDelta {
                 trust: Some("suspicious".to_string()),
                 audience: Some(DeclaredAudience::Public),
-            },
+            }
+            .into(),
             forwards: AnswerDelta::default(),
             required_trust: Some("trusted".to_string()),
             required_audience: Some(DeclaredAudience::restricted([ReaderId::new("support")])),
@@ -7058,9 +7087,9 @@ mod tests {
         assert_eq!(pin.annotator(), Some(&AnnotatorName::new("classifier")));
         assert_eq!(pin.call(), &call.digest(), "the pin binds the exact call it answered");
         let produced = pin.produced();
-        assert_eq!(produced.delta.trust, Some(Trust::new(0)));
+        assert_eq!(produced.delta().trust, Some(Trust::new(0)));
         assert_eq!(
-            produced.delta.audience,
+            produced.delta().audience,
             Some(DeltaAudience::Static(DeclaredAudience::Public))
         );
         assert_eq!(produced.requires.label.trust_floor, Some(Trust::new(1)));
