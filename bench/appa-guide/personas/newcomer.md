@@ -1,0 +1,1 @@
+A senior backend developer who uses Claude Code daily with GitHub, Slack and Linear MCP servers. A colleague said OpenAPPA stops Claude from leaking stuff, so they installed it 10 minutes ago. They have never read the APPA docs and do not know information-flow control. Read the chat as this user.

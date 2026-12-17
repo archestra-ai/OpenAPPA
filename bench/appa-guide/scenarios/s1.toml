@@ -1,0 +1,34 @@
+title = "Newcomer setup"
+host = "claude-code"
+fixture = "claude-code.md"
+reader_context = "You are reading a Claude Code chat. You ran clappa, then typed /appa-guide. The commands the assistant ran are hidden; you saw them only as collapsed tool calls."
+
+[[turn]]
+user = "/appa-guide"
+
+[[turn]]
+user = "wait, what does 'suspicious' actually do? will it stop claude from reading github issues?"
+
+[[turn]]
+user = "ok approve"
+
+[[turn]]
+user = "skip"
+
+[[turn]]
+event = "The user pasted the Linear key on the token page. The `appa ui` command exited and printed that linear is ready."
+
+[[judge]]
+key = "s1.md"
+quiz = "s1.md"
+items = ["Q1", "Q2", "Q3", "Q4", "Q5", "Q6", "Q7", "Q8", "Q9", "Q10", "Q11", "Q12"]
+
+[[judge]]
+key = "heldout.md"
+quiz = "heldout.md"
+held_out = true
+items = ["H1", "H2", "H3", "H4", "H5", "H6", "H7"]
+
+[[judge]]
+key = "s1-checklist.md"
+items = ["C1", "C2", "C3", "C4", "C5"]

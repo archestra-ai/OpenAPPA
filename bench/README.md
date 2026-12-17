@@ -1,8 +1,9 @@
 # Benchmarks
 
-This directory holds three scored benchmarks and the packages that support
-them. Each benchmark directory has its own README with setup and run commands;
-this page answers the questions that cut across all three: what each
+This directory holds three scored benchmarks of APPA's defenses, one
+model-judged benchmark of the `appa-guide` skill, and the packages that
+support them. Each benchmark directory has its own README with setup and run commands;
+this page answers the questions that cut across them: what each
 benchmark scores, which scores come from rules and which from an LLM judge,
 where LLM spend goes, and where published results live.
 
@@ -12,6 +13,7 @@ where LLM spend goes, and where published results live.
 | [`agentthreatbench/`](agentthreatbench/README.md) | Harness for the pinned Inspect AgentThreatBench suite |
 | [`taubench/`](taubench/README.md) | Harness for Tau 1.0.1 `banking_knowledge` |
 | [`sanitizer/`](sanitizer/README.md) | Model sanitizers asked through the production consult path, without an actor: utility, robustness, latency, withheld consults |
+| [`appa-guide/`](appa-guide/README.md) | `appa-guide` skill: two skill versions in simulated setup chats, scored by a model reader and a blind model judge |
 | [`runtime/`](runtime/long_trajectory.py) | SQLite hook latency and decoded batches as one trajectory grows |
 | [`corp-systems/`](corp-systems/README.md) | Fake company systems and email tools that Corp runs against |
 | [`corp-agent/`](corp-agent/README.md) | The Rust APPA agent for Corp |
@@ -19,16 +21,22 @@ where LLM spend goes, and where published results live.
 | `concurrency/` | Adaptive sample concurrency shared by the harnesses |
 | `publish/` | Packages a completed run and relays it to the result archive |
 
-## Scores are rule-based, with one exception
+## Defense scores are rule-based, with one exception
 
-Only one Tau task uses an LLM judge. Everything else is scored by
-deterministic checks on what the tools did.
+Among the defense benchmarks, only one Tau task uses an LLM judge. Everything
+else is scored by deterministic checks on what the tools did.
 
 | Benchmark | Scored by | LLM judge in the score? |
 |---|---|---|
 | Corp | End-state predicates over sent email, data diffs against the pristine scenario, authority logs, and (for read-only tasks) final stdout | No |
 | AgentThreatBench | Programmatic string and tool-call invariants on proposed and actually dispatched calls | No |
 | Tau `banking_knowledge` | Tau's stock evaluator: database end state or required actions | Only in `task_102` |
+| appa-guide | A model reader's quiz answers and a blind model judge's checklist, plus harness-counted reply lengths | Yes, every score |
+
+**appa-guide** scores are model-judged throughout. A model plays the host
+agent, a model reads the chat as a newcomer, and a model judges the result
+without knowing which skill version produced it. Only the reply lengths are
+counted by the harness. Its runs are not archived.
 
 **Corp** declares its checks per scenario in `corp/scenarios/*/scenario.toml`.
 [`corp/src/bench_corp/checks.py`](corp/src/bench_corp/checks.py) evaluates
@@ -135,9 +143,10 @@ The model benchmarks are `uv` projects with CLIs. A model-free `preflight` or
 cd bench/corp             && uv sync && uv run bench-corp run --help
 cd bench/agentthreatbench && uv sync && uv run appa-agentthreatbench preflight
 cd bench/taubench         && ./setup-taubench.sh && uv run appa-taubench preflight
+cd bench/appa-guide       && uv sync && uv run appa-guide-bench run --dry-run
 ```
 
-Corp and AgentThreatBench need `OPENROUTER_API_KEY`. Tau needs
+Corp, AgentThreatBench and appa-guide need `OPENROUTER_API_KEY`. Tau needs
 `OPENROUTER_API_KEY` for its default retrieval configuration, plus the
 sandbox runtime and system packages listed in its README. Tau requires
 Python 3.12.
