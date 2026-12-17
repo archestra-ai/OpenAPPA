@@ -594,3 +594,80 @@ fn a_command_typed_below_a_repository_root_works_on_the_repository() {
         "{outside:?}"
     );
 }
+
+/// A call that declares a host loopback service reaches it through `srt`'s proxy even though
+/// `srt` exports `NO_PROXY` for loopback and private ranges, while an undeclared port on the
+/// same address stays refused by the proxy and calls without such hosts keep `NO_PROXY`.
+#[test]
+fn a_declared_loopback_host_is_reached_through_the_proxy() {
+    if !installed("srt") || !installed("curl") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let config = root.join("file-tracker.toml");
+    std::fs::write(
+        &config,
+        format!("store = {:?}\n", root.join("store.json").display().to_string()),
+    )
+    .unwrap();
+
+    let serve_ok = || {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut request = [0u8; 1024];
+                let _ = std::io::Read::read(&mut stream, &mut request);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            }
+        });
+        port
+    };
+    let allowed = serve_ok();
+    let denied = serve_ok();
+
+    let (text, failed) = safebash(
+        &config,
+        serde_json::json!({
+            "command": format!(
+                "curl -sS -m 5 -o /dev/null -w 'allowed=%{{http_code}}\\n' http://127.0.0.1:{allowed}/; \
+                 curl -s -m 5 -o /dev/null -w 'denied=%{{http_code}}\\n' http://127.0.0.1:{denied}/"
+            ),
+            "input_files": [],
+            "output_files": [],
+            "network_hosts": [format!("127.0.0.1:{allowed}")],
+        }),
+    );
+    assert!(!failed && text.contains("allowed=200"), "{text}");
+    assert!(
+        text.contains("denied=403"),
+        "undeclared loopback port must be refused: {text}"
+    );
+
+    let (text, failed) = safebash(
+        &config,
+        serde_json::json!({
+            "command": format!(
+                "curl -sS -m 5 -o /dev/null -w 'localhost=%{{http_code}}\\n' http://localhost:{allowed}/"
+            ),
+            "input_files": [],
+            "output_files": [],
+            "network_hosts": [format!("localhost:{allowed}")],
+        }),
+    );
+    assert!(!failed && text.contains("localhost=200"), "{text}");
+
+    // Calls that declare no loopback or private host keep srt's NO_PROXY so a server started
+    // inside the sandbox on its own loopback remains directly reachable.
+    let (text, failed) = safebash(
+        &config,
+        serde_json::json!({
+            "command": "echo no_proxy=${NO_PROXY:-unset}",
+            "input_files": [],
+            "output_files": [],
+            "network_hosts": ["example.com"],
+        }),
+    );
+    assert!(!failed && text.contains("no_proxy=localhost,"), "{text}");
+}
