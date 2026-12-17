@@ -399,7 +399,7 @@ fn refused_hook(runtime: &Runtime, root: &TrajectoryId, event: &HookEvent, error
     let (kind, tool) = hook_shape(event);
     let (status, decision) = match (event, error.missing_fact()) {
         (HookEvent::ToolCall { .. }, Some(fact)) => {
-            let decision = missing_call(&fact);
+            let decision = missing_call(&fact, error.refusal_arguments());
             runtime.record(Some(root), fact.event());
             (200, decision)
         }
@@ -1671,7 +1671,7 @@ enum Refusal {
 
 fn fold(error: EventError, refusal: Refusal) -> HookDecision {
     match (error.missing_fact(), error.is_operational(), refusal) {
-        (Some(fact), _, Refusal::Deny) => missing_call(&fact),
+        (Some(fact), _, Refusal::Deny) => missing_call(&fact, error.refusal_arguments()),
         (Some(fact), _, Refusal::Block) => missing_return(fact.retry()),
         (_, true, _) => refuse(error),
         (_, false, Refusal::Deny) => deny(error.to_string()),
@@ -1699,8 +1699,8 @@ fn deny_call(feedback: String, outcomes: Outcomes) -> HookDecision {
     }
 }
 
-fn missing_call(fact: &crate::events::Unobtained) -> HookDecision {
-    deny_call(unchecked_call(fact), Outcomes::MissingFact(fact.retry()))
+fn missing_call(fact: &crate::events::Unobtained, arguments: &[String]) -> HookDecision {
+    deny_call(unchecked_call(fact, arguments), Outcomes::MissingFact(fact.retry()))
 }
 
 /// A return blocked on a fact not obtained, in the one text a return reads.

@@ -1753,6 +1753,18 @@ mod tests {
         assert_eq!(wire.retry, None);
         assert_eq!(round_trip(&denied), denied);
 
+        let revise = HookDecision::DenyCall {
+            feedback: "revise".to_string(),
+            offers: Vec::new(),
+            review: Vec::new(),
+            outcomes: Some(Outcomes::MissingFact(RetryHint::Revise)),
+        };
+        let json = serde_json::to_value(WireDecision::of(&revise)).expect("serializes");
+        assert_eq!(json["outcomes"], serde_json::json!(["missing_fact"]));
+        assert_eq!(json["deciding"], "missing_fact");
+        assert_eq!(json["retry"], "revise");
+        assert_eq!(round_trip(&revise), revise);
+
         let missing = HookDecision::DenyCall {
             feedback: "no".to_string(),
             offers: Vec::new(),

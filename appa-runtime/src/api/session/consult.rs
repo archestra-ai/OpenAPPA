@@ -255,6 +255,7 @@ impl Session {
                             call: *call,
                             reason: reason.diagnostic(),
                             class: (&reason).into(),
+                            arguments: reason.refusal_arguments().to_vec(),
                             context,
                         }
                     }

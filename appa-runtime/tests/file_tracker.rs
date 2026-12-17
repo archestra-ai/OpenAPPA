@@ -342,17 +342,24 @@ async fn the_file_tracker_battery_routes_file_tools_and_bash_to_the_tracker_and_
         assert!(cause.gaps.iter().any(Gap::is_blocked), "{tool}: {cause:?}");
     }
     // Claude Code without `clappa`'s preload sends Bash without the three lists: nothing the
-    // call could be confined to, so the file-tracker gives no annotation and it does not run.
+    // call could be confined to, so the file-tracker refuses with `revise` naming the lists.
     let undeclared = propose(
         &runtime,
         "s",
         call("host/claude-code/Bash", serde_json::json!({ "command": "cat .env" })),
     )
     .await;
-    assert_eq!(
-        missing_fact(&undeclared),
-        Some(RetryHint::AfterRepair),
-        "{undeclared:?}"
+    assert_eq!(missing_fact(&undeclared), Some(RetryHint::Revise), "{undeclared:?}");
+    let HookDecision::DenyCall { feedback, .. } = &undeclared else {
+        panic!("undeclared Bash is denied: {undeclared:?}");
+    };
+    assert!(
+        feedback.contains("input_files, output_files, network_hosts"),
+        "expected missing lists in feedback: {feedback}"
+    );
+    assert!(
+        !feedback.contains("names no"),
+        "raw annotator stderr must never reach the model: {feedback}"
     );
 
     // With the lists, a Bash call is a SafeBash call: its result carries its inputs' label,
@@ -599,4 +606,96 @@ async fn a_declared_container_socket_narrows_the_session_and_an_agent_socket_doe
     );
     run(&runtime, "s", reaching(&docker), "ok").await;
     assert_eq!(audience(&runtime, "s"), "self");
+}
+
+/// SafeBash calls with missing or invalid declarations receive a typed `revise` refusal that
+/// names only the offending argument(s) without leaking file-tracker stderr; a call blocked by
+/// an unsettled file reservation receives `later`.
+#[tokio::test(flavor = "multi_thread")]
+async fn safebash_missing_lists_relative_paths_and_reservations_return_typed_refusals() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let store = root.join("file-tracker.json");
+    let tracker_config = root.join("file-tracker.toml");
+    std::fs::write(
+        &tracker_config,
+        format!("store = {:?}\nsettle_wait_ms = 50\n", store.display().to_string()),
+    )
+    .unwrap();
+    let config_path = root.join("appa.toml");
+    std::fs::write(&config_path, policy(&tracker_config)).unwrap();
+    let runtime = Arc::new(Runtime::open(Config::load(&config_path).unwrap(), root.join("appa.db"), None).unwrap());
+    start(&runtime, "s").await;
+
+    // Missing only `network_hosts`: names `network_hosts`, never raw stderr.
+    let no_hosts = propose(
+        &runtime,
+        "s",
+        call(
+            "mcp/file-tracker/SafeBash",
+            serde_json::json!({ "command": "cargo test", "input_files": [root], "output_files": [] }),
+        ),
+    )
+    .await;
+    assert_eq!(missing_fact(&no_hosts), Some(RetryHint::Revise), "{no_hosts:?}");
+    let HookDecision::DenyCall { feedback, .. } = &no_hosts else {
+        panic!("expected deny: {no_hosts:?}");
+    };
+    assert!(feedback.contains("Declare or fix network_hosts"), "{feedback}");
+    assert!(!feedback.contains("input_files"), "{feedback}");
+    assert!(!feedback.contains("names no"), "{feedback}");
+
+    // Relative path in `input_files`: names `input_files`, never raw stderr.
+    let relative = propose(
+        &runtime,
+        "s",
+        call(
+            "mcp/file-tracker/SafeBash",
+            serde_json::json!({
+                "command": "cargo test",
+                "input_files": ["src"],
+                "output_files": [],
+                "network_hosts": [],
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(missing_fact(&relative), Some(RetryHint::Revise), "{relative:?}");
+    let HookDecision::DenyCall { feedback, .. } = &relative else {
+        panic!("expected deny: {relative:?}");
+    };
+    assert!(feedback.contains("Declare or fix input_files"), "{feedback}");
+    assert!(!feedback.contains("not an absolute path"), "{feedback}");
+
+    // An unsettled write reserves the file; a second session proposing a write to it gets `later`.
+    let target = root.join("out.txt");
+    let first = propose(
+        &runtime,
+        "s",
+        call("host/claude-code/Write", serde_json::json!({ "file_path": target })),
+    )
+    .await;
+    assert_eq!(first, HookDecision::AllowCall { spawn: None });
+
+    start(&runtime, "t").await;
+    let contested = propose(
+        &runtime,
+        "t",
+        call(
+            "mcp/file-tracker/SafeBash",
+            serde_json::json!({
+                "command": "echo hi > out.txt",
+                "input_files": [],
+                "output_files": [target],
+                "network_hosts": [],
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(missing_fact(&contested), Some(RetryHint::Later), "{contested:?}");
+    let HookDecision::DenyCall { feedback, .. } = &contested else {
+        panic!("expected deny: {contested:?}");
+    };
+    assert!(feedback.contains("make the same call again later"), "{feedback}");
+    assert!(!feedback.contains("reserved by a call"), "{feedback}");
 }

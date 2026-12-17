@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::config::{Config, PathRule, Role};
 use crate::label::{Label, Ranks};
-use crate::paths::{Named, covers, named, tree};
+use crate::paths::{Named, PathError, covers, named, tree};
 use crate::store::{History, Locked, Reservation, Store, digest_lines, now, stamp, version};
 
 /// What the consult declares the answer may use.
@@ -23,18 +23,61 @@ struct Mandate {
     audiences: Vec<String>,
 }
 
-pub fn annotate(config: &Config, request: &Value) -> Result<Value, String> {
+/// Why an annotation consult produced no annotation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnnotateError {
+    /// The call's own arguments must change before the file-tracker can annotate it.
+    Revise { arguments: Vec<String>, message: String },
+    /// A path is temporarily reserved by an unsettled call; proposing again later may succeed.
+    Later(String),
+    /// A policy, store, or configuration fault that retrying the call cannot fix.
+    Fault(String),
+}
+
+impl AnnotateError {
+    pub fn message(&self) -> &str {
+        match self {
+            AnnotateError::Revise { message, .. } | AnnotateError::Later(message) | AnnotateError::Fault(message) => {
+                message
+            }
+        }
+    }
+}
+
+impl From<PathError> for AnnotateError {
+    fn from(error: PathError) -> AnnotateError {
+        match error {
+            PathError::Arguments { fields, message } => AnnotateError::Revise {
+                arguments: fields,
+                message,
+            },
+            PathError::Fault(message) => AnnotateError::Fault(message),
+        }
+    }
+}
+
+impl From<String> for AnnotateError {
+    fn from(message: String) -> AnnotateError {
+        AnnotateError::Fault(message)
+    }
+}
+
+pub fn annotate(config: &Config, request: &Value) -> Result<Value, AnnotateError> {
     if request["kind"] != "annotation" {
-        return Err("the file-tracker answers annotation consults only".to_string());
+        return Err(AnnotateError::Fault(
+            "the file-tracker answers annotation consults only".to_string(),
+        ));
     }
     let call = &request["artifact"]["args"];
-    let tool = call["name"]
-        .as_str()
-        .ok_or("the consult carries the complete call: declare the file-tracker annotator without inputs")?;
+    let tool = call["name"].as_str().ok_or_else(|| {
+        AnnotateError::Fault(
+            "the consult carries the complete call: declare the file-tracker annotator without inputs".to_string(),
+        )
+    })?;
     let arguments = &call["arguments"];
     let role = config
         .role(tool)
-        .ok_or_else(|| format!("the file-tracker serves no tool {tool}"))?;
+        .ok_or_else(|| AnnotateError::Fault(format!("the file-tracker serves no tool {tool}")))?;
     let named = named(role, arguments)?;
     let strings = |field: &str| -> Vec<String> {
         request["declaration"][field]
@@ -63,10 +106,10 @@ pub fn annotate(config: &Config, request: &Value) -> Result<Value, String> {
         {
             None => break locked,
             Some(path) if Instant::now() >= deadline => {
-                return Err(format!(
+                return Err(AnnotateError::Later(format!(
                     "{} is reserved by a call whose records have not settled; propose this call again",
                     path.display()
-                ));
+                )));
             }
             Some(_) => {
                 drop(locked);
@@ -103,7 +146,20 @@ pub fn annotate(config: &Config, request: &Value) -> Result<Value, String> {
                         met.meet(&recorded.label, &store.ranks)
                     })
             }
-            false => file_label(config, &mut locked.store, path, &named.reads)?,
+            false => file_label(config, &mut locked.store, path, &named.reads).map_err(|message| {
+                let field = match role.role {
+                    Role::Run if named.directories.contains(path) => Some("output_files"),
+                    Role::Run => Some("input_files"),
+                    Role::Read | Role::Write | Role::Edit => role.path.as_deref(),
+                };
+                match field {
+                    Some(field) => AnnotateError::Revise {
+                        arguments: vec![field.to_string()],
+                        message,
+                    },
+                    None => AnnotateError::Fault(message),
+                }
+            })?,
         };
         inputs = inputs.meet(&label, &locked.store.ranks);
         parts.push((part_name(path), label));
@@ -132,7 +188,13 @@ pub fn annotate(config: &Config, request: &Value) -> Result<Value, String> {
     let mut written = named.writes.clone();
     let mut trees = std::collections::BTreeMap::new();
     for directory in &named.directories {
-        let entries = tree(directory)?;
+        let entries = tree(directory).map_err(|message| match caches.contains(&directory) {
+            true => AnnotateError::Fault(message),
+            false => AnnotateError::Revise {
+                arguments: vec!["output_files".to_string()],
+                message,
+            },
+        })?;
         // No path rule applies in a toolchain or a download cache.
         if !covered(directory) {
             let kept = guarded(config, &entries, &named.writes);
@@ -812,5 +874,98 @@ mod tests {
             ])
         );
         assert_eq!(answer["answer"]["forwards"], json!({ "audience": ["self"] }));
+    }
+
+    #[test]
+    fn annotate_distinguishes_revise_later_and_fault_refusals() {
+        let dir = std::env::temp_dir().join(format!("appa-ft-refusal-{}-{}", std::process::id(), now()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("file-tracker.json");
+        let config_path = dir.join("file-tracker.toml");
+        std::fs::write(
+            &config_path,
+            format!("store = {:?}\nsettle_wait_ms = 50\n", store.display().to_string()),
+        )
+        .unwrap();
+        let config = Config::load(Some(&config_path)).unwrap();
+        let request = |tool: &str, arguments: Value| {
+            json!({
+                "kind": "annotation",
+                "declaration": { "trust_ranks": ["suspicious", "trusted"], "audiences": ["self", "internal"] },
+                "artifact": { "args": { "name": tool, "arguments": arguments } }
+            })
+        };
+
+        // Omitting all three lists names all three in one Revise refusal.
+        let missing_all = annotate(
+            &config,
+            &request("mcp/file-tracker/SafeBash", json!({ "command": "cargo test" })),
+        )
+        .expect_err("missing lists refuse");
+        assert!(
+            matches!(
+                &missing_all,
+                AnnotateError::Revise { arguments, .. }
+                    if arguments == &["input_files", "output_files", "network_hosts"]
+            ),
+            "{missing_all:?}"
+        );
+
+        // Omitting only network_hosts names network_hosts alone.
+        let missing_hosts = annotate(
+            &config,
+            &request(
+                "mcp/file-tracker/SafeBash",
+                json!({ "command": "cargo test", "input_files": [dir], "output_files": [] }),
+            ),
+        )
+        .expect_err("missing network_hosts refuses");
+        assert!(
+            matches!(
+                &missing_hosts,
+                AnnotateError::Revise { arguments, .. } if arguments == &["network_hosts"]
+            ),
+            "{missing_hosts:?}"
+        );
+
+        // A relative path in input_files names input_files.
+        let relative = annotate(
+            &config,
+            &request(
+                "mcp/file-tracker/SafeBash",
+                json!({ "command": "cargo test", "input_files": ["src"], "output_files": [], "network_hosts": [] }),
+            ),
+        )
+        .expect_err("relative path refuses");
+        assert!(
+            matches!(
+                &relative,
+                AnnotateError::Revise { arguments, .. } if arguments == &["input_files"]
+            ),
+            "{relative:?}"
+        );
+
+        // A file held by an unsettled reservation returns Later rather than Fault or Revise.
+        let target = std::fs::canonicalize(&dir).unwrap().join("busy.txt");
+        let first = annotate(
+            &config,
+            &request("host/claude-code/Write", json!({ "file_path": target })),
+        );
+        assert!(first.is_ok(), "{first:?}");
+        let reserved = annotate(
+            &config,
+            &request(
+                "mcp/file-tracker/SafeBash",
+                json!({ "command": "cat busy.txt", "input_files": [], "output_files": [target], "network_hosts": [] }),
+            ),
+        )
+        .expect_err("reserved file refuses");
+        assert!(matches!(reserved, AnnotateError::Later(_)), "{reserved:?}");
+
+        // An unserved tool is a deployment Fault, not an argument error.
+        let unserved = annotate(&config, &request("mcp/other/Tool", json!({}))).expect_err("unserved tool refuses");
+        assert!(matches!(unserved, AnnotateError::Fault(_)), "{unserved:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

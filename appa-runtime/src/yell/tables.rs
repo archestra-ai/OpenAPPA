@@ -927,6 +927,11 @@ static NON_SUCCESS: Table = Table {
     entries: &[("status", NUMBER)],
 };
 
+static REFUSED: Table = Table {
+    name: "NoAnswerClass::Refused",
+    entries: &[("retry", Rule::Keep)],
+};
+
 static NO_ANSWER_CLASS: Table = Table {
     name: "NoAnswerClass",
     entries: &[
@@ -934,6 +939,7 @@ static NO_ANSWER_CLASS: Table = Table {
         ("unreachable", Rule::Keep),
         ("dismissed", Rule::Keep),
         ("non_success", Rule::Table(&NON_SUCCESS)),
+        ("refused", Rule::Table(&REFUSED)),
         ("timeout", Rule::Keep),
         ("saturated", Rule::Keep),
         ("transport", Rule::Keep),
@@ -1177,6 +1183,12 @@ mod tests {
                 ExternalRole::Annotator,
                 // The one no-answer class carrying a payload of its own.
                 ExternalOutcome::NoAnswer(NoAnswerClass::NonSuccess { status: 502 }),
+            ),
+            external(
+                ExternalRole::Annotator,
+                ExternalOutcome::NoAnswer(NoAnswerClass::Refused {
+                    retry: appa_runtime_api::RetryHint::Revise,
+                }),
             ),
             external(
                 ExternalRole::AudienceSource,

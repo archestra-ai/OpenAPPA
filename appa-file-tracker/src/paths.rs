@@ -131,16 +131,43 @@ fn temporary(written: &str) -> bool {
     })
 }
 
-pub fn named(role: &ToolRole, arguments: &serde_json::Value) -> Result<Named, String> {
-    let one = || -> Result<PathBuf, String> {
+/// Why a call's declared paths or hosts could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathError {
+    /// The call's own arguments are missing or invalid for these argument names.
+    Arguments { fields: Vec<String>, message: String },
+    /// A configuration fault outside the call's arguments.
+    Fault(String),
+}
+
+impl std::fmt::Display for PathError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PathError::Arguments { message, .. } | PathError::Fault(message) => f.write_str(message),
+        }
+    }
+}
+
+impl From<PathError> for String {
+    fn from(error: PathError) -> String {
+        error.to_string()
+    }
+}
+
+pub fn named(role: &ToolRole, arguments: &serde_json::Value) -> Result<Named, PathError> {
+    let one = || -> Result<PathBuf, PathError> {
         let field = role
             .path
             .as_deref()
-            .ok_or_else(|| format!("{} names no path argument", role.name))?;
-        let written = arguments[field]
-            .as_str()
-            .ok_or_else(|| format!("{} carries no {field} string", role.name))?;
-        resolve(written)
+            .ok_or_else(|| PathError::Fault(format!("{} names no path argument", role.name)))?;
+        let written = arguments[field].as_str().ok_or_else(|| PathError::Arguments {
+            fields: vec![field.to_string()],
+            message: format!("{} carries no {field} string", role.name),
+        })?;
+        resolve(written).map_err(|message| PathError::Arguments {
+            fields: vec![field.to_string()],
+            message,
+        })
     };
     let list = |field: &str| -> Result<Vec<String>, String> {
         match &arguments[field] {
@@ -177,30 +204,83 @@ pub fn named(role: &ToolRole, arguments: &serde_json::Value) -> Result<Named, St
             }
         }
         Role::Run => {
-            let mut hosts: Vec<String> = list("network_hosts")?.iter().map(|host| host.to_lowercase()).collect();
-            hosts.sort();
-            hosts.dedup();
-            // An input that is not there is read as nothing: a probe such as `test -f` names
-            // what may be absent.
-            let mut reads: Vec<PathBuf> = list("input_files")?
-                .iter()
-                .map(|path| resolve(path))
-                .filter(|path| path.as_ref().map_or(true, |path| path.symlink_metadata().is_ok()))
-                .collect::<Result<_, _>>()?;
+            // Inspect all three lists before returning so a call missing more than one
+            // learns every argument it must declare or fix in one round.
+            let mut bad_fields: Vec<String> = Vec::new();
+            let mut messages: Vec<String> = Vec::new();
+            let mut note = |field: &str, message: String| {
+                if !bad_fields.iter().any(|seen| seen == field) {
+                    bad_fields.push(field.to_string());
+                }
+                messages.push(message);
+            };
+
+            let mut reads = Vec::new();
+            match list("input_files") {
+                Ok(items) => {
+                    for item in items {
+                        match resolve(&item) {
+                            Ok(path) => {
+                                // An input that is not there is read as nothing: a probe such as `test -f`
+                                // names what may be absent.
+                                if path.symlink_metadata().is_ok() {
+                                    reads.push(path);
+                                }
+                            }
+                            Err(message) => {
+                                note("input_files", message);
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(message) => note("input_files", message),
+            }
+
             let mut writes = Vec::new();
             let mut directories = Vec::new();
-            // An output that exists is read as well: a command that rewrites a file, as
-            // `npm install` does `package.json`, reads what it held, and its label counts.
-            for written in list("output_files")? {
-                let path = resolve(&written)?;
-                if written.ends_with('/') || path.is_dir() {
-                    directories.push(path.clone());
-                    reads.push(path.clone());
-                } else if path.symlink_metadata().is_ok() {
-                    reads.push(path.clone());
+            match list("output_files") {
+                Ok(items) => {
+                    // An output that exists is read as well: a command that rewrites a file, as
+                    // `npm install` does `package.json`, reads what it held, and its label counts.
+                    for written in items {
+                        match resolve(&written) {
+                            Ok(path) => {
+                                if written.ends_with('/') || path.is_dir() {
+                                    directories.push(path.clone());
+                                    reads.push(path.clone());
+                                } else if path.symlink_metadata().is_ok() {
+                                    reads.push(path.clone());
+                                }
+                                writes.push(path);
+                            }
+                            Err(message) => {
+                                note("output_files", message);
+                                break;
+                            }
+                        }
+                    }
                 }
-                writes.push(path);
+                Err(message) => note("output_files", message),
             }
+
+            let mut hosts: Vec<String> = match list("network_hosts") {
+                Ok(items) => items.iter().map(|host| host.to_lowercase()).collect(),
+                Err(message) => {
+                    note("network_hosts", message);
+                    Vec::new()
+                }
+            };
+
+            if !bad_fields.is_empty() {
+                return Err(PathError::Arguments {
+                    fields: bad_fields,
+                    message: messages.join("; "),
+                });
+            }
+
+            hosts.sort();
+            hosts.dedup();
             // A call that reaches a package registry writes that package manager's download
             // cache, which it need not declare. It reads the cache as every call does, as a
             // toolchain without what recorded writes labeled there, so the cache is no input.

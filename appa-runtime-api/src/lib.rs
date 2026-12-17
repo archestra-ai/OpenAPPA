@@ -751,6 +751,8 @@ impl From<Remedy> for Outcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RetryHint {
+    /// The call's own arguments must change before the fact can be obtained.
+    Revise,
     /// The fault may be transient: the same call proposed later may obtain it.
     Later,
     /// An operator must repair the deployment before the fact can be obtained.

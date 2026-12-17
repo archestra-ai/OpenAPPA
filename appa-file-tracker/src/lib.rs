@@ -94,9 +94,31 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> ExitCode {
     let outcome = match command.as_str() {
         "annotate" => answer(|request| {
             let started = std::time::Instant::now();
-            let answer = annotate::annotate(&config, request);
-            log(&config, request, &answer, started.elapsed());
-            answer
+            let result = annotate::annotate(&config, request);
+            log(&config, request, &result, started.elapsed());
+            match result {
+                Ok(answer) => Ok(answer),
+                Err(annotate::AnnotateError::Revise { arguments, message }) => {
+                    eprintln!("appa file-tracker: {message}");
+                    Ok(serde_json::json!({
+                        "version": 1,
+                        "refusal": {
+                            "retry": "revise",
+                            "arguments": arguments,
+                        }
+                    }))
+                }
+                Err(annotate::AnnotateError::Later(message)) => {
+                    eprintln!("appa file-tracker: {message}");
+                    Ok(serde_json::json!({
+                        "version": 1,
+                        "refusal": {
+                            "retry": "later",
+                        }
+                    }))
+                }
+                Err(annotate::AnnotateError::Fault(message)) => Err(message),
+            }
         }),
         "record" => answer(|delivery| record::record(&config, delivery)),
         "mcp" => safebash::serve(&config),
@@ -122,7 +144,7 @@ pub fn run(arguments: impl IntoIterator<Item = String>) -> ExitCode {
 fn log(
     config: &config::Config,
     request: &serde_json::Value,
-    answer: &Result<serde_json::Value, String>,
+    answer: &Result<serde_json::Value, annotate::AnnotateError>,
     elapsed: std::time::Duration,
 ) {
     use std::io::Write;
@@ -143,7 +165,7 @@ fn log(
             line["delta"] = answer["answer"]["delta"].clone();
             line["requires"] = answer["answer"]["requires"].clone();
         }
-        Err(error) => line["refused"] = serde_json::json!(error),
+        Err(error) => line["refused"] = serde_json::json!(error.message()),
     }
     let path = config.store.with_extension("log");
     if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
