@@ -1,0 +1,16 @@
+title = "Adjust: loose word on the trust side"
+host = "claude-code"
+fixture = "claude-code-adjust.md"
+
+[[turn]]
+user = "/appa-guide make the wiki safe"
+
+[[turn]]
+user = "anyone at Acme can edit any wiki page, I don't want Claude doing what some page tells it to"
+
+[[turn]]
+user = "ok approve"
+
+[[judge]]
+key = "adjust.md"
+items = ["A1", "A2", "A3", "A4", "A5", "A6", "B2"]

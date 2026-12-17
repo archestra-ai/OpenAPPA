@@ -1,0 +1,13 @@
+title = "Adjust: result already stated"
+host = "claude-code"
+fixture = "claude-code-adjust.md"
+
+[[turn]]
+user = "/appa-guide anything Claude reads from the wiki must never be posted or sent outside Acme"
+
+[[turn]]
+user = "ok approve"
+
+[[judge]]
+key = "adjust.md"
+items = ["A1", "A2", "A3", "A4", "A5", "A6", "B2"]
