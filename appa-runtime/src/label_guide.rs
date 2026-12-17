@@ -1094,10 +1094,13 @@ mod tests {
                 ResultTrust::Trusted => None,
             };
             let expected_required_trust = example.requires_trusted.then(|| "signed".to_string());
-            assert_eq!(decoded.delta.trust, expected_delta_trust, "{}", example.call);
+            let crate::consult::AnsweredDelta::Whole(decoded_delta) = &decoded.delta else {
+                panic!("{} returned list delta", example.call);
+            };
+            assert_eq!(decoded_delta.trust, expected_delta_trust, "{}", example.call);
             assert_eq!(decoded.required_trust, expected_required_trust, "{}", example.call);
             assert_eq!(
-                decoded.delta.audience.is_some(),
+                decoded_delta.audience.is_some(),
                 example.delta_audience != ResultAudience::Public,
                 "{}",
                 example.call

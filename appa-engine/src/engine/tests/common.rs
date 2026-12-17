@@ -38,7 +38,7 @@ pub(super) fn pinned_for(
         bound_to.digest(),
         crate::contract::ProducedAnnotation {
             evidence: None,
-            delta: produced.delta,
+            delta: produced.delta.into(),
             forwards: produced.forwards,
             emits: produced.emits,
             requires: produced.requires,

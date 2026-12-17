@@ -790,7 +790,7 @@ mod tests {
                 unpinned.digest(),
                 crate::contract::ProducedAnnotation {
                     evidence: None,
-                    delta: low.clone(),
+                    delta: low.clone().into(),
                     forwards: Delta::NONE,
                     emits: EffectSet::default(),
                     requires: Default::default(),
