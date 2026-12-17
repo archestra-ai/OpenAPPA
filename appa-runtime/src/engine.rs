@@ -258,6 +258,7 @@ pub enum ExternalEvidence {
         call: appa_engine::value::CanonicalDigest,
         reason: String,
         class: crate::events::NoAnswerClass,
+        arguments: Vec<String>,
         context: AnnotationContext,
     },
     AudienceSource {
@@ -710,6 +711,7 @@ pub enum EngineRefusal {
         annotator: String,
         reason: String,
         no_answer: Option<crate::events::NoAnswerClass>,
+        arguments: Vec<String>,
     },
     /// A detached value body could not be resolved to text.
     #[error("detached value body at seq {} fact {}", .at.seq, .at.fact)]
@@ -3593,6 +3595,7 @@ impl RuntimeEngine {
                 annotator: annotator.as_str().to_string(),
                 reason,
                 no_answer: None,
+                arguments: Vec::new(),
             })
         })
     }
@@ -3667,11 +3670,12 @@ impl RuntimeEngine {
                 call,
                 reason,
                 class,
+                arguments,
                 context,
-            } if answered_by == annotator.as_str() && *call == digest => Some((reason, *class, context)),
+            } if answered_by == annotator.as_str() && *call == digest => Some((reason, *class, arguments, context)),
             _ => None,
         });
-        if let Some((reason, class, context)) = no_answer {
+        if let Some((reason, class, arguments, context)) = no_answer {
             return match declaration.on_no_answer() {
                 Some(fallback) => {
                     Ok(PinnedAnnotation::no_answer_fallback(digest, fallback.clone()).with_context(context.clone()))
@@ -3680,6 +3684,7 @@ impl RuntimeEngine {
                     annotator: annotator.as_str().to_string(),
                     reason: reason.clone(),
                     no_answer: Some(class),
+                    arguments: arguments.clone(),
                 })),
             };
         }
@@ -4420,9 +4425,10 @@ fn sanitizer_unobtained(
 
 /// What asking again can do for a fact whose consult failed for `reason`.
 pub(crate) fn retry_hint(reason: crate::events::NoAnswerClass) -> RetryHint {
-    match reason.is_transient() {
-        true => RetryHint::Later,
-        false => RetryHint::AfterRepair,
+    match reason {
+        crate::events::NoAnswerClass::Refused { retry } => retry,
+        other if other.is_transient() => RetryHint::Later,
+        _ => RetryHint::AfterRepair,
     }
 }
 
@@ -4482,7 +4488,7 @@ impl UnresolvedAudience<'_> {
             UnresolvedAudience::Denied { .. } => EngineDecision::deliver(Next::ModelResponse {
                 invocations: Vec::new(),
                 feedback: vec![Feedback {
-                    text: unchecked_call(&fact),
+                    text: unchecked_call(&fact, &[]),
                     outcomes: missing,
                     offers: Vec::new(),
                     display: None,
@@ -4579,7 +4585,7 @@ impl ValueKind {
 /// step. Without them a model retries what only a repair fixes, or gives up on what a retry
 /// would fix. An audience source's class and hint follow which members its lookups met,
 /// directory data the model has not seen, so its text depends on its name alone.
-pub(crate) fn unchecked_call(fact: &Unobtained) -> String {
+pub(crate) fn unchecked_call(fact: &Unobtained, arguments: &[String]) -> String {
     let source = match fact {
         Unobtained::Annotator { name, class } => format!("annotator {name} gave no answer ({class})"),
         Unobtained::AudienceSource { name, .. } => {
@@ -4597,9 +4603,13 @@ pub(crate) fn unchecked_call(fact: &Unobtained) -> String {
         Unobtained::SessionBusy => "the session record stayed busy with other writes".to_string(),
     };
     let next = match fact.retry() {
-        RetryHint::Later => "This can be temporary: make the same call again later.",
+        RetryHint::Revise if !arguments.is_empty() => {
+            format!("Declare or fix {}, then make the call again.", arguments.join(", "))
+        }
+        RetryHint::Revise => "Revise the call's arguments, then make the call again.".to_string(),
+        RetryHint::Later => "This can be temporary: make the same call again later.".to_string(),
         RetryHint::AfterRepair => {
-            "The deployment needs fixing, and making the call again will not help until it is fixed."
+            "The deployment needs fixing, and making the call again will not help until it is fixed.".to_string()
         }
     };
     format!("[appa] this call was not checked: {source}. {next}")
@@ -6376,6 +6386,56 @@ mod tests {
                 name: "hr".to_string(),
                 class: NoAnswerClass::Unregistered,
             })
+        );
+    }
+
+    #[test]
+    fn unchecked_call_renders_typed_refusal_hints_and_arguments() {
+        use super::unchecked_call;
+        use crate::events::{NoAnswerClass, Unobtained};
+
+        let revise = Unobtained::Annotator {
+            name: "file-tracker".to_string(),
+            class: NoAnswerClass::Refused {
+                retry: RetryHint::Revise,
+            },
+        };
+        assert_eq!(revise.retry(), RetryHint::Revise);
+        assert_eq!(
+            unchecked_call(&revise, &["network_hosts".to_string()]),
+            "[appa] this call was not checked: annotator file-tracker gave no answer (refused retry=revise). \
+             Declare or fix network_hosts, then make the call again."
+        );
+        assert_eq!(
+            unchecked_call(&revise, &[]),
+            "[appa] this call was not checked: annotator file-tracker gave no answer (refused retry=revise). \
+             Revise the call's arguments, then make the call again."
+        );
+
+        let later = Unobtained::Annotator {
+            name: "file-tracker".to_string(),
+            class: NoAnswerClass::Refused {
+                retry: RetryHint::Later,
+            },
+        };
+        assert_eq!(later.retry(), RetryHint::Later);
+        assert_eq!(
+            unchecked_call(&later, &[]),
+            "[appa] this call was not checked: annotator file-tracker gave no answer (refused retry=later). \
+             This can be temporary: make the same call again later."
+        );
+
+        let repair = Unobtained::Annotator {
+            name: "file-tracker".to_string(),
+            class: NoAnswerClass::Refused {
+                retry: RetryHint::AfterRepair,
+            },
+        };
+        assert_eq!(repair.retry(), RetryHint::AfterRepair);
+        assert_eq!(
+            unchecked_call(&repair, &[]),
+            "[appa] this call was not checked: annotator file-tracker gave no answer (refused retry=after_repair). \
+             The deployment needs fixing, and making the call again will not help until it is fixed."
         );
     }
 

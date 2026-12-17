@@ -325,7 +325,7 @@ impl ToolCallDecision {
     /// proposal exit classifies it; `None` for any other error.
     pub(crate) fn missing_fact(error: &EventError) -> Option<ToolCallDecision> {
         error.missing_fact().map(|fact| ToolCallDecision::Deny {
-            feedback: crate::engine::unchecked_call(&fact),
+            feedback: crate::engine::unchecked_call(&fact, error.refusal_arguments()),
             outcomes: appa_runtime_api::Outcomes::MissingFact(fact.retry()),
             offers: Vec::new(),
             display: Vec::new(),
@@ -869,6 +869,8 @@ pub(crate) enum EventError {
         /// Why the external Annotator gave no answer; `None` when the runtime refused an
         /// answer it had.
         no_answer: Option<NoAnswerClass>,
+        /// Validated argument names carried by a typed `revise` refusal.
+        arguments: Vec<String>,
     },
     #[error("tool {tool} is not declared in this policy and no wildcard covers it; the call is refused before it runs")]
     UndeclaredTool { tool: String },
@@ -887,7 +889,7 @@ pub(crate) enum EventError {
 }
 
 impl EventError {
-    fn annotation(annotator: String, reason: String, no_answer: Option<NoAnswerClass>) -> Self {
+    fn annotation(annotator: String, reason: String, no_answer: Option<NoAnswerClass>, arguments: Vec<String>) -> Self {
         let next_action = if annotator == "claude-code.undeclared-tool" {
             "; this tool has no exact policy contract; run /appa-guide to write rules for this tool"
         } else {
@@ -898,6 +900,15 @@ impl EventError {
             reason,
             next_action,
             no_answer,
+            arguments,
+        }
+    }
+
+    /// Validated argument names carried by a typed `revise` annotator refusal, if any.
+    pub(crate) fn refusal_arguments(&self) -> &[String] {
+        match self {
+            EventError::AnnotationRefused { arguments, .. } => arguments,
+            _ => &[],
         }
     }
 
@@ -1053,7 +1064,8 @@ impl From<EngineRefusal> for EventError {
                 annotator,
                 reason,
                 no_answer,
-            } => EventError::annotation(annotator, reason, no_answer),
+                arguments,
+            } => EventError::annotation(annotator, reason, no_answer, arguments),
             EngineRefusal::BodyDetached { at, .. } => {
                 EventError::UntrustedLog(format!("detached value body at seq {} fact {}", at.seq, at.fact))
             }
