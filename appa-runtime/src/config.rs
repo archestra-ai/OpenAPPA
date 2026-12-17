@@ -1,8 +1,69 @@
 //! Configuration: one immutable `appa.toml` with the policy and the
 //! external bindings. The harness adapter is a CLI flag on the
 //! binary, not configuration.
+//!
+//! # Composition laws
+//!
+//! A root config lists policy files under `include`; each included file is a *fragment*.
+//! [`Config::load`] composes every fragment under the root into one document, the policy
+//! file the deployment stores. A host composes batteries it holds in memory by the same
+//! rules ([`Config::hosted_composed`], [`Config::hosted_included`]). `Composition` applies
+//! laws 3 to 8; the property tests in `composition_laws` check them.
+//!
+//! **Order**
+//!
+//! 1. Fragments compose in `include` order. A glob entry such as `mcp/*.toml` composes its
+//!    matches in file-name order at its own place in the list, and skips a file that another
+//!    entry names alone. An entry for the base of a battery that declares targets composes
+//!    the target's policy first, then the base (`target_policies`). A file composes once:
+//!    a second entry that reaches it is refused.
+//! 2. Include order decides only the order of the composed declarations: tool rules match
+//!    root first, then each fragment's in composition order, and the order is part of the
+//!    deployment's identity. No other outcome of composition depends on include order:
+//!    which declarations are replaced, which bindings stay, which sanitizers and
+//!    confinements are left out, and the set of `confined_results`.
+//!
+//! **Replacement**
+//!
+//! 3. A root `[[policy.annotator]]` or `[[policy.sanitizer]]` replaces one included
+//!    declaration with the same name. A second included declaration with that name is
+//!    refused at composition ([`ConfigError::DuplicateComponent`]), so composition never
+//!    silently chooses between two fragments.
+//! 4. An included binding of a component the root declares is dropped when the root binds
+//!    the component or its declaration names a builtin. Otherwise the binding stays and
+//!    binds the root's declaration. This reads only the root, so it holds whichever
+//!    fragment declares the component and whichever binds it, in any order.
+//!
+//! **Leaving out unbound sanitizers**
+//!
+//! 5. Composition leaves out a sanitizer name, with every declaration of it, when all of
+//!    these hold: the root does not declare it, no declaration of it names a builtin, it is
+//!    not `attest-schema`, and the composed `[externals.sanitizers]` does not bind it. Leaving
+//!    one out only removes remedies; it never permits a flow.
+//! 6. An included `confined_results` entry is dropped when all of these hold: the root does
+//!    not confine the tool itself, a left-out or replaced output sanitizer reaches it
+//!    through the rules for the tool in the fragments that confine it, and no remaining
+//!    output sanitizer reaches it through any composed rule for the tool. So composition never
+//!    drops a confinement that a remaining sanitizer reaches, whether the root declares it,
+//!    a builtin implements it or the deployment binds it, and never drops one a fragment
+//!    keeps for its own sake, such as withholding a result with effects.
+//! 7. A sanitizer reaches a result as in the engine's
+//!    [`Scope::covers`](appa_engine::authority::Scope::covers): with no tags, or
+//!    `tags = []`, it reaches every result; with tags, it reaches a result when a rule for
+//!    the tool shares one of them. A rule for the tool is one with its name, with or
+//!    without an argument selector, an `mcp/*/` rule for its tool name, or the wildcard
+//!    where neither of those is a bare contract. `attest-schema` runs on a child's return,
+//!    never on a tool result, so it reaches no confined result.
+//! 8. Composition keeps every sanitizer binding, including one no composed declaration
+//!    names. Opening treats such a binding as idle: it is not validated and starts no
+//!    backend. A binding of `attest-schema` is never idle, and opening refuses it.
+//!
+//! Law 7 reads the tool rules before `[aliases.tool]` lowering, so a canonical `tool/…`
+//! rule does not reach the client tool it lowers to.
 
 pub mod aliases;
+#[cfg(test)]
+mod composition_laws;
 pub mod edit;
 pub mod tool_aliases;
 
@@ -2249,9 +2310,6 @@ struct Composition {
     replaced_components: std::collections::BTreeSet<(String, String)>,
     origins: BTreeMap<String, PathBuf>,
     tool_maps: Vec<(tool_aliases::MapOrigin, tool_aliases::ToolMaps)>,
-    /// The included Sanitizers that name no builtin: each runs only where the deployment
-    /// binds it, and is left out of the composed policy where nothing does.
-    included_sanitizers: std::collections::BTreeSet<String>,
     /// The root's own `confined_results`, which composition never drops.
     root_confined: std::collections::BTreeSet<String>,
     /// Each result an included fragment confines, with the tags of the fragment's rules for
@@ -2317,7 +2375,6 @@ impl Composition {
             replaced_components: std::collections::BTreeSet::new(),
             origins: BTreeMap::new(),
             tool_maps: Vec::new(),
-            included_sanitizers: std::collections::BTreeSet::new(),
             root_confined,
             included_confined: BTreeMap::new(),
         })
@@ -2411,8 +2468,7 @@ impl Composition {
                 // matcher. The root may replace one included default so a deployment can own
                 // its trusted hint, mandate, and model builtin without editing a battery. A
                 // second included declaration with that name is refused here instead of
-                // silently choosing between two batteries; kept, an unbound one would be left
-                // out by name together with the root's own declaration.
+                // silently choosing between two batteries.
                 let mut repeated = None;
                 declarations.retain(|declaration| {
                     let Some(name) = declaration_name(declaration) else {
@@ -2438,17 +2494,6 @@ impl Composition {
                         name,
                     });
                 }
-            }
-            if field == "sanitizer" {
-                self.included_sanitizers.extend(
-                    declarations
-                        .iter()
-                        .filter(|declaration| declaration.get("builtin").is_none())
-                        .filter_map(declaration_name)
-                        // The engine applies `attest-schema` itself; it takes no binding.
-                        .filter(|name| *name != SanitizerName::ATTEST_SCHEMA)
-                        .map(str::to_owned),
-                );
             }
             let Some(destination) = root_policy
                 .entry(field.clone())
@@ -2547,7 +2592,7 @@ impl Composition {
         let mut document = self.document;
         leave_out_unbound_included_sanitizers(
             &mut document,
-            &self.included_sanitizers,
+            &self.root_components,
             &self.replaced_sanitizers,
             &self.root_confined,
             &self.included_confined,
@@ -2709,13 +2754,12 @@ fn compose_included_confinement(
 /// removes it: that is the deployment's to say, by binding it under `[externals.sanitizers]`
 /// or by re-declaring it. One nothing binds is left out of the composed policy, so no plan
 /// offers a consult that cannot answer, and the deployment decides as it would without the
-/// Sanitizer. Leaving one out only removes remedies; it never permits a flow. An included
-/// confinement a left-out output Sanitizer could reach (untagged, or sharing a tag with the
-/// fragment's rule for the tool) goes with it, unless a remaining one reaches it too. The
-/// root's own Sanitizers and confinements are its declarations and are never left out.
+/// Sanitizer. An included confinement a left-out output Sanitizer was there for goes with
+/// it, unless a remaining one reaches it. Laws 5 to 8 of the [module's composition
+/// laws](self#composition-laws) state exactly what stays.
 fn leave_out_unbound_included_sanitizers(
     document: &mut toml::Value,
-    included_sanitizers: &std::collections::BTreeSet<String>,
+    root_components: &std::collections::BTreeSet<(String, String)>,
     replaced_sanitizers: &[toml::Value],
     root_confined: &std::collections::BTreeSet<String>,
     included_confined: &BTreeMap<String, std::collections::BTreeSet<String>>,
@@ -2729,11 +2773,34 @@ fn leave_out_unbound_included_sanitizers(
     let Some(policy) = document.get_mut("policy").and_then(toml::Value::as_table_mut) else {
         return;
     };
+    // A name stays while any of its declarations must: the root declares it, one names its
+    // builtin, the engine applies it itself (`attest-schema`), or the deployment binds it.
+    // Every declaration of a kept name stays, so two of one name reach duplicate validation.
+    let kept_names: std::collections::BTreeSet<String> = root_components
+        .iter()
+        .filter(|(field, _)| field == "sanitizer")
+        .map(|(_, name)| name.clone())
+        .chain(bound)
+        .chain([SanitizerName::ATTEST_SCHEMA.to_owned()])
+        .chain(
+            policy
+                .get("sanitizer")
+                .and_then(toml::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|declaration| declaration.get("builtin").is_some())
+                .filter_map(declaration_name)
+                .map(str::to_owned),
+        )
+        .collect();
+    // The scope of an output Sanitizer that can run on a confined result. `attest-schema`
+    // runs only on a child's return, never on a confined tool result.
     let scope = |declaration: &toml::Value| -> Option<Option<Vec<String>>> {
-        let on_output = declaration
-            .get("on")
-            .and_then(toml::Value::as_array)
-            .is_some_and(|on| on.iter().any(|stage| stage.as_str() == Some("tool_output")));
+        let on_output = declaration_name(declaration) != Some(SanitizerName::ATTEST_SCHEMA)
+            && declaration
+                .get("on")
+                .and_then(toml::Value::as_array)
+                .is_some_and(|on| on.iter().any(|stage| stage.as_str() == Some("tool_output")));
         // An empty tag list is unscoped, as in the engine's `Scope::covers`.
         on_output.then(|| {
             declaration
@@ -2752,7 +2819,7 @@ fn leave_out_unbound_included_sanitizers(
             let Some(name) = declaration_name(declaration) else {
                 return true;
             };
-            let kept = !included_sanitizers.contains(name) || bound.contains(name);
+            let kept = kept_names.contains(name);
             if !kept {
                 tracing::info!(
                     sanitizer = name,
@@ -2762,27 +2829,29 @@ fn leave_out_unbound_included_sanitizers(
             }
             kept
         });
-        // `attest-schema` runs only on a child's return, never on a confined tool result.
-        kept_scopes.extend(
-            sanitizers
-                .iter()
-                .filter(|declaration| declaration_name(declaration) != Some(SanitizerName::ATTEST_SCHEMA))
-                .filter_map(scope),
-        );
+        kept_scopes.extend(sanitizers.iter().filter_map(scope));
     }
-    let reaches = |scopes: &[Option<Vec<String>>], tool: &str| {
-        let tags = included_confined.get(tool);
-        scopes.iter().any(|scope| match (scope, tags) {
-            (None, _) => true,
-            (Some(scope), Some(tags)) => scope.iter().any(|tag| tags.contains(tag)),
-            (Some(_), None) => false,
+    let reaches = |scopes: &[Option<Vec<String>>], tags: &std::collections::BTreeSet<String>| {
+        scopes.iter().any(|scope| match scope {
+            None => true,
+            Some(scope) => scope.iter().any(|tag| tags.contains(tag)),
         })
     };
+    let rules = policy
+        .get("tool")
+        .and_then(toml::Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
     // Only a confinement a left-out Sanitizer was there for goes with it; one a battery
-    // keeps for its own sake, such as withholding a result with effects, stays.
-    let reached = |tool: &str| {
-        !included_confined.contains_key(tool) || !reaches(&left_out_scopes, tool) || reaches(&kept_scopes, tool)
-    };
+    // keeps for its own sake, such as withholding a result with effects, stays. What it was
+    // there for reads the including fragments' own rules for the tool; whether a remaining
+    // Sanitizer reaches it reads every composed rule, as the engine's coverage check does.
+    let released: std::collections::BTreeSet<String> = included_confined
+        .iter()
+        .filter(|(tool, own)| {
+            reaches(&left_out_scopes, own) && !reaches(&kept_scopes, &composed_rule_tags(rules, tool))
+        })
+        .map(|(tool, _)| tool.clone())
+        .collect();
     if let Some(confined) = policy
         .get_mut("deployment")
         .and_then(|deployment| deployment.get_mut("confined_results"))
@@ -2791,9 +2860,44 @@ fn leave_out_unbound_included_sanitizers(
         confined.retain(|entry| {
             entry
                 .as_str()
-                .is_none_or(|tool| root_confined.contains(tool) || reached(tool))
+                .is_none_or(|tool| root_confined.contains(tool) || !released.contains(tool))
         });
     }
+}
+
+/// The tags of every composed rule the engine reads as a variant of calls to `tool`: a rule
+/// for the tool with or without an argument selector, an `mcp/*/` rule for its tool name,
+/// and the wildcard where none of those is a bare contract.
+fn composed_rule_tags(rules: &[toml::Value], tool: &str) -> std::collections::BTreeSet<String> {
+    let covers = |bare: &str| {
+        bare == tool
+            || bare.strip_prefix("mcp/*/").is_some_and(|leaf| {
+                tool.strip_prefix("mcp/")
+                    .and_then(|rest| rest.split_once('/'))
+                    .is_some_and(|(_, name)| name == leaf)
+            })
+    };
+    let variants: Vec<(&toml::Value, bool)> = rules
+        .iter()
+        .filter_map(|rule| {
+            let name = declaration_name(rule)?;
+            let (bare, selected) = name.split_once('(').map_or((name, false), |(bare, _)| (bare, true));
+            covers(bare).then_some((rule, selected))
+        })
+        .collect();
+    let bare_contract = variants.iter().any(|(_, selected)| !selected);
+    let wildcard = rules
+        .iter()
+        .filter(|rule| !bare_contract && declaration_name(rule) == Some("*"));
+    variants
+        .iter()
+        .map(|(rule, _)| *rule)
+        .chain(wildcard)
+        .filter_map(|rule| rule.get("tags").and_then(toml::Value::as_array))
+        .flatten()
+        .filter_map(toml::Value::as_str)
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The context section's bindings, and the hint of every provider that declares one.
@@ -4533,6 +4637,38 @@ mod tests {
             (sanitizers, confined)
         };
         let composed = |root_tail: &str| composed_with("", root_tail);
+        let sanitizer = |name: &str, tags: &str, builtin: &str| {
+            format!(
+                "\n[[policy.sanitizer]]\nname = \"{name}\"\non = [\"tool_output\"]\ntags = [{tags}]\n{builtin}\n\
+                 [policy.sanitizer.permits]\naudience = {{ from = [\"internal\"], to = [\"public\"] }}\n"
+            )
+        };
+
+        // An included declaration that names its builtin is never left out beside an
+        // unbound declaration of the same name: both stay so open-time duplicate validation
+        // refuses the pair instead of silently pruning both.
+        assert_eq!(
+            composed_with(&sanitizer("tracker.redact", "\"listing\"", "builtin = \"llm\""), ""),
+            (
+                vec!["tracker.redact".to_string(), "tracker.redact".to_string()],
+                vec!["mcp/tracker/list".to_string(), "mcp/tracker/read".to_string()]
+            ),
+            "an included builtin declaration stays beside an unbound one of the same name"
+        );
+        // Reach reads every composed rule for the tool, as the engine does: the root's own
+        // variant of `mcp/tracker/read` gives its own sanitizer that result to run on.
+        assert_eq!(
+            composed(&format!(
+                "[externals.sanitizers.\"mine.redact\"]\nbuiltin = \"redact-email\"\n\
+                 [[policy.tool]]\nname = \"mcp/tracker/read(id:*)\"\ndelta = {{ audience = [\"internal\"] }}\ntags = [\"mine\"]\n{}",
+                sanitizer("mine.redact", "\"mine\"", "")
+            )),
+            (
+                vec!["mine.redact".to_string()],
+                vec!["mcp/tracker/list".to_string(), "mcp/tracker/read".to_string()]
+            ),
+            "a root sanitizer that reaches a battery's confined result through a root rule keeps it"
+        );
 
         assert_eq!(
             composed(""),
