@@ -1,0 +1,161 @@
+{
+  "batteries": [
+    {
+      "alternatives": [],
+      "benefit": "Applies the coding battery's rules to Claude Code's built-in tools, and covers the session, plan, task and messaging tools only Claude Code offers.",
+      "check": {
+        "authentication": "none",
+        "reason": "configured",
+        "status": "ready"
+      },
+      "configured": true,
+      "credentials": [],
+      "dependencies": [],
+      "description": "Claude Code tool rules: the maps that bind the coding and file-tracker batteries' canonical tools to Claude Code's Bash, PowerShell, Read, Grep, Write, Edit, WebFetch and WebSearch, rules for the built-in tools only Claude Code offers, and Monitor calls labeled per call by the Claude Code Annotator.",
+      "has_check": false,
+      "name": "claude-code",
+      "selected": true,
+      "setup": []
+    },
+    {
+      "alternatives": [],
+      "benefit": "Rules for a coding agent's shell, file and web tools: reads of credential files and secret commands stay with you.",
+      "check": {
+        "authentication": "none",
+        "reason": "configured",
+        "status": "ready"
+      },
+      "configured": true,
+      "credentials": [],
+      "dependencies": [],
+      "description": "Coding-agent tool rules for canonical shell, file and web tools: credential paths and commands narrow to self, writes into them require a trusted session, and every other shell command and unlisted URL fetch is labeled per call by an Annotator.",
+      "has_check": false,
+      "name": "coding",
+      "selected": true,
+      "setup": []
+    },
+    {
+      "alternatives": [],
+      "benefit": "Keeps a label on every file the agent reads or writes, across sessions, and confines shell commands to the files and hosts they declare.",
+      "check": {
+        "authentication": "none",
+        "reason": "configured",
+        "status": "ready"
+      },
+      "configured": true,
+      "credentials": [],
+      "dependencies": [],
+      "description": "File-tracker rules for a coding agent's shell and file tools: a label on every file a read or write touches, kept across sessions, shell commands confined to the files and hosts they declare, and the tools that work out of the file-tracker's sight refused.",
+      "has_check": false,
+      "name": "file-tracker",
+      "selected": true,
+      "setup": []
+    },
+    {
+      "alternatives": [
+        {
+          "credential": "APPA_PROVIDER_GITHUB_TOKEN",
+          "executable": "gh",
+          "installed": true,
+          "login_hint": "gh auth login -s user:email"
+        }
+      ],
+      "benefit": "APPA asks GitHub if a repository is public or private, who its collaborators are, and who wrote each issue and pull request. With this, APPA lets private-repository data flow only to its collaborators and marks text from outside authors as suspicious.",
+      "check": {
+        "authentication": "cli",
+        "reason": "verified",
+        "status": "ready"
+      },
+      "configured": true,
+      "credentials": [
+        {
+          "available": false,
+          "saved": false,
+          "source": "missing",
+          "variable": "APPA_PROVIDER_GITHUB_TOKEN"
+        }
+      ],
+      "dependencies": [
+        {
+          "executable": "python3",
+          "installed": true
+        }
+      ],
+      "description": "Rules for the GitHub MCP server with its default tool sets: profile, repositories, issues, pull requests, and user search; repository visibility decides who may see each read and write, plus the github audience source.",
+      "has_check": true,
+      "name": "github",
+      "selected": true,
+      "setup": [
+        "Create a classic personal access token at https://github.com/settings/tokens/new with the `repo`, `read:org`, and `user:email` scopes. It starts with `ghp_`.",
+        "To list a repository's collaborators, the token's owner needs push access to that repository.",
+        "For GitHub Enterprise Server, set `GITHUB_API_URL` to its API root, for example `https://github.example.com/api/v3`."
+      ]
+    },
+    {
+      "alternatives": [],
+      "benefit": "APPA asks Linear who can see each team, issue, project, and document. With this, APPA lets Linear data flow only to people who can already read it in Linear.",
+      "check": {
+        "authentication": "none",
+        "reason": "missing_credential",
+        "status": "needs_configuration"
+      },
+      "configured": false,
+      "credentials": [
+        {
+          "available": false,
+          "saved": false,
+          "source": "missing",
+          "variable": "APPA_PROVIDER_LINEAR_TOKEN"
+        }
+      ],
+      "dependencies": [
+        {
+          "executable": "python3",
+          "installed": true
+        }
+      ],
+      "description": "Policy for 65 Linear MCP tools: per-issue, per-team, per-project and per-document audiences from Linear's own access model, reviewed writes, and recorded effects, plus the linear audience source.",
+      "has_check": true,
+      "name": "linear",
+      "selected": true,
+      "setup": [
+        "In Linear, open Settings, then Security & access: https://linear.app/settings/account/security",
+        "Create a personal API key. The key needs only read access. It starts with `lin_api_`."
+      ]
+    },
+    {
+      "alternatives": [],
+      "benefit": "APPA asks the Slack API who can read each channel and if the channel is shared with another organization. With this, APPA lets channel text flow only to people who can already read it, and marks Slack Connect text as suspicious.",
+      "check": {
+        "authentication": "token",
+        "reason": "missing_credential",
+        "status": "needs_configuration"
+      },
+      "configured": false,
+      "credentials": [
+        {
+          "available": false,
+          "saved": false,
+          "source": "missing",
+          "variable": "APPA_PROVIDER_SLACK_TOKEN"
+        }
+      ],
+      "dependencies": [
+        {
+          "executable": "python3",
+          "installed": true
+        }
+      ],
+      "description": "Rules for the claude.ai Slack connector, all 19 of its tools: read, search, send, and canvases, plus the slack audience source.",
+      "has_check": true,
+      "name": "slack",
+      "selected": true,
+      "setup": [
+        "Create a Slack app at https://api.slack.com/apps: click Create New App, then From scratch, and pick your workspace.",
+        "In OAuth & Permissions, add these User Token Scopes: `users:read`, `users:read.email`, `usergroups:read`, `channels:read`, `groups:read`, `im:read`, `mpim:read`.",
+        "Click Install to Workspace and copy the User OAuth Token. It starts with `xoxp-`.",
+        "A bot token (`xoxb-`) also works, but APPA then treats the bot, not you, as `self`, and the agent must name a DM by the recipient's user id (`U…`), since Slack shows a DM conversation (`D…`) only to its two ends."
+      ]
+    }
+  ]
+}
