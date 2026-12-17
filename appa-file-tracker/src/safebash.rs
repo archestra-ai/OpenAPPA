@@ -10,7 +10,9 @@
 //! sandbox runtime (`srt`) — the runtime Claude Code links into its Bash tool — whose proxy
 //! admits the declared hosts.
 
+use std::borrow::Cow;
 use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -38,7 +40,9 @@ pub const DESCRIPTION: &str = "Runs one shell command in a sandbox. The command 
     command reads or writes: any other file in your workspace, home or /tmp is hidden from it, so ls and find there \
     show only what the call declares. $TMPDIR is a private directory for this call alone, removed when it ends. To \
     list a directory, declare it in input_files. Declare a socket such as \
-    /var/run/docker.sock or $SSH_AUTH_SOCK in input_files to reach the service behind it.";
+    /var/run/docker.sock or $SSH_AUTH_SOCK in input_files to reach the service behind it. \
+    A declared loopback or private host is reached through HTTP_PROXY, so clients that ignore \
+    proxy variables (such as psql or raw sockets) need a Unix socket in input_files instead.";
 
 pub fn schema() -> Value {
     json!({
@@ -86,13 +90,14 @@ pub fn run(config: &Config, arguments: &Value) -> Result<String, String> {
         push(&mut settings["filesystem"]["denyWrite"], &package);
     }
     let file = Removed(tempfile_in_temp(&settings)?);
+    let command = command_for(command, &named.hosts);
     let mut sandbox = Command::new(&program);
     sandbox
         .args(&config.sandbox.command[1..])
         .arg("--settings")
         .arg(&file.0)
         .arg("-c")
-        .arg(command)
+        .arg(command.as_ref())
         .env("TMPDIR", &runtime)
         .env("CLAUDE_CODE_TMPDIR", &temporary)
         .env_remove("CLAUDE_TMPDIR");
@@ -120,6 +125,66 @@ pub fn run(config: &Config, arguments: &Value) -> Result<String, String> {
         note.push_str(&format!("\n{hidden}"));
     }
     Ok(finished.report(config.sandbox.timeout_secs, &note))
+}
+
+/// The shell command handed to `srt -c`. When the call declares a host that `srt`'s built-in
+/// `NO_PROXY` list matches, clear `NO_PROXY` and `no_proxy` inside the sandbox so proxy-aware
+/// clients route through `srt`'s proxy instead of dialing directly inside the isolated network
+/// namespace. Calls that declare no such host keep `NO_PROXY` intact so a command can still
+/// reach a server it starts on its own loopback.
+fn command_for<'a>(command: &'a str, hosts: &[String]) -> Cow<'a, str> {
+    if hosts.iter().any(|host| bypassed_by_no_proxy(host)) {
+        Cow::Owned(format!("unset NO_PROXY no_proxy\n{command}"))
+    } else {
+        Cow::Borrowed(command)
+    }
+}
+
+/// Whether `host` matches an entry in `srt`'s built-in `NO_PROXY` list (`localhost`,
+/// `127.0.0.1`, `::1`, `169.254.0.0/16`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`).
+fn bypassed_by_no_proxy(host: &str) -> bool {
+    let bare = strip_port(host);
+    let name = bare.strip_suffix('.').unwrap_or(bare);
+    if name.eq_ignore_ascii_case("localhost")
+        || name
+            .get(name.len().saturating_sub(".localhost".len())..)
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".localhost"))
+    {
+        return true;
+    }
+    let ip = bare.split('%').next().unwrap_or(bare);
+    let Ok(addr) = ip.parse::<IpAddr>() else {
+        return false;
+    };
+    let is_local_v4 = |v4: Ipv4Addr| v4.is_loopback() || v4.is_private() || v4.is_link_local();
+    match addr {
+        IpAddr::V4(v4) => is_local_v4(v4),
+        IpAddr::V6(v6) => v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(is_local_v4),
+    }
+}
+
+/// The host part of a `network_hosts` entry, stripping an optional `:port` and IPv6 brackets.
+fn strip_port(host: &str) -> &str {
+    if let Some(rest) = host.strip_prefix('[') {
+        if let Some((inner, after)) = rest.split_once(']') {
+            let valid_after = after.is_empty()
+                || after
+                    .strip_prefix(':')
+                    .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()));
+            if valid_after {
+                return inner;
+            }
+        }
+        return host;
+    }
+    if let Some((name, port)) = host.rsplit_once(':')
+        && !name.contains(':')
+        && !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+    {
+        return name;
+    }
+    host
 }
 
 /// What the model reads when a command failed and left outputs it was to create untouched:
@@ -1147,5 +1212,65 @@ mod tests {
         let _ = std::fs::remove_dir_all(settings["tmpdir"].as_str().unwrap());
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(under(&settings, "allowRead"), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn no_proxy_is_cleared_only_for_declared_loopback_or_private_hosts() {
+        for matched in [
+            "127.0.0.1",
+            "127.0.0.1:48809",
+            "127.0.0.2:80",
+            "localhost",
+            "localhost:3000",
+            "LOCALHOST:3000",
+            "localhost.:3000",
+            "api.localhost:3000",
+            "*.localhost",
+            "::1",
+            "[::1]",
+            "[::1]:8080",
+            "[::1%lo]:8080",
+            "[::ffff:127.0.0.1]:8080",
+            "169.254.0.21:48810",
+            "10.0.0.1:80",
+            "172.16.0.1",
+            "172.31.255.254:443",
+            "192.168.1.1:8080",
+        ] {
+            assert!(bypassed_by_no_proxy(matched), "{matched} should match NO_PROXY");
+        }
+        for unmatched in [
+            "",
+            "example.com",
+            "example.com:443",
+            "*.example.com",
+            "notlocalhost",
+            "localhost.example.com",
+            "8.8.8.8:53",
+            "169.253.255.255",
+            "172.15.0.1",
+            "172.32.0.1",
+            "192.169.1.1:8080",
+            "[::1]junk",
+            "fe80::1",
+        ] {
+            assert!(
+                !bypassed_by_no_proxy(unmatched),
+                "{unmatched} should not match NO_PROXY"
+            );
+        }
+
+        assert_eq!(command_for("curl http://example.com", &[]), "curl http://example.com");
+        assert_eq!(
+            command_for("curl http://example.com", &["example.com".to_string()]),
+            "curl http://example.com"
+        );
+        assert_eq!(
+            command_for(
+                "curl http://127.0.0.1:48809/",
+                &["example.com".to_string(), "127.0.0.1:48809".to_string()]
+            ),
+            "unset NO_PROXY no_proxy\ncurl http://127.0.0.1:48809/"
+        );
     }
 }
