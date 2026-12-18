@@ -35,17 +35,9 @@ Enforcement hooks evaluate calls only when `APPA_GATE=1` is set in the process e
 
 ## Subagent return checks
 
-When a parent agent delegates through Claude Code's native `Agent` tool, OpenAPPA intercepts execution at two points:
+Your coding agent can [limit what a subagent returns](/contracts#subagent-returns). For example, a subagent can [read a build log](/how-it-works#subagent-reads) while your agent receives only the number of failed tests.
 
-1. **Frontmatter Validation:** Claude Code bypasses return hooks if a subagent definition declares `maxTurns`. To prevent hook evasion, OpenAPPA scans the first 64 KiB of user, project, and plugin frontmatter. If `maxTurns` is present, or if frontmatter is unclosed or unparseable, OpenAPPA rejects the prompt (fail-closed).
-2. **Contract Declaration:** OpenAPPA suspends subagent spawning until the parent agent registers a return contract. The parent registers it with inline `return_label`, `return_schema`, or `no_return` fields on the `Agent` input, with `execute_remedy_plan` (omitting `offer_id`) before the call, or with a return plan from the call's block. A contract registered ahead covers the next spawn and lapses if the parent's label changes or a turn ends first. The contract can:
-   - Accept the child's final response unmodified.
-   - Constrain the response to a specified security label.
-   - Route the output through a designated sanitizer.
-
-OpenAPPA asks a person only when the spawn has another gap that an authority must approve.
-
-During execution, OpenAPPA monitors child tool calls under standard policy. Once the child finishes, OpenAPPA intercepts and validates the final response payload before releasing it to the parent context. If validation fails, the child remains active until it produces an admissible response. This mechanism allows subagents to inspect sensitive files (e.g. credential-adjacent logs or private tickets) without leaking prohibited data back into the parent trajectory. See [Subagent reads](/how-it-works#subagent-reads) and [Subagent Returns](/contracts#subagent-returns).
+If the subagent includes log lines in its reply, OpenAPPA withholds both the lines and the count.
 
 ## Shell and native file tools
 
