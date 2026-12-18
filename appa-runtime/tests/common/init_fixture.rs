@@ -251,7 +251,11 @@ impl Fixture {
         let listener = TcpListener::bind("127.0.0.1:0").expect("the stand-in runtime binds");
         let url = format!("http://{}", listener.local_addr().expect("the bound address"));
         let answers = Arc::new(Mutex::new(Answers {
-            fingerprint: runtime_fingerprint(&appa),
+            // Every new fixture starts from the same unmodified Cargo binary.
+            fingerprint: {
+                static DIGEST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+                DIGEST.get_or_init(|| runtime_fingerprint(&appa)).clone()
+            },
             fingerprint_later: None,
             config: config.join("appa.toml"),
             policy: PolicyRoute::OfConfig,

@@ -541,26 +541,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn every_provider_failure_is_no_answer() {
-        let (addr, stub) = serve("/v1/messages", anthropic_reply, Duration::ZERO).await;
-        let backend = built(LlmProvider::Anthropic, format!("http://{addr}"), 4);
-
-        stub.answering(StubAnswer::Status(500));
-        assert_eq!(
-            backend.consult(&prompt(), "judge", None).await,
-            Err(NoAnswerReason::NonSuccess {
-                status: 500,
-                detail: None
-            })
-        );
-
-        stub.answering(StubAnswer::Text("not json".to_string()));
-        assert_eq!(
-            backend.consult(&prompt(), "judge", None).await,
-            Err(NoAnswerReason::Malformed)
-        );
-
-        stub.answering(StubAnswer::Stall);
+    async fn stalled_and_unreachable_providers_give_no_answer() {
+        // Retry exhaustion is covered by the status table. Keep this budget below a retry.
+        let (backend, _) = scripted(vec![StubAnswer::Stall], RETRY_BACKOFF).await;
         let started = std::time::Instant::now();
         assert_eq!(
             backend.consult(&prompt(), "judge", None).await,
@@ -574,14 +557,25 @@ mod tests {
         let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("a port binds");
         let unreachable = format!("http://{}", closed.local_addr().expect("the address reads"));
         drop(closed);
-        let backend = built(LlmProvider::Anthropic, unreachable, 4);
-        assert!(backend.consult(&prompt(), "judge", None).await.is_err());
+        let mut backend = built(LlmProvider::Anthropic, unreachable, 4);
+        backend.timeout = RETRY_BACKOFF;
+        assert_eq!(
+            backend.consult(&prompt(), "judge", None).await,
+            Err(NoAnswerReason::Transport)
+        );
     }
 
     #[tokio::test]
     async fn invalid_native_output_is_not_retried_and_its_limit_counts_bytes() {
         let (addr, stub) = serve("/v1/messages", anthropic_reply, Duration::ZERO).await;
         let backend = built_under(LlmProvider::Anthropic, format!("http://{addr}"), 4, 48);
+
+        stub.answering(StubAnswer::Text("{\"ruling\":\"approve\"}".to_string()));
+        assert_eq!(
+            backend.consult(&prompt(), "judge", None).await,
+            Ok(serde_json::json!({ "ruling": "approve" }))
+        );
+        assert_eq!(stub.requests()[0].1["max_tokens"], 48, "a token is at least a byte");
 
         for text in ["not json", r#"{"ruling":"unknown"}"#] {
             stub.answering(StubAnswer::Text(text.to_string()));
@@ -593,7 +587,7 @@ mod tests {
             assert_eq!(stub.requests().len(), before + 1, "invalid output is not transient");
         }
 
-        let text = format!("{{\"ruling\":\"{}\"}}", "é".repeat(24));
+        let text = format!("{{\"ruling\":\"approve\",\"reason\":\"{}\"}}", "é".repeat(12));
         assert!(text.chars().count() < 48 && text.len() > 48);
         stub.answering(StubAnswer::Text(text));
         let before = stub.requests().len();
@@ -602,26 +596,6 @@ mod tests {
             Err(NoAnswerReason::Oversized)
         );
         assert_eq!(stub.requests().len(), before + 1, "oversized output is not transient");
-    }
-
-    #[tokio::test]
-    async fn an_answer_past_max_body_bytes_is_oversized_and_the_budget_never_asks_for_one() {
-        let (addr, stub) = serve("/v1/messages", anthropic_reply, Duration::ZERO).await;
-        let backend = built_under(LlmProvider::Anthropic, format!("http://{addr}"), 4, 48);
-
-        stub.answering(StubAnswer::Text("{\"ruling\":\"approve\"}".to_string()));
-        assert_eq!(
-            backend.consult(&prompt(), "judge", None).await,
-            Ok(serde_json::json!({ "ruling": "approve" }))
-        );
-        assert_eq!(stub.requests()[0].1["max_tokens"], 48, "a token is at least a byte");
-
-        let long = format!("{{\"ruling\":\"approve\",\"reason\":\"{}\"}}", "x".repeat(64));
-        stub.answering(StubAnswer::Text(long));
-        assert_eq!(
-            backend.consult(&prompt(), "judge", None).await,
-            Err(NoAnswerReason::Oversized)
-        );
     }
 
     /// Each runtime's `llm` gate bounds its backend's consults: a runtime allowing one consult
@@ -671,7 +645,7 @@ mod tests {
         let ample = Duration::from_secs(5);
         for (script, timeout, answered, requests) in [
             (
-                vec![StubAnswer::Status(503)],
+                vec![StubAnswer::Status(502)],
                 ample,
                 Ok(serde_json::json!({ "ruling": "approve" })),
                 2,
@@ -683,7 +657,12 @@ mod tests {
                 2,
             ),
             (vec![StubAnswer::Status(400)], ample, failed(400), 1),
-            (vec![StubAnswer::Status(502); 4], ample, failed(502), MAX_ATTEMPTS),
+            (
+                vec![StubAnswer::Status(500); MAX_ATTEMPTS],
+                ample,
+                failed(500),
+                MAX_ATTEMPTS,
+            ),
             (
                 vec![StubAnswer::Status(503)],
                 RETRY_BACKOFF + MIN_ATTEMPT / 2,

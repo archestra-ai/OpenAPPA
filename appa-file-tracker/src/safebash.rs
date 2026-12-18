@@ -415,6 +415,14 @@ impl Drop for Removed {
 /// modification time; the preload removes each the command did not write. In `hiddenOutputs`
 /// are the file outputs a recorded label hides, each with the note the model reads about it.
 pub fn sandbox(config: &Config, arguments: &Value) -> Result<Value, String> {
+    sandbox_with_cwd(config, arguments, std::env::current_dir)
+}
+
+fn sandbox_with_cwd(
+    config: &Config,
+    arguments: &Value,
+    current_dir: impl FnOnce() -> std::io::Result<PathBuf>,
+) -> Result<Value, String> {
     let role = ToolRole {
         name: "Bash".to_string(),
         role: Role::Run,
@@ -422,7 +430,7 @@ pub fn sandbox(config: &Config, arguments: &Value) -> Result<Value, String> {
     };
     let (named, concealing) = match arguments["typed"].as_bool() == Some(true) {
         true => {
-            let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+            let cwd = current_dir().map_err(|error| error.to_string())?;
             let cwd = repository_root(&cwd).unwrap_or(cwd).display().to_string();
             let typed = json!({ "input_files": [cwd], "output_files": [format!("{cwd}/")], "network_hosts": [] });
             (named(&role, &typed)?, Concealing::Labeled)
@@ -1129,8 +1137,12 @@ mod tests {
         use crate::label::{Label, Ranks};
         use crate::store::{Recorded, version};
         let dir = unique("appa-ft-cache");
+        std::fs::create_dir(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
         let cache = dir.join("cache");
-        for index in 0..500 {
+        // One private crate and one public crate expose extra mounts directly.
+        // The separate mount-limit check below only needs records in the store.
+        for index in 0..2 {
             let tests = cache.join(format!("crate-{index}/tests"));
             std::fs::create_dir_all(&tests).unwrap();
             std::fs::write(tests.join("cert.pem"), "test certificate").unwrap();
@@ -1179,8 +1191,11 @@ mod tests {
                 vec![],
             ),
         ];
+        // A typed command scans its work tree. Keep the checkout and target/ out of the fixture.
+        let work = dir.join("work");
+        std::fs::create_dir(&work).unwrap();
         for (call, hidden) in calls {
-            let settings = sandbox(&config, &call).unwrap();
+            let settings = sandbox_with_cwd(&config, &call, || Ok(work.clone())).unwrap();
             let _ = std::fs::remove_dir_all(settings["tmpdir"].as_str().unwrap());
             assert_eq!(under(&settings, "allowRead"), std::slice::from_ref(&cache), "{call}");
             assert_eq!(under(&settings, "denyRead"), hidden, "{call}");
@@ -1204,7 +1219,7 @@ mod tests {
             locked
                 .store
                 .files
-                .insert(cache.join(format!("crate-{index}/more")), recorded);
+                .insert(cache.join(format!("crate-0/more-{index}")), recorded);
         }
         locked.save().unwrap();
         let call = json!({ "input_files": [], "output_files": [], "network_hosts": [] });

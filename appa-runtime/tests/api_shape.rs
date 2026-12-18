@@ -312,6 +312,3 @@ fn the_declared_codec() {
     let _: appa_runtime_api::IdentifyToolFn = served.identify_tool;
     let _: Adapter = appa_adapter_kagent::adapter();
 }
-
-#[test]
-fn the_declared_api_compiles() {}
