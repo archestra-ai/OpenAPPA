@@ -1,8 +1,12 @@
 //! `appa hook` as the harness runs it: the client contract of the hook entries
 //! a deployment registers. Every test spawns the built binary with a hook event
 //! on stdin and reads the exit code and stdout the harness would.
+//!
+//! Hook stubs consume the request body before replying. Otherwise they can close
+//! the connection while the client is still writing it, testing a broken pipe
+//! instead of the intended answer.
 
-mod common;
+use crate::common;
 use appa_runtime::child_process;
 use common::{serve, serve_runtime};
 
@@ -10,6 +14,7 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 use axum::Router;
+use axum::body::Bytes;
 use axum::routing::post;
 
 /// The gated hook every test posts: a call the runtime must decide.
@@ -140,7 +145,7 @@ async fn refused_url() -> String {
 async fn a_2xx_answer_is_rendered_for_the_host_with_exit_0() {
     let url = serve(Router::new().route(
         "/hook",
-        post(|| async { r#"{"protocol":1,"decision":"block","reason":"denied"}"# }),
+        post(|_body: Bytes| async { r#"{"protocol":1,"decision":"block","reason":"denied"}"# }),
     ))
     .await;
     let (code, stdout) = tokio::task::spawn_blocking(move || run_client(&url, PRE_TOOL_USE))
@@ -154,7 +159,7 @@ async fn a_2xx_answer_is_rendered_for_the_host_with_exit_0() {
 /// A 2xx body that is no wire decision is not passed through: the hook fails closed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_2xx_answer_that_is_no_wire_decision_exits_2() {
-    let url = serve(Router::new().route("/hook", post(|| async { "{}" }))).await;
+    let url = serve(Router::new().route("/hook", post(|_body: Bytes| async { "{}" }))).await;
     let (code, stdout) = tokio::task::spawn_blocking(move || run_client(&url, PRE_TOOL_USE))
         .await
         .expect("the blocking task joins");
@@ -250,7 +255,7 @@ async fn the_runtime_refuses_requests_carrying_a_browser_origin() {
 async fn a_server_error_exits_2_instead_of_failing_open() {
     let url = serve(Router::new().route(
         "/hook",
-        post(|| async { (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom") }),
+        post(|_body: Bytes| async { (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom") }),
     ))
     .await;
     let (code, _) = tokio::task::spawn_blocking(move || run_client(&url, PRE_TOOL_USE))
@@ -312,7 +317,7 @@ async fn an_unreachable_runtime_never_blocks_a_turn_end() {
 async fn a_refused_turn_end_still_prints_nothing_and_exits_0() {
     let url = serve(Router::new().route(
         "/hook",
-        post(|| async { (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom") }),
+        post(|_body: Bytes| async { (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom") }),
     ))
     .await;
     let stop = r#"{"hook_event_name":"Stop","session_id":"client-test","stop_hook_active":false}"#;
@@ -321,6 +326,97 @@ async fn a_refused_turn_end_still_prints_nothing_and_exits_0() {
         .expect("the blocking task joins");
     assert_eq!(code, 0, "a turn end must never block the harness");
     assert_eq!(stdout, "", "a turn end prints no decision");
+}
+
+/// The client with a directory for its stdin, so the read of the hook event fails.
+#[cfg(unix)]
+fn run_with_unreadable_stdin(command: &mut Command) -> (i32, String) {
+    let dir = tempfile::tempdir().expect("a temp dir is creatable");
+    let stdin = std::fs::File::open(dir.path()).expect("a directory opens for reading");
+    let output = child_process::spawn(command.stdin(stdin))
+        .expect("the hook client spawns")
+        .wait_with_output()
+        .expect("the hook client finishes");
+    (
+        output.status.code().expect("the hook client exits with a code"),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+    )
+}
+
+/// A hook event that cannot be read is no reason to hold the actor in a finished turn,
+/// while a hook that authorizes something still blocks on it.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_event_never_blocks_a_turn_end() {
+    let url = "http://127.0.0.1:1";
+    assert_eq!(
+        run_with_unreadable_stdin(client(url).arg("--turn-end")),
+        (0, String::new())
+    );
+    assert_eq!(run_with_unreadable_stdin(&mut client(url)).0, 2);
+}
+
+/// A read that fails after the whole event arrived still leaves a result the tool produced:
+/// the stdin socket delivers the post-use event and then times out instead of closing. The
+/// runtime would acknowledge the event, so only the client's own withholding answers it, and
+/// a stderr whose reader is gone does not stop it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_failing_after_a_post_use_event_withholds_its_result() {
+    #[derive(Debug, Clone, Copy)]
+    enum Stderr {
+        Read,
+        Closed,
+    }
+    let posted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = std::sync::Arc::clone(&posted);
+    let url = serve(Router::new().route(
+        "/hook",
+        post(move |_body: Bytes| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { r#"{"protocol":1,"decision":"ack"}"# }
+        }),
+    ))
+    .await;
+    for stderr in [Stderr::Read, Stderr::Closed] {
+        let url = url.clone();
+        let output = tokio::task::spawn_blocking(move || {
+            let (mut ours, theirs) = std::os::unix::net::UnixStream::pair().expect("a socket pair opens");
+            theirs
+                .set_read_timeout(Some(std::time::Duration::from_millis(200)))
+                .expect("the read timeout sets");
+            ours.write_all(POST_TOOL_USE.as_bytes())
+                .expect("the event writes to the socket");
+            let mut child = child_process::spawn(client_heard(&url).stdin(std::os::fd::OwnedFd::from(theirs)))
+                .expect("the hook client spawns");
+            if let Stderr::Closed = stderr {
+                drop(child.stderr.take().expect("the child has a stderr pipe"));
+            }
+            let output = child.wait_with_output().expect("the hook client finishes");
+            drop(ours);
+            output
+        })
+        .await
+        .expect("the blocking task joins");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.code(), Some(0), "{stderr:?}: {stdout}");
+        let answer: serde_json::Value = serde_json::from_str(&stdout).expect("the withholding renders as JSON");
+        assert_eq!(answer["decision"], "block", "{stderr:?}: {answer}");
+        assert_eq!(answer["hookSpecificOutput"]["hookEventName"], "PostToolUse", "{answer}");
+        assert!(
+            !answer["hookSpecificOutput"]["updatedToolOutput"].is_null(),
+            "the produced output is replaced: {answer}"
+        );
+        assert!(
+            !answer.to_string().contains("readme.txt"),
+            "the withheld body never reaches the model: {answer}"
+        );
+    }
+    assert_eq!(
+        posted.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "an event that was not read whole is never posted"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -332,6 +428,41 @@ async fn an_unreachable_runtime_exits_2() {
     assert_eq!(code, 2, "no answer from the runtime must block the action");
 }
 
+/// The block holds when its reason has nowhere to go: a stderr whose reader is gone still
+/// leaves the exit code the harness reads as a block.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreachable_runtime_exits_2_with_its_stderr_gone() {
+    let url = refused_url().await;
+    let code = tokio::task::spawn_blocking(move || {
+        let mut child = child_process::spawn(&mut client_heard(&url)).expect("the hook client spawns");
+        drop(child.stderr.take().expect("the child has a stderr pipe"));
+        finish_output(child, PRE_TOOL_USE).status.code()
+    })
+    .await
+    .expect("the blocking task joins");
+    assert_eq!(code, Some(2), "no answer from the runtime must block the action");
+}
+
+/// A session start whose deployment cannot be resolved is blocked, and the block holds
+/// when the stderr its reason goes to has no reader from the start.
+#[cfg(unix)]
+#[test]
+fn an_unresolvable_deployment_exits_2_with_its_stderr_gone() {
+    let (stderr, reader) = std::os::unix::net::UnixStream::pair().expect("a socket pair opens");
+    drop(reader);
+    let mut command = client("http://127.0.0.1:9");
+    command
+        .arg("--ensure-runtime")
+        .env("APPA_DATA_DIR", "")
+        .stderr(std::os::fd::OwnedFd::from(stderr));
+    let child = child_process::spawn(&mut command).expect("the hook client spawns");
+    assert_eq!(
+        finish_output(child, PRE_TOOL_USE).status.code(),
+        Some(2),
+        "an unresolvable deployment must block the action"
+    );
+}
+
 /// A session that names its own runtime posts there, not to the deployment's
 /// endpoint the hook entry carries: the entry's URL refuses every connection,
 /// and the session's answers.
@@ -339,20 +470,23 @@ async fn an_unreachable_runtime_exits_2() {
 async fn the_sessions_runtime_url_beats_the_deployments_endpoint() {
     let session = serve(Router::new().route(
         "/hook",
-        post(|| async { r#"{"protocol":1,"decision":"block","reason":"from the session's runtime"}"# }),
+        post(|_body: Bytes| async { r#"{"protocol":1,"decision":"block","reason":"from the session's runtime"}"# }),
     ))
     .await;
     let deployment = refused_url().await;
-    let (code, stdout) = tokio::task::spawn_blocking(move || {
-        finish(
-            child_process::spawn(client(&deployment).env("APPA_RUNTIME_URL", &session))
+    let output = tokio::task::spawn_blocking(move || {
+        finish_output(
+            child_process::spawn(client_heard(&deployment).env("APPA_RUNTIME_URL", &session))
                 .expect("the hook client spawns"),
             PRE_TOOL_USE,
         )
     })
     .await
     .expect("the blocking task joins");
-    assert_eq!(code, 0, "{stdout}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let code = output.status.code().expect("the hook client exits with a code");
+    assert_eq!(code, 0, "stdout: {stdout}; stderr: {stderr}");
     let answer: serde_json::Value = serde_json::from_str(&stdout).expect("the answer is JSON");
     assert_eq!(answer["reason"], "from the session's runtime");
 }
@@ -392,11 +526,11 @@ async fn a_refused_post_use_hook_withholds_the_result_it_reports() {
     for answer in [
         (
             axum::http::StatusCode::CONFLICT,
-            r#"{"protocol":1,"decision":"refuse","detail":"storage failure: disk full"}"#,
+            r#"{"protocol":1,"decision":"refuse","class":"storage","detail":"storage failure: disk full"}"#,
         ),
         (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom"),
     ] {
-        let url = serve(Router::new().route("/hook", post(move || async move { answer }))).await;
+        let url = serve(Router::new().route("/hook", post(move |_body: Bytes| async move { answer }))).await;
         let (code, stdout) = tokio::task::spawn_blocking(move || run_client(&url, POST_TOOL_USE))
             .await
             .expect("the blocking task joins");
@@ -437,7 +571,11 @@ async fn an_unanswered_pre_use_hook_prints_no_replacement() {
 async fn an_event_that_cannot_cross_the_wire_still_withholds_the_result_it_reports() {
     // A runtime that allows whatever reaches it: nothing here may, so an allowed call is
     // what a client that posted this event would print.
-    let url = serve(Router::new().route("/hook", post(|| async { r#"{"protocol":1,"decision":"allow_call"}"# }))).await;
+    let url = serve(Router::new().route(
+        "/hook",
+        post(|_body: Bytes| async { r#"{"protocol":1,"decision":"allow_call"}"# }),
+    ))
+    .await;
     let ran = r#"{"hook_event_name":"PostToolUse","session_id":"","tool_name":"Bash","tool_input":{"command":"ls"},"tool_response":{"stdout":"readme.txt"}}"#;
     let proposed =
         r#"{"hook_event_name":"PreToolUse","session_id":"","tool_name":"Bash","tool_input":{"command":"ls"}}"#;
@@ -520,12 +658,12 @@ async fn a_withholding_that_cannot_be_written_does_not_exit_zero() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_decision_that_cannot_be_written_does_not_exit_zero() {
     for answer in [
-        r#"{"protocol":1,"decision":"deny_call","feedback":"[appa] Blocked: this call cannot run yet."}"#,
+        r#"{"protocol":1,"decision":"deny_call","feedback":"[appa] Blocked: send_mail cannot run yet."}"#,
         r#"{"protocol":1,"decision":"block","reason":"denied"}"#,
         r#"{"protocol":1,"decision":"replace_output","output":"[appa] the output is confined"}"#,
         r#"{"protocol":1,"decision":"deliver_value","value":"{\"ticket\":\"scrubbed\"}"}"#,
     ] {
-        let url = serve(Router::new().route("/hook", post(move || async move { answer }))).await;
+        let url = serve(Router::new().route("/hook", post(move |_body: Bytes| async move { answer }))).await;
         let heard = url.clone();
         let (heard, unheard) = tokio::task::spawn_blocking(move || {
             (run_client(&heard, PRE_TOOL_USE), run_unheard_client(&url, PRE_TOOL_USE))
@@ -573,16 +711,24 @@ fn the_session_start_entry_starts_the_deployed_runtime_then_posts_to_it() {
     );
     let health = common::http(&format!("{url}/health"), "GET", None);
     let fingerprint = common::http(&format!("{url}/binary-fingerprint"), "GET", None);
-    // Whatever the assertions below say, the runtime this test started is stopped.
-    if let Some(pid) = fingerprint
-        .as_deref()
-        .and_then(|answer| answer.lines().next())
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|pid| pid.parse::<i32>().ok())
-    {
-        // SAFETY: the pid was read from the runtime this test started on its own port.
-        unsafe { libc::kill(pid, libc::SIGTERM) };
+    let served_pid = |fingerprint: Option<&str>| {
+        fingerprint
+            .and_then(|answer| answer.lines().next())
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|pid| pid.parse::<i32>().ok())
+    };
+    // Whatever the assertions below say, the runtime this test started is
+    // stopped when the test ends, and not before the second ensure probes it.
+    struct Stopped(Option<i32>);
+    impl Drop for Stopped {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0 {
+                // SAFETY: the pid was read from the runtime this test started on its own port.
+                unsafe { libc::kill(pid, libc::SIGTERM) };
+            }
+        }
     }
+    let started = Stopped(served_pid(fingerprint.as_deref()));
     assert_eq!(code, 0, "{stdout}");
     assert_eq!(
         health.as_deref().map(str::trim),
@@ -615,6 +761,11 @@ fn the_session_start_entry_starts_the_deployed_runtime_then_posts_to_it() {
         session_start,
     );
     assert_eq!(code, 0);
+    assert_eq!(
+        served_pid(common::http(&format!("{url}/binary-fingerprint"), "GET", None).as_deref()),
+        started.0,
+        "the runtime the first ensure started still answers"
+    );
 }
 
 /// Without a policy on disk the hook blocks at once: nothing is started, and
@@ -728,10 +879,10 @@ fn the_session_context_entry_speaks_only_in_a_protected_session() {
 async fn a_blocked_call_carries_the_runtimes_detail_on_stderr() {
     let url = serve(Router::new().route(
         "/hook",
-        post(|| async {
+        post(|_body: Bytes| async {
             (
                 axum::http::StatusCode::CONFLICT,
-                r#"{"protocol":1,"decision":"refuse","detail":"storage failure: disk full"}"#,
+                r#"{"protocol":1,"decision":"refuse","class":"storage","detail":"storage failure: disk full"}"#,
             )
         }),
     ))
@@ -789,11 +940,11 @@ async fn a_refused_child_end_withholds_the_return_it_reports() {
     for answer in [
         (
             axum::http::StatusCode::CONFLICT,
-            r#"{"protocol":1,"decision":"refuse","detail":"storage failure: disk full"}"#,
+            r#"{"protocol":1,"decision":"refuse","class":"storage","detail":"storage failure: disk full"}"#,
         ),
         (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "boom"),
     ] {
-        let url = serve(Router::new().route("/hook", post(move || async move { answer }))).await;
+        let url = serve(Router::new().route("/hook", post(move |_body: Bytes| async move { answer }))).await;
         let (code, stdout) = tokio::task::spawn_blocking(move || run_client(&url, SUBAGENT_STOP))
             .await
             .expect("the blocking task joins");
@@ -892,10 +1043,10 @@ async fn a_stop_on_the_withheld_return_ends_the_subagent_the_runtime_cannot_chec
     let stop = stop.to_string();
     let refusing = serve(Router::new().route(
         "/hook",
-        post(|| async {
+        post(|_body: Bytes| async {
             (
                 axum::http::StatusCode::CONFLICT,
-                r#"{"protocol":1,"decision":"refuse","detail":"storage failure: disk full"}"#,
+                r#"{"protocol":1,"decision":"refuse","class":"storage","detail":"storage failure: disk full"}"#,
             )
         }),
     ))

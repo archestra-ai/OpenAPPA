@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use imbl::{OrdMap, OrdSet, Vector};
+
 use crate::audience::AudienceEvidence;
 use crate::basis::SubjectKey;
 use crate::candidate::{DerivedCandidate, SanitizerLineage};
@@ -17,11 +19,11 @@ use crate::value::{
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct AdmittedValue {
-    trajectory: TrajectoryId,
-    label: Label,
-    provenance: Provenance,
-    body: Option<crate::value::ValueBody>,
+pub(crate) struct AdmittedValue {
+    pub(crate) trajectory: TrajectoryId,
+    pub(crate) label: Label,
+    pub(crate) provenance: Provenance,
+    pub(crate) body: Option<crate::value::ValueBody>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,14 +32,48 @@ pub(crate) struct PreparedFork {
     pub(crate) snapshot: ForkSnapshot,
     pub(crate) return_policy: ReturnPolicy,
     pub(crate) kind: crate::transition::SpawnKind,
-    denials: BTreeMap<CanonicalDigest, BTreeSet<AuthorityName>>,
+    pub(crate) denials: BTreeMap<CanonicalDigest, BTreeSet<AuthorityName>>,
+}
+
+impl AdmittedValue {
+    fn cross(&mut self, crossing: &crate::label::TrustCrossing) {
+        let AdmittedValue {
+            trajectory: _,
+            label,
+            provenance,
+            body: _,
+        } = self;
+        match provenance {
+            // The floor is the bottom of whatever chain reads it, not the rank that was lowest
+            // when it was recorded.
+            Provenance::Imported {
+                source: crate::value::ImportSource::Floor,
+            } => *label = Label::bottom(),
+            _ => label.cross_value(crossing),
+        }
+    }
+}
+
+impl PreparedFork {
+    fn cross(&mut self, crossing: &crate::label::TrustCrossing) {
+        let PreparedFork {
+            parent: _,
+            snapshot,
+            return_policy,
+            kind: _,
+            denials: _,
+        } = self;
+        snapshot.cross(crossing);
+        return_policy.cross(crossing);
+    }
 }
 
 static MISSING_SOURCE: std::sync::LazyLock<Label> = std::sync::LazyLock::new(Label::bottom);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CloseKind {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum CloseKind {
     Success,
+    SuccessAbandoned,
     Failure,
     FailureWithBody(RawResultDigest),
     Indeterminate,
@@ -49,15 +85,17 @@ static NO_INHERITED: BTreeSet<ValueId> = BTreeSet::new();
 pub(crate) struct DecidedBatch {
     pub(crate) trajectory: TrajectoryId,
     pub(crate) payload: CanonicalDigest,
-    /// What the decision was about, in proposal order. An offer names its proposal by position,
-    /// and both a live execution and a replay re-derive the block from that call — so the decision
-    /// record is where the call has to be readable from.
+    /// What the decision was about, in proposal order. An offer and an opening name their
+    /// proposal by position, and a live execution re-derives the block from that call — so the
+    /// decision record is where the call has to be readable from.
     pub(crate) proposals: Vec<ResolvedCall>,
     /// The proposal the runtime marked as the context-controlled spawn, readable by
     /// position: a marked call's block is planned differently on every later read of it.
     pub(crate) spawn: Option<crate::transition::SpawnMark>,
     pub(crate) released: Vec<DispatchId>,
     pub(crate) evidence: AudienceEvidence,
+    /// The host's call occurrence the batch proposed: which bound approvals it could spend.
+    pub(crate) occurrence: Option<crate::value::CallOccurrence>,
 }
 
 /// One offer the log has opened. Whether it is still *pending* is not stored: that is
@@ -87,15 +125,15 @@ pub(crate) struct RecordedCandidate {
     /// The pinned audience evidence the hop that derived this candidate consumed: what a
     /// later read of the candidate under its own contract inherits, as it inherits an offer's.
     pub(crate) evidence: AudienceEvidence,
-    /// What this candidate's own subject stood at when the derivation landed. A proposal may
-    /// take the candidate only while the subject has not moved since, which spending it does —
-    /// so a spent candidate cannot be taken twice. Only the generation is kept, never the whole
+    /// What this candidate's own subject stood at when the derivation landed: what
+    /// [`Views::takeable`] reads. Taking the candidate moves the subject, so a spent candidate
+    /// cannot be taken twice. Only the generation is kept, never the whole
     /// basis: the flow moves on every admitted value, and a narrowing must leave the derivation
     /// takeable so the proposal that takes it is judged against the narrowed label.
     pub(crate) generation: crate::basis::SubjectGeneration,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum OfferEnd {
     Accepted,
     Denied(crate::names::AuthorityName),
@@ -114,58 +152,177 @@ pub(crate) struct PreparedApproval {
     pub(crate) rulings: Vec<crate::execute::AuthorityEvidence>,
     pub(crate) output: Option<crate::plan::OutputRemedy>,
     pub(crate) return_policy: Option<ReturnPolicy>,
+    /// The deferral class of the proposal this approval was made for: it covers no proposal of
+    /// the other class.
+    pub(crate) deferral: bool,
     pub(crate) basis: crate::basis::PolicyBasis,
     /// The pinned audience evidence the approval was prepared under: its consumption
     /// releases under it.
     pub(crate) evidence: AudienceEvidence,
+    /// The call occurrence the approval is bound to, if any: only its proposals spend it.
+    pub(crate) occurrence: Option<crate::value::CallOccurrence>,
+    /// The declaration this approval of a spawn's other gaps carries, where it names one.
+    pub(crate) carries: Option<crate::value::OfferId>,
+}
+
+impl PreparedApproval {
+    /// Whether a proposal of `occurrence` may spend this approval: an unbound one by any
+    /// proposal of its exact call, a bound one by its own occurrence alone.
+    pub(crate) fn spendable_by(&self, occurrence: Option<&crate::value::CallOccurrence>) -> bool {
+        match &self.occurrence {
+            None => true,
+            Some(bound) => occurrence == Some(bound),
+        }
+    }
+}
+
+impl PreparedApproval {
+    /// Does this approval declare a marked spawn's return and nothing else?
+    pub(crate) fn declares_only(&self) -> bool {
+        self.return_policy.is_some() && self.rulings.is_empty() && self.acceptance.is_none() && self.output.is_none()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ReturnedChild {
+    pub(crate) id: ChildReturnId,
+    pub(crate) value: LabeledValue,
+}
+
+/// A deferred return: the label its value froze under, which stands for the life of the log,
+/// and where the parent's decision on it stands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Deferral {
+    pub(crate) label: Label,
+    pub(crate) standing: DeferralStanding,
+}
+
+/// A pending return holds the frozen value; a settled one keeps only the parent's decision,
+/// which a retry reads back.
+impl RecordedCandidate {
+    /// The candidate under the chain `crossing` arrives at. A confined result's residual is
+    /// measured again against its dispatch's crossed bound, never crossed: crossing by rank
+    /// name need not keep the order of ranks, so a crossed narrowing is not the narrowing of
+    /// the crossed labels.
+    fn cross(&mut self, crossing: &crate::label::TrustCrossing, receiving_bounds: &OrdMap<DispatchId, Label>) {
+        let RecordedCandidate {
+            derived,
+            lineage: _,
+            evidence: _,
+            generation: _,
+        } = self;
+        match derived {
+            DerivedCandidate::Call {
+                source: _,
+                from: _,
+                call,
+                label,
+            } => {
+                call.cross(crossing);
+                label.cross_value(crossing);
+            }
+            DerivedCandidate::Result {
+                dispatch,
+                source: _,
+                from: _,
+                value,
+                residual,
+            } => {
+                value.label.cross_value(crossing);
+                let receiving = receiving_bounds
+                    .get(dispatch)
+                    .expect("a confined candidate's dispatch pinned its receiving bound");
+                *residual = crate::admit::confined_residual(receiving, &value.label);
+            }
+            DerivedCandidate::Return { source: _, value } => value.label.cross_value(crossing),
+        }
+    }
+}
+
+impl ReturnedChild {
+    fn cross(&mut self, crossing: &crate::label::TrustCrossing) {
+        let ReturnedChild { id: _, value } = self;
+        value.label.cross_value(crossing);
+    }
+}
+
+impl Deferral {
+    fn cross(&mut self, crossing: &crate::label::TrustCrossing) {
+        let Deferral { label, standing: _ } = self;
+        label.cross_value(crossing);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ReturnedChild {
-    id: ChildReturnId,
-    value: LabeledValue,
+pub(crate) enum DeferralStanding {
+    Pending(crate::value::ValueBody),
+    Accepted,
+    Discarded,
+}
+
+impl Deferral {
+    /// The frozen value, while the parent has not decided.
+    pub(crate) fn pending(&self) -> Option<LabeledValue> {
+        match &self.standing {
+            DeferralStanding::Pending(body) => Some(LabeledValue::new(body.clone(), self.label.clone())),
+            DeferralStanding::Accepted | DeferralStanding::Discarded => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Projection {
-    revision: u64,
-    values: Vec<AdmittedValue>,
-    local: BTreeMap<TrajectoryId, Vec<ValueId>>,
-    effects: Vec<EffectKind>,
-    open: BTreeSet<DispatchId>,
-    reservations: BTreeMap<DispatchId, EffectSet>,
+    /// How many batches the family log held when this was folded.
+    pub(crate) position: u64,
+    pub(crate) values: Vector<AdmittedValue>,
+    pub(crate) local: OrdMap<TrajectoryId, Vector<ValueId>>,
+    /// The meet of every label in `local`, met with only terms the trajectory's live fold also
+    /// holds: its opened base, the inherited sources that resolved, and its current resumed
+    /// seed. The meet is associative, commutative and idempotent, so the fold stays exact, and
+    /// the narrow terms keep clauses they subsume from accumulating.
+    pub(crate) local_label: OrdMap<TrajectoryId, Label>,
+    pub(crate) effects: Vector<EffectKind>,
+    pub(crate) open: OrdSet<DispatchId>,
+    pub(crate) reservations: OrdMap<DispatchId, EffectSet>,
     /// The kinds the parent family's unsettled reservations held when this root opened as a
     /// fork of one of its trajectories; empty for any other root. No call of this family can
     /// settle them, so they stand for the family's whole life and answer `no_prior(k)` alone.
-    origin_reservations: EffectSet,
-    closed: BTreeMap<DispatchId, CloseKind>,
-    occurrences: BTreeMap<(TrajectoryId, CanonicalDigest), u32>,
-    dispatch_calls: BTreeMap<DispatchId, ResolvedCall>,
-    receiving_bounds: BTreeMap<DispatchId, Label>,
-    /// The narrowing accepted at the check of each dispatch released under an acceptance.
-    accepted_narrowings: BTreeMap<DispatchId, crate::check::Narrowing>,
-    dispatch_evidence: BTreeMap<DispatchId, AudienceEvidence>,
-    subject_dispatches: BTreeMap<crate::basis::SubjectKey, DispatchId>,
-    observations: BTreeMap<DispatchId, ObservedResult>,
-    prepared: BTreeMap<ForkId, PreparedFork>,
-    bound: BTreeMap<ForkId, TrajectoryId>,
-    fork_of: BTreeMap<TrajectoryId, ForkId>,
-    child_returns: Vec<ReturnedChild>,
+    pub(crate) origin_reservations: EffectSet,
+    pub(crate) closed: OrdMap<DispatchId, CloseKind>,
+    pub(crate) occurrences: OrdMap<(TrajectoryId, CanonicalDigest), u32>,
+    pub(crate) dispatch_calls: OrdMap<DispatchId, ResolvedCall>,
+    pub(crate) receiving_bounds: OrdMap<DispatchId, Label>,
+    /// The label each dispatch that took a staged derivation sent: the derivation's
+    /// substituted label, pinned as the dispatch took it.
+    pub(crate) sent_labels: OrdMap<DispatchId, Label>,
+    /// What each dispatch's release pinned.
+    pub(crate) pinned_releases: OrdMap<DispatchId, PinnedRelease>,
+    pub(crate) dispatch_evidence: OrdMap<DispatchId, AudienceEvidence>,
+    pub(crate) subject_dispatches: OrdMap<crate::basis::SubjectKey, DispatchId>,
+    pub(crate) observations: OrdMap<DispatchId, ObservedResult>,
+    pub(crate) prepared: OrdMap<ForkId, PreparedFork>,
+    pub(crate) bound: OrdMap<ForkId, TrajectoryId>,
+    pub(crate) fork_of: OrdMap<TrajectoryId, ForkId>,
+    pub(crate) child_returns: Vector<ReturnedChild>,
     /// Values returned per child so far: the occurrence its next crossing mints.
-    returns_by: BTreeMap<TrajectoryId, u32>,
+    pub(crate) returns_by: OrdMap<TrajectoryId, u32>,
     /// Children addressed again since their latest return: what such a child says next is a
     /// new crossing, whatever its bytes, because it may answer a different errand at a
     /// different label.
-    resumed_since_return: BTreeSet<TrajectoryId>,
+    pub(crate) resumed_since_return: OrdSet<TrajectoryId>,
     /// The label each resumed child last inherited from its parent, folded beside its fork seed.
-    resumed: BTreeMap<TrajectoryId, Label>,
-    ended: BTreeSet<TrajectoryId>,
-    bound_sanitizers: BTreeMap<DispatchId, SanitizerName>,
-    withheld_outputs: BTreeSet<DispatchId>,
+    pub(crate) resumed: OrdMap<TrajectoryId, Label>,
+    pub(crate) ended: OrdSet<TrajectoryId>,
+    /// Every deferred return, by the occurrence it froze at.
+    pub(crate) deferrals: OrdMap<ChildReturnId, Deferral>,
+    pub(crate) bound_sanitizers: OrdMap<DispatchId, SanitizerName>,
+    pub(crate) withheld_outputs: OrdSet<DispatchId>,
+    /// Dispatches whose result a value was admitted for.
+    pub(crate) admitted_results: OrdSet<DispatchId>,
     /// The live derived candidate of each subject that has one. A successful hop
     /// replaces its subject's entry, so this holds the candidate the next stage plans from — never
     /// a chain, which the engine deliberately does not precompute.
-    candidates: BTreeMap<SubjectKey, RecordedCandidate>,
+    pub(crate) candidates: OrdMap<SubjectKey, RecordedCandidate>,
     /// Denied authorities per trajectory scope, keyed by rendered call (the
     /// denial-exclusion consultation). The engine scopes the exclusion "in the trajectory" and is
     /// silent on forks; the settled reading implemented here — a child snapshots its parent's
@@ -175,20 +332,57 @@ pub struct Projection {
     /// copies its parent's accumulated set, so a log with `D` denials and `F` forks can retain
     /// `D×F` entries. Denials are rare governance events and the planner consults one trajectory
     /// at a time, so the flat copy stays the boring choice over an ancestry-cutoff walk.
-    denials: BTreeMap<TrajectoryId, BTreeMap<CanonicalDigest, BTreeSet<AuthorityName>>>,
-    opening: Option<(TrajectoryId, Label)>,
-    principal: Option<crate::label::ReaderId>,
-    decided: BTreeMap<crate::transition::ProposalBatchId, DecidedBatch>,
-    admissions: BTreeMap<crate::transition::ProposalBatchId, Vec<ValueId>>,
-    offers: BTreeMap<crate::value::OfferId, RecordedOffer>,
-    approvals: BTreeMap<crate::value::OfferId, PreparedApproval>,
-    versions: crate::basis::Versions,
+    pub(crate) denials: OrdMap<TrajectoryId, BTreeMap<CanonicalDigest, BTreeSet<AuthorityName>>>,
+    pub(crate) opening: Option<(TrajectoryId, Label)>,
+    pub(crate) principal: Option<crate::label::ReaderId>,
+    pub(crate) auto_apply: appa_runtime_api::AutoApply,
+    pub(crate) decided: OrdMap<crate::transition::ProposalBatchId, DecidedBatch>,
+    pub(crate) admissions: OrdMap<crate::transition::ProposalBatchId, Vec<ValueId>>,
+    pub(crate) offers: OrdMap<crate::value::OfferId, RecordedOffer>,
+    pub(crate) approvals: OrdMap<crate::value::OfferId, PreparedApproval>,
+    /// The approvals not yet spent: a spend is the one advance an approval's subject ever
+    /// takes, so a spent approval is never current again and scans skip it.
+    pub(crate) unspent: OrdSet<crate::value::OfferId>,
+    pub(crate) versions: crate::basis::Versions,
+}
+
+/// What a dispatch's release pinned, as this view reads it under its current trust chain: the
+/// record's terms, the effects it reserved, and the label of the held message its call reads.
+/// An outcome reads its labels here and never from the recorded call, whose pins keep the
+/// chain of the revision that wrote them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PinnedRelease {
+    pub(crate) terms: crate::fact::ReleaseTerms,
+    pub(crate) emits: EffectSet,
+    pub(crate) held: Option<Label>,
+}
+
+impl PinnedRelease {
+    fn cross(&mut self, crossing: &crate::label::TrustCrossing) {
+        let PinnedRelease { terms, emits: _, held } = self;
+        terms.cross(crossing);
+        if let Some(held) = held {
+            held.cross_value(crossing);
+        }
+    }
+}
+
+/// The call a [`Fact::DispatchOpened`] record dispatched, rebuilt from its fields.
+pub(crate) fn opened_call(
+    tool: &ToolName,
+    arguments: &crate::params::CanonicalArguments,
+    annotation: &Option<PinnedAnnotation>,
+    held: &Option<crate::value::HeldMessage>,
+) -> ResolvedCall {
+    ResolvedCall::new(tool.clone(), arguments.clone())
+        .with_annotation(annotation.clone())
+        .with_held(held.clone())
 }
 
 /// The proposal a call subject names in the batches a trajectory decided: the batch it names,
 /// decided by the subject's own trajectory, at the position it names.
 fn proposal_of<'a>(
-    decided: &'a BTreeMap<crate::transition::ProposalBatchId, DecidedBatch>,
+    decided: &'a OrdMap<crate::transition::ProposalBatchId, DecidedBatch>,
     subject: &SubjectKey,
 ) -> Option<&'a ResolvedCall> {
     let SubjectKey::Call {
@@ -205,67 +399,318 @@ fn proposal_of<'a>(
         .flatten()
 }
 
+/// A trajectory's cached local fold, rebuilt from its opened base, the inherited sources that
+/// resolve now (an admitted value never changes; a dangling one stays to the live walk), its
+/// resumed seed, and every local label.
+fn rebuilt_local_label(
+    base: Option<&Label>,
+    snapshot: Option<&ForkSnapshot>,
+    seed: Option<&Label>,
+    values: &Vector<AdmittedValue>,
+    local: Option<&Vector<ValueId>>,
+) -> Label {
+    let inherited = snapshot.into_iter().flat_map(|snapshot| snapshot.inherited().iter());
+    let resolved = inherited
+        .chain(local.into_iter().flatten())
+        .filter_map(|id| usize::try_from(id.index()).ok().and_then(|index| values.get(index)))
+        .map(|value| &value.label);
+    let mut fold = Label::top();
+    for term in base.into_iter().chain(seed).chain(resolved) {
+        fold.fold(term);
+    }
+    fold
+}
+
+/// Apply `change` to every value of `map` in place. `OrdMap` has no mutable iterator, so the keys
+/// are collected first and each value is reached through `get_mut`: O(n log n), paid once per
+/// trust chain crossing of a family, never on the decision path.
+fn each_mut<K: Ord + Clone, V: Clone>(map: &mut OrdMap<K, V>, mut change: impl FnMut(&mut V)) {
+    let keys: Vec<K> = map.keys().cloned().collect();
+    for key in keys {
+        if let Some(value) = map.get_mut(&key) {
+            change(value);
+        }
+    }
+}
+
+fn end_offer(offers: &mut OrdMap<crate::value::OfferId, RecordedOffer>, offer: &crate::value::OfferId, end: OfferEnd) {
+    if let Some(open) = offers.get_mut(offer) {
+        open.end = Some(end);
+    }
+}
+
 impl Projection {
-    pub(crate) fn empty(revision: u64) -> Self {
+    /// Flat storage for the folded indexes. Charge variable-sized payloads separately.
+    pub(crate) fn index_bytes(&self) -> usize {
+        fn map<K: Clone + Ord, V: Clone>(entries: &OrdMap<K, V>) -> usize {
+            entries.len().saturating_mul(std::mem::size_of::<(K, V)>())
+        }
+        fn set<T: Clone + Ord>(entries: &OrdSet<T>) -> usize {
+            entries.len().saturating_mul(std::mem::size_of::<T>())
+        }
+        fn vector<T: Clone>(entries: &Vector<T>) -> usize {
+            entries.len().saturating_mul(std::mem::size_of::<T>())
+        }
+        std::mem::size_of::<Self>()
+            .saturating_add(vector(&self.values))
+            .saturating_add(map(&self.local))
+            .saturating_add(map(&self.local_label))
+            .saturating_add(vector(&self.effects))
+            .saturating_add(set(&self.open))
+            .saturating_add(map(&self.reservations))
+            .saturating_add(map(&self.closed))
+            .saturating_add(map(&self.occurrences))
+            .saturating_add(map(&self.dispatch_calls))
+            .saturating_add(map(&self.receiving_bounds))
+            .saturating_add(map(&self.sent_labels))
+            .saturating_add(map(&self.pinned_releases))
+            .saturating_add(map(&self.dispatch_evidence))
+            .saturating_add(map(&self.subject_dispatches))
+            .saturating_add(map(&self.observations))
+            .saturating_add(map(&self.prepared))
+            .saturating_add(map(&self.bound))
+            .saturating_add(map(&self.fork_of))
+            .saturating_add(vector(&self.child_returns))
+            .saturating_add(map(&self.returns_by))
+            .saturating_add(set(&self.resumed_since_return))
+            .saturating_add(map(&self.resumed))
+            .saturating_add(set(&self.ended))
+            .saturating_add(map(&self.deferrals))
+            .saturating_add(map(&self.bound_sanitizers))
+            .saturating_add(set(&self.withheld_outputs))
+            .saturating_add(set(&self.admitted_results))
+            .saturating_add(map(&self.candidates))
+            .saturating_add(map(&self.denials))
+            .saturating_add(map(&self.decided))
+            .saturating_add(map(&self.admissions))
+            .saturating_add(map(&self.offers))
+            .saturating_add(map(&self.approvals))
+            .saturating_add(set(&self.unspent))
+    }
+
+    pub(crate) fn empty(position: u64) -> Self {
         Projection {
-            revision,
-            values: Vec::new(),
-            local: BTreeMap::new(),
-            effects: Vec::new(),
-            open: BTreeSet::new(),
-            reservations: BTreeMap::new(),
+            position,
+            values: Default::default(),
+            local: Default::default(),
+            local_label: Default::default(),
+            effects: Default::default(),
+            open: Default::default(),
+            reservations: Default::default(),
             origin_reservations: EffectSet::default(),
-            closed: BTreeMap::new(),
-            occurrences: BTreeMap::new(),
-            dispatch_calls: BTreeMap::new(),
-            receiving_bounds: BTreeMap::new(),
-            accepted_narrowings: BTreeMap::new(),
-            dispatch_evidence: BTreeMap::new(),
-            subject_dispatches: BTreeMap::new(),
-            observations: BTreeMap::new(),
-            prepared: BTreeMap::new(),
-            bound: BTreeMap::new(),
-            fork_of: BTreeMap::new(),
-            child_returns: Vec::new(),
-            returns_by: BTreeMap::new(),
-            resumed_since_return: BTreeSet::new(),
-            resumed: BTreeMap::new(),
-            ended: BTreeSet::new(),
-            bound_sanitizers: BTreeMap::new(),
-            withheld_outputs: BTreeSet::new(),
-            candidates: BTreeMap::new(),
-            denials: BTreeMap::new(),
+            closed: Default::default(),
+            occurrences: Default::default(),
+            dispatch_calls: Default::default(),
+            receiving_bounds: Default::default(),
+            sent_labels: Default::default(),
+            pinned_releases: Default::default(),
+            dispatch_evidence: Default::default(),
+            subject_dispatches: Default::default(),
+            observations: Default::default(),
+            prepared: Default::default(),
+            bound: Default::default(),
+            fork_of: Default::default(),
+            child_returns: Default::default(),
+            returns_by: Default::default(),
+            resumed_since_return: Default::default(),
+            resumed: Default::default(),
+            ended: Default::default(),
+            deferrals: Default::default(),
+            bound_sanitizers: Default::default(),
+            withheld_outputs: Default::default(),
+            admitted_results: Default::default(),
+            candidates: Default::default(),
+            denials: Default::default(),
             opening: None,
             principal: None,
-            decided: BTreeMap::new(),
-            admissions: BTreeMap::new(),
-            offers: BTreeMap::new(),
-            approvals: BTreeMap::new(),
+            auto_apply: Default::default(),
+            decided: Default::default(),
+            admissions: Default::default(),
+            offers: Default::default(),
+            approvals: Default::default(),
+            unspent: Default::default(),
             versions: crate::basis::Versions::default(),
         }
     }
 
     /// Fold every view from the family log **without** the transition rules.
     #[cfg(test)]
-    pub(crate) fn build(log: &[Fact], revision: u64) -> Self {
-        let mut projection = Projection::empty(revision);
-        for fact in log {
-            projection.fold(fact);
-        }
+    pub(crate) fn build(log: &[Fact], position: u64) -> Self {
+        let mut projection = Projection::empty(position);
+        projection.fold_all(log);
         projection
     }
 
-    pub(crate) fn set_revision(&mut self, revision: u64) {
-        self.revision = revision;
+    pub(crate) fn fold_all(&mut self, facts: &[Fact]) {
+        for fact in facts {
+            self.fold(fact);
+        }
+    }
+
+    /// Attach verified inline text to any detached body in this projection located at `at`.
+    /// Returns `Ok(true)` if at least one body was attached, `Ok(false)` if none matched `at`.
+    pub(crate) fn attach_body(
+        &mut self,
+        at: crate::value::BodyAt,
+        text: std::sync::Arc<str>,
+    ) -> Result<bool, crate::value::BodyMismatch> {
+        let mut attached = false;
+        let matching_values: Vec<usize> = self
+            .values
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, value)| value.body.as_ref().filter(|body| body.at() == Some(at)).map(|_| idx))
+            .collect();
+        for idx in matching_values {
+            if let Some(body) = &mut self.values[idx].body {
+                *body = body.attach(std::sync::Arc::clone(&text))?;
+                attached = true;
+            }
+        }
+        let matching_candidates: Vec<SubjectKey> = self
+            .candidates
+            .iter()
+            .filter_map(|(key, candidate)| match &candidate.derived {
+                DerivedCandidate::Result { value, .. } if value.body.at() == Some(at) => Some(key.clone()),
+                _ => None,
+            })
+            .collect();
+        for key in matching_candidates {
+            if let Some(candidate) = self.candidates.get_mut(&key)
+                && let DerivedCandidate::Result { value, .. } = &mut candidate.derived
+            {
+                value.body = value.body.attach(std::sync::Arc::clone(&text))?;
+                attached = true;
+            }
+        }
+        Ok(attached)
+    }
+
+    pub(crate) fn set_position(&mut self, position: u64) {
+        self.position = position;
+    }
+
+    /// Carry every label this projection decides from into the trust chain `crossing` arrives
+    /// at. Values, bounds, seeds, pinned releases and candidates cross as values; a fork's
+    /// return floor crosses as a requirement. A staged call crosses the ranks its annotation
+    /// names, so the proposal that takes its derivation is compared with it under one chain.
+    /// What the log recorded as an identity is not rewritten: a decided batch and a released
+    /// call are named by their recorded bytes, and the revision that changes the chain retires
+    /// an offer's plan and an approval's terms. A cached local fold is rebuilt from its
+    /// crossed terms, never crossed itself: crossing by rank name need not keep the order of
+    /// ranks, so a crossed meet is not the meet of the crossed terms.
+    pub(crate) fn cross(&mut self, crossing: &crate::label::TrustCrossing) {
+        // Every field is named: a new one does not compile until it is crossed here or listed
+        // among the fields this view reads no label from.
+        let Projection {
+            values,
+            receiving_bounds,
+            sent_labels,
+            pinned_releases,
+            prepared,
+            child_returns,
+            deferrals,
+            resumed,
+            opening,
+            candidates,
+            // Rebuilt below from the crossed terms.
+            local_label,
+            local,
+            fork_of,
+            // Recorded identities: a repeat names its batch and its released call by the bytes
+            // the log holds, and reads no rank from them.
+            dispatch_calls: _,
+            decided: _,
+            // Retired by the revision that changes the chain.
+            offers: _,
+            approvals: _,
+            // No trust rank.
+            position: _,
+            effects: _,
+            open: _,
+            reservations: _,
+            origin_reservations: _,
+            closed: _,
+            occurrences: _,
+            dispatch_evidence: _,
+            subject_dispatches: _,
+            observations: _,
+            bound: _,
+            returns_by: _,
+            resumed_since_return: _,
+            ended: _,
+            bound_sanitizers: _,
+            withheld_outputs: _,
+            admitted_results: _,
+            denials: _,
+            principal: _,
+            auto_apply: _,
+            admissions: _,
+            unspent: _,
+            versions: _,
+        } = self;
+        for value in values.iter_mut() {
+            value.cross(crossing);
+        }
+        each_mut(receiving_bounds, |bound| bound.cross_value(crossing));
+        each_mut(sent_labels, |label| label.cross_value(crossing));
+        each_mut(pinned_releases, |release| release.cross(crossing));
+        each_mut(prepared, |fork| fork.cross(crossing));
+        for returned in child_returns.iter_mut() {
+            returned.cross(crossing);
+        }
+        each_mut(deferrals, |deferral| deferral.cross(crossing));
+        each_mut(resumed, |label| label.cross_value(crossing));
+        if let Some((_, label)) = opening.as_mut() {
+            label.cross_value(crossing);
+        }
+        each_mut(candidates, |candidate| candidate.cross(crossing, receiving_bounds));
+        // A standing confined candidate owes a residual: one that owes none is admitted by the
+        // act that derives it. A candidate the crossing leaves nothing to narrow is dropped, and
+        // the arriving revision derives its result again.
+        let settled: Vec<SubjectKey> = candidates
+            .iter()
+            .filter(|(_, candidate)| matches!(candidate.derived, DerivedCandidate::Result { residual: None, .. }))
+            .map(|(subject, _)| subject.clone())
+            .collect();
+        for subject in settled {
+            candidates.remove(&subject);
+        }
+        let trajectories: Vec<TrajectoryId> = local_label.keys().cloned().collect();
+        for trajectory in trajectories {
+            let snapshot = fork_of
+                .get(&trajectory)
+                .and_then(|fork| prepared.get(fork))
+                .map(|prepared| &prepared.snapshot);
+            let base = match snapshot {
+                Some(snapshot) => Some(snapshot.base()),
+                None => opening
+                    .as_ref()
+                    .filter(|(root, _)| *root == trajectory)
+                    .map(|(_, starting)| starting),
+            };
+            let rebuilt = rebuilt_local_label(base, snapshot, resumed.get(&trajectory), values, local.get(&trajectory));
+            local_label.insert(trajectory, rebuilt);
+        }
+    }
+
+    /// Carry this fold to a later policy revision: the family's basis advances, so every offer and
+    /// approval an earlier revision recorded stops being current. A call one of them stood for is
+    /// decided afresh under the later revision, and a confined result is staged again from its
+    /// standing candidate. The advance is no record: replay, the advance of a held view and a live
+    /// decision each apply it where the revision they fold at moves, so all three agree.
+    pub(crate) fn cross_revision(&mut self) {
+        self.versions.advance(&crate::basis::BasisAdvance::family());
     }
 
     /// Fold one record into every view. The one fold: replay, cache rebuild, and the advance of a
     /// held view all reach the log through this function, so no second fold can drift from it.
     pub(crate) fn fold(&mut self, fact: &Fact) {
         let Projection {
-            revision: _,
+            position: _,
             values,
             local,
+            local_label,
             effects,
             open,
             reservations,
@@ -274,7 +719,8 @@ impl Projection {
             occurrences,
             dispatch_calls,
             receiving_bounds,
-            accepted_narrowings,
+            sent_labels,
+            pinned_releases,
             dispatch_evidence,
             subject_dispatches,
             observations,
@@ -286,362 +732,472 @@ impl Projection {
             resumed_since_return,
             resumed,
             ended,
+            deferrals,
             bound_sanitizers,
             withheld_outputs,
+            admitted_results,
             candidates,
             denials,
             opening,
             principal,
+            auto_apply,
             decided,
             admissions,
             offers,
             approvals,
+            unspent,
             versions,
         } = self;
-        {
-            match fact {
-                Fact::TrajectoryOpened(crate::fact::TrajectoryOpening {
-                    trajectory,
-                    profile,
-                    forked_from,
-                    principal: opened_for,
-                    ..
-                }) => {
-                    let mut starting = profile.starting_label().clone();
-                    // A root opened as a fork starts where its parent stood: the parent's label
-                    // folds into the base every later admission folds onto, and the parent
-                    // family's effects and the parent's denials hold here from the first record.
-                    // So do the parent family's unsettled reservations, which nothing here can
-                    // settle.
-                    if let Some(origin) = forked_from {
-                        starting.fold(&origin.label);
-                        effects.extend(origin.effects.iter().cloned());
-                        *origin_reservations = origin.reservations.clone();
-                        if !origin.denials.is_empty() {
-                            denials.insert(trajectory.clone(), origin.denials.clone());
-                        }
-                    }
-                    assert!(
-                        opening.is_none(),
-                        "the validator admits one opening per family log, as its first record"
-                    );
-                    *opening = Some((trajectory.clone(), starting));
-                    *principal = opened_for.clone();
-                }
-                Fact::BasisAdvanced { advance, .. } => versions.advance(advance),
-                Fact::OfferOpened {
-                    trajectory,
-                    offer,
-                    block,
-                    call,
-                    subject,
-                    plan,
-                    basis,
-                    evidence,
-                    ..
-                } => {
-                    offers.insert(
-                        *offer,
-                        RecordedOffer {
-                            trajectory: trajectory.clone(),
-                            block: *block,
-                            call: *call,
-                            subject: subject.clone(),
-                            plan: plan.clone(),
-                            basis: *basis,
-                            evidence: evidence.clone(),
-                            end: None,
-                        },
-                    );
-                }
-                Fact::OfferAccepted { offer, .. } => {
-                    if let Some(open) = offers.get_mut(offer) {
-                        open.end = Some(OfferEnd::Accepted);
+        match fact {
+            Fact::TrajectoryOpened(crate::fact::TrajectoryOpening {
+                trajectory,
+                profile,
+                forked_from,
+                principal: opened_for,
+                settings,
+                ..
+            }) => {
+                let mut starting = profile.starting_label().clone();
+                // A root opened as a fork starts where its parent stood: the parent's label
+                // folds into the base every later admission folds onto, and the parent
+                // family's effects and the parent's denials hold here from the first record.
+                // So do the parent family's unsettled reservations, which nothing here can
+                // settle.
+                if let Some(origin) = forked_from {
+                    starting.fold(&origin.label);
+                    effects.extend(origin.effects.iter().cloned());
+                    *origin_reservations = origin.reservations.clone();
+                    if !origin.denials.is_empty() {
+                        denials.insert(trajectory.clone(), origin.denials.clone());
                     }
                 }
-                Fact::OfferDenied { offer, authority, .. } => {
-                    if let Some(open) = offers.get_mut(offer) {
-                        open.end = Some(OfferEnd::Denied(authority.clone()));
-                    }
-                }
-                Fact::OfferInvalidated { offer, .. } => {
-                    if let Some(open) = offers.get_mut(offer) {
-                        open.end = Some(OfferEnd::Invalidated);
-                    }
-                }
-                // Both only advance their subject, which the prepended `BasisAdvanced` applies:
-                // the record they spend falls out of "current" by that alone.
-                Fact::CallApprovalConsumed { .. } | Fact::CandidateAccepted { .. } | Fact::CandidateConsumed { .. } => {
-                }
-                Fact::CallApproved {
-                    trajectory,
-                    offer,
-                    call,
-                    plan,
-                    acceptance,
-                    rulings,
-                    output,
-                    return_policy,
-                    basis,
-                    evidence,
-                } => {
-                    approvals.insert(
-                        *offer,
-                        PreparedApproval {
-                            trajectory: trajectory.clone(),
-                            call: call.clone(),
-                            plan: *plan,
-                            acceptance: acceptance.clone(),
-                            rulings: rulings.clone(),
-                            output: output.clone(),
-                            return_policy: return_policy.clone(),
-                            basis: *basis,
-                            evidence: evidence.clone(),
-                        },
-                    );
-                }
-                Fact::ProposalBatchDecided {
-                    trajectory,
-                    batch,
-                    proposals,
-                    spawn,
-                    released,
-                    evidence,
-                } => {
-                    decided.insert(
-                        batch.clone(),
-                        DecidedBatch {
-                            trajectory: trajectory.clone(),
-                            payload: CanonicalDigest::of_batch(proposals, *spawn),
-                            proposals: proposals.clone(),
-                            spawn: *spawn,
-                            released: released.clone(),
-                            evidence: evidence.clone(),
-                        },
-                    );
-                }
-                Fact::ValueAdmitted {
-                    trajectory,
-                    value,
-                    provenance,
-                } => {
-                    let id = ValueId::new(values.len() as u64);
-                    local.entry(trajectory.clone()).or_default().push(id);
-                    if let Provenance::ProviderRun {
-                        batch,
-                        effects: observed,
-                        ..
-                    } = provenance
-                    {
-                        admissions.entry(batch.clone()).or_default().push(id);
-                        effects.extend(observed.iter().cloned());
-                    }
-                    values.push(AdmittedValue {
-                        trajectory: trajectory.clone(),
-                        label: value.label.clone(),
-                        provenance: provenance.clone(),
-                        body: match provenance {
-                            Provenance::ToolResult { .. } | Provenance::ProviderRun { .. } => Some(value.body.clone()),
-                            Provenance::ChildReturn { .. } => None,
-                        },
-                    });
-                    if let Provenance::ToolResult { dispatch } = provenance {
-                        candidates.remove(&SubjectKey::ConfinedResult(dispatch.clone()));
-                    }
-                }
-                Fact::DispatchOpened {
-                    trajectory,
-                    dispatch,
-                    tool,
-                    declaration,
-                    arguments,
-                    receiving,
-                    proposed_effects,
-                    annotation,
-                    file_basis,
-                    subject,
-                    evidence,
-                    proposed_label: _,
-                } => {
-                    dispatch_calls.insert(
-                        dispatch.clone(),
-                        ResolvedCall::new_keyed(tool.clone(), *declaration, arguments.clone())
-                            .with_annotation(annotation.clone())
-                            .with_file_basis(file_basis.clone()),
-                    );
-                    receiving_bounds.insert(dispatch.clone(), receiving.clone());
-                    dispatch_evidence.insert(dispatch.clone(), evidence.clone());
-                    subject_dispatches.insert(subject.clone(), dispatch.clone());
-                    open.insert(dispatch.clone());
-                    reservations.insert(dispatch.clone(), proposed_effects.clone());
-                    *occurrences.entry((trajectory.clone(), *dispatch.digest())).or_insert(0) += 1;
-                }
-                Fact::DispatchSucceeded {
-                    dispatch,
-                    effects: committed,
-                    observed,
-                    ..
-                } => {
-                    observations.insert(dispatch.clone(), observed.clone());
-                    reservations.remove(dispatch);
-                    effects.extend(committed.iter().cloned());
-                }
-                Fact::DispatchClosed { dispatch, outcome, .. } => {
-                    open.remove(dispatch);
-                    closed.insert(
-                        dispatch.clone(),
-                        match outcome {
-                            CloseOutcome::Success { .. } => CloseKind::Success,
-                            CloseOutcome::Failure => CloseKind::Failure,
-                            CloseOutcome::FailureWithBody { observed } => CloseKind::FailureWithBody(*observed),
-                            CloseOutcome::Indeterminate => CloseKind::Indeterminate,
-                        },
-                    );
-                    match outcome {
-                        CloseOutcome::Success { effects: committed } => {
-                            reservations.remove(dispatch);
-                            effects.extend(committed.iter().cloned());
-                        }
-                        CloseOutcome::Failure => {
-                            reservations.remove(dispatch);
-                        }
-                        CloseOutcome::FailureWithBody { .. } => {
-                            reservations.remove(dispatch);
-                        }
-                        CloseOutcome::Indeterminate => {}
-                    }
-                }
-                Fact::Acceptance {
-                    dispatch, narrowing, ..
-                } => {
-                    accepted_narrowings.insert(dispatch.clone(), narrowing.clone());
-                }
-                Fact::Ruling { .. } => {}
-                Fact::Denial {
-                    trajectory,
-                    digest,
-                    authority,
-                } => {
-                    denials
-                        .entry(trajectory.clone())
-                        .or_default()
-                        .entry(*digest)
-                        .or_default()
-                        .insert(authority.clone());
-                }
-                Fact::OutputSanitizerBound {
-                    dispatch, sanitizer, ..
-                } => {
-                    bound_sanitizers.insert(dispatch.clone(), sanitizer.clone());
-                }
-                Fact::OutputWithheld { dispatch, .. } => {
-                    withheld_outputs.insert(dispatch.clone());
-                }
-                Fact::CandidateDerived {
-                    trajectory,
-                    subject,
-                    derived,
-                    lineage,
-                    evidence,
-                    ..
-                } => {
-                    candidates.insert(
-                        subject.clone(),
-                        RecordedCandidate {
-                            derived: derived.clone(),
-                            lineage: lineage.clone(),
-                            evidence: match derived {
-                                DerivedCandidate::Call { .. } => evidence.clone(),
-                                DerivedCandidate::Result { .. } | DerivedCandidate::Return { .. } => {
-                                    AudienceEvidence::default()
-                                }
-                            },
-                            // The derivation's own advance is prepended, so this reads the
-                            // generation the subject stands at once the derivation has landed.
-                            generation: versions.basis_for(trajectory, subject).subject,
-                        },
-                    );
-                }
-                // The spawn's release prepared this fork; the child that binds it comes later.
-                Fact::ForkPrepared {
-                    trajectory,
-                    fork,
-                    snapshot,
-                    return_policy,
-                    kind,
-                } => {
-                    prepared.insert(
-                        fork.clone(),
-                        PreparedFork {
-                            parent: trajectory.clone(),
-                            snapshot: snapshot.clone(),
-                            return_policy: return_policy.clone(),
-                            kind: *kind,
-                            denials: denials.get(trajectory).cloned().unwrap_or_default(),
-                        },
-                    );
-                }
-                Fact::ForkOpened { trajectory, fork } => {
-                    if let Some(preparation) = prepared.get(fork) {
-                        bound.insert(fork.clone(), trajectory.clone());
-                        fork_of.insert(trajectory.clone(), fork.clone());
-                        if !preparation.denials.is_empty() {
-                            denials.insert(trajectory.clone(), preparation.denials.clone());
-                        }
-                    }
-                }
-                Fact::ChildReturn { id, value, .. } => {
-                    child_returns.push(ReturnedChild {
-                        id: id.clone(),
-                        value: value.clone(),
-                    });
-                    *returns_by.entry(id.child().clone()).or_insert(0) += 1;
-                    resumed_since_return.remove(id.child());
-                    candidates.remove(&SubjectKey::Return(id.clone()));
-                }
-                Fact::Boundary { trajectory, kind } => match kind {
-                    BoundaryKind::Merge { .. } => {}
-                    BoundaryKind::VoidReturn => {
-                        ended.insert(trajectory.clone());
-                    }
-                    BoundaryKind::Resume { seed } => {
-                        resumed.insert(trajectory.clone(), seed.clone());
-                        resumed_since_return.insert(trajectory.clone());
-                        let occurrence = returns_by.get(trajectory).copied().unwrap_or(0);
-                        candidates.remove(&SubjectKey::Return(ChildReturnId::new(trajectory.clone(), occurrence)));
-                    }
-                },
+                assert!(
+                    opening.is_none(),
+                    "the validator admits one opening per family log, as its first record"
+                );
+                local_label.insert(
+                    trajectory.clone(),
+                    rebuilt_local_label(
+                        Some(&starting),
+                        None,
+                        resumed.get(trajectory),
+                        values,
+                        local.get(trajectory),
+                    ),
+                );
+                *opening = Some((trajectory.clone(), starting));
+                *principal = opened_for.clone();
+                *auto_apply = settings.auto_apply;
             }
+            Fact::BasisAdvanced { advance, .. } => versions.advance(advance),
+            Fact::OfferOpened {
+                trajectory,
+                offer,
+                block,
+                call,
+                subject,
+                plan,
+                basis,
+                evidence,
+                ..
+            } => {
+                offers.insert(
+                    *offer,
+                    RecordedOffer {
+                        trajectory: trajectory.clone(),
+                        block: *block,
+                        call: *call,
+                        subject: subject.clone(),
+                        plan: plan.clone(),
+                        basis: *basis,
+                        evidence: evidence.clone(),
+                        end: None,
+                    },
+                );
+            }
+            Fact::OfferAccepted { offer, .. } => end_offer(offers, offer, OfferEnd::Accepted),
+            Fact::OfferDenied { offer, authority, .. } => end_offer(offers, offer, OfferEnd::Denied(authority.clone())),
+            Fact::OfferInvalidated { offer, .. } => end_offer(offers, offer, OfferEnd::Invalidated),
+            Fact::CallApprovalConsumed { offer, .. } => {
+                unspent.remove(offer);
+            }
+            // Both only advance their subject, which the prepended `BasisAdvanced` applies:
+            // the record they spend falls out of "current" by that alone.
+            Fact::CandidateAccepted { .. } => {}
+            Fact::CandidateConsumed { subject, dispatch, .. } => {
+                if let Some(RecordedCandidate {
+                    derived: DerivedCandidate::Call { label, .. },
+                    ..
+                }) = candidates.get(subject)
+                {
+                    sent_labels.insert(dispatch.clone(), label.clone());
+                }
+            }
+            Fact::CallApproved {
+                trajectory,
+                offer,
+                call,
+                plan,
+                acceptance,
+                rulings,
+                output,
+                return_policy,
+                basis,
+                evidence,
+                occurrence,
+                carries,
+            } => {
+                unspent.insert(*offer);
+                let deferral = offers.get(offer).is_some_and(|recorded| match &recorded.subject {
+                    SubjectKey::Call { batch, position, .. } => decided.get(batch).is_some_and(|decided| {
+                        crate::check::CallRole::of(decided.spawn, *position as usize).deferral()
+                    }),
+                    SubjectKey::Approval(_) | SubjectKey::ConfinedResult(_) | SubjectKey::Return(_) => false,
+                });
+                approvals.insert(
+                    *offer,
+                    PreparedApproval {
+                        trajectory: trajectory.clone(),
+                        call: call.clone(),
+                        plan: *plan,
+                        acceptance: acceptance.clone(),
+                        rulings: rulings.clone(),
+                        output: output.clone(),
+                        return_policy: return_policy.clone(),
+                        deferral,
+                        basis: *basis,
+                        evidence: evidence.clone(),
+                        occurrence: occurrence.clone(),
+                        carries: *carries,
+                    },
+                );
+            }
+            Fact::ProposalBatchDecided {
+                trajectory,
+                batch,
+                proposals,
+                spawn,
+                released,
+                evidence,
+                occurrence,
+            } => {
+                decided.insert(
+                    batch.clone(),
+                    DecidedBatch {
+                        trajectory: trajectory.clone(),
+                        payload: CanonicalDigest::of_batch(proposals, *spawn),
+                        proposals: proposals.clone(),
+                        spawn: *spawn,
+                        released: released.clone(),
+                        evidence: evidence.clone(),
+                        occurrence: occurrence.clone(),
+                    },
+                );
+            }
+            Fact::ValueAdmitted {
+                trajectory,
+                value,
+                provenance,
+            } => {
+                let id = ValueId::new(values.len() as u64);
+                local.entry(trajectory.clone()).or_default().push_back(id);
+                local_label
+                    .entry(trajectory.clone())
+                    .or_insert_with(Label::top)
+                    .fold(&value.label);
+                if let Provenance::ProviderRun {
+                    batch,
+                    effects: observed,
+                    ..
+                } = provenance
+                {
+                    admissions.entry(batch.clone()).or_default().push(id);
+                    effects.extend(observed.iter().cloned());
+                }
+                values.push_back(AdmittedValue {
+                    trajectory: trajectory.clone(),
+                    label: value.label.clone(),
+                    provenance: provenance.clone(),
+                    body: match provenance {
+                        Provenance::ToolResult { .. } | Provenance::ProviderRun { .. } => Some(value.body.clone()),
+                        Provenance::ChildReturn { .. } | Provenance::Imported { .. } => None,
+                    },
+                });
+                if let Provenance::ToolResult { dispatch } = provenance {
+                    admitted_results.insert(dispatch.clone());
+                    candidates.remove(&SubjectKey::ConfinedResult(dispatch.clone()));
+                }
+            }
+            Fact::DispatchOpened {
+                trajectory,
+                dispatch,
+                tool,
+                arguments,
+                receiving,
+                proposed_effects,
+                annotation,
+                held,
+                subject,
+                evidence,
+                terms,
+                proposed_label: _,
+            } => {
+                pinned_releases.insert(
+                    dispatch.clone(),
+                    PinnedRelease {
+                        terms: terms.clone(),
+                        emits: proposed_effects.clone(),
+                        held: held.as_ref().map(|held| held.label.clone()),
+                    },
+                );
+                dispatch_calls.insert(dispatch.clone(), opened_call(tool, arguments, annotation, held));
+                receiving_bounds.insert(dispatch.clone(), receiving.clone());
+                dispatch_evidence.insert(dispatch.clone(), evidence.clone());
+                subject_dispatches.insert(subject.clone(), dispatch.clone());
+                open.insert(dispatch.clone());
+                reservations.insert(dispatch.clone(), proposed_effects.clone());
+                *occurrences.entry((trajectory.clone(), *dispatch.digest())).or_insert(0) += 1;
+            }
+            Fact::DispatchSucceeded {
+                dispatch,
+                effects: committed,
+                observed,
+                ..
+            } => {
+                observations.insert(dispatch.clone(), observed.clone());
+                reservations.remove(dispatch);
+                effects.extend(committed.iter().cloned());
+            }
+            Fact::DispatchClosed { dispatch, outcome, .. } => {
+                open.remove(dispatch);
+                if outcome.settles_reservation() {
+                    reservations.remove(dispatch);
+                }
+                let kind = match outcome {
+                    CloseOutcome::Success { effects: committed } => {
+                        effects.extend(committed.iter().cloned());
+                        CloseKind::Success
+                    }
+                    CloseOutcome::Failure => CloseKind::Failure,
+                    CloseOutcome::FailureWithBody { observed } => CloseKind::FailureWithBody(*observed),
+                    CloseOutcome::Indeterminate => CloseKind::Indeterminate,
+                    CloseOutcome::SuccessAbandoned => CloseKind::SuccessAbandoned,
+                };
+                closed.insert(dispatch.clone(), kind);
+            }
+            Fact::Acceptance { .. } | Fact::Ruling { .. } => {}
+            Fact::Denial {
+                trajectory,
+                digest,
+                authority,
+            } => {
+                denials
+                    .entry(trajectory.clone())
+                    .or_default()
+                    .entry(*digest)
+                    .or_default()
+                    .insert(authority.clone());
+            }
+            Fact::OutputSanitizerBound {
+                dispatch, sanitizer, ..
+            } => {
+                bound_sanitizers.insert(dispatch.clone(), sanitizer.clone());
+            }
+            Fact::OutputWithheld { dispatch, .. } => {
+                withheld_outputs.insert(dispatch.clone());
+            }
+            Fact::CandidateDerived {
+                trajectory,
+                subject,
+                derived,
+                lineage,
+                evidence,
+                ..
+            } => {
+                candidates.insert(
+                    subject.clone(),
+                    RecordedCandidate {
+                        derived: derived.clone(),
+                        lineage: lineage.clone(),
+                        evidence: match derived {
+                            DerivedCandidate::Call { .. } => evidence.clone(),
+                            DerivedCandidate::Result { .. } | DerivedCandidate::Return { .. } => {
+                                AudienceEvidence::default()
+                            }
+                        },
+                        // The derivation's own advance is prepended, so this reads the
+                        // generation the subject stands at once the derivation has landed.
+                        generation: versions.basis_for(trajectory, subject).subject,
+                    },
+                );
+            }
+            // The spawn's release prepared this fork; the child that binds it comes later.
+            Fact::ForkPrepared {
+                trajectory,
+                fork,
+                snapshot,
+                return_policy,
+                kind,
+            } => {
+                prepared.insert(
+                    fork.clone(),
+                    PreparedFork {
+                        parent: trajectory.clone(),
+                        snapshot: snapshot.clone(),
+                        return_policy: return_policy.clone(),
+                        kind: *kind,
+                        denials: denials.get(trajectory).cloned().unwrap_or_default(),
+                    },
+                );
+            }
+            Fact::ForkOpened { trajectory, fork } => {
+                if let Some(preparation) = prepared.get(fork) {
+                    bound.insert(fork.clone(), trajectory.clone());
+                    fork_of.insert(trajectory.clone(), fork.clone());
+                    local_label.insert(
+                        trajectory.clone(),
+                        rebuilt_local_label(
+                            Some(preparation.snapshot.base()),
+                            Some(&preparation.snapshot),
+                            resumed.get(trajectory),
+                            values,
+                            local.get(trajectory),
+                        ),
+                    );
+                    if !preparation.denials.is_empty() {
+                        denials.insert(trajectory.clone(), preparation.denials.clone());
+                    }
+                }
+            }
+            Fact::ChildReturn { id, value, .. } => {
+                child_returns.push_back(ReturnedChild {
+                    id: id.clone(),
+                    value: value.clone(),
+                });
+                *returns_by.entry(id.child().clone()).or_insert(0) += 1;
+                resumed_since_return.remove(id.child());
+                candidates.remove(&SubjectKey::Return(id.clone()));
+            }
+            // The stop ends the child's errand. The occurrence counter moves when the parent
+            // settles: an accepted return's crossing advances it, a discarded one's record does.
+            Fact::ReturnDeferred { trajectory, id, value } => {
+                deferrals.insert(
+                    id.clone(),
+                    Deferral {
+                        label: value.label.clone(),
+                        standing: DeferralStanding::Pending(value.body.clone()),
+                    },
+                );
+                ended.insert(trajectory.clone());
+            }
+            Fact::ReturnAccepted { id, .. } => {
+                if let Some(deferral) = deferrals.get_mut(id) {
+                    deferral.standing = DeferralStanding::Accepted;
+                }
+            }
+            Fact::ReturnDiscarded { id, .. } => {
+                if let Some(deferral) = deferrals.get_mut(id) {
+                    deferral.standing = DeferralStanding::Discarded;
+                }
+                *returns_by.entry(id.child().clone()).or_insert(0) += 1;
+            }
+            Fact::Boundary { trajectory, kind } => match kind {
+                BoundaryKind::Merge { .. } => {}
+                BoundaryKind::VoidReturn => {
+                    ended.insert(trajectory.clone());
+                }
+                BoundaryKind::Resume { seed } => {
+                    resumed.insert(trajectory.clone(), seed.clone());
+                    // The seed it replaces may be narrower, so the cache drops it with a rebuild.
+                    let snapshot = fork_of
+                        .get(trajectory)
+                        .and_then(|fork| prepared.get(fork))
+                        .map(|prepared| &prepared.snapshot);
+                    let base = match snapshot {
+                        Some(snapshot) => Some(snapshot.base()),
+                        None => opening
+                            .as_ref()
+                            .filter(|(root, _)| root == trajectory)
+                            .map(|(_, starting)| starting),
+                    };
+                    local_label.insert(
+                        trajectory.clone(),
+                        rebuilt_local_label(base, snapshot, Some(seed), values, local.get(trajectory)),
+                    );
+                    resumed_since_return.insert(trajectory.clone());
+                    let occurrence = returns_by.get(trajectory).copied().unwrap_or(0);
+                    candidates.remove(&SubjectKey::Return(ChildReturnId::new(trajectory.clone(), occurrence)));
+                }
+            },
         }
     }
 
-    pub(crate) fn revision(&self) -> u64 {
-        self.revision
+    pub(crate) fn position(&self) -> u64 {
+        self.position
+    }
+
+    fn value(&self, id: ValueId) -> Option<&AdmittedValue> {
+        usize::try_from(id.index()).ok().and_then(|i| self.values.get(i))
+    }
+
+    /// Has `trajectory` imported `source` at `label` already?
+    pub(crate) fn has_imported(
+        &self,
+        trajectory: &TrajectoryId,
+        source: &crate::value::ImportSource,
+        label: &Label,
+    ) -> bool {
+        self.local
+            .get(trajectory)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| {
+                usize::try_from(id.index())
+                    .ok()
+                    .and_then(|index| self.values.get(index))
+            })
+            .any(|value| {
+                value.label == *label
+                    && matches!(&value.provenance, Provenance::Imported { source: recorded } if recorded == source)
+            })
     }
 
     pub(crate) fn value_label(&self, id: ValueId) -> Option<&Label> {
-        usize::try_from(id.index())
-            .ok()
-            .and_then(|i| self.values.get(i))
-            .map(|v| &v.label)
+        self.value(id).map(|v| &v.label)
+    }
+
+    fn prepared_of(&self, child: &TrajectoryId) -> Option<&PreparedFork> {
+        self.fork_of.get(child).and_then(|fork| self.prepared.get(fork))
     }
 
     fn snapshot_of(&self, trajectory: &TrajectoryId) -> Option<&ForkSnapshot> {
-        self.fork_of
-            .get(trajectory)
-            .and_then(|fork| self.prepared.get(fork))
-            .map(|prepared| &prepared.snapshot)
+        self.prepared_of(trajectory).map(|prepared| &prepared.snapshot)
+    }
+
+    fn source(&self, id: ValueId) -> (ValueId, &Label) {
+        (id, self.value_label(id).unwrap_or(&MISSING_SOURCE))
+    }
+
+    /// The ancestor values a fork snapshot froze for this trajectory. Read at every fold rather
+    /// than cached: an id the snapshot names may resolve to no admitted value.
+    fn inherited_sources<'a>(
+        &'a self,
+        trajectory: &'a TrajectoryId,
+    ) -> impl Iterator<Item = (ValueId, &'a Label)> + 'a {
+        self.snapshot_of(trajectory)
+            .map_or(&NO_INHERITED, ForkSnapshot::inherited)
+            .iter()
+            .map(|id| self.source(*id))
     }
 
     fn basis_sources<'a>(&'a self, trajectory: &'a TrajectoryId) -> impl Iterator<Item = (ValueId, &'a Label)> + 'a {
-        let inherited = self
-            .snapshot_of(trajectory)
-            .map_or(&NO_INHERITED, ForkSnapshot::inherited);
-        static NO_VALUES: Vec<ValueId> = Vec::new();
-        inherited
-            .iter()
-            .chain(self.local.get(trajectory).unwrap_or(&NO_VALUES))
-            .map(|id| (*id, self.value_label(*id).unwrap_or(&MISSING_SOURCE)))
+        self.inherited_sources(trajectory).chain(
+            self.local
+                .get(trajectory)
+                .into_iter()
+                .flatten()
+                .map(|id| self.source(*id)),
+        )
     }
 
     fn base_of(&self, trajectory: &TrajectoryId) -> Option<Label> {
@@ -677,6 +1233,23 @@ impl Projection {
         if let Some(seed) = self.resumed.get(trajectory) {
             fold.fold(seed);
         }
+        for (_, label) in self.inherited_sources(trajectory) {
+            fold.fold(label);
+        }
+        if let Some(local) = self.local_label.get(trajectory) {
+            fold.fold(local);
+        }
+        fold
+    }
+
+    /// The fold by its definition: every basis source walked in order. The reference the cached
+    /// `fold_for` is checked against.
+    #[cfg(test)]
+    fn fold_by_walk(&self, trajectory: &TrajectoryId) -> Label {
+        let mut fold = self.opened_base(trajectory);
+        if let Some(seed) = self.resumed.get(trajectory) {
+            fold.fold(seed);
+        }
         for (_, label) in self.basis_sources(trajectory) {
             fold.fold(label);
         }
@@ -689,10 +1262,6 @@ impl Projection {
     pub(crate) fn admission_moves_label(&self, trajectory: &TrajectoryId, label: &Label) -> bool {
         let before = self.fold_for(trajectory);
         before.combine(label) != before
-    }
-
-    fn freeze_basis(&self, trajectory: &TrajectoryId) -> ForkSnapshot {
-        ForkSnapshot::freeze(self.opened_base(trajectory), self.basis_sources(trajectory))
     }
 
     /// What an independent conversation-root fork of this trajectory carries over, at this
@@ -711,7 +1280,7 @@ impl Projection {
         Some(RootForkOrigin {
             parent_root: family.clone(),
             parent: trajectory.clone(),
-            basis: self.revision,
+            basis: self.position,
             label: self.fold_for(trajectory),
             effects: EffectSet::distinct(&self.effects),
             reservations: EffectSet::distinct(reserved),
@@ -725,37 +1294,14 @@ impl Projection {
         self.principal.as_ref()
     }
 
-    /// The exposed provider-run results one batch identity admitted, in order: the
-    /// trajectory, tool and body of each. See [`Views::provider_admissions`].
-    pub(crate) fn provider_admissions(
-        &self,
-        batch: &crate::transition::ProposalBatchId,
-    ) -> impl ExactSizeIterator<Item = (&TrajectoryId, &crate::value::ToolName, &crate::value::ValueBody)> {
-        self.admissions
-            .get(batch)
-            .map_or(&[][..], Vec::as_slice)
-            .iter()
-            .map(|id| {
-                let value = &self.values[id.index() as usize];
-                let Provenance::ProviderRun { tool, .. } = &value.provenance else {
-                    unreachable!("the admissions index holds only provider-run admissions")
-                };
-                let body = value
-                    .body
-                    .as_ref()
-                    .expect("a provider-run admission retains the body a repeat is compared against");
-                (&value.trajectory, tool, body)
-            })
+    /// The remedies the family's opening lets the runtime apply itself.
+    pub(crate) fn auto_apply(&self) -> appa_runtime_api::AutoApply {
+        self.auto_apply
     }
 
-    pub(crate) fn admitted_dispatches(&self) -> BTreeSet<DispatchId> {
-        self.values
-            .iter()
-            .filter_map(|value| match &value.provenance {
-                Provenance::ToolResult { dispatch } => Some(dispatch.clone()),
-                Provenance::ChildReturn { .. } | Provenance::ProviderRun { .. } => None,
-            })
-            .collect()
+    /// Has a value been admitted for this dispatch's result?
+    pub(crate) fn admitted_result(&self, dispatch: &DispatchId) -> bool {
+        self.admitted_results.contains(dispatch)
     }
 
     /// The fork a release prepared, if this identity names one. Family-global: a fork
@@ -770,10 +1316,6 @@ impl Projection {
 
     pub(crate) fn prepared_forks(&self) -> impl Iterator<Item = &ForkId> {
         self.prepared.keys()
-    }
-
-    pub(crate) fn is_dispatch_open(&self, dispatch: &DispatchId) -> bool {
-        self.open.contains(dispatch)
     }
 
     /// Nothing the family started is still in flight or owed: no open dispatch (a spawn in
@@ -813,10 +1355,20 @@ pub struct Views<'a> {
     trajectory: &'a TrajectoryId,
 }
 
-impl Views<'_> {
+impl<'a> Views<'a> {
+    /// The same family, seen from another of its trajectories.
+    pub(crate) fn beside<'b>(&'b self, trajectory: &'b TrajectoryId) -> Views<'b> {
+        self.projection.view(trajectory)
+    }
+
     /// The reader the family acts for, as its opening pinned it.
     pub(crate) fn principal(&self) -> Option<&crate::label::ReaderId> {
         self.projection.principal()
+    }
+
+    /// The remedies the family's opening lets the runtime apply itself.
+    pub(crate) fn auto_apply(&self) -> appa_runtime_api::AutoApply {
+        self.projection.auto_apply()
     }
 
     /// The annotation an Annotator pinned to this same canonical call, in a proposal this
@@ -830,23 +1382,19 @@ impl Views<'_> {
             .projection
             .offers
             .values()
-            .filter(|open| {
-                &open.trajectory == self.trajectory && open.end.is_none() && open.basis == self.basis_for(&open.subject)
-            })
+            .filter(|open| &open.trajectory == self.trajectory && self.is_pending(open))
             .filter_map(|open| self.proposed_call(&open.subject));
         let approved = self
-            .projection
-            .approvals
-            .iter()
+            .unspent_approvals()
             .filter(|(offer, approval)| {
                 &approval.trajectory == self.trajectory
-                    && approval.basis == self.basis_for(&SubjectKey::Approval(**offer))
+                    && approval.basis == self.basis_for(&SubjectKey::Approval(*offer))
             })
             .map(|(_, approval)| &approval.call);
         let digest = call.digest();
         let mut pins = offered
             .chain(approved)
-            .filter(|standing| standing.digest() == digest && standing.declaration_id() == call.declaration_id())
+            .filter(|standing| standing.digest() == digest)
             .filter_map(ResolvedCall::annotation);
         let first = pins.next()?;
         pins.all(|pin| pin == first).then_some(first)
@@ -856,13 +1404,37 @@ impl Views<'_> {
         self.trajectory
     }
 
+    /// Whether this trajectory already opened an offer on an earlier block (other than
+    /// `current_block`) whose plan matches `predicate`. Used to avoid repeating static
+    /// guidance prose across multiple blocks in the same trajectory.
+    pub fn has_prior_offer_matching(
+        &self,
+        current_block: Option<&crate::value::BlockId>,
+        predicate: impl Fn(&crate::plan::ExecutableRemedyPlan) -> bool,
+    ) -> bool {
+        self.projection.offers.values().any(|offer| {
+            &offer.trajectory == self.trajectory && current_block != Some(&offer.block) && predicate(&offer.plan)
+        })
+    }
+
+    /// Whether `approved` has the same tool and canonical arguments as the call originally
+    /// proposed for `offer` (before any input sanitizer hop rewrote it). Returns `false` if
+    /// the call was rewritten or no original proposal exists, failing safe toward echoing the
+    /// approved arguments.
+    pub fn offer_matches_original_proposal(&self, offer: &crate::value::OfferId, approved: &ResolvedCall) -> bool {
+        let Some(recorded) = self.offer(offer) else {
+            return false;
+        };
+        self.proposed_call(&recorded.subject).is_some_and(|original| {
+            original.tool() == approved.tool()
+                && original.canonical_arguments().canonical_bytes() == approved.canonical_arguments().canonical_bytes()
+        })
+    }
+
     /// The provenance of an admitted value by id — what an Authority reviews for a referenced
     /// argument. Read-only audit context; the fold never consumes it.
     pub fn value_provenance(&self, id: ValueId) -> Option<&Provenance> {
-        usize::try_from(id.index())
-            .ok()
-            .and_then(|i| self.projection.values.get(i))
-            .map(|value| &value.provenance)
+        self.projection.value(id).map(|value| &value.provenance)
     }
 
     /// The tool an opened dispatch called — the originating tool behind a
@@ -893,29 +1465,30 @@ impl Views<'_> {
         })
     }
 
-    /// Does this value belong to the scoped trajectory? Read by the block feedback that names a
-    /// value's producing tool: a value this branch did not admit itself stays id-only.
-    pub fn owns_value(&self, id: ValueId) -> bool {
-        usize::try_from(id.index())
-            .ok()
-            .and_then(|i| self.projection.values.get(i))
-            .is_some_and(|value| &value.trajectory == self.trajectory)
-    }
-
-    pub(crate) fn bound_child_of(&self, fork: &ForkId) -> Option<&TrajectoryId> {
+    pub(crate) fn bound_child(&self, fork: &ForkId) -> Option<&TrajectoryId> {
         self.projection.bound_child(fork)
     }
 
-    /// Was this fork prepared by a release in this family? Family-global, like the fork
-    /// itself; the scoping trajectory plays no part.
-    pub(crate) fn is_prepared(&self, fork: &ForkId) -> bool {
-        self.projection.prepared_fork(fork).is_some()
+    /// The fork a release in this family prepared, before or after a child is bound to it.
+    /// Family-global, like the fork itself; the scoping trajectory plays no part.
+    pub(crate) fn prepared_fork(&self, fork: &ForkId) -> Option<&PreparedFork> {
+        self.projection.prepared_fork(fork)
     }
 
     /// What this batch identity is already bound to, family-wide: the trajectory that decided it
     /// and the payload digest. `None` means the identity is fresh.
     pub(crate) fn decided_batch(&self, batch: &crate::transition::ProposalBatchId) -> Option<&DecidedBatch> {
         self.projection.decided.get(batch)
+    }
+
+    /// The batch identity whose decision released this dispatch, if one did: how a repeat
+    /// of the released call names the decision it is answered from.
+    pub(crate) fn batch_of_dispatch(&self, dispatch: &DispatchId) -> Option<&crate::transition::ProposalBatchId> {
+        self.projection
+            .decided
+            .iter()
+            .find(|(_, decided)| decided.released.contains(dispatch))
+            .map(|(batch, _)| batch)
     }
 
     /// The exposed provider-run results this batch identity has already admitted, in order:
@@ -927,7 +1500,25 @@ impl Views<'_> {
         &self,
         batch: &crate::transition::ProposalBatchId,
     ) -> impl ExactSizeIterator<Item = (&TrajectoryId, &crate::value::ToolName, &crate::value::ValueBody)> {
-        self.projection.provider_admissions(batch)
+        self.projection
+            .admissions
+            .get(batch)
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .map(|id| {
+                let value = self
+                    .projection
+                    .value(*id)
+                    .expect("the admissions index holds only admitted values");
+                let Provenance::ProviderRun { tool, .. } = &value.provenance else {
+                    unreachable!("the admissions index holds only provider-run admissions")
+                };
+                let body = value
+                    .body
+                    .as_ref()
+                    .expect("a provider-run admission retains the body a repeat is compared against");
+                (&value.trajectory, tool, body)
+            })
     }
 
     /// The offers of one subject that are still **pending**: opened, and recording the basis that
@@ -938,12 +1529,11 @@ impl Views<'_> {
         &self,
         subject: &crate::basis::SubjectKey,
     ) -> Option<(crate::value::BlockId, Vec<(crate::value::OfferId, crate::plan::PlanId)>)> {
-        let current = self.basis_for(subject);
         let pending: Vec<_> = self
             .projection
             .offers
             .iter()
-            .filter(|(_, open)| &open.subject == subject && open.basis == current && open.end.is_none())
+            .filter(|(_, open)| &open.subject == subject && self.is_pending(open))
             .collect();
         let block = pending.first().map(|(_, open)| open.block)?;
         let mut offers: Vec<_> = pending.into_iter().map(|(id, open)| (*id, open.plan.id)).collect();
@@ -964,30 +1554,129 @@ impl Views<'_> {
             .filter(|(_, open)| {
                 &open.trajectory == self.trajectory
                     && &open.call == call
-                    && open.end.is_none()
-                    && open.basis == self.basis_for(&open.subject)
+                    && self.is_pending(open)
                     && open.plan.names_authority(authority)
             })
             .map(|(id, _)| *id)
             .collect()
     }
 
+    /// Is this offer still pending: opened, not ended, and recording the basis its subject stands
+    /// at now?
+    fn is_pending(&self, open: &RecordedOffer) -> bool {
+        open.end.is_none() && open.basis == self.basis_for(&open.subject)
+    }
+
     pub(crate) fn approval(&self, offer: &crate::value::OfferId) -> Option<&PreparedApproval> {
         self.projection.approvals.get(offer)
     }
 
-    /// Every approval prepared for this exact call in this trajectory, whatever their freshness.
-    /// The caller decides what current means: a live decision compares against the basis it stands
-    /// at, and the validator against the basis its decision began from.
-    pub(crate) fn approvals_for(
-        &self,
-        call: &ResolvedCall,
-    ) -> impl Iterator<Item = (crate::value::OfferId, &PreparedApproval)> {
+    /// Every current approval in this trajectory, found through the unspent set.
+    #[cfg(test)]
+    pub(crate) fn current_approvals(&self) -> Vec<crate::value::OfferId> {
+        self.unspent_approvals()
+            .filter(|(offer, approval)| {
+                &approval.trajectory == self.trajectory
+                    && approval.basis == self.basis_for(&SubjectKey::Approval(*offer))
+            })
+            .map(|(offer, _)| offer)
+            .collect()
+    }
+
+    /// Every current approval in this trajectory by its definition: every approval ever
+    /// recorded, filtered by freshness. The reference `current_approvals` is checked against.
+    #[cfg(test)]
+    pub(crate) fn current_approvals_by_scan(&self) -> Vec<crate::value::OfferId> {
         self.projection
             .approvals
             .iter()
+            .filter(|(offer, approval)| {
+                &approval.trajectory == self.trajectory
+                    && approval.basis == self.basis_for(&SubjectKey::Approval(**offer))
+            })
+            .map(|(offer, _)| *offer)
+            .collect()
+    }
+
+    /// This approval, while it is unspent.
+    pub(crate) fn unspent_approval(&self, offer: &crate::value::OfferId) -> Option<&PreparedApproval> {
+        self.projection
+            .unspent
+            .contains(offer)
+            .then(|| self.projection.approvals.get(offer))
+            .flatten()
+    }
+
+    fn unspent_approvals(&self) -> impl Iterator<Item = (crate::value::OfferId, &PreparedApproval)> {
+        self.projection.unspent.iter().map(|offer| {
+            let approval = self
+                .projection
+                .approvals
+                .get(offer)
+                .expect("unspent names only recorded approvals");
+            (*offer, approval)
+        })
+    }
+
+    /// Every unspent approval prepared for this exact call in this trajectory that a proposal
+    /// of `occurrence` may spend, whatever their freshness. The caller decides what current
+    /// means: a live decision compares against the basis it stands at, and the validator
+    /// against the basis its decision began from.
+    pub(crate) fn approvals_for(
+        &self,
+        call: &ResolvedCall,
+        occurrence: Option<&crate::value::CallOccurrence>,
+    ) -> impl Iterator<Item = (crate::value::OfferId, &PreparedApproval)> {
+        self.unspent_approvals().filter(move |(_, approval)| {
+            &approval.trajectory == self.trajectory && &approval.call == call && approval.spendable_by(occurrence)
+        })
+    }
+
+    /// A multi-call batch cannot spend a prepared approval. The host proposes
+    /// this ordinary call separately if a current approval can cover it.
+    pub fn has_ordinary_approval(&self, call: &ResolvedCall) -> bool {
+        self.current_approvals_for(call, false)
+            .any(|(_, approval)| approval.spendable_by(None) && approval.return_policy.is_none())
+    }
+
+    /// The standing block at one proposal position, if it still offers a remedy.
+    pub fn proposal_block(
+        &self,
+        batch: &crate::transition::ProposalBatchId,
+        position: u32,
+    ) -> Option<crate::value::BlockId> {
+        self.pending_block(&crate::basis::SubjectKey::Call {
+            trajectory: self.trajectory.clone(),
+            batch: batch.clone(),
+            position,
+        })
+        .map(|(id, _)| id)
+    }
+
+    /// The unspent declaration `occurrence` owns for this exact call that `stood` admits: the
+    /// one its proposal releases on, itself or through an approval that carries it.
+    pub(crate) fn owned_declaration(
+        &self,
+        call: &ResolvedCall,
+        occurrence: Option<&crate::value::CallOccurrence>,
+        stood: impl Fn(&crate::value::OfferId, &PreparedApproval) -> bool,
+    ) -> Option<crate::value::OfferId> {
+        let occurrence = occurrence?;
+        self.approvals_for(call, Some(occurrence))
+            .find(|(offer, approval)| {
+                approval.declares_only() && approval.occurrence.as_ref() == Some(occurrence) && stood(offer, approval)
+            })
+            .map(|(offer, _)| offer)
+    }
+
+    /// Every unspent approval prepared for this exact call in this trajectory, whichever
+    /// occurrence it is bound to.
+    fn approvals_of_call(
+        &self,
+        call: &ResolvedCall,
+    ) -> impl Iterator<Item = (crate::value::OfferId, &PreparedApproval)> {
+        self.unspent_approvals()
             .filter(move |(_, approval)| &approval.trajectory == self.trajectory && &approval.call == call)
-            .map(|(offer, approval)| (*offer, approval))
     }
 
     /// Every call candidate staged for exactly these substituted bytes in this trajectory,
@@ -1006,11 +1695,75 @@ impl Views<'_> {
         })
     }
 
-    /// The approval this exact call may consume right now. Spending one advances its own
+    /// The current approval that only declares this marked spawn's return: no ruling, no
+    /// acceptance, no output remedy. It releases the spawn alone only while nothing else blocks
+    /// it; otherwise a second approval covers the rest and carries the same declaration.
+    pub(crate) fn declaration(
+        &self,
+        call: &ResolvedCall,
+        deferral: bool,
+        occurrence: Option<&crate::value::CallOccurrence>,
+    ) -> Option<(crate::value::OfferId, &PreparedApproval)> {
+        self.declaration_after(call, deferral, occurrence, &crate::basis::BasisAdvance::default())
+    }
+
+    /// [`Views::declaration`] once `advance` has applied: the one current where the deciding
+    /// act lands.
+    pub(crate) fn declaration_after(
+        &self,
+        call: &ResolvedCall,
+        deferral: bool,
+        occurrence: Option<&crate::value::CallOccurrence>,
+        advance: &crate::basis::BasisAdvance,
+    ) -> Option<(crate::value::OfferId, &PreparedApproval)> {
+        // The declaration made for this occurrence itself is the one it stands on.
+        self.approvals_of_call(call)
+            .filter(|(offer, approval)| {
+                approval.deferral == deferral
+                    && approval.basis == self.basis_after(advance, &crate::basis::SubjectKey::Approval(*offer))
+            })
+            .filter(|(_, approval)| approval.spendable_by(occurrence) && approval.declares_only())
+            .min_by_key(|(_, approval)| approval.occurrence.is_none())
+    }
+
+    /// Would a new approval of this call stand beside the current ones? A call holds one current
+    /// approval, and a marked spawn may hold its declaration beside it.
+    ///
+    /// Only approvals bound alike conflict: an approval bound to an occurrence stands beside one
+    /// bound to another, which no proposal can spend both of, and beside an unbound one, which
+    /// that occurrence's proposal spends only after its own. Only one that `stands` for the call
+    /// under the rules deciding now counts: one that does not is never spent. A judgment that
+    /// needs answers asks for them rather than read as either.
+    pub(crate) fn approval_pending<E>(
+        &self,
+        call: &ResolvedCall,
+        declares_only: bool,
+        deferral: bool,
+        occurrence: Option<&crate::value::CallOccurrence>,
+        stands: impl Fn(&crate::value::OfferId, &PreparedApproval) -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        for (offer, standing) in self.current_approvals_for(call, deferral) {
+            if standing.declares_only() == declares_only
+                && standing.occurrence.as_ref() == occurrence
+                && stands(&offer, standing)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The approvals this exact call may consume right now. Spending one advances its own
     /// subject, so a spent approval is not current and cannot be found here a second time.
-    pub(crate) fn current_approval(&self, call: &ResolvedCall) -> Option<(crate::value::OfferId, &PreparedApproval)> {
-        self.approvals_for(call)
-            .find(|(offer, approval)| approval.basis == self.basis_for(&crate::basis::SubjectKey::Approval(*offer)))
+    fn current_approvals_for(
+        &self,
+        call: &ResolvedCall,
+        deferral: bool,
+    ) -> impl Iterator<Item = (crate::value::OfferId, &PreparedApproval)> {
+        self.approvals_of_call(call).filter(move |(offer, approval)| {
+            approval.deferral == deferral
+                && approval.basis == self.basis_for(&crate::basis::SubjectKey::Approval(*offer))
+        })
     }
 
     /// One opened offer, whatever its freshness. `None` means the identity is unknown to
@@ -1054,7 +1807,10 @@ impl Views<'_> {
     /// The snapshot a fork of this branch freezes — the parent-side basis the spawn
     /// release pins.
     pub(crate) fn freeze_basis(&self) -> ForkSnapshot {
-        self.projection.freeze_basis(self.trajectory)
+        ForkSnapshot::freeze(
+            self.projection.opened_base(self.trajectory),
+            self.projection.basis_sources(self.trajectory),
+        )
     }
 
     /// The branch's current label: the fold of every value admitted to this
@@ -1071,20 +1827,14 @@ impl Views<'_> {
     }
 
     pub fn parent_of(&self, child: &TrajectoryId) -> Option<&TrajectoryId> {
-        self.projection
-            .fork_of
-            .get(child)
-            .and_then(|fork| self.projection.prepared.get(fork))
-            .map(|prepared| &prepared.parent)
+        self.projection.prepared_of(child).map(|prepared| &prepared.parent)
     }
 
     /// The child's immutable fork return policy — the binding every `submit_result` crossing is
     /// derived from. `None` for a trajectory that was never forked.
     pub(crate) fn return_policy_of(&self, child: &TrajectoryId) -> Option<&ReturnPolicy> {
         self.projection
-            .fork_of
-            .get(child)
-            .and_then(|fork| self.projection.prepared.get(fork))
+            .prepared_of(child)
             .map(|prepared| &prepared.return_policy)
     }
 
@@ -1111,17 +1861,19 @@ impl Views<'_> {
             .map(|returned| &returned.value)
     }
 
+    /// Where the deferred return at this occurrence stands, if one froze there.
+    pub(crate) fn deferral(&self, id: &ChildReturnId) -> Option<&Deferral> {
+        self.projection.deferrals.get(id)
+    }
+
+    /// Every deferred return of the family, settled or not, in occurrence order per child.
+    pub(crate) fn deferrals(&self) -> impl Iterator<Item = (&ChildReturnId, &Deferral)> {
+        self.projection.deferrals.iter()
+    }
+
     /// How many values `child` has already returned — the occurrence its next crossing mints.
     pub(crate) fn returns_by(&self, child: &TrajectoryId) -> u32 {
         self.projection.returns_by.get(child).copied().unwrap_or(0)
-    }
-
-    /// The return policy a fork this trajectory prepared carries, before a child is bound to it.
-    pub(crate) fn prepared_return_policy(&self, fork: &ForkId) -> Option<&ReturnPolicy> {
-        self.projection
-            .prepared
-            .get(fork)
-            .map(|prepared| &prepared.return_policy)
     }
 
     /// Has this branch ended its errand by its void terminal? A value crossing ends nothing:
@@ -1196,6 +1948,18 @@ impl Views<'_> {
         matches!(self.projection.closed.get(dispatch), Some(CloseKind::Success))
     }
 
+    /// A checkpointed result bound to an output sanitizer whose derivation was never obtained.
+    pub(crate) fn awaits_derivation(&self, dispatch: &DispatchId) -> bool {
+        self.bound_sanitizer(dispatch).is_some()
+            && self
+                .candidate(&crate::basis::SubjectKey::ConfinedResult(dispatch.clone()))
+                .is_none()
+    }
+
+    pub(crate) fn closed_abandoned(&self, dispatch: &DispatchId) -> bool {
+        matches!(self.projection.closed.get(dispatch), Some(CloseKind::SuccessAbandoned))
+    }
+
     pub(crate) fn dispatch_failed(&self, dispatch: &DispatchId) -> bool {
         matches!(
             self.projection.closed.get(dispatch),
@@ -1239,8 +2003,21 @@ impl Views<'_> {
         self.projection.bound_sanitizers.get(dispatch)
     }
 
+    /// What this dispatch's release pinned; `None` for a dispatch the family never opened.
+    pub(crate) fn pinned_release(&self, dispatch: &DispatchId) -> Option<&'a PinnedRelease> {
+        self.projection.pinned_releases.get(dispatch)
+    }
+
+    /// Does this dispatch's result stay out of its trajectory? A plan withheld it at release, or
+    /// it is a single spawn whose return is deferred: what that child says reaches its parent
+    /// only by a crossing at its stop or by the parent's acceptance, never as the spawn's own
+    /// output.
     pub(crate) fn withholds_output(&self, dispatch: &DispatchId) -> bool {
         self.projection.withheld_outputs.contains(dispatch)
+            || self.prepared_fork(&ForkId::of(dispatch)).is_some_and(|prepared| {
+                prepared.kind == crate::transition::SpawnKind::Single
+                    && prepared.return_policy == ReturnPolicy::Deferred
+            })
     }
 
     /// The live derived candidate of this subject, if a hop has produced one. The next
@@ -1251,6 +2028,42 @@ impl Views<'_> {
 
     pub(crate) fn recorded_candidate(&self, subject: &SubjectKey) -> Option<&RecordedCandidate> {
         self.projection.candidates.get(subject)
+    }
+
+    /// May a release take `subject`'s staged candidate? `stands` says whether the subject stands
+    /// at a generation where the release is judged. The candidate is takeable while nothing has
+    /// moved its subject since it landed, or where the release spends the approval of an offer
+    /// opened against it and accepting that offer is the subject's only move since: the approval
+    /// is bound to the candidate it was judged at.
+    pub(crate) fn takeable(
+        &self,
+        subject: &SubjectKey,
+        spending: Option<&crate::value::OfferId>,
+        stands: impl Fn(crate::basis::SubjectGeneration) -> bool,
+    ) -> bool {
+        let Some(staged) = self.recorded_candidate(subject).map(|candidate| candidate.generation) else {
+            return false;
+        };
+        stands(staged) || spending.is_some_and(|offer| self.bound_to(offer, subject)) && stands(staged.next())
+    }
+
+    /// Is `offer`'s approval bound to `subject`'s staged candidate: was the offer opened on that
+    /// subject while it stood at the candidate's generation?
+    pub(crate) fn bound_to(&self, offer: &crate::value::OfferId, subject: &SubjectKey) -> bool {
+        match (self.offer(offer), self.recorded_candidate(subject)) {
+            (Some(offer), Some(candidate)) => &offer.subject == subject && offer.basis.subject == candidate.generation,
+            _ => false,
+        }
+    }
+
+    /// The unspent approvals of offers opened on `subject`.
+    pub(crate) fn approvals_on<'s>(
+        &'s self,
+        subject: &'s SubjectKey,
+    ) -> impl Iterator<Item = crate::value::OfferId> + 's {
+        self.unspent_approvals()
+            .map(|(offer, _)| offer)
+            .filter(move |offer| self.offer(offer).is_some_and(|recorded| &recorded.subject == subject))
     }
 
     /// Where this call subject's candidate stands: the label its substituted bytes
@@ -1272,6 +2085,14 @@ impl Views<'_> {
             SubjectKey::Approval(_) | SubjectKey::ConfinedResult(_) | SubjectKey::Return(_) => {
                 crate::check::CallRole::Ordinary
             }
+        }
+    }
+
+    /// The host's call occurrence this subject's proposal was, where its batch recorded one.
+    pub(crate) fn call_occurrence(&self, subject: &SubjectKey) -> Option<&crate::value::CallOccurrence> {
+        match subject {
+            SubjectKey::Call { batch, .. } => self.decided_batch(batch)?.occurrence.as_ref(),
+            SubjectKey::Approval(_) | SubjectKey::ConfinedResult(_) | SubjectKey::Return(_) => None,
         }
     }
 
@@ -1345,6 +2166,15 @@ impl Views<'_> {
         self.projection.subject_dispatches.get(subject)
     }
 
+    /// The label this dispatch's arguments carried as it was released: the substituted label of
+    /// the staged derivation it took, or else its receiving bound.
+    pub(crate) fn sent_label(&self, dispatch: &DispatchId) -> Option<&Label> {
+        self.projection
+            .sent_labels
+            .get(dispatch)
+            .or_else(|| self.receiving_bound(dispatch))
+    }
+
     /// The authorities denied for this rendered call in this trajectory's scope:
     /// recorded here, or inherited from an ancestor at fork time. Plan enumeration is the one
     /// sanctioned consumer (the denial-exclusion consultation), so this stays crate-only.
@@ -1411,7 +2241,9 @@ mod tests {
             crate::names::AnnotatorName::new("classifier"),
             call.digest(),
             crate::contract::ProducedAnnotation {
-                delta: crate::contract::Delta::NONE,
+                evidence: None,
+                delta: crate::contract::Delta::NONE.into(),
+                forwards: crate::contract::Delta::NONE,
                 emits: EffectSet::default(),
                 requires: crate::contract::Requires::default(),
             },
@@ -1419,6 +2251,7 @@ mod tests {
         let log = vec![
             opened("a"),
             Fact::ProposalBatchDecided {
+                occurrence: None,
                 trajectory: traj("a"),
                 batch: crate::transition::ProposalBatchId::new("b1"),
                 proposals: vec![call.clone().with_annotation(Some(pin))],
@@ -1434,6 +2267,154 @@ mod tests {
         );
     }
 
+    /// `lookup` under the answer `classifier` gave it: results at the trust rank `rank`.
+    fn answered_at(rank: u8, call: &ResolvedCall) -> ResolvedCall {
+        call.clone()
+            .with_annotation(Some(crate::contract::PinnedAnnotation::new(
+                crate::names::AnnotatorName::new("classifier"),
+                call.digest(),
+                crate::contract::ProducedAnnotation {
+                    evidence: None,
+                    delta: crate::contract::Delta {
+                        trust: Some(Trust::new(rank)),
+                        audience: None,
+                    }
+                    .into(),
+                    forwards: crate::contract::Delta::NONE,
+                    emits: EffectSet::default(),
+                    requires: crate::contract::Requires::default(),
+                },
+            )))
+    }
+
+    /// The view of `log` after a revision added a rank below `low`.
+    fn with_a_rank_added_below_low(log: &[Fact]) -> Projection {
+        let chain =
+            |ranks: &[&str]| crate::registry::TrustChain::new(ranks.iter().map(|rank| rank.to_string()).collect());
+        let mut projection = build(log);
+        projection.cross(
+            &chain(&["untrusted", "low", "high"])
+                .crossing_to(&chain(&["untrusted", "added", "low", "high"]))
+                .expect("the chains differ"),
+        );
+        projection
+    }
+
+    /// A staged call stands for the call its Annotator answered. After a revision renumbers the
+    /// answered rank, a proposal carrying the same answer still takes the derivation.
+    #[test]
+    fn a_staged_call_is_taken_by_the_same_answer_after_its_rank_is_renumbered() {
+        let lookup = |id: u8| {
+            ResolvedCall::new(
+                ToolName::new("lookup"),
+                crate::params::test_arguments(&json!({ "id": id })),
+            )
+        };
+        let batch = crate::transition::ProposalBatchId::new("b1");
+        let subject = SubjectKey::Call {
+            trajectory: traj("a"),
+            batch: batch.clone(),
+            position: 0,
+        };
+        let rewritten = lookup(8);
+        let log = vec![
+            opened("a"),
+            Fact::ProposalBatchDecided {
+                occurrence: None,
+                trajectory: traj("a"),
+                batch: batch.clone(),
+                proposals: vec![answered_at(1, &lookup(7))],
+                spawn: None,
+                released: vec![],
+                evidence: crate::audience::AudienceEvidence::default(),
+            },
+            Fact::CandidateDerived {
+                trajectory: traj("a"),
+                subject: subject.clone(),
+                sanitizer: crate::names::SanitizerName::new("redact"),
+                derived: DerivedCandidate::Call {
+                    source: crate::value::RawResultDigest::of(b"7"),
+                    from: crate::value::OfferId::of_plan(
+                        &crate::value::BlockId::of_proposal(
+                            &crate::value::OfferNonce::new([7u8; 32]),
+                            &traj("a"),
+                            &batch,
+                            0,
+                            &lookup(7).digest(),
+                        ),
+                        0,
+                        b"plan",
+                    ),
+                    call: answered_at(1, &rewritten),
+                    label: Label::new(Trust::new(1), Audience::public()),
+                },
+                lineage: Default::default(),
+                evidence: crate::audience::AudienceEvidence::default(),
+            },
+        ];
+        let projection = with_a_rank_added_below_low(&log);
+        let family = traj("a");
+        let views = projection.view(&family);
+        let taken = |call: &ResolvedCall| -> Vec<SubjectKey> {
+            views
+                .call_candidates_for(call)
+                .map(|(subject, _)| subject.clone())
+                .collect()
+        };
+        assert_eq!(taken(&answered_at(2, &rewritten)), vec![subject]);
+        assert_eq!(taken(&answered_at(1, &rewritten)), vec![], "`added` is another answer");
+    }
+
+    /// A repeat names a decided batch, and the call it released, by the bytes the log recorded.
+    /// A crossing rewrites neither, so the same bytes still name them.
+    #[test]
+    fn a_decided_batch_keeps_its_recorded_identity_after_a_rank_is_renumbered() {
+        let lookup = ResolvedCall::new(
+            ToolName::new("lookup"),
+            crate::params::test_arguments(&json!({ "id": 7 })),
+        );
+        let batch = crate::transition::ProposalBatchId::new("b1");
+        let released = DispatchId::new(traj("a"), lookup.digest(), 0);
+        let opening = Fact::DispatchOpened {
+            terms: crate::fact::ReleaseTerms::none(),
+            trajectory: traj("a"),
+            dispatch: released.clone(),
+            tool: lookup.tool().clone(),
+            arguments: lookup.canonical_arguments().clone(),
+            proposed_label: Label::top(),
+            receiving: Label::top(),
+            proposed_effects: EffectSet::default(),
+            annotation: answered_at(1, &lookup).annotation().cloned(),
+            held: None,
+            subject: SubjectKey::Call {
+                trajectory: traj("a"),
+                batch: batch.clone(),
+                position: 0,
+            },
+            evidence: crate::audience::AudienceEvidence::default(),
+        };
+        let log = vec![
+            opened("a"),
+            Fact::ProposalBatchDecided {
+                occurrence: None,
+                trajectory: traj("a"),
+                batch: batch.clone(),
+                proposals: vec![answered_at(1, &lookup)],
+                spawn: None,
+                released: vec![released.clone()],
+                evidence: crate::audience::AudienceEvidence::default(),
+            },
+            opening,
+        ];
+        let projection = with_a_rank_added_below_low(&log);
+        let family = traj("a");
+        let views = projection.view(&family);
+        let repeated = answered_at(1, &lookup);
+        let decided = views.decided_batch(&batch).expect("the batch was decided");
+        assert_eq!(decided.payload, CanonicalDigest::of_batch([&repeated], None));
+        assert_eq!(views.dispatch_call(&released), Some(&repeated));
+    }
+
     #[test]
     fn a_proposal_is_read_back_only_for_the_position_its_own_trajectory_decided() {
         let proposal = |body: &str| {
@@ -1446,6 +2427,7 @@ mod tests {
         let mut log = vec![opened("a")];
         log.extend(fork_pair("a", "b", ForkSnapshot::freeze(base(), [])));
         log.push(Fact::ProposalBatchDecided {
+            occurrence: None,
             trajectory: traj("a"),
             batch: batch.clone(),
             proposals: vec![proposal("first"), proposal("second")],
@@ -1513,10 +2495,10 @@ mod tests {
                 trajectory: traj(parent),
                 fork: fork.clone(),
                 snapshot,
-                return_policy: ReturnPolicy {
+                return_policy: ReturnPolicy::Crossing(crate::fact::CrossingReturn {
                     floor: Label::top(),
                     sanitizer: None,
-                },
+                }),
                 kind: crate::transition::SpawnKind::Single,
             },
             Fact::ForkOpened {
@@ -1554,15 +2536,15 @@ mod tests {
                 trajectory: traj("a"),
                 dispatch: dispatch("a"),
                 tool: ToolName::new("tool"),
-                declaration: Default::default(),
                 arguments: crate::params::test_arguments(&json!({ "t": "a" })),
                 proposed_label: Label::top(),
                 receiving: Label::top(),
                 proposed_effects: EffectSet::new([egress.clone()]).unwrap(),
                 annotation: None,
-                file_basis: None,
+                held: None,
                 subject: crate::basis::fixture_subject(&traj("a")),
                 evidence: crate::audience::AudienceEvidence::default(),
+                terms: crate::fact::ReleaseTerms::none(),
             },
             Fact::DispatchClosed {
                 trajectory: traj("a"),
@@ -1585,15 +2567,15 @@ mod tests {
                 trajectory: traj("a"),
                 dispatch: dispatch("a"),
                 tool: ToolName::new("tool"),
-                declaration: Default::default(),
                 arguments: crate::params::test_arguments(&json!({ "t": "a" })),
                 proposed_label: Label::top(),
                 receiving: Label::top(),
                 proposed_effects: EffectSet::new([egress.clone()]).unwrap(),
                 annotation: None,
-                file_basis: None,
+                held: None,
                 subject: crate::basis::fixture_subject(&traj("a")),
                 evidence: crate::audience::AudienceEvidence::default(),
+                terms: crate::fact::ReleaseTerms::none(),
             },
             Fact::DispatchClosed {
                 trajectory: traj("a"),
@@ -1615,15 +2597,15 @@ mod tests {
                 trajectory: traj("a"),
                 dispatch: dispatch("a"),
                 tool: ToolName::new("tool"),
-                declaration: Default::default(),
                 arguments: crate::params::test_arguments(&json!({ "t": "a" })),
                 proposed_label: Label::top(),
                 receiving: Label::top(),
                 proposed_effects: EffectSet::new([egress.clone()]).unwrap(),
                 annotation: None,
-                file_basis: None,
+                held: None,
                 subject: crate::basis::fixture_subject(&traj("a")),
                 evidence: crate::audience::AudienceEvidence::default(),
+                terms: crate::fact::ReleaseTerms::none(),
             },
             Fact::DispatchClosed {
                 trajectory: traj("a"),
@@ -1724,15 +2706,15 @@ mod tests {
                 trajectory: traj("a"),
                 dispatch: dispatch("a"),
                 tool: ToolName::new("fetch_meeting"),
-                declaration: Default::default(),
                 arguments: crate::params::test_arguments(&json!({ "t": "a" })),
                 proposed_label: Label::top(),
                 receiving: Label::top(),
                 proposed_effects: EffectSet::new([]).unwrap(),
                 annotation: None,
-                file_basis: None,
+                held: None,
                 subject: crate::basis::fixture_subject(&traj("a")),
                 evidence: crate::audience::AudienceEvidence::default(),
+                terms: crate::fact::ReleaseTerms::none(),
             },
             Fact::ValueAdmitted {
                 trajectory: traj("a"),
@@ -1791,6 +2773,26 @@ mod tests {
         );
     }
 
+    /// A floor import stays at the bottom of whatever chain reads it, while any other value
+    /// keeps its rank by name: a chain that adds a rank below the lowest one moves a value at
+    /// the old lowest rank up, and leaves the floor below it.
+    #[test]
+    fn a_floor_import_stays_at_the_bottom_across_a_chain() {
+        let floor = Fact::ValueAdmitted {
+            trajectory: traj("a"),
+            value: LabeledValue::new(ValueBody::new(""), Label::bottom()),
+            provenance: Provenance::Imported {
+                source: crate::value::ImportSource::Floor,
+            },
+        };
+        let mut p = build(&[admit("a", labeled(0, Audience::public())), floor]);
+        let crossing = crate::label::TrustCrossing::between(["low", "high"], &["lowest", "low", "high"])
+            .expect("the chains differ");
+        p.cross(&crossing);
+        assert_eq!(p.value_label(ValueId::new(0)).unwrap().trust, Trust::new(1));
+        assert_eq!(p.value_label(ValueId::new(1)), Some(&Label::bottom()));
+    }
+
     #[test]
     fn value_ids_index_in_log_order() {
         let log = vec![
@@ -1801,5 +2803,204 @@ mod tests {
         assert_eq!(p.value_label(ValueId::new(0)).unwrap().trust, Trust::new(3));
         assert_eq!(p.value_label(ValueId::new(1)).unwrap().trust, Trust::new(1));
         assert!(p.value_label(ValueId::new(2)).is_none());
+    }
+
+    /// Audiences whose meets exercise every canonicalization rule: stable readers merging and
+    /// emptying to nobody, a chain clause a narrower clause drops, a group clause the bare
+    /// `self` clause subsumes, and a clause holding a provider-qualified reader that never merges.
+    fn palette(index: usize) -> Audience {
+        use crate::label::{ChainAudience, Clause, GroupRef};
+        let clause = |chain: Option<ChainAudience>, groups: &[&str], readers: &[&str]| {
+            Clause::new(
+                chain,
+                groups
+                    .iter()
+                    .map(|group| GroupRef::Named(crate::names::GroupName::new(*group))),
+                readers.iter().map(|reader| ReaderId::new(*reader)),
+            )
+            .expect("palette readers are literal")
+        };
+        match index % 8 {
+            0 => Audience::public(),
+            1 => Audience::restricted([ReaderId::new("emp"), ReaderId::new("boss")]),
+            2 => Audience::restricted([ReaderId::new("emp")]),
+            3 => Audience::restricted([ReaderId::new("other")]),
+            4 => Audience::of_clauses([clause(Some(ChainAudience::Internal), &[], &["emp"])]),
+            5 => Audience::of_clauses([clause(Some(ChainAudience::Self_), &["finance"], &[])]),
+            6 => Audience::of_clauses([clause(None, &[], &["slack:U1", "emp"])]),
+            _ => Audience::of_clauses([clause(Some(ChainAudience::Self_), &[], &[])]),
+        }
+    }
+
+    /// Fold `log` record by record and, after each, hold the cached fold of every opened
+    /// trajectory to the walk over its sources.
+    fn assert_cached_fold_matches_walk(log: &[Fact]) {
+        let mut projection = Projection::empty(0);
+        for (position, fact) in log.iter().enumerate() {
+            projection.fold(fact);
+            for trajectory in [traj("a"), traj("b")] {
+                if projection.is_opened(&trajectory) {
+                    assert_eq!(
+                        projection.fold_for(&trajectory),
+                        projection.fold_by_walk(&trajectory),
+                        "{trajectory:?} after record {position}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A root and a child, each admitting labels that merge, collapse to nobody and drop
+    /// clauses; the child resumed with a seed, and inheriting a source that dangles until the log
+    /// grows past it.
+    #[test]
+    fn the_cached_label_fold_equals_the_walk_over_every_source() {
+        let first = labeled(3, palette(1));
+        let ghost = labeled(2, palette(5));
+        let mut log = vec![
+            opened("a"),
+            admit("a", first.clone()),
+            admit("a", labeled(2, palette(4))),
+        ];
+        log.extend(fork_pair(
+            "a",
+            "b",
+            ForkSnapshot::freeze(
+                base(),
+                [(ValueId::new(0), &first.label), (ValueId::new(9), &ghost.label)],
+            ),
+        ));
+        log.extend([
+            admit("b", labeled(3, palette(2))),
+            admit("b", labeled(1, palette(6))),
+            Fact::Boundary {
+                trajectory: traj("b"),
+                kind: BoundaryKind::Resume {
+                    seed: Label::new(Trust::new(2), palette(5)),
+                },
+            },
+            admit("a", labeled(3, palette(3))),
+            admit("b", labeled(2, palette(1))),
+            Fact::Boundary {
+                trajectory: traj("b"),
+                kind: BoundaryKind::Resume {
+                    seed: Label::new(Trust::new(3), palette(0)),
+                },
+            },
+        ]);
+        log.extend((0..6).map(|index| admit("a", labeled(3, palette(index)))));
+        assert_cached_fold_matches_walk(&log);
+    }
+
+    fn own_self() -> Audience {
+        use crate::label::{ChainAudience, Clause};
+        Audience::of_clauses([Clause::new([ChainAudience::Self_], [], []).unwrap()])
+    }
+
+    /// `self ∪ @group-<group>`: broader than `self`, and incomparable with every other group.
+    fn self_or_group(group: usize) -> Audience {
+        use crate::label::{ChainAudience, Clause, GroupRef};
+        Audience::of_clauses([Clause::new(
+            [ChainAudience::Self_],
+            [GroupRef::Named(crate::names::GroupName::new(format!("group-{group}")))],
+            [],
+        )
+        .unwrap()])
+    }
+
+    /// Admit 64 audiences broader than `self` on each of `trajectories` after `log`, hold the
+    /// cache to the walk after every record, and hold each cache to the one `self` clause the
+    /// narrow term of its fold keeps it at.
+    fn assert_broad_admissions_stay_one_clause(mut log: Vec<Fact>, trajectories: &[&str]) {
+        for group in 0..64 {
+            log.extend(trajectories.iter().map(|t| admit(t, labeled(3, self_or_group(group)))));
+        }
+        assert_cached_fold_matches_walk(&log);
+        let projection = build(&log);
+        for trajectory in trajectories {
+            let cached = &projection.local_label[&traj(trajectory)];
+            assert_eq!(cached, &Label::new(Trust::new(3), own_self()));
+            assert_eq!(cached.audience.clauses().count(), 1);
+        }
+    }
+
+    /// A trajectory opened at `self` that admits many incomparable broader audiences: the base
+    /// subsumes every one of them, so the cached fold stays the one `self` clause instead of
+    /// growing a clause per admission.
+    #[test]
+    fn a_narrow_base_keeps_the_cached_fold_from_accumulating_subsumed_clauses() {
+        let narrow = Label::new(Trust::new(3), own_self());
+        let mut log = vec![crate::profile::opening_at(traj("a"), narrow.clone())];
+        log.extend(fork_pair("a", "b", ForkSnapshot::freeze(narrow, [])));
+        assert_broad_admissions_stay_one_clause(log, &["a", "b"]);
+    }
+
+    /// A child forked at a public base that inherits a `self` source: the inherited source
+    /// narrows its fold, and so its cache, from the fork on.
+    #[test]
+    fn a_narrow_inherited_source_keeps_the_cached_fold_from_accumulating_subsumed_clauses() {
+        let narrow = labeled(3, own_self());
+        let mut log = vec![opened("a"), admit("a", narrow.clone())];
+        log.extend(fork_pair(
+            "a",
+            "b",
+            ForkSnapshot::freeze(base(), [(ValueId::new(0), &narrow.label)]),
+        ));
+        assert_broad_admissions_stay_one_clause(log, &["b"]);
+    }
+
+    /// A child forked at a public base and resumed with a `self` seed: the seed narrows its
+    /// fold, and so its cache, until the next resume replaces it.
+    #[test]
+    fn a_narrow_resumed_seed_keeps_the_cached_fold_from_accumulating_subsumed_clauses() {
+        let mut log = vec![opened("a")];
+        log.extend(fork_pair("a", "b", ForkSnapshot::freeze(base(), [])));
+        log.push(Fact::Boundary {
+            trajectory: traj("b"),
+            kind: BoundaryKind::Resume {
+                seed: Label::new(Trust::new(3), own_self()),
+            },
+        });
+        assert_broad_admissions_stay_one_clause(log, &["b"]);
+    }
+
+    proptest::proptest! {
+        /// Root admissions before the fork let inherited ids resolve at the fork, later, or
+        /// never; resumes replace the seed with one that may be broader than the last.
+        #[test]
+        fn the_cached_label_fold_equals_the_walk_on_generated_logs(
+            // A root's opening is a policy profile, which cannot name an undeclared group.
+            root_base in proptest::sample::select(vec![0usize, 1, 2, 3, 4, 6, 7]),
+            child_base in 0usize..8,
+            before_fork in proptest::collection::vec((0u8..4, 0usize..8), 0..6),
+            inherited in proptest::collection::btree_set(0u64..10, 0..4),
+            records in proptest::collection::vec((0u8..3, 0u8..4, 0usize..8), 0..40),
+        ) {
+            let generated = |trust: u8, audience: usize| Label::new(Trust::new(trust), palette(audience));
+            let mut log = vec![crate::profile::opening_at(traj("a"), generated(3, root_base))];
+            log.extend(
+                before_fork
+                    .into_iter()
+                    .map(|(trust, audience)| admit("a", LabeledValue::new(ValueBody::new("body"), generated(trust, audience)))),
+            );
+            let frozen = Label::top();
+            log.extend(fork_pair(
+                "a",
+                "b",
+                ForkSnapshot::freeze(generated(3, child_base), inherited.into_iter().map(|id| (ValueId::new(id), &frozen))),
+            ));
+            log.extend(records.into_iter().map(|(kind, trust, audience)| {
+                let label = generated(trust, audience);
+                match kind {
+                    0 => admit("a", LabeledValue::new(ValueBody::new("body"), label)),
+                    1 => admit("b", LabeledValue::new(ValueBody::new("body"), label)),
+                    _ => Fact::Boundary {
+                        trajectory: traj("b"),
+                        kind: BoundaryKind::Resume { seed: label },
+                    },
+                }
+            }));
+            assert_cached_fold_matches_walk(&log);
+        }
     }
 }

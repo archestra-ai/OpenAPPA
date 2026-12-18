@@ -9,8 +9,8 @@ use appa_runtime::api::{
 use appa_runtime::config::Config;
 use appa_runtime::hooks;
 use appa_runtime_api::{
-    Actor, Adapter, Codec, HookDecision, HookEvent, OutcomeBody, ParseRefusal, PromptKey, ProposedCall, SpawnBinding,
-    SpawnKind, SpawnRef, ToolOutcome, TrajectoryId,
+    Actor, Adapter, Codec, HookDecision, HookEvent, OutcomeBody, ParseRefusal, PrincipalSource, PromptKey,
+    ProposedCall, SessionSettings, SpawnBinding, SpawnKind, SpawnRef, ToolOutcome, TrajectoryId,
 };
 
 fn the_reexported_vocabulary(
@@ -33,8 +33,9 @@ fn the_declared_root_fork(
     parent_root: &TrajectoryId,
     parent: &TrajectoryId,
     new_root: &TrajectoryId,
+    settings: SessionSettings,
 ) {
-    let _: Result<(), RootForkRefusal> = runtime.open_root_fork(parent_root, parent, new_root);
+    let _: Result<(), RootForkRefusal> = runtime.open_root_fork(parent_root, parent, new_root, settings);
 }
 
 fn the_declared_reload(runtime: &Runtime, config: Config) {
@@ -46,9 +47,15 @@ fn the_declared_reload(runtime: &Runtime, config: Config) {
     }
 }
 
-async fn the_declared_dispatcher(runtime: &Runtime, adapter: &Adapter, event: HookEvent, body: &[u8]) {
+async fn the_declared_dispatcher(
+    runtime: &Runtime,
+    adapter: &Adapter,
+    principal: PrincipalSource,
+    event: HookEvent,
+    body: &[u8],
+) {
     let _: HookDecision = hooks::handle(runtime, event).await;
-    let _: (u16, serde_json::Value) = hooks::answer(runtime, adapter, body).await;
+    let _: (u16, serde_json::Value) = hooks::answer(runtime, adapter, principal, body).await;
 }
 
 fn the_declared_vocabulary(event: HookEvent, decision: HookDecision, refusal: ParseRefusal, outcome: ToolOutcome) {
@@ -71,7 +78,8 @@ fn the_declared_vocabulary(event: HookEvent, decision: HookDecision, refusal: Pa
             let _: Option<appa_runtime_api::PeerFrame> = peer;
             let _: Option<appa_runtime_api::SessionTitle> = title;
         }
-        HookEvent::TurnEnd { actor } => {
+        HookEvent::TurnEnd { actor, open_calls } => {
+            let _: appa_runtime_api::OpenCalls = open_calls;
             let Actor { root, child } = actor;
             let _: TrajectoryId = root;
             let _: Option<TrajectoryId> = child;
@@ -119,12 +127,23 @@ fn the_declared_vocabulary(event: HookEvent, decision: HookDecision, refusal: Pa
                 }
             }
         }
+        HookEvent::ChildTurnEnd {
+            root,
+            child,
+            open_calls,
+        } => {
+            let _: TrajectoryId = root;
+            let _: TrajectoryId = child;
+            let _: appa_runtime_api::OpenCalls = open_calls;
+        }
         HookEvent::ChildEnd {
             root: _,
             child: _,
             value,
+            open_calls,
         } => {
             let _: Option<String> = value;
+            let _: appa_runtime_api::OpenCalls = open_calls;
         }
         HookEvent::ChildReturn {
             root: _,
@@ -148,7 +167,7 @@ fn the_declared_vocabulary(event: HookEvent, decision: HookDecision, refusal: Pa
         }
     }
     match decision {
-        HookDecision::Ack | HookDecision::PassControl => {}
+        HookDecision::Ack | HookDecision::PassControl | HookDecision::DeferReturn => {}
         HookDecision::AllowCall { spawn } => {
             let _: Option<SpawnBinding> = spawn;
         }
@@ -161,10 +180,10 @@ fn the_declared_vocabulary(event: HookEvent, decision: HookDecision, refusal: Pa
         HookDecision::Context { text } => {
             let _: String = text;
         }
-        HookDecision::Block { reason } => {
+        HookDecision::Block { reason, .. } => {
             let _: String = reason;
         }
-        HookDecision::ReplaceOutput { output } => {
+        HookDecision::ReplaceOutput { output, .. } => {
             let _: String = output;
         }
         HookDecision::DeliverValue { value } => {
@@ -173,8 +192,11 @@ fn the_declared_vocabulary(event: HookEvent, decision: HookDecision, refusal: Pa
         HookDecision::ChildReturn { value } => {
             let _: String = value;
         }
-        HookDecision::Refuse { detail } => {
+        HookDecision::Refuse { detail, .. } => {
             let _: String = detail;
+        }
+        HookDecision::Held { running } => {
+            let _: Vec<String> = running;
         }
     }
     match refusal {
@@ -187,6 +209,11 @@ fn the_declared_vocabulary(event: HookEvent, decision: HookDecision, refusal: Pa
             body: OutcomeBody::Available(body),
         } => {
             let _: String = body;
+        }
+        ToolOutcome::Success {
+            body: OutcomeBody::TooLarge { limit_bytes },
+        } => {
+            let _: Option<usize> = limit_bytes;
         }
         ToolOutcome::Success {
             body: OutcomeBody::Unavailable,
@@ -233,7 +260,7 @@ fn the_declared_audit(runtime: &Runtime, id: &TrajectoryId) {
             AuditEvent::Ruled { authority } | AuditEvent::Denied { authority } => {
                 let _: String = authority;
             }
-            AuditEvent::Narrowed { from, to } => {
+            AuditEvent::Narrowed { from, to, .. } => {
                 let _: (AuditLabel, AuditLabel) = (from, to);
             }
             AuditEvent::SanitizerBound { sanitizer } | AuditEvent::Sanitized { sanitizer } => {
@@ -243,7 +270,10 @@ fn the_declared_audit(runtime: &Runtime, id: &TrajectoryId) {
             AuditEvent::ChildReturn { sanitizer, label } => {
                 let _: (Option<String>, AuditLabel) = (sanitizer, label);
             }
-            AuditEvent::Merged | AuditEvent::VoidReturn => {}
+            AuditEvent::Merged | AuditEvent::VoidReturn | AuditEvent::ReturnDiscarded => {}
+            AuditEvent::ReturnDeferred { label } => {
+                let _: AuditLabel = label;
+            }
             AuditEvent::Resumed { seed } => {
                 let _: AuditLabel = seed;
             }
@@ -253,7 +283,7 @@ fn the_declared_audit(runtime: &Runtime, id: &TrajectoryId) {
 
 async fn the_declared_remedy_entry(runtime: &Runtime, acting: &Actor, offer: OfferId) {
     match runtime.execute_remedy(acting, offer).await {
-        RemedyOutcome::Authorized { call } => {
+        RemedyOutcome::Authorized { call, .. } => {
             let _: ProposedCall = call;
         }
         RemedyOutcome::Returned { value } => {
@@ -264,7 +294,7 @@ async fn the_declared_remedy_entry(runtime: &Runtime, acting: &Actor, offer: Off
             let _: Vec<appa_runtime_api::OfferedRemedy> = presentation.offers;
             let _: Vec<appa_runtime_api::Review> = presentation.review;
         }
-        RemedyOutcome::NoAnswer { feedback } => {
+        RemedyOutcome::NoAnswer { feedback, .. } => {
             let _: String = feedback;
         }
         RemedyOutcome::Refused { reason } => {
@@ -282,6 +312,3 @@ fn the_declared_codec() {
     let _: appa_runtime_api::IdentifyToolFn = served.identify_tool;
     let _: Adapter = appa_adapter_kagent::adapter();
 }
-
-#[test]
-fn the_declared_api_compiles() {}

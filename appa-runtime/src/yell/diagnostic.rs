@@ -124,10 +124,16 @@ pub(crate) enum OmittedReason {
 pub(crate) struct Projection {
     pub(crate) policy: Option<Policy>,
     pub(crate) trajectory: Diagnostic,
+    /// Another trajectory the report is about, from [`Projection::attach_subject`].
+    pub(crate) subject: Option<Diagnostic>,
     /// Where the classification inventory has drifted from the engine, across everything this
     /// projection carries. A reader learns that an unclassified field exists, which aggregate
     /// it belongs to, and where it sits — and no part of what sat there is carried.
     pub(crate) unclassified: Vec<Drift>,
+    /// Kept so an attached subject continues the numbering: a token means one name across
+    /// the whole report.
+    #[serde(skip)]
+    tokens: Tokens,
 }
 
 impl Projection {
@@ -140,17 +146,38 @@ impl Projection {
                 .as_ref()
                 .map(|(document, digest)| classify_policy(document, digest, &mut tokens, mode, &mut unclassified)),
             trajectory: Diagnostic::Omitted { omitted_reason },
+            subject: None,
             unclassified,
+            tokens,
         }
     }
 
-    /// How many facts and events this projection actually carries. What a caller halves when
-    /// the finished report came out too large.
+    /// Export another trajectory beside this one, numbered from the same token map.
+    pub(crate) fn attach_subject(&mut self, source: Result<Source<'_>, OmittedReason>, mode: Mode, budget: Budget) {
+        self.subject = Some(match source {
+            Ok(source) => Diagnostic::Present(Box::new(export(
+                &source,
+                &mut self.tokens,
+                &mut self.unclassified,
+                mode,
+                budget,
+            ))),
+            Err(omitted_reason) => Diagnostic::Omitted { omitted_reason },
+        });
+    }
+
+    /// The most facts and events any one export here carries. What a caller halves when the
+    /// finished report came out too large: a budget applies to each export, so halving the
+    /// largest is what shrinks the report.
     pub(crate) fn counts(&self) -> (usize, usize) {
-        match &self.trajectory {
-            Diagnostic::Omitted { .. } => (0, 0),
-            Diagnostic::Present(export) => (export.facts.len(), export.runtime_events.len()),
-        }
+        [Some(&self.trajectory), self.subject.as_ref()]
+            .into_iter()
+            .flatten()
+            .map(|diagnostic| match diagnostic {
+                Diagnostic::Omitted { .. } => (0, 0),
+                Diagnostic::Present(export) => (export.facts.len(), export.runtime_events.len()),
+            })
+            .fold((0, 0), |(facts, events), (f, e)| (facts.max(f), events.max(e)))
     }
 }
 
@@ -180,8 +207,10 @@ pub(crate) struct Export {
     /// Set when the log did not replay. The facts are exported anyway — a log the engine
     /// refuses is exactly the thing worth reporting — but nothing derived from a view is.
     pub(crate) replay_refused: Option<ReplayRefusalClass>,
-    /// The policy's trust ranks, lowest first, so a reader can read the numeric ranks the
-    /// facts carry.
+    /// The serving policy's trust ranks, lowest first, so a reader can read the numeric ranks
+    /// the facts carry. Empty when the serving policy does not resolve for the family. A fact
+    /// decided under an earlier revision numbers its ranks by that revision's chain, which may
+    /// differ.
     pub(crate) trust_chain: Vec<String>,
     pub(crate) facts: Vec<FactEntry>,
     pub(crate) runtime_events: Vec<EventEntry>,
@@ -245,8 +274,8 @@ pub(crate) struct Source<'a> {
     pub(crate) facts: &'a [Fact],
     pub(crate) events: crate::events::Events,
     pub(crate) trust_chain: Vec<String>,
-    /// The composed `[policy]` table this trajectory pinned, with its key, or `None` when the
-    /// stored policy did not parse.
+    /// The composed `[policy]` table the deployment serves, with its key, or `None` when the
+    /// serving policy file did not parse.
     pub(crate) policy: Option<(toml::Value, String)>,
     /// The tool names the serving policy writes. A tool name in a fact or a hook is the
     /// model's string until this set vouches for it.
@@ -287,7 +316,7 @@ pub(crate) fn branches(
         .collect()
 }
 
-/// How long ago the chosen trajectory was last active, or why none was chosen.
+/// The root of the recently active family, or why none was chosen.
 pub(crate) fn resolve(recent: crate::events::Recent) -> Result<TrajectoryId, OmittedReason> {
     match recent {
         crate::events::Recent::One { root, age } if age <= RECENT_WINDOW => Ok(TrajectoryId(root)),
@@ -299,16 +328,33 @@ pub(crate) fn resolve(recent: crate::events::Recent) -> Result<TrajectoryId, Omi
 pub(crate) fn build(source: Source<'_>, mode: Mode, budget: Budget) -> Projection {
     let mut tokens = Tokens::default();
     let mut unclassified: Vec<Drift> = Vec::new();
-    // The newest facts are the ones a yell is about, so a budget cuts from the old end, and
-    // this builder's own byte bound cuts from the same end. Whichever bites harder wins.
-    let from = budget_start(source.facts, mode, &source.vouched).max(budget.first_fact(source.facts.len()));
-
     // The policy is numbered first, so a reader meets a name where it is declared rather than
     // where it happened to be used.
     let policy = source
         .policy
         .as_ref()
         .map(|(document, digest)| classify_policy(document, digest, &mut tokens, mode, &mut unclassified));
+    let export = export(&source, &mut tokens, &mut unclassified, mode, budget);
+    Projection {
+        policy,
+        trajectory: Diagnostic::Present(Box::new(export)),
+        subject: None,
+        unclassified,
+        tokens,
+    }
+}
+
+/// One trajectory's export, numbered from `tokens`.
+fn export(
+    source: &Source<'_>,
+    tokens: &mut Tokens,
+    unclassified: &mut Vec<Drift>,
+    mode: Mode,
+    budget: Budget,
+) -> Export {
+    // The newest facts are the ones a yell is about, so a budget cuts from the old end, and
+    // this builder's own byte bound cuts from the same end. Whichever bites harder wins.
+    let from = budget_start(source.facts, mode, &source.vouched).max(budget.first_fact(source.facts.len()));
 
     let trust_chain = source
         .trust_chain
@@ -329,19 +375,37 @@ pub(crate) fn build(source: Source<'_>, mode: Mode, budget: Budget) -> Projectio
 
     let mut facts = Vec::with_capacity(source.facts.len() - from);
     for (seq, fact) in source.facts.iter().enumerate().skip(from) {
-        let stripped = strip(&serialized(fact), &tables::FACT, &mut tokens, mode, &source.vouched);
-        record_drift(&mut unclassified, &stripped, "fact");
+        let stripped = strip(&serialized_fact(fact), &tables::FACT, tokens, mode, &source.vouched);
+        record_drift(unclassified, &stripped, "fact");
         facts.push(FactEntry {
             seq,
             fact: stripped.value,
         });
     }
 
-    let mut runtime_events = Vec::new();
-    for entry in source.events.entries.iter().chain(source.events.deployment.iter()) {
+    let mut recorded: Vec<_> = source
+        .events
+        .entries
+        .iter()
+        .chain(source.events.deployment.iter())
+        .collect();
+    recorded.sort_by_key(|entry| entry.seq);
+    // The oldest go before anything is numbered, so a dropped event takes no token with it;
+    // and the document says so. The last dropped sequence rather than the first surviving
+    // one: a budget of zero drops everything and still has to leave a mark.
+    let events_trimmed = match budget.events {
+        Some(cap) => recorded.len().saturating_sub(cap),
+        None => 0,
+    };
+    let events_trimmed_through_seq = match events_trimmed {
+        0 => None,
+        trimmed => recorded.get(trimmed - 1).map(|entry| entry.seq),
+    };
+    let mut runtime_events = Vec::with_capacity(recorded.len() - events_trimmed);
+    for entry in recorded.into_iter().skip(events_trimmed) {
         let event = serialized(&entry.event);
         let stripped = match tables::event_table(&event) {
-            Some(table) => strip(&event, table, &mut tokens, mode, &source.vouched),
+            Some(table) => strip(&event, table, tokens, mode, &source.vouched),
             // A variant the inventory does not name carries nothing, exactly as an unnamed key
             // does, and says so.
             None => Stripped {
@@ -352,27 +416,15 @@ pub(crate) fn build(source: Source<'_>, mode: Mode, budget: Budget) -> Projectio
                 }],
             },
         };
-        record_drift(&mut unclassified, &stripped, "runtime_event");
+        record_drift(unclassified, &stripped, "runtime_event");
         runtime_events.push(EventEntry {
             seq: entry.seq,
             at: rfc3339(entry.at),
             event: stripped.value,
         });
     }
-    runtime_events.sort_by_key(|entry| entry.seq);
-    // The oldest go, and the document says so. The last dropped sequence rather than the first
-    // surviving one: a budget of zero drops everything and still has to leave a mark.
-    let events_trimmed = match budget.events {
-        Some(cap) => runtime_events.len().saturating_sub(cap),
-        None => 0,
-    };
-    let events_trimmed_through_seq = match events_trimmed {
-        0 => None,
-        trimmed => runtime_events.get(trimmed - 1).map(|entry| entry.seq),
-    };
-    runtime_events.drain(..events_trimmed);
 
-    let export = Export {
+    Export {
         branches,
         replay_refused: source.replay_refused,
         trust_chain,
@@ -385,11 +437,6 @@ pub(crate) fn build(source: Source<'_>, mode: Mode, budget: Budget) -> Projectio
         deployment_events_dropped_through_seq: source.events.deployment_dropped_through_seq,
         events_trimmed,
         events_trimmed_through_seq,
-    };
-    Projection {
-        policy,
-        trajectory: Diagnostic::Present(Box::new(export)),
-        unclassified,
     }
 }
 
@@ -406,13 +453,79 @@ fn budget_start(facts: &[Fact], mode: Mode, vouched: &BTreeSet<String>) -> usize
     let mut measure = Tokens::default();
     let mut total = 0usize;
     for (index, fact) in facts.iter().enumerate().rev() {
-        let stripped = strip(&serialized(fact), &tables::FACT, &mut measure, mode, vouched);
+        let stripped = strip(&serialized_fact(fact), &tables::FACT, &mut measure, mode, vouched);
         total += serde_json::to_string(&stripped.value).map_or(0, |text| text.len()) + ENTRY_OVERHEAD;
         if total > MAX_FACT_BYTES {
             return index + 1;
         }
     }
     0
+}
+
+/// Serialize a fact for the yell walk, rendering any detached [`ValueBody`] as `{len, digest}`
+/// so diagnostic export succeeds even when a log holds detached bodies.
+fn serialized_fact(fact: &Fact) -> Value {
+    if !fact.has_detached() {
+        return serialized(fact);
+    }
+    let mut inline = fact.clone();
+    let detached = match &mut inline {
+        Fact::ValueAdmitted { value, .. } => {
+            let meta = detached_meta(&value.body);
+            value.body = appa_engine::value::ValueBody::new("");
+            Some(("ValueAdmitted", None, meta))
+        }
+        Fact::ChildReturn { value, .. } => {
+            let meta = detached_meta(&value.body);
+            value.body = appa_engine::value::ValueBody::new("");
+            Some(("ChildReturn", None, meta))
+        }
+        Fact::ReturnDeferred { value, .. } => {
+            let meta = detached_meta(&value.body);
+            value.body = appa_engine::value::ValueBody::new("");
+            Some(("ReturnDeferred", None, meta))
+        }
+        Fact::CandidateDerived { derived, .. } => match derived {
+            appa_engine::candidate::DerivedCandidate::Result { value, .. } => {
+                let meta = detached_meta(&value.body);
+                value.body = appa_engine::value::ValueBody::new("");
+                Some(("CandidateDerived", Some("Result"), meta))
+            }
+            appa_engine::candidate::DerivedCandidate::Return { value, .. } => {
+                let meta = detached_meta(&value.body);
+                value.body = appa_engine::value::ValueBody::new("");
+                Some(("CandidateDerived", Some("Return"), meta))
+            }
+            appa_engine::candidate::DerivedCandidate::Call { .. } => None,
+        },
+        _ => None,
+    };
+    let mut json = serialized(&inline);
+    if let Some((variant, candidate, meta)) = detached {
+        let slot = match candidate {
+            Some(kind) => json
+                .get_mut(variant)
+                .and_then(|v| v.get_mut("derived"))
+                .and_then(|v| v.get_mut(kind))
+                .and_then(|v| v.get_mut("value"))
+                .and_then(|v| v.get_mut("body")),
+            None => json
+                .get_mut(variant)
+                .and_then(|v| v.get_mut("value"))
+                .and_then(|v| v.get_mut("body")),
+        };
+        if let Some(slot) = slot {
+            *slot = meta;
+        }
+    }
+    json
+}
+
+fn detached_meta(body: &appa_engine::value::ValueBody) -> Value {
+    serde_json::json!({
+        "len": body.len(),
+        "digest": crate::engine::hex(body.digest().bytes()),
+    })
 }
 
 /// A fact or an event as its own serde produces it. Every engine and runtime type here
@@ -519,7 +632,13 @@ mod tests {
                 && event["tool_name"] == "Agent"
                 && event.get("agent_id").is_none();
             if spawn {
-                crate::hooks::answer(&runtime, &appa_adapter_claude_code::adapter(), &body).await;
+                crate::hooks::answer(
+                    &runtime,
+                    &appa_adapter_claude_code::adapter(),
+                    appa_runtime_api::PrincipalSource::None,
+                    &body,
+                )
+                .await;
                 let quoted = runtime
                     .minted_offers(&id, &id)
                     .into_iter()
@@ -528,6 +647,7 @@ mod tests {
                 let arguments = crate::engine::RemedyArguments {
                     label: Some(crate::engine::LabelSpelling::default()),
                     return_schema: None,
+                    no_return: false,
                 };
                 let actor = crate::api::Actor {
                     root: id.clone(),
@@ -541,7 +661,13 @@ mod tests {
                     "the declaration approves the spawn, got {outcome:?}"
                 );
             }
-            let (status, answer) = crate::hooks::answer(&runtime, &appa_adapter_claude_code::adapter(), &body).await;
+            let (status, answer) = crate::hooks::answer(
+                &runtime,
+                &appa_adapter_claude_code::adapter(),
+                appa_runtime_api::PrincipalSource::None,
+                &body,
+            )
+            .await;
             assert_eq!(status, 200, "the recorded session replays: {answer}");
             // The recorded file holds several sessions, and the last of them opens no root.
             // The one this test exports is the last that did open one — the session with the
@@ -577,7 +703,7 @@ mod tests {
             "the inventory does not cover {:?}",
             projection.unclassified
         );
-        let policy = projection.policy.expect("the pinned policy is carried");
+        let policy = projection.policy.expect("the serving policy is carried");
         let export = match projection.trajectory {
             Diagnostic::Present(export) => *export,
             Diagnostic::Omitted { omitted_reason } => panic!("the recorded session exports, got {omitted_reason:?}"),
@@ -687,7 +813,7 @@ mod tests {
         ));
         let fork = TrajectoryId("cc:fork-session".to_string());
         runtime
-            .open_root_fork(&parent, &parent, &fork)
+            .open_root_fork(&parent, &parent, &fork, Default::default())
             .expect("the root fork opens");
 
         let projection = project(&runtime, &fork, Mode::Pseudonymized, Budget::default());
@@ -824,6 +950,7 @@ mod tests {
                 spawn: None,
                 prompt: None,
                 ruling: None,
+                declares: None,
             },
         )
         .await;
@@ -834,6 +961,93 @@ mod tests {
         for spelled in [invented, "id_rsa", "alice"] {
             assert!(!rendered.contains(spelled), "{spelled} survived baseline: {rendered}");
         }
+    }
+
+    /// A trimmed export numbers what it keeps exactly as an export that only ever held those
+    /// events would: a name seen only in a dropped event takes no token.
+    #[test]
+    fn a_trimmed_event_takes_no_token_with_it() {
+        use crate::events::{Events, HookKind, HookOutcome, RecordedEvent, RuntimeEvent};
+        let hook = |seq, tool: &str| RecordedEvent {
+            seq,
+            at: std::time::SystemTime::now(),
+            event: RuntimeEvent::Hook {
+                event: HookKind::ToolCall,
+                tool: Some(tool.to_string()),
+                dispatch: None,
+                outcome: HookOutcome::Allowed,
+                offers: Vec::new(),
+            },
+        };
+        let events = |entries| {
+            let source = Source {
+                facts: &[],
+                events: Events {
+                    entries,
+                    ..Events::default()
+                },
+                trust_chain: Vec::new(),
+                policy: None,
+                vouched: BTreeSet::new(),
+                parents: Vec::new(),
+                replay_refused: None,
+                yelling: None,
+            };
+            let budget = Budget {
+                facts: None,
+                events: Some(1),
+            };
+            match build(source, Mode::Pseudonymized, budget).trajectory {
+                Diagnostic::Present(export) => export
+                    .runtime_events
+                    .into_iter()
+                    .map(|entry| entry.event)
+                    .collect::<Vec<_>>(),
+                Diagnostic::Omitted { omitted_reason } => panic!("the source exports, got {omitted_reason:?}"),
+            }
+        };
+        assert_eq!(
+            events(vec![hook(0, "dropped"), hook(1, "kept")]),
+            events(vec![hook(1, "kept")])
+        );
+    }
+
+    /// A context provider's consult is classified like every other external's, with its name
+    /// numbered among the context providers rather than dropped as drift.
+    #[test]
+    fn a_context_provider_consult_is_classified_not_drift() {
+        use crate::events::{Events, ExternalOutcome, ExternalRole, RecordedEvent, RuntimeEvent};
+        let consult = RecordedEvent {
+            seq: 0,
+            at: std::time::SystemTime::now(),
+            event: RuntimeEvent::External {
+                role: ExternalRole::ContextProvider,
+                name: "github".to_string(),
+                outcome: ExternalOutcome::Answered,
+                duration_ms: 3,
+                offer: None,
+                dispatch: None,
+            },
+        };
+        let source = Source {
+            facts: &[],
+            events: Events {
+                entries: vec![consult],
+                ..Events::default()
+            },
+            trust_chain: Vec::new(),
+            policy: None,
+            vouched: BTreeSet::new(),
+            parents: Vec::new(),
+            replay_refused: None,
+            yelling: None,
+        };
+        let projection = build(source, Mode::Pseudonymized, Budget::default());
+        assert_eq!(projection.unclassified, Vec::new());
+        let Diagnostic::Present(export) = projection.trajectory else {
+            panic!("the source exports");
+        };
+        assert_eq!(export.runtime_events[0].event["name"], Value::from("context-1"));
     }
 
     /// A caller that cannot fit an export asks for less of it, and the runtime rebuilds under
@@ -912,6 +1126,7 @@ mod tests {
                 author: crate::yell::Author::Cli,
                 mode: Mode::Pseudonymized,
                 selection: Selection::Vouched(root),
+                subject: None,
                 harness: crate::yell::report::Harness::served(appa_runtime_api::AdapterName::ClaudeCode),
                 hostname: None,
             })
@@ -941,8 +1156,8 @@ mod tests {
     ///
     /// This match is the compile-time half of the gate. The walk is deny-by-default, so an
     /// unclassified variant is safe — it carries nothing — but safe is not the same as
-    /// reported, and a recorded session only ever produces a handful of the twenty-three. Add
-    /// a variant to the engine and this stops compiling, which is the moment to add its table.
+    /// reported, and a recorded session only ever produces a handful of them. Add a variant to
+    /// the engine and this stops compiling, which is the moment to add its table.
     fn variant(fact: &Fact) -> &'static str {
         match fact {
             Fact::TrajectoryOpened(_) => "TrajectoryOpened",
@@ -958,6 +1173,9 @@ mod tests {
             Fact::CandidateDerived { .. } => "CandidateDerived",
             Fact::CandidateAccepted { .. } => "CandidateAccepted",
             Fact::ChildReturn { .. } => "ChildReturn",
+            Fact::ReturnDeferred { .. } => "ReturnDeferred",
+            Fact::ReturnAccepted { .. } => "ReturnAccepted",
+            Fact::ReturnDiscarded { .. } => "ReturnDiscarded",
             Fact::ProposalBatchDecided { .. } => "ProposalBatchDecided",
             Fact::OfferOpened { .. } => "OfferOpened",
             Fact::OfferAccepted { .. } => "OfferAccepted",
@@ -978,7 +1196,7 @@ mod tests {
     /// the second catches a table left behind after one is removed or renamed.
     #[tokio::test]
     async fn the_inventory_names_every_fact_variant_and_no_others() {
-        const NAMES: [&str; 25] = [
+        const NAMES: [&str; 28] = [
             "TrajectoryOpened",
             "ValueAdmitted",
             "DispatchOpened",
@@ -992,6 +1210,9 @@ mod tests {
             "CandidateDerived",
             "CandidateAccepted",
             "ChildReturn",
+            "ReturnDeferred",
+            "ReturnAccepted",
+            "ReturnDiscarded",
             "ProposalBatchDecided",
             "OfferOpened",
             "OfferAccepted",
@@ -1102,5 +1323,91 @@ mod tests {
             projection.policy.is_some(),
             "the rules are the whole of what was asked for"
         );
+    }
+
+    #[test]
+    fn yell_renders_a_detached_body_as_body_bytes_without_panicking() {
+        let label = appa_engine::label::Label::new(
+            appa_engine::label::Trust::new(1),
+            appa_engine::label::Audience::public(),
+        );
+        let digest: appa_engine::value::CanonicalDigest =
+            serde_json::from_str(&format!("\"{}\"", "00".repeat(32))).expect("canonical digest parses");
+        let dispatch = appa_engine::value::DispatchId::new(TrajectoryId("t".into()), digest, 0);
+        let raw = "secret body that is detached";
+        let mut body = appa_engine::value::ValueBody::new(raw);
+        body.detach(appa_engine::value::BodyAt { seq: 2, fact: 1 });
+        let fact = Fact::ValueAdmitted {
+            trajectory: TrajectoryId("t".into()),
+            value: appa_engine::value::LabeledValue::new(body, label),
+            provenance: appa_engine::value::Provenance::ToolResult { dispatch },
+        };
+        assert!(fact.has_detached());
+
+        let mut tokens = Tokens::default();
+        let stripped = strip(
+            &serialized_fact(&fact),
+            &tables::FACT,
+            &mut tokens,
+            Mode::Baseline,
+            &BTreeSet::new(),
+        );
+        assert!(
+            stripped.unclassified.is_empty(),
+            "detached body must classify cleanly: {:?}",
+            stripped.unclassified
+        );
+        assert_eq!(
+            stripped.value.pointer("/ValueAdmitted/value/body_bytes"),
+            Some(&Value::from(raw.len() as u64))
+        );
+    }
+
+    /// A block with no remedy reports its cause, with each literal reader tokenized in either mode.
+    #[tokio::test]
+    async fn a_block_with_no_remedy_reports_its_cause() {
+        const POLICY: &str = r#"
+            [policy]
+            version = 2
+            [[policy.tool]]
+            name = "send"
+            requires = { audience = { contains = ["$to"] } }
+            delta = {}
+            [policy.deployment]
+            starting_label = { audience = ["bob@corp.example"] }
+        "#;
+        let dir = tempfile::tempdir().expect("a temp dir is creatable");
+        let path = dir.path().join("appa.toml");
+        std::fs::write(&path, POLICY).expect("the fixture writes");
+        let config = Config::load(&path).expect("the fixture validates");
+        let runtime = Runtime::open(config, dir.path().join("appa.db"), None).expect("the deployment opens");
+        let root = TrajectoryId("cc:root".to_string());
+        let session = runtime.create_session(root.clone(), None).expect("a fresh id opens");
+        let send = crate::api::ProposedCall {
+            tool: "send".to_string(),
+            arguments: crate::api::raw(serde_json::json!({ "to": "alice@corp.example" })),
+            cwd: None,
+        };
+        assert!(matches!(
+            session.on_tool_call(send, false).await,
+            Ok(crate::api::ToolCallDecision::Deny { ref offers, .. }) if offers.is_empty()
+        ));
+
+        for mode in [Mode::Baseline, Mode::Pseudonymized] {
+            let export = export(&runtime, &root, mode);
+            let cause = export
+                .runtime_events
+                .iter()
+                .find(|entry| entry.event["kind"] == "no_remedy")
+                .expect("the block's cause is reported");
+            assert!(
+                cause
+                    .event
+                    .pointer("/gaps/0/Includes/recipients/Union/readers/0")
+                    .is_some()
+            );
+            let document = serde_json::to_string(&export).expect("the export serializes");
+            assert!(!document.contains("@corp.example"), "{mode:?}: {document}");
+        }
     }
 }

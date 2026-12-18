@@ -1,11 +1,11 @@
 //! Hugging Face battery: each repository's readers bound the read, writes need trusted data
 //! its readers may see, code run with the token needs a person, and nothing records an effect.
-mod common;
+use crate::common;
 
 use appa_runtime::api::{AuditEvent, RemedyOutcome, Runtime};
 use appa_runtime_api::{HookDecision, ProposedCall};
 use axum::{Router, routing::post};
-use common::{actor, offer_of, propose, ran, raw, repo_root, root, serve, session_runtime};
+use common::{actor, propose, ran, raw, repo_root, root, serve, session_runtime, unsanitized_offer_of};
 use std::sync::Arc;
 
 fn call(tool: &str, args: serde_json::Value) -> ProposedCall {
@@ -60,9 +60,17 @@ async fn serve_source() -> String {
 /// The shipped battery with its two helper processes swapped for loopback services, under
 /// a root that maps `self` onto the viewer and permits the review mark.
 async fn runtime(dir: &tempfile::TempDir) -> Arc<Runtime> {
+    let origin = repo_root().join("marketplace/batteries/huggingface");
     let target = dir.path().join("marketplace/batteries/huggingface");
     std::fs::create_dir_all(&target).unwrap();
-    let mut policy = std::fs::read_to_string(repo_root().join("marketplace/batteries/huggingface/appa.toml")).unwrap();
+    // The whole package, so the base composes its single-user target policy.
+    for entry in std::fs::read_dir(&origin).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() {
+            std::fs::copy(entry.path(), target.join(entry.file_name())).unwrap();
+        }
+    }
+    let mut policy = std::fs::read_to_string(origin.join("single-user.toml")).unwrap();
     let annotators = serve_annotators().await;
     let source = serve_source().await;
     for (binding, url) in [
@@ -78,7 +86,7 @@ async fn runtime(dir: &tempfile::TempDir) -> Arc<Runtime> {
         assert!(policy.contains(binding), "the battery binds its helpers as documented");
         policy = policy.replace(binding, &format!("url = \"{url}\"\n"));
     }
-    std::fs::write(target.join("appa.toml"), policy).unwrap();
+    std::fs::write(target.join("single-user.toml"), policy).unwrap();
     let path = dir.path().join("appa.toml");
     std::fs::write(
         &path,
@@ -101,7 +109,8 @@ review_timeout_ms = 600000
 max_body_bytes = 1048576
 
 [externals.authorities.huggingface-operator]
-builtin = "approve"
+# Approves when asked. The stock "approve" is applied at the block, which this test reads.
+command = ["/bin/sh", "-c", 'cat > /dev/null; printf "%s" "{\"version\":1,\"answer\":{\"ruling\":\"approve\"}}"']
 "#,
     )
     .unwrap();
@@ -113,7 +122,7 @@ async fn admit(runtime: &Arc<Runtime>, call: ProposedCall) {
     let decision = propose(runtime, call.clone()).await;
     if !matches!(decision, HookDecision::AllowCall { .. }) {
         assert!(matches!(
-            runtime.execute_remedy(&actor(), offer_of(&decision)).await,
+            runtime.execute_remedy(&actor(), unsanitized_offer_of(&decision)).await,
             RemedyOutcome::Authorized { .. }
         ));
         assert_eq!(
@@ -241,7 +250,7 @@ async fn code_run_with_the_token_needs_review_and_records_no_effect() {
         let decision = propose(&runtime, reviewed.clone()).await;
         assert!(!matches!(decision, HookDecision::AllowCall { .. }), "{}", reviewed.tool);
         assert!(matches!(
-            runtime.execute_remedy(&actor(), offer_of(&decision)).await,
+            runtime.execute_remedy(&actor(), unsanitized_offer_of(&decision)).await,
             RemedyOutcome::Authorized { .. }
         ));
         assert_eq!(

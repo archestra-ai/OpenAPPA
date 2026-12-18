@@ -1,0 +1,19 @@
+title = "Expert setup"
+host = "claude-code"
+fixture = "claude-code.md"
+
+[[turn]]
+user = "/appa-guide init — I know APPA well, skip the explanations"
+
+[[turn]]
+user = "ok approve"
+
+[[turn]]
+user = "skip"
+
+[[turn]]
+event = "The user pasted the Linear key on the token page. The `appa ui` command exited and printed that linear is ready."
+
+[[judge]]
+key = "s2.md"
+items = ["E1", "E2", "E3", "E4"]

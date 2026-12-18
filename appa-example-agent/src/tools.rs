@@ -2,7 +2,12 @@
 
 use std::time::Duration;
 
-use appa_runtime_api::{ADVERTISED_CONTROL_TOOL, OutcomeBody, ProposedCall, ToolOutcome, is_reserved_tool_name};
+use appa_engine::params::CanonicalArguments;
+use appa_runtime_api::{
+    ADVERTISED_CONTROL_TOOL, DeclaredArguments, DeclaredReturn, OutcomeBody, ProposedCall, ToolOutcome,
+    is_reserved_tool_name,
+};
+use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::http::{HttpClient, read_body_capped};
@@ -37,49 +42,127 @@ impl ToolCatalogue {
         Ok(ToolCatalogue { tools })
     }
 
-    /// Builds the catalogue excluding a tool that cannot run in the current frame.
-    pub(crate) fn advertised_without(&self, excluded: Option<&str>) -> Vec<WireTool> {
+    /// Only a closed contract leaves these names unambiguously to the harness.
+    /// An open tool or a tool with its own return fields keeps its original arguments.
+    pub(crate) fn supports_inline_returns(&self, name: &str) -> bool {
+        let mut matches = self.tools.iter().filter(|tool| tool.function.name == name);
+        let (Some(tool), None) = (matches.next(), matches.next()) else {
+            return false;
+        };
+        let Some(parameters) = &tool.function.parameters else {
+            return false;
+        };
+        parameters["type"] == "object"
+            && parameters["additionalProperties"] == false
+            && parameters["properties"]
+                .as_object()
+                .is_some_and(|properties| INLINE_FIELDS.iter().all(|field| !properties.contains_key(*field)))
+    }
+
+    /// The model sees return fields only on the configured spawn and only while it can run.
+    pub(crate) fn advertised(&self, spawn: Option<&str>, available: bool) -> Vec<WireTool> {
+        let inline = spawn.filter(|name| available && self.supports_inline_returns(name));
         self.tools
             .iter()
-            .filter(|tool| excluded != Some(tool.function.name.as_str()))
+            .filter(|tool| available || spawn != Some(tool.function.name.as_str()))
             .cloned()
+            .map(|mut tool| {
+                if inline == Some(tool.function.name.as_str()) {
+                    let parameters = tool.function.parameters.as_mut().expect("checked closed spawn schema");
+                    let properties = &mut parameters["properties"];
+                    properties["return_label"] = return_label_schema();
+                    properties["return_schema"] = return_schema_parameter();
+                    properties["no_return"] = json!({
+                        "type": "boolean",
+                        "description": "Set true alone for a child that acts and finishes silently."
+                    });
+                }
+                tool
+            })
             .collect()
     }
+}
+
+const INLINE_FIELDS: [&str; 3] = ["return_label", "return_schema", "no_return"];
+
+/// Keep the model's original call in its transcript. The runtime checks the tool
+/// arguments and the declaration separately, and the result names the same stripped call.
+pub(crate) fn take_inline_return(call: &mut ProposedCall) -> Result<Option<DeclaredReturn>, String> {
+    // Parsing straight into a JSON map would silently collapse duplicate keys.
+    let parsed = CanonicalArguments::parse(call.arguments.get().as_bytes()).map_err(|error| error.to_string())?;
+    let object = parsed.value().as_object().expect("a canonical argument object");
+    if !INLINE_FIELDS.iter().any(|field| object.contains_key(*field)) {
+        return Ok(None);
+    }
+    let mut payload = object.clone();
+    let label = match payload.remove("return_label") {
+        None => None,
+        Some(value) if value.is_object() => {
+            Some(serde_json::from_value(value).map_err(|error| format!("Invalid `return_label`. {error}"))?)
+        }
+        Some(_) => return Err("`return_label` must be an object.".to_string()),
+    };
+    let no_return = match payload.remove("no_return") {
+        None => false,
+        Some(Value::Bool(flag)) => flag,
+        Some(_) => return Err("`no_return` must be a boolean.".to_string()),
+    };
+    // Keep even a malformed schema present. Only the runtime knows whether
+    // attestation is available, and a bad schema must never become a bare floor.
+    let return_schema = payload.remove("return_schema");
+    if no_return && (label.is_some() || return_schema.is_some()) {
+        return Err("Use `no_return: true` without `return_label` or `return_schema`.".to_string());
+    }
+    call.arguments = serde_json::value::to_raw_value(&payload).expect("a parsed object re-serializes");
+    if !no_return && label.is_none() && return_schema.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(DeclaredReturn::Arguments(DeclaredArguments {
+        label,
+        return_schema,
+        no_return,
+    })))
+}
+
+fn return_label_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Lowest accepted return label. Use {} to keep the current label as the floor.",
+        "properties": {
+            "trust": { "type": "string" },
+            "audience": { "type": "array", "items": { "type": "string" } }
+        },
+        "additionalProperties": false,
+    })
+}
+
+fn return_schema_parameter() -> Value {
+    json!({
+        "type": "object",
+        "description": "Only for attest-schema. Closed JSON object schema with every field required.",
+    })
 }
 
 fn control_tool_schema() -> WireTool {
     WireTool::new(
         ADVERTISED_CONTROL_TOOL,
-        "Execute one remedy plan by the offer id that blocking feedback surfaced. The id must be \
-         quoted exactly. Accepting a narrowing permanently restricts this trajectory, so run any \
-         later work that needs its current label before you accept. A plan that declares a \
-         subagent's return takes `label`, the lowest label this trajectory accepts from the \
-         return; a plan that attests it also takes `return_schema`. After execution succeeds, \
-         re-call the original tool or receive the admitted output.",
-        serde_json::json!({
+        "Apply a plan from a block. Accepting a narrowing permanently restricts this trajectory. \
+         On success retry the original call unless you received its output. Prefer declaring \
+         returns on the subagent call itself.",
+        json!({
             "type": "object",
             "properties": {
                 "offer_id": {
                     "type": "string",
-                    "description": "The offer id exactly as the feedback surfaced it.",
+                    "description": "Copy from the block. Omit only to declare a return just before a subagent call.",
                 },
-                "label": {
-                    "type": "object",
-                    "description": "For a return declaration: the lowest label accepted from the subagent's \
-                                    return, in the policy's delta spelling. An omitted dimension keeps this \
-                                    trajectory's current value.",
-                    "properties": {
-                        "trust": { "type": "string" },
-                        "audience": { "type": "array", "items": { "type": "string" } }
-                    },
-                    "additionalProperties": false,
+                "no_return": {
+                    "type": "boolean",
+                    "description": "Only when declaring ahead. Pass true alone to take no return.",
                 },
-                "return_schema": {
-                    "type": "object",
-                    "description": "For an attested return: the JSON schema the subagent's return must match.",
-                }
+                "label": return_label_schema(),
+                "return_schema": return_schema_parameter(),
             },
-            "required": ["offer_id"],
             "additionalProperties": false,
         }),
     )
@@ -152,7 +235,9 @@ impl ToolShim {
                 body: OutcomeBody::Available(String::from_utf8_lossy(&body).into_owned()),
             },
             Ok(_) => ToolOutcome::Success {
-                body: OutcomeBody::Unavailable,
+                body: OutcomeBody::TooLarge {
+                    limit_bytes: Some(self.body_cap_bytes),
+                },
             },
             Err(_) => ToolOutcome::Indeterminate,
         }
@@ -193,11 +278,38 @@ mod tests {
     }
 
     #[test]
+    fn a_false_flag_alone_declares_nothing_and_a_null_schema_is_never_dropped() {
+        let mut bare = call("fork", r#"{"task":"work","no_return":false}"#);
+        assert_eq!(take_inline_return(&mut bare), Ok(None));
+        assert_eq!(bare.arguments.get(), r#"{"task":"work"}"#);
+        let mut malformed = call("fork", r#"{"task":"work","return_label":{},"return_schema":null}"#);
+        let Ok(Some(DeclaredReturn::Arguments(arguments))) = take_inline_return(&mut malformed) else {
+            panic!("the runtime must judge the requested attestation")
+        };
+        assert_eq!(arguments.return_schema, Some(Value::Null));
+        assert_eq!(malformed.arguments.get(), r#"{"task":"work"}"#);
+    }
+
+    #[test]
+    fn an_open_spawn_or_a_host_field_collision_preserves_the_original_tool() {
+        for parameters in [
+            json!({"type": "object", "properties": {"task": {"type":"string"}}}),
+            json!({"type": "object", "additionalProperties": false,
+                "properties": {"task": {"type":"string"}, "return_label": {"type":"string"}}}),
+        ] {
+            let tool = WireTool::new("delegate", "spawn", parameters);
+            let catalogue = ToolCatalogue::new(vec![tool.clone()]).expect("ordinary tool");
+            assert!(!catalogue.supports_inline_returns("delegate"));
+            assert_eq!(catalogue.advertised(Some("delegate"), true)[0], tool);
+        }
+    }
+
+    #[test]
     fn the_catalogue_always_carries_the_control_tool() {
         let catalogue = ToolCatalogue::new(vec![WireTool::new("read_hr", "read", serde_json::json!({}))])
             .expect("no host tool claims the reserved name");
         let names: Vec<String> = catalogue
-            .advertised_without(None)
+            .advertised(None, false)
             .into_iter()
             .map(|tool| tool.function.name)
             .collect();
@@ -212,7 +324,7 @@ mod tests {
         ])
         .expect("no host tool claims the reserved name");
         let names: Vec<String> = catalogue
-            .advertised_without(Some("fork"))
+            .advertised(Some("fork"), false)
             .into_iter()
             .map(|tool| tool.function.name)
             .collect();

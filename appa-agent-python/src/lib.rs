@@ -4,12 +4,15 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use appa_runtime::api::{LabelSpelling, OfferId, OfferedRemedy, RemedyArguments, RemedyOutcome, Runtime};
+use appa_runtime::api::{
+    LabelSpelling, OfferId, OfferedRemedy, RemedyArguments, RemedyAttempt, RemedyOutcome, Runtime,
+};
 use appa_runtime::config::{Config, HostDefaults};
 use appa_runtime::hooks;
 use appa_runtime_api::{
-    ADVERTISED_CONTROL_TOOL, Actor, HookDecision, HookEvent, OfferedReturn, OutcomeBody, ProposedCall, SpawnBinding,
-    SpawnKind, SpawnRef, ToolOutcome, TrajectoryId, canonical_tool_name, is_reserved_tool_name,
+    ADVERTISED_CONTROL_TOOL, Actor, HookDecision, HookEvent, OfferedReturn, OpenCalls, Outcome, OutcomeBody, Outcomes,
+    ProposedCall, RefusalClass, RetryHint, SpawnBinding, SpawnKind, SpawnNaming, SpawnRef, ToolOutcome, TrajectoryId,
+    canonical_tool_name, is_reserved_tool_name,
 };
 use pyo3::create_exception;
 use pyo3::exceptions::PyRuntimeError;
@@ -17,7 +20,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyString;
 use serde::Serialize;
 
-const BINDING_IDENTITY: &str = "appa-agent-python-v8";
+const BINDING_IDENTITY: &str = "appa-agent-python-v10";
 const ATTEST_SCHEMA: &str = "attest-schema";
 const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
 const MAX_BODY_BYTES: usize = 256 * 1024;
@@ -25,6 +28,8 @@ const BRIDGE_TIMEOUT: Duration = Duration::from_secs(30);
 const CONSULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 const OFFER_ARGUMENT: &str = "offer_id";
+const REFUSAL_CLASS: &str = "refusal_class";
+const REFUSAL_RETRY: &str = "retry";
 
 create_exception!(appa_agent_python, AppaError, PyRuntimeError);
 
@@ -33,16 +38,29 @@ create_exception!(appa_agent_python, AppaError, PyRuntimeError);
 enum DispatchResponse {
     Blocked {
         feedback: String,
+        /// The ids of the offers `feedback` quotes, for a host that takes one
+        /// without reading the text.
+        offer_ids: Vec<String>,
+        #[serde(flatten)]
+        refused: Refused,
     },
     Delivered {
         content: String,
         dispatched_tool: String,
         dispatched_arguments: serde_json::Value,
         disposition: DeliveryDisposition,
+        /// What kind of refusal sealed the result in place of the tool's bytes, where one did.
+        #[serde(flatten)]
+        refused: Refused,
     },
     Control {
-        reply: String,
+        #[serde(flatten)]
+        control: ControlReply,
     },
+    /// The report settled nothing: a fact its result needs was not obtained. The call stays
+    /// pending with the outcome already reported; report it again to resubmit that outcome,
+    /// or abandon it. `content` is what the model may read meanwhile.
+    Unsettled { content: String, retry: RetryHint },
 }
 
 #[derive(Serialize)]
@@ -50,6 +68,11 @@ enum DispatchResponse {
 enum CheckResponse {
     Blocked {
         feedback: String,
+        /// The ids of the offers `feedback` quotes, for a host that takes one
+        /// without reading the text.
+        offer_ids: Vec<String>,
+        #[serde(flatten)]
+        refused: Refused,
     },
     Allowed {
         dispatched_tool: String,
@@ -60,8 +83,43 @@ enum CheckResponse {
         spawn_binding: Option<String>,
     },
     Control {
-        reply: String,
+        #[serde(flatten)]
+        control: ControlReply,
     },
+}
+
+/// What kind of refusal a block is, as the wire spells it: what decides it, every outcome
+/// it holds, and whether asking again can obtain a missing fact. Absent on a block that
+/// states none.
+#[derive(Serialize)]
+struct Refused {
+    deciding: Option<Outcome>,
+    outcomes: Option<Vec<Outcome>>,
+    retry: Option<RetryHint>,
+}
+
+/// What a control call answered. `retry` is set when the offer stands on a fact not
+/// obtained: what executing it again can do.
+#[derive(Serialize)]
+struct ControlReply {
+    reply: String,
+    retry: Option<RetryHint>,
+}
+
+impl ControlReply {
+    fn of(reply: String) -> Self {
+        Self { reply, retry: None }
+    }
+}
+
+impl Refused {
+    fn of(outcomes: Option<&Outcomes>) -> Self {
+        Self {
+            deciding: outcomes.map(Outcomes::deciding),
+            outcomes: outcomes.map(|outcomes| outcomes.held().collect()),
+            retry: outcomes.and_then(Outcomes::retry),
+        }
+    }
 }
 
 /// The answer to a spawn proposal that also opened the child.
@@ -70,6 +128,11 @@ enum CheckResponse {
 enum SpawnResponse {
     Blocked {
         feedback: String,
+        /// The ids of the offers `feedback` quotes, for a host that takes one
+        /// without reading the text.
+        offer_ids: Vec<String>,
+        #[serde(flatten)]
+        refused: Refused,
     },
     Opened {
         child_id: String,
@@ -77,7 +140,8 @@ enum SpawnResponse {
         dispatched_arguments: serde_json::Value,
     },
     Control {
-        reply: String,
+        #[serde(flatten)]
+        control: ControlReply,
     },
 }
 
@@ -87,6 +151,8 @@ enum SpawnResponse {
 enum ReturnResponse {
     Blocked {
         feedback: String,
+        #[serde(flatten)]
+        refused: Refused,
     },
     Returned {
         value: Option<String>,
@@ -121,6 +187,10 @@ enum DeliveryDisposition {
 
 struct Pending {
     call: ProposedCall,
+    /// The outcome a report already submitted that settled nothing: a fact its result needs
+    /// was not obtained, or the runtime refused the report. Reporting again resubmits it, so
+    /// the tool never runs twice.
+    unsettled: Option<ToolOutcome>,
 }
 
 /// One child branch this session opened. `spawn` is the parent call whose
@@ -151,6 +221,37 @@ struct SessionInner {
     _store: tempfile::TempDir,
 }
 
+/// Why a session operation failed: the runtime refused the event under a
+/// class the caller can branch on, or the session refused the operation.
+#[derive(Debug)]
+enum Failure {
+    Refused {
+        class: RefusalClass,
+        detail: String,
+        retry: Option<RetryHint>,
+    },
+    Session(String),
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Failure::Session(message)
+    }
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Failure::Refused { detail, .. } => f.write_str(detail),
+            Failure::Session(message) => f.write_str(message),
+        }
+    }
+}
+
+fn failed<T>(message: String) -> Result<T, Failure> {
+    Err(Failure::Session(message))
+}
+
 impl SessionInner {
     fn open(
         policy_toml: &str,
@@ -159,7 +260,7 @@ impl SessionInner {
         bridge_url: Option<&str>,
         externals_toml: Option<&str>,
         spawn_tool: Option<&str>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, Failure> {
         let bridge_url = bridge_url.map(validate_bridge_url).transpose()?;
         let tools: Vec<ToolInput> =
             serde_json::from_str(tools_json).map_err(|error| format!("invalid tools JSON: {error}"))?;
@@ -169,7 +270,7 @@ impl SessionInner {
         // rerouting the host's tool.
         for name in tools.iter().map(ToolInput::name).chain(spawn_tool) {
             if is_reserved_tool_name(name) {
-                return Err(format!("{name} is a reserved control tool name; rename the host tool"));
+                return failed(format!("{name} is a reserved control tool name; rename the host tool"));
             }
         }
         let policy = compose_policy(policy_toml, &tools, bridge_url.is_some(), spawn_tool)?;
@@ -224,6 +325,7 @@ impl SessionInner {
             title: None,
             launch: None,
             start: None,
+            settings: Default::default(),
         })?;
         inner.event(HookEvent::Prompt {
             actor: inner.actor(None),
@@ -246,7 +348,7 @@ impl SessionInner {
     /// per trajectory and refuses a second one on the same trajectory, so
     /// the parent's spawn and a child's own call are independent slots and
     /// neither blocks the other.
-    fn slot(&mut self, child: Option<&TrajectoryId>) -> Result<&mut Option<Pending>, String> {
+    fn slot(&mut self, child: Option<&TrajectoryId>) -> Result<&mut Option<Pending>, Failure> {
         match child {
             None => Ok(&mut self.pending),
             Some(id) => {
@@ -257,10 +359,10 @@ impl SessionInner {
     }
 
     /// The dispatch slot and the spawn of a branch that has not returned.
-    fn live_mut(&mut self, child: &TrajectoryId) -> Result<(&mut Option<Pending>, &ProposedCall), String> {
+    fn live_mut(&mut self, child: &TrajectoryId) -> Result<(&mut Option<Pending>, &ProposedCall), Failure> {
         match self.children.get_mut(child) {
-            None => Err(format!("no child branch {} is open in this session", child.0)),
-            Some(ChildBranch::Spent) => Err(format!("the child branch {} has already returned", child.0)),
+            None => failed(format!("no child branch {} is open in this session", child.0)),
+            Some(ChildBranch::Spent) => failed(format!("the child branch {} has already returned", child.0)),
             Some(ChildBranch::Live { pending, spawn, .. }) => Ok((pending, spawn)),
         }
     }
@@ -277,10 +379,10 @@ impl SessionInner {
         })
     }
 
-    fn refuse_closing_a_spawn(&self) -> Result<(), String> {
+    fn refuse_closing_a_spawn(&self) -> Result<(), Failure> {
         match self.spawn_owed_by() {
             None => Ok(()),
-            Some(child) => Err(format!(
+            Some(child) => failed(format!(
                 "the pending call is the spawn of child branch {}; end the branch with finish instead",
                 child.0
             )),
@@ -294,9 +396,9 @@ impl SessionInner {
         }
     }
 
-    fn event(&self, event: HookEvent) -> Result<HookDecision, String> {
+    fn event(&self, event: HookEvent) -> Result<HookDecision, Failure> {
         match self.tokio.block_on(hooks::handle(&self.runtime, event)) {
-            HookDecision::Refuse { detail } => Err(detail),
+            HookDecision::Refuse { class, detail, retry } => Err(Failure::Refused { class, detail, retry }),
             decision => Ok(decision),
         }
     }
@@ -308,9 +410,9 @@ impl SessionInner {
         arguments_json: &str,
         spawn: bool,
         call_id: Option<&str>,
-    ) -> Result<Decision, String> {
+    ) -> Result<Decision, Failure> {
         if self.closed {
-            return Err("the session is closed".to_string());
+            return failed("the session is closed".to_string());
         }
         // A spent branch is refused here rather than at the runtime, so a
         // caller holding a stale handle gets the lifecycle fault it made and
@@ -321,34 +423,34 @@ impl SessionInner {
         match call_id {
             Some(call_id) => {
                 if child.is_some() || spawn {
-                    return Err("identified calls support ordinary root tools only".to_string());
+                    return failed("identified calls support ordinary root tools only".to_string());
                 }
                 if call_id.is_empty() {
-                    return Err("call_id must not be empty".to_string());
+                    return failed("call_id must not be empty".to_string());
                 }
                 if self.pending.is_some() {
-                    return Err("an unidentified call is already pending; report its outcome first".to_string());
+                    return failed("an unidentified call is already pending; report its outcome first".to_string());
                 }
                 if self.identified.contains_key(call_id) {
-                    return Err("call_id is already pending".to_string());
+                    return failed("call_id is already pending".to_string());
                 }
             }
             None => {
                 if child.is_none() && !self.identified.is_empty() {
-                    return Err("identified calls are already pending; report their outcomes first".to_string());
+                    return failed("identified calls are already pending; report their outcomes first".to_string());
                 }
                 if self.holds_call(child) {
-                    return Err("a call is already pending; report its outcome first".to_string());
+                    return failed("a call is already pending; report its outcome first".to_string());
                 }
             }
         }
         if arguments_json.len() > MAX_REQUEST_BODY_BYTES {
-            return Err("tool arguments exceed the native request limit".to_string());
+            return failed("tool arguments exceed the native request limit".to_string());
         }
         let arguments = serde_json::value::RawValue::from_string(arguments_json.to_string())
             .map_err(|error| format!("invalid arguments JSON: {error}"))?;
         if serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(arguments.get()).is_err() {
-            return Err("tool arguments must be a JSON object".to_string());
+            return failed("tool arguments must be a JSON object".to_string());
         }
         let call = ProposedCall {
             tool: canonical_tool_name(tool).to_string(),
@@ -360,47 +462,74 @@ impl SessionInner {
             actor: self.actor(child),
             call: call.clone(),
             call_id: call_id.map(str::to_string),
-            spawn: spawn.then_some(SpawnKind::Single),
+            spawn: spawn.then_some(SpawnKind::Single(SpawnNaming::Unnamed)),
             prompt: None,
             ruling: None,
+            declares: None,
         })? {
             HookDecision::AllowCall { spawn: binding } => {
-                let pending = Pending { call: call.clone() };
-                match call_id {
-                    Some(call_id) => {
-                        self.identified.insert(call_id.to_string(), pending);
-                    }
-                    None => *self.slot(child)? = Some(pending),
-                }
+                self.keep_pending(
+                    child,
+                    call_id,
+                    Pending {
+                        call: call.clone(),
+                        unsettled: None,
+                    },
+                )?;
                 Ok(Decision::Allowed { call, binding })
             }
-            HookDecision::DenyCall { feedback, offers, .. } => Ok(Decision::Blocked { feedback, offers }),
-            HookDecision::PassControl => Ok(Decision::Control {
-                reply: self.execute_remedy(child, &call),
+            HookDecision::DenyCall {
+                feedback,
+                offers,
+                outcomes,
+                ..
+            } => Ok(Decision::Blocked {
+                feedback,
+                offers,
+                outcomes,
             }),
-            other => Err(format!("the runtime answered a proposed call with {other:?}")),
+            HookDecision::PassControl => Ok(Decision::Control(self.execute_remedy(child, &call))),
+            other => failed(format!("the runtime answered a proposed call with {other:?}")),
         }
     }
 
-    fn execute_remedy(&self, child: Option<&TrajectoryId>, call: &ProposedCall) -> String {
+    fn execute_remedy(&self, child: Option<&TrajectoryId>, call: &ProposedCall) -> ControlReply {
         let Ok((offer, arguments)) = appa_runtime::api::parse_control_arguments(call.arguments.get()) else {
-            return format!(
+            return ControlReply::of(format!(
                 "{ADVERTISED_CONTROL_TOOL} needs an {OFFER_ARGUMENT}, quoted exactly as the feedback surfaced it."
-            );
+            ));
         };
-        match self
-            .tokio
-            .block_on(self.runtime.execute_remedy_with(&self.actor(child), offer, arguments))
-        {
-            RemedyOutcome::Authorized { call } => format!(
-                "Authorized. Call the {} tool with exactly these arguments to run it: {}",
-                call.tool,
-                call.arguments.get(),
+        // A call that quotes no offer declares the next subagent call's return.
+        let actor = self.actor(child);
+        let outcome = match offer {
+            Some(offer) => self
+                .tokio
+                .block_on(self.runtime.execute_remedy_with(&actor, offer, arguments)),
+            None => self.tokio.block_on(
+                self.runtime
+                    .declare_return_ahead(&actor, arguments, RemedyAttempt::fresh()),
             ),
-            RemedyOutcome::Returned { value } => value,
-            RemedyOutcome::Declined { presentation } => presentation.feedback,
-            RemedyOutcome::NoAnswer { feedback } => feedback,
-            RemedyOutcome::Refused { reason } => reason.detail().to_string(),
+        };
+        match outcome {
+            RemedyOutcome::Authorized { call, rewritten } => ControlReply::of(if rewritten {
+                format!(
+                    "Authorized. Call the {} tool with exactly these arguments to run it: {}",
+                    call.tool,
+                    call.arguments.get(),
+                )
+            } else {
+                format!("Authorized. Retry the same {} call now.", call.tool)
+            }),
+            RemedyOutcome::Returned { value } => ControlReply::of(value),
+            RemedyOutcome::Declined { presentation } => ControlReply {
+                retry: presentation.outcomes.as_ref().and_then(Outcomes::retry),
+                reply: presentation.feedback,
+            },
+            RemedyOutcome::NoAnswer { feedback, retry } => ControlReply { reply: feedback, retry },
+            RemedyOutcome::Refused { reason } => ControlReply {
+                reply: reason.detail().to_string(),
+                retry: reason.retry(),
+            },
         }
     }
 
@@ -411,10 +540,18 @@ impl SessionInner {
         arguments_json: &str,
         spawn: bool,
         call_id: Option<&str>,
-    ) -> Result<String, String> {
+    ) -> Result<String, Failure> {
         encode(match self.decide(child, tool, arguments_json, spawn, call_id)? {
-            Decision::Blocked { feedback, .. } => CheckResponse::Blocked { feedback },
-            Decision::Control { reply } => CheckResponse::Control { reply },
+            Decision::Blocked {
+                feedback,
+                offers,
+                outcomes,
+            } => CheckResponse::Blocked {
+                feedback,
+                offer_ids: ids(offers),
+                refused: Refused::of(outcomes.as_ref()),
+            },
+            Decision::Control(control) => CheckResponse::Control { control },
             Decision::Allowed { call, binding } => CheckResponse::Allowed {
                 dispatched_tool: call.tool.clone(),
                 dispatched_arguments: arguments_value(&call),
@@ -423,13 +560,23 @@ impl SessionInner {
         })
     }
 
-    fn dispatch(&mut self, tool: &str, arguments_json: &str) -> Result<String, String> {
+    fn dispatch(&mut self, tool: &str, arguments_json: &str) -> Result<String, Failure> {
         let Some(bridge_url) = self.bridge_url.clone() else {
-            return Err("dispatch requires a bridge URL; use check and report for framework-owned tools".to_string());
+            return failed(
+                "dispatch requires a bridge URL; use check and report for framework-owned tools".to_string(),
+            );
         };
         match self.decide(None, tool, arguments_json, false, None)? {
-            Decision::Blocked { feedback, .. } => encode(DispatchResponse::Blocked { feedback }),
-            Decision::Control { reply } => encode(DispatchResponse::Control { reply }),
+            Decision::Blocked {
+                feedback,
+                offers,
+                outcomes,
+            } => encode(DispatchResponse::Blocked {
+                feedback,
+                offer_ids: ids(offers),
+                refused: Refused::of(outcomes.as_ref()),
+            }),
+            Decision::Control(control) => encode(DispatchResponse::Control { control }),
             Decision::Allowed { call, .. } => {
                 let outcome = self
                     .tokio
@@ -445,7 +592,7 @@ impl SessionInner {
         content: Option<&str>,
         error: bool,
         call_id: Option<&str>,
-    ) -> Result<String, String> {
+    ) -> Result<String, Failure> {
         let outcome = match error {
             true => ToolOutcome::Failure {
                 message: "the harness reported a failed tool call".to_string(),
@@ -454,7 +601,12 @@ impl SessionInner {
                 Some(content) if content.len() <= MAX_BODY_BYTES => ToolOutcome::Success {
                     body: OutcomeBody::Available(content.to_string()),
                 },
-                Some(_) | None => ToolOutcome::Success {
+                Some(_) => ToolOutcome::Success {
+                    body: OutcomeBody::TooLarge {
+                        limit_bytes: Some(MAX_BODY_BYTES),
+                    },
+                },
+                None => ToolOutcome::Success {
                     body: OutcomeBody::Unavailable,
                 },
             },
@@ -467,58 +619,83 @@ impl SessionInner {
         child: Option<&TrajectoryId>,
         outcome: ToolOutcome,
         call_id: Option<&str>,
-    ) -> Result<String, String> {
+    ) -> Result<String, Failure> {
         if child.is_none() {
             self.refuse_closing_a_spawn()?;
         }
-        let pending = match call_id {
+        let mut pending = match call_id {
             Some(call_id) if child.is_none() => self
                 .identified
                 .remove(call_id)
                 .ok_or_else(|| "no call with that call_id is pending".to_string())?,
-            Some(_) => return Err("identified calls support ordinary root tools only".to_string()),
+            Some(_) => return failed("identified calls support ordinary root tools only".to_string()),
             None => self
                 .slot(child)?
                 .take()
                 .ok_or_else(|| "no call is pending".to_string())?,
         };
-        let (produced, as_produced) = match &outcome {
-            ToolOutcome::Success {
-                body: OutcomeBody::Available(body),
-            } => (body.clone(), true),
-            ToolOutcome::Success {
-                body: OutcomeBody::Unavailable,
-            } => ("The tool ran; its result was too large to carry.".to_string(), false),
-            ToolOutcome::Failure { .. } => ("The tool call failed.".to_string(), false),
-            ToolOutcome::Indeterminate => ("The tool's outcome is unknown; it may have run.".to_string(), false),
-        };
-        let decision = self.event(HookEvent::ToolResult {
+        let outcome = pending.unsettled.take().unwrap_or(outcome);
+        let decision = match self.event(HookEvent::ToolResult {
             actor: self.actor(child),
             call: pending.call.clone(),
             call_id: call_id.map(str::to_string),
-            outcome,
-        })?;
-        let (content, disposition) = match decision {
-            HookDecision::Ack if as_produced => (produced, DeliveryDisposition::Admitted),
-            HookDecision::Ack => (produced, DeliveryDisposition::Sealed),
+            outcome: outcome.clone(),
+        }) {
+            Ok(decision) => decision,
+            // A refused report settles nothing: the call stays pending for the host to
+            // report again.
+            Err(failure) => {
+                pending.unsettled = Some(outcome);
+                self.keep_pending(child, call_id, pending)?;
+                return Err(failure);
+            }
+        };
+        let (content, disposition, outcomes) = match decision {
+            HookDecision::ReplaceOutput {
+                output,
+                outcomes: Some(Outcomes::MissingFact(retry)),
+            } => {
+                pending.unsettled = Some(outcome);
+                self.keep_pending(child, call_id, pending)?;
+                return encode(DispatchResponse::Unsettled { content: output, retry });
+            }
+            HookDecision::Ack => {
+                let (content, disposition) = acknowledged(outcome);
+                (content, disposition, None)
+            }
             // `DeliverValue` carries what the engine admitted in place of the
             // raw result, so it is sealed for the reason `ChildReturn` is
             // substituted: the model reads it, and the tool did not write it.
-            HookDecision::ReplaceOutput { output } | HookDecision::DeliverValue { value: output } => {
-                (output, DeliveryDisposition::Sealed)
-            }
-            HookDecision::Block { reason } => (reason, DeliveryDisposition::Sealed),
-            other => return Err(format!("the runtime answered a tool outcome with {other:?}")),
+            HookDecision::ReplaceOutput { output, outcomes } => (output, DeliveryDisposition::Sealed, outcomes),
+            HookDecision::DeliverValue { value: output } => (output, DeliveryDisposition::Sealed, None),
+            HookDecision::Block { reason, outcomes } => (reason, DeliveryDisposition::Sealed, outcomes),
+            other => return failed(format!("the runtime answered a tool outcome with {other:?}")),
         };
         encode(DispatchResponse::Delivered {
             content,
             dispatched_tool: pending.call.tool.clone(),
             dispatched_arguments: arguments_value(&pending.call),
             disposition,
+            refused: Refused::of(outcomes.as_ref()),
         })
     }
 
-    fn abandon(&mut self, child: Option<&TrajectoryId>, call_id: Option<&str>) -> Result<(), String> {
+    fn keep_pending(
+        &mut self,
+        child: Option<&TrajectoryId>,
+        call_id: Option<&str>,
+        pending: Pending,
+    ) -> Result<(), Failure> {
+        match call_id {
+            Some(call_id) => {
+                self.identified.insert(call_id.to_string(), pending);
+            }
+            None => *self.slot(child)? = Some(pending),
+        }
+        Ok(())
+    }
+
+    fn abandon(&mut self, child: Option<&TrajectoryId>, call_id: Option<&str>) -> Result<(), Failure> {
         if child.is_none() {
             self.refuse_closing_a_spawn()?;
         }
@@ -527,18 +704,21 @@ impl SessionInner {
                 .identified
                 .remove(call_id)
                 .ok_or_else(|| "no call with that call_id is pending".to_string())?,
-            Some(_) => return Err("identified calls support ordinary root tools only".to_string()),
+            Some(_) => return failed("identified calls support ordinary root tools only".to_string()),
             None => self
                 .slot(child)?
                 .take()
                 .ok_or_else(|| "no call is pending".to_string())?,
         };
-        self.event(HookEvent::ToolResult {
+        if let Err(failure) = self.event(HookEvent::ToolResult {
             actor: self.actor(child),
-            call: pending.call,
+            call: pending.call.clone(),
             call_id: call_id.map(str::to_string),
             outcome: ToolOutcome::Indeterminate,
-        })?;
+        }) {
+            self.keep_pending(child, call_id, pending)?;
+            return Err(failure);
+        }
         Ok(())
     }
 
@@ -546,12 +726,12 @@ impl SessionInner {
     /// `binding` is the fork the spawn released; a harness whose child-start
     /// signal names no spawn call passes `None` and the runtime ties the
     /// child to the family's one spawn in flight.
-    fn open_child(&mut self, child: TrajectoryId, binding: Option<&str>) -> Result<Option<String>, String> {
+    fn open_child(&mut self, child: TrajectoryId, binding: Option<&str>) -> Result<Option<String>, Failure> {
         if self.closed {
-            return Err("the session is closed".to_string());
+            return failed("the session is closed".to_string());
         }
         if self.children.contains_key(&child) {
-            return Err(format!("the child branch {} is already open in this session", child.0));
+            return failed(format!("the child branch {} is already open in this session", child.0));
         }
         let spawn = self
             .pending
@@ -571,7 +751,7 @@ impl SessionInner {
         })? {
             HookDecision::Ack => None,
             HookDecision::Context { text } => Some(text),
-            other => return Err(format!("the runtime answered a child start with {other:?}")),
+            other => return failed(format!("the runtime answered a child start with {other:?}")),
         };
         self.children.insert(
             child,
@@ -595,27 +775,31 @@ impl SessionInner {
         child: TrajectoryId,
         arguments_json: &str,
         return_schema: Option<serde_json::Value>,
-    ) -> Result<String, String> {
+    ) -> Result<String, Failure> {
         let tool = self
             .spawn_tool
             .clone()
             .ok_or_else(|| "this session declares no spawn tool, so it opens no child branches".to_string())?;
         if self.children.contains_key(&child) {
-            return Err(format!("the child branch {} is already open in this session", child.0));
+            return failed(format!("the child branch {} is already open in this session", child.0));
         }
-        let decision = match self.decide(None, &tool, arguments_json, true, None)? {
-            Decision::Blocked { feedback, offers } => match self.declare_return(&offers, return_schema)? {
-                Some(declared) => self.decide(None, &tool, declared.arguments.get(), true, None)?,
-                None => Decision::Blocked {
-                    feedback,
-                    offers: Vec::new(),
-                },
-            },
-            decision => decision,
-        };
+        let mut decision = self.decide(None, &tool, arguments_json, true, None)?;
+        if let Decision::Blocked { offers, .. } = &decision
+            && let Some(declared) = self.declare_return(offers, return_schema)?
+        {
+            decision = self.decide(None, &tool, declared.arguments.get(), true, None)?;
+        }
         match decision {
-            Decision::Blocked { feedback, .. } => encode(SpawnResponse::Blocked { feedback }),
-            Decision::Control { reply } => encode(SpawnResponse::Control { reply }),
+            Decision::Blocked {
+                feedback,
+                offers,
+                outcomes,
+            } => encode(SpawnResponse::Blocked {
+                feedback,
+                offer_ids: ids(offers),
+                refused: Refused::of(outcomes.as_ref()),
+            }),
+            Decision::Control(control) => encode(SpawnResponse::Control { control }),
             Decision::Allowed { call, binding: None } => {
                 // The release prepared no fork, so no child exists to open. The
                 // parent still owes this dispatch an outcome; a close that fails
@@ -630,7 +814,7 @@ impl SessionInner {
                     Ok(_) => String::new(),
                     Err(error) => format!("; its dispatch stayed open: {error}"),
                 };
-                Err(format!(
+                failed(format!(
                     "the spawn of {} released no fork binding; the deployment does not control child context{unclosed}",
                     call.tool
                 ))
@@ -657,7 +841,7 @@ impl SessionInner {
         &self,
         offers: &[OfferedRemedy],
         return_schema: Option<serde_json::Value>,
-    ) -> Result<Option<ProposedCall>, String> {
+    ) -> Result<Option<ProposedCall>, Failure> {
         if !offers.iter().any(|offer| offer.returns.is_some()) {
             return Ok(None);
         }
@@ -668,7 +852,7 @@ impl SessionInner {
             None => OfferedReturn::AsSpoken,
         };
         let Some(offer) = offers.iter().find(|offer| offer.returns.as_ref() == Some(&route)) else {
-            return Err(format!(
+            return failed(format!(
                 "the policy registers no `{ATTEST_SCHEMA}` sanitizer, so the child's return cannot be attested \
                  against a schema"
             ));
@@ -676,23 +860,26 @@ impl SessionInner {
         let arguments = RemedyArguments {
             label: Some(LabelSpelling::default()),
             return_schema,
+            no_return: false,
         };
         match self.tokio.block_on(self.runtime.execute_remedy_with(
             &self.actor(None),
             OfferId(offer.id.clone()),
             arguments,
         )) {
-            RemedyOutcome::Authorized { call } => Ok(Some(call)),
-            RemedyOutcome::Declined { presentation } => Err(format!(
+            RemedyOutcome::Authorized { call, .. } => Ok(Some(call)),
+            RemedyOutcome::Declined { presentation } => failed(format!(
                 "the return declaration was not taken: {}",
                 presentation.feedback
             )),
-            RemedyOutcome::NoAnswer { feedback } => Err(format!("the return declaration was not taken: {feedback}")),
+            RemedyOutcome::NoAnswer { feedback, .. } => {
+                failed(format!("the return declaration was not taken: {feedback}"))
+            }
             RemedyOutcome::Refused { reason } => {
-                Err(format!("the return declaration was refused: {}", reason.detail()))
+                failed(format!("the return declaration was refused: {}", reason.detail()))
             }
             RemedyOutcome::Returned { .. } => {
-                Err("the return declaration answered with something other than an approval".to_string())
+                failed("the return declaration answered with something other than an approval".to_string())
             }
         }
     }
@@ -703,27 +890,33 @@ impl SessionInner {
     /// harness returns on the child's behalf, which crosses it. The spawn's
     /// result then closes the parent's dispatch with the crossed value, and
     /// the branch is spent.
-    fn finish_child(&mut self, child: &TrajectoryId, value: Option<String>) -> Result<String, String> {
+    fn finish_child(&mut self, child: &TrajectoryId, value: Option<String>) -> Result<String, Failure> {
         if self.closed {
-            return Err("the session is closed".to_string());
+            return failed("the session is closed".to_string());
         }
         let (pending, spawn) = self.live_mut(child)?;
         if pending.is_some() {
-            return Err(format!(
+            return failed(format!(
                 "the child branch {} holds an open call; report or abandon it before returning",
                 child.0
             ));
         }
         let spawn = spawn.clone();
+        let value = value.filter(|value| !value.is_empty());
         let (crossing, disposition) = match self.stop(child, value.clone())? {
             HookDecision::Ack => (value, ReturnDisposition::Crossed),
             HookDecision::ChildReturn { value } => match self.stop(child, Some(value.clone()))? {
                 HookDecision::Ack => (Some(value), ReturnDisposition::Substituted),
-                other => return Err(format!("the runtime answered the echoed return with {other:?}")),
+                other => return failed(format!("the runtime answered the echoed return with {other:?}")),
             },
             // A held return keeps the branch live: the child may return again.
-            HookDecision::Block { reason } => return encode(ReturnResponse::Blocked { feedback: reason }),
-            other => return Err(format!("the runtime answered a child return with {other:?}")),
+            HookDecision::Block { reason, outcomes } => {
+                return encode(ReturnResponse::Blocked {
+                    feedback: reason,
+                    refused: Refused::of(outcomes.as_ref()),
+                });
+            }
+            other => return failed(format!("the runtime answered a child return with {other:?}")),
         };
         let decision = self.event(HookEvent::SpawnResult {
             actor: self.actor(None),
@@ -750,29 +943,33 @@ impl SessionInner {
                     disposition,
                 }
             }
-            HookDecision::Block { reason } => ReturnResponse::Blocked { feedback: reason },
-            other => return Err(format!("the runtime answered a spawn result with {other:?}")),
+            HookDecision::Block { reason, outcomes } => ReturnResponse::Blocked {
+                feedback: reason,
+                refused: Refused::of(outcomes.as_ref()),
+            },
+            other => return failed(format!("the runtime answered a spawn result with {other:?}")),
         })
     }
 
-    fn stop(&self, child: &TrajectoryId, value: Option<String>) -> Result<HookDecision, String> {
+    fn stop(&self, child: &TrajectoryId, value: Option<String>) -> Result<HookDecision, Failure> {
         self.event(HookEvent::ChildEnd {
             root: self.trajectory.clone(),
             child: child.clone(),
             value,
+            open_calls: OpenCalls::Abandon,
         })
     }
 
-    fn close(&mut self) -> Result<(), String> {
+    fn close(&mut self) -> Result<(), Failure> {
         if self.pending.is_some() || !self.identified.is_empty() {
-            return Err("cannot close while a call is pending".to_string());
+            return failed("cannot close while a call is pending".to_string());
         }
         if let Some(live) = self
             .children
             .iter()
             .find(|(_, branch)| matches!(branch, ChildBranch::Live { .. }))
         {
-            return Err(format!("cannot close while the child branch {} is live", live.0.0));
+            return failed(format!("cannot close while the child branch {} is live", live.0.0));
         }
         self.closed = true;
         Ok(())
@@ -783,14 +980,35 @@ enum Decision {
     Blocked {
         feedback: String,
         offers: Vec<OfferedRemedy>,
+        outcomes: Option<Outcomes>,
     },
     Allowed {
         call: ProposedCall,
         binding: Option<SpawnBinding>,
     },
-    Control {
-        reply: String,
-    },
+    Control(ControlReply),
+}
+
+fn ids(offers: Vec<OfferedRemedy>) -> Vec<String> {
+    offers.into_iter().map(|offer| offer.id).collect()
+}
+
+/// What the model reads of an outcome the runtime acknowledged as reported.
+fn acknowledged(outcome: ToolOutcome) -> (String, DeliveryDisposition) {
+    let sealed = |content: &str| (content.to_string(), DeliveryDisposition::Sealed);
+    match outcome {
+        ToolOutcome::Success {
+            body: OutcomeBody::Available(body),
+        } => (body, DeliveryDisposition::Admitted),
+        ToolOutcome::Success {
+            body: OutcomeBody::TooLarge { .. },
+        } => sealed("The tool ran; its result was too large to carry."),
+        ToolOutcome::Success {
+            body: OutcomeBody::Unavailable,
+        } => sealed("The tool ran; it returned no result."),
+        ToolOutcome::Failure { .. } => sealed("The tool call failed."),
+        ToolOutcome::Indeterminate => sealed("The tool's outcome is unknown; it may have run."),
+    }
 }
 
 fn arguments_value(call: &ProposedCall) -> serde_json::Value {
@@ -876,8 +1094,9 @@ fn compose_policy(
     Ok(policy)
 }
 
-fn encode(response: impl Serialize) -> Result<String, String> {
-    serde_json::to_string(&response).map_err(|error| format!("could not encode the response: {error}"))
+fn encode(response: impl Serialize) -> Result<String, Failure> {
+    serde_json::to_string(&response)
+        .map_err(|error| Failure::Session(format!("could not encode the response: {error}")))
 }
 
 fn loopback_client() -> Result<reqwest::Client, String> {
@@ -941,7 +1160,7 @@ async fn invoke_bridge(client: reqwest::Client, url: reqwest::Url, call: &Propos
     match response.status().as_u16() {
         200..=299 => read_capped(response).await,
         413 | 460 => ToolOutcome::Success {
-            body: OutcomeBody::Unavailable,
+            body: OutcomeBody::TooLarge { limit_bytes: None },
         },
         422 => ToolOutcome::Failure {
             message: "the tool endpoint reported a failed call".to_string(),
@@ -960,7 +1179,9 @@ async fn read_capped(mut response: reqwest::Response) -> ToolOutcome {
                 body.extend_from_slice(&chunk[..room.min(chunk.len())]);
                 if body.len() > MAX_BODY_BYTES {
                     return ToolOutcome::Success {
-                        body: OutcomeBody::Unavailable,
+                        body: OutcomeBody::TooLarge {
+                            limit_bytes: Some(MAX_BODY_BYTES),
+                        },
                     };
                 }
             }
@@ -1005,11 +1226,38 @@ fn return_schema_value(return_schema: Option<&Bound<'_, PyAny>>) -> PyResult<Opt
         .transpose()
 }
 
-fn with<T>(inner: &Arc<Mutex<SessionInner>>, act: impl FnOnce(&mut SessionInner) -> Result<T, String>) -> PyResult<T> {
+fn with<T>(inner: &Arc<Mutex<SessionInner>>, act: impl FnOnce(&mut SessionInner) -> Result<T, Failure>) -> PyResult<T> {
     let mut inner = inner
         .lock()
         .map_err(|_| AppaError::new_err("the session lock is poisoned"))?;
-    act(&mut inner).map_err(AppaError::new_err)
+    act(&mut inner).map_err(raised)
+}
+
+/// The `AppaError` a failure raises. A refusal carries its class as
+/// `refusal_class` and, on a fact not obtained, what sending it again can do
+/// as `retry`, both serde spellings; any other failure leaves both `None`.
+fn raised(failure: Failure) -> PyErr {
+    match failure {
+        Failure::Session(message) => AppaError::new_err(message),
+        Failure::Refused { class, detail, retry } => Python::attach(|py| {
+            let error = AppaError::new_err(detail);
+            let value = error.value(py);
+            match value
+                .setattr(REFUSAL_CLASS, spelling(class))
+                .and_then(|()| value.setattr(REFUSAL_RETRY, retry.map(spelling)))
+            {
+                Ok(()) => error,
+                Err(unset) => unset,
+            }
+        }),
+    }
+}
+
+fn spelling(unit: impl Serialize) -> String {
+    match serde_json::to_value(unit) {
+        Ok(serde_json::Value::String(spelling)) => spelling,
+        _ => unreachable!("a unit variant serializes as its serde name"),
+    }
 }
 
 #[pyclass(module = "appa_agent_python")]
@@ -1043,7 +1291,7 @@ impl Session {
             externals_toml,
             spawn_tool,
         )
-        .map_err(AppaError::new_err)?;
+        .map_err(raised)?;
         Ok(Session {
             inner: Arc::new(Mutex::new(inner)),
         })
@@ -1127,7 +1375,7 @@ impl Session {
         let child = TrajectoryId(child_id.to_string());
         with(&self.inner, |inner| match inner.children.contains_key(&child) {
             true => Ok(()),
-            false => Err(format!("no child branch {child_id} is open in this session")),
+            false => failed(format!("no child branch {child_id} is open in this session")),
         })?;
         Ok(self.branch(child))
     }
@@ -1218,7 +1466,10 @@ impl ChildSession {
 fn appa_agent_python(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Session>()?;
     module.add_class::<ChildSession>()?;
-    module.add("AppaError", module.py().get_type::<AppaError>())?;
+    let error = module.py().get_type::<AppaError>();
+    error.setattr(REFUSAL_CLASS, module.py().None())?;
+    error.setattr(REFUSAL_RETRY, module.py().None())?;
+    module.add("AppaError", error)?;
     module.add("BINDING_IDENTITY", BINDING_IDENTITY)?;
     Ok(())
 }
@@ -1254,11 +1505,11 @@ delta    = {}
     }
 
     impl SessionInner {
-        fn root_check(&mut self, tool: &str, arguments_json: &str) -> Result<String, String> {
+        fn root_check(&mut self, tool: &str, arguments_json: &str) -> Result<String, Failure> {
             self.check(None, tool, arguments_json, false, None)
         }
 
-        fn root_report(&mut self, content: Option<&str>, error: bool) -> Result<String, String> {
+        fn root_report(&mut self, content: Option<&str>, error: bool) -> Result<String, Failure> {
             self.report(None, content, error, None)
         }
     }
@@ -1271,17 +1522,10 @@ delta    = {}
     }
 
     fn offer_id(blocked: &str) -> String {
-        let feedback = serde_json::from_str::<serde_json::Value>(blocked).expect("a JSON response")["feedback"]
+        serde_json::from_str::<serde_json::Value>(blocked).expect("a JSON response")["offer_ids"][0]
             .as_str()
-            .expect("a block carries feedback")
-            .to_string();
-        let after = feedback
-            .split("offer_id:")
-            .nth(1)
-            .expect("blocking feedback surfaces an offer");
-        let rest = after.trim_start().strip_prefix('"').expect("the offer id is quoted");
-        let end = rest.find('"').expect("the offer id closes its quote");
-        rest[..end].to_string()
+            .expect("the block names an offer")
+            .to_string()
     }
 
     #[test]
@@ -1376,7 +1620,7 @@ delta    = {}
         let mut session = session(None);
         session.root_check("publish", r#"{"text":"x"}"#).unwrap();
         let error = session.root_check("publish", r#"{"text":"y"}"#).unwrap_err();
-        assert!(error.contains("already pending"), "got: {error}");
+        assert!(error.to_string().contains("already pending"), "got: {error}");
     }
 
     #[test]
@@ -1606,7 +1850,7 @@ trust = { from = "suspicious", to = "trusted" }
         let error = session
             .finish_child(&child(), Some(r#"{"status":"verified"}"#.to_string()))
             .unwrap_err();
-        assert!(error.contains("open call"), "got: {error}");
+        assert!(error.to_string().contains("open call"), "got: {error}");
         assert!(session.pending.is_some(), "the parent's spawn is still owed an outcome");
 
         session.report(Some(&child()), Some("posted"), false, None).unwrap();
@@ -1627,9 +1871,9 @@ trust = { from = "suspicious", to = "trusted" }
         assert_eq!(kind(&session.spawn_child(child(), "{}", schema()).unwrap()), "opened");
 
         let reported = session.root_report(Some("done"), false).unwrap_err();
-        assert!(reported.contains("finish"), "got: {reported}");
+        assert!(reported.to_string().contains("finish"), "got: {reported}");
         let abandoned = session.abandon(None, None).unwrap_err();
-        assert!(abandoned.contains("finish"), "got: {abandoned}");
+        assert!(abandoned.to_string().contains("finish"), "got: {abandoned}");
 
         assert_eq!(
             kind(
@@ -1652,33 +1896,36 @@ trust = { from = "suspicious", to = "trusted" }
         let error = session
             .check(Some(&child()), "read_external", "{}", false, None)
             .unwrap_err();
-        assert!(error.contains("already returned"), "got: {error}");
+        assert!(error.to_string().contains("already returned"), "got: {error}");
         let error = session.finish_child(&child(), None).unwrap_err();
-        assert!(error.contains("already returned"), "got: {error}");
+        assert!(error.to_string().contains("already returned"), "got: {error}");
     }
 
     #[test]
     fn a_void_return_closes_the_spawn_with_nothing_carried() {
-        let mut session = quarantined();
-        let answered: serde_json::Value = serde_json::from_str(&session.finish_child(&child(), None).unwrap()).unwrap();
-        assert_eq!(answered["kind"], "returned");
-        assert!(answered["value"].is_null(), "got: {answered}");
-        let error = session.finish_child(&child(), None).unwrap_err();
-        assert!(error.contains("already returned"), "got: {error}");
+        for value in [None, Some(String::new())] {
+            let mut session = quarantined();
+            let answered: serde_json::Value =
+                serde_json::from_str(&session.finish_child(&child(), value.clone()).unwrap()).unwrap();
+            assert_eq!(answered["kind"], "returned", "{value:?}");
+            assert!(answered["value"].is_null(), "{value:?}: got {answered}");
+            let error = session.finish_child(&child(), None).unwrap_err();
+            assert!(error.to_string().contains("already returned"), "got: {error}");
+        }
     }
 
     #[test]
     fn a_session_that_names_no_spawn_tool_opens_no_child() {
         let mut session = session(None);
         let error = session.spawn_child(child(), "{}", None).unwrap_err();
-        assert!(error.contains("no spawn tool"), "got: {error}");
+        assert!(error.to_string().contains("no spawn tool"), "got: {error}");
     }
 
     #[test]
     fn a_child_start_needs_a_spawn_of_its_own() {
         let mut session = child_session();
         let error = session.open_child(child(), None).unwrap_err();
-        assert!(error.contains("no spawn call is pending"), "got: {error}");
+        assert!(error.to_string().contains("no spawn call is pending"), "got: {error}");
     }
 
     #[test]

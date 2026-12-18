@@ -23,6 +23,9 @@ const TRAJECTORY: Rule = Rule::Token(Class::Trajectory);
 /// output bytes this export promises not to carry, and a recipient who guesses them can
 /// confirm the guess. The correlation is what a reader needs; the oracle is not.
 const DIGEST: Rule = Rule::Token(Class::Digest);
+/// The harness's id for one tool call: tokenized, so a reader still pairs an approval with
+/// the proposal that spent it.
+const CALL_OCCURRENCE: Rule = Rule::Token(Class::CallOccurrence);
 /// A counter, a rank, a version, a boolean: engine arithmetic with no name in it.
 const NUMBER: Rule = Rule::Keep;
 
@@ -127,6 +130,7 @@ static DECIDED_ACT: Table = Table {
         ("ChildReturn", Rule::Table(&CHILD_RETURN_ID)),
         ("Binding", Rule::Table(&FORK_ID)),
         ("Offer", DIGEST),
+        ("Import", TRAJECTORY),
     ],
 };
 
@@ -158,10 +162,7 @@ static RECIPIENT_SPEC: Table = Table {
 
 static AUDIENCE_REQUIREMENT: Table = Table {
     name: "AudienceRequirement",
-    entries: &[
-        ("Includes", Rule::Table(&RECIPIENT_SPEC)),
-        ("Cap", Rule::Table(&DECLARED_AUDIENCE)),
-    ],
+    entries: &[("Includes", Rule::Table(&RECIPIENT_SPEC))],
 };
 
 static LABEL_REQUIREMENTS: Table = Table {
@@ -198,15 +199,17 @@ static PRODUCED_ANNOTATION: Table = Table {
     name: "ProducedAnnotation",
     entries: &[
         ("delta", Rule::Table(&DELTA)),
+        // Per-input names (such as file paths) belong to the host; `delta` carries their meet.
+        ("delta_parts", Rule::Never),
         // `EffectSet` is `#[serde(transparent)]` over its vector of names.
         ("emits", Rule::Elements(Class::Effect)),
+        ("forwards", Rule::Table(&DELTA)),
         ("requires", Rule::Table(&REQUIRES)),
     ],
 };
 
-/// `PinnedAnnotation` is `#[serde(transparent)]` over its parts, so these are the parts' keys.
-static PINNED_ANNOTATION: Table = Table {
-    name: "PinnedAnnotation",
+static PINNED_ANNOTATOR: Table = Table {
+    name: "PinnedAnnotation::Annotator",
     entries: &[
         ("annotator", Rule::Token(Class::Annotator)),
         ("call", DIGEST),
@@ -214,6 +217,24 @@ static PINNED_ANNOTATION: Table = Table {
         // What the deployment's context providers answered about the call: repository
         // names, logins, grants — the deployment's own findings, which never leave.
         ("context", Rule::Never),
+    ],
+};
+
+static PINNED_FALLBACK: Table = Table {
+    name: "PinnedAnnotation::NoAnswerFallback",
+    entries: &[
+        ("call", DIGEST),
+        ("produced", Rule::Table(&PRODUCED_ANNOTATION)),
+        ("context", Rule::Never),
+    ],
+};
+
+/// `PinnedAnnotation` is `#[serde(transparent)]` over its tagged `PinnedParts` enum.
+static PINNED_ANNOTATION: Table = Table {
+    name: "PinnedAnnotation",
+    entries: &[
+        ("Annotator", Rule::Table(&PINNED_ANNOTATOR)),
+        ("NoAnswerFallback", Rule::Table(&PINNED_FALLBACK)),
     ],
 };
 
@@ -241,17 +262,11 @@ static GAP_INCLUDES: Table = Table {
     entries: &[("recipients", Rule::Table(&DECLARED_AUDIENCE))],
 };
 
-static GAP_CAP: Table = Table {
-    name: "Gap::Cap",
-    entries: &[("cap", Rule::Table(&DECLARED_AUDIENCE))],
-};
-
 static GAP: Table = Table {
     name: "Gap",
     entries: &[
         ("TrustFloor", Rule::Table(&GAP_TRUST_FLOOR)),
         ("Includes", Rule::Table(&GAP_INCLUDES)),
-        ("Cap", Rule::Table(&GAP_CAP)),
         ("Prior", Rule::Token(Class::Effect)),
         ("NoPrior", Rule::Token(Class::Effect)),
         ("Attention", Rule::Token(Class::Mark)),
@@ -266,7 +281,7 @@ static REMEDY_STEP: Table = Table {
         ("Withhold", Rule::Keep),
         ("Sanitize", Rule::Token(Class::Sanitizer)),
         ("Derive", Rule::Token(Class::Sanitizer)),
-        ("Return", Rule::Token(Class::Sanitizer)),
+        ("Return", Rule::Table(&RETURN_ROUTE)),
     ],
 };
 
@@ -379,12 +394,28 @@ static PROVENANCE_PROVIDER_RUN: Table = Table {
     ],
 };
 
+static IMPORT_SESSION: Table = Table {
+    name: "ImportSource::Session",
+    entries: &[("root", TRAJECTORY), ("trajectory", TRAJECTORY)],
+};
+
+static IMPORT_SOURCE: Table = Table {
+    name: "ImportSource",
+    entries: &[("Session", Rule::Table(&IMPORT_SESSION)), ("Floor", Rule::Keep)],
+};
+
+static PROVENANCE_IMPORTED: Table = Table {
+    name: "Provenance::Imported",
+    entries: &[("source", Rule::Table(&IMPORT_SOURCE))],
+};
+
 static PROVENANCE: Table = Table {
     name: "Provenance",
     entries: &[
         ("ToolResult", Rule::Table(&PROVENANCE_TOOL_RESULT)),
         ("ChildReturn", Rule::Table(&PROVENANCE_CHILD_RETURN)),
         ("ProviderRun", Rule::Table(&PROVENANCE_PROVIDER_RUN)),
+        ("Imported", Rule::Table(&PROVENANCE_IMPORTED)),
     ],
 };
 
@@ -399,8 +430,26 @@ static RETURN_SANITIZER: Table = Table {
     ],
 };
 
+static RETURN_ROUTE: Table = Table {
+    name: "ReturnRoute",
+    entries: &[
+        ("Raw", Rule::Keep),
+        ("Sanitized", Rule::Token(Class::Sanitizer)),
+        ("Void", Rule::Keep),
+    ],
+};
+
 static RETURN_POLICY: Table = Table {
     name: "ReturnPolicy",
+    entries: &[
+        ("Void", Rule::Keep),
+        ("Crossing", Rule::Table(&CROSSING_RETURN)),
+        ("Deferred", Rule::Keep),
+    ],
+};
+
+static CROSSING_RETURN: Table = Table {
+    name: "CrossingReturn",
     entries: &[
         ("floor", Rule::Table(&LABEL)),
         ("sanitizer", Rule::Table(&RETURN_SANITIZER)),
@@ -487,49 +536,31 @@ static PROFILE: Table = Table {
     ],
 };
 
-static OPEN_VECTOR_TOOL: Table = Table {
-    name: "OpenVector::tool",
-    entries: &[("tool", Rule::VouchedTool)],
-};
-
-static OPEN_VECTOR_SURFACE: Table = Table {
-    name: "OpenVector::surface",
-    entries: &[("surface", Rule::Token(Class::Surface))],
-};
-
-static OPEN_VECTOR_RULE: Table = Table {
-    name: "OpenVector::rule",
-    entries: &[("rule", Rule::Token(Class::Tool))],
-};
-
-static OPEN_VECTOR: Table = Table {
-    name: "OpenVector",
-    entries: &[
-        ("AssumedExecutor", Rule::Table(&OPEN_VECTOR_TOOL)),
-        ("ProviderRunDispatch", Rule::Table(&OPEN_VECTOR_TOOL)),
-        ("AssumedExecutorRule", Rule::Table(&OPEN_VECTOR_RULE)),
-        ("ProviderRunRule", Rule::Table(&OPEN_VECTOR_RULE)),
-        ("OpenProviderSurface", Rule::Table(&OPEN_VECTOR_SURFACE)),
-    ],
-};
-
 // ---------------------------------------------------------------- the facts themselves
 
 static TRAJECTORY_OPENED: Table = Table {
     name: "TrajectoryOpened",
     entries: &[
         ("trajectory", TRAJECTORY),
-        ("dialect", NUMBER),
         ("profile", Rule::Table(&PROFILE)),
-        // Neither names a person, but together they fingerprint the deployment, which is
-        // exactly what a pseudonymized report must not carry from one report to the next.
-        ("policy_digest", Rule::Fingerprint),
+        // It names no person, but it fingerprints the deployment, which is exactly what a
+        // pseudonymized report must not carry from one report to the next.
         ("policy_file_key", Rule::Fingerprint),
-        ("open_vectors", Rule::Each(&Rule::Table(&OPEN_VECTOR))),
+        // The deployment names a tenant; the revision is a counter within it.
+        ("deployment", Rule::Fingerprint),
+        ("revision", NUMBER),
         ("forked_from", Rule::Table(&ROOT_FORK_ORIGIN)),
         // The person the family acts for.
         ("principal", Rule::Token(Class::Reader)),
+        ("settings", Rule::Table(&SESSION_SETTINGS)),
     ],
+};
+
+/// What the family's host pinned: a closed-set setting, and the host's own name for the line
+/// it composed, which names no person but tells deployments apart.
+static SESSION_SETTINGS: Table = Table {
+    name: "SessionSettings",
+    entries: &[("auto_apply", Rule::Keep), ("line_variant", Rule::Fingerprint)],
 };
 
 static VALUE_ADMITTED: Table = Table {
@@ -555,7 +586,13 @@ static DISPATCH_OPENED: Table = Table {
         ("annotation", Rule::Table(&PINNED_ANNOTATION)),
         ("evidence", Rule::Table(&EVIDENCE)),
         ("subject", Rule::Table(&SUBJECT_KEY)),
+        ("terms", Rule::Table(&RELEASE_TERMS)),
     ],
+};
+
+static RELEASE_TERMS: Table = Table {
+    name: "ReleaseTerms",
+    entries: &[("delta", Rule::Table(&DELTA)), ("tags", Rule::Elements(Class::Tag))],
 };
 
 static OBSERVED_RESULT: Table = Table {
@@ -584,6 +621,7 @@ static CLOSE_OUTCOME: Table = Table {
         ("Success", Rule::Table(&CLOSE_SUCCESS)),
         ("Failure", Rule::Keep),
         ("Indeterminate", Rule::Keep),
+        ("SuccessAbandoned", Rule::Keep),
     ],
 };
 
@@ -683,6 +721,29 @@ static CHILD_RETURN: Table = Table {
     ],
 };
 
+static RETURN_DEFERRED: Table = Table {
+    name: "ReturnDeferred",
+    entries: &[
+        ("trajectory", TRAJECTORY),
+        ("id", Rule::Table(&CHILD_RETURN_ID)),
+        ("value", Rule::Table(&LABELED_VALUE)),
+    ],
+};
+
+static RETURN_ACCEPTED: Table = Table {
+    name: "ReturnAccepted",
+    entries: &[
+        ("trajectory", TRAJECTORY),
+        ("id", Rule::Table(&CHILD_RETURN_ID)),
+        ("narrowing", Rule::Table(&NARROWING)),
+    ],
+};
+
+static RETURN_DISCARDED: Table = Table {
+    name: "ReturnDiscarded",
+    entries: &[("trajectory", TRAJECTORY), ("id", Rule::Table(&CHILD_RETURN_ID))],
+};
+
 static PROPOSAL_BATCH_DECIDED: Table = Table {
     name: "ProposalBatchDecided",
     entries: &[
@@ -693,6 +754,7 @@ static PROPOSAL_BATCH_DECIDED: Table = Table {
         ("spawn", Rule::Table(&SPAWN_MARK)),
         ("released", Rule::Each(&Rule::Table(&DISPATCH_ID))),
         ("evidence", Rule::Table(&EVIDENCE)),
+        ("occurrence", CALL_OCCURRENCE),
     ],
 };
 
@@ -711,12 +773,13 @@ static OFFER_OPENED: Table = Table {
     ],
 };
 
-/// `OfferAccepted` and `OfferInvalidated` carry the same two fields. The name is the shared
-/// one, not either variant's: it is what a drift report prints, and naming one of the two
-/// would file the other's drift under a fact it did not come from.
+/// `OfferAccepted` and `OfferInvalidated` carry the same two fields, and an acceptance who
+/// took it, one of a closed set. The name is the shared one, not either variant's: it is what
+/// a drift report prints, and naming one of the two would file the other's drift under a fact
+/// it did not come from.
 static OFFER_LIFECYCLE: Table = Table {
     name: "OfferLifecycle",
-    entries: &[("trajectory", TRAJECTORY), ("offer", DIGEST)],
+    entries: &[("trajectory", TRAJECTORY), ("offer", DIGEST), ("initiator", Rule::Keep)],
 };
 
 static OFFER_DENIED: Table = Table {
@@ -741,6 +804,8 @@ static CALL_APPROVED: Table = Table {
         ("return_policy", Rule::Table(&RETURN_POLICY)),
         ("basis", Rule::Table(&POLICY_BASIS)),
         ("evidence", Rule::Table(&EVIDENCE)),
+        ("occurrence", CALL_OCCURRENCE),
+        ("carries", DIGEST),
     ],
 };
 
@@ -768,12 +833,13 @@ static BASIS_ADVANCED: Table = Table {
         ("trajectory", TRAJECTORY),
         ("act", Rule::Table(&DECIDED_ACT)),
         ("advance", Rule::Table(&BASIS_ADVANCE)),
+        ("revision", NUMBER),
     ],
 };
 
 static SPAWN_MARK: Table = Table {
     name: "SpawnMark",
-    entries: &[("index", NUMBER), ("kind", Rule::Keep)],
+    entries: &[("index", NUMBER), ("kind", Rule::Keep), ("deferral", NUMBER)],
 };
 
 static FORK_ID: Table = Table {
@@ -829,6 +895,9 @@ pub(crate) static FACT: Table = Table {
         ("CandidateDerived", Rule::Table(&CANDIDATE_DERIVED)),
         ("CandidateAccepted", Rule::Table(&CANDIDATE_ACCEPTED)),
         ("ChildReturn", Rule::Table(&CHILD_RETURN)),
+        ("ReturnDeferred", Rule::Table(&RETURN_DEFERRED)),
+        ("ReturnAccepted", Rule::Table(&RETURN_ACCEPTED)),
+        ("ReturnDiscarded", Rule::Table(&RETURN_DISCARDED)),
         ("ProposalBatchDecided", Rule::Table(&PROPOSAL_BATCH_DECIDED)),
         ("OfferOpened", Rule::Table(&OFFER_OPENED)),
         ("OfferAccepted", Rule::Table(&OFFER_LIFECYCLE)),
@@ -858,6 +927,11 @@ static NON_SUCCESS: Table = Table {
     entries: &[("status", NUMBER)],
 };
 
+static REFUSED: Table = Table {
+    name: "NoAnswerClass::Refused",
+    entries: &[("retry", Rule::Keep)],
+};
+
 static NO_ANSWER_CLASS: Table = Table {
     name: "NoAnswerClass",
     entries: &[
@@ -865,7 +939,9 @@ static NO_ANSWER_CLASS: Table = Table {
         ("unreachable", Rule::Keep),
         ("dismissed", Rule::Keep),
         ("non_success", Rule::Table(&NON_SUCCESS)),
+        ("refused", Rule::Table(&REFUSED)),
         ("timeout", Rule::Keep),
+        ("saturated", Rule::Keep),
         ("transport", Rule::Keep),
         ("malformed", Rule::Keep),
         ("oversized", Rule::Keep),
@@ -932,6 +1008,48 @@ external_table!(
     "RuntimeEvent::External(audience_source)",
     Class::Source
 );
+external_table!(
+    EXTERNAL_CONTEXT,
+    "RuntimeEvent::External(context_provider)",
+    Class::Context
+);
+
+/// As with the external tables, the role says which registry `name` belongs to.
+macro_rules! unobtained_table {
+    ($ident:ident, $name:literal, $class:expr) => {
+        static $ident: Table = Table {
+            name: $name,
+            entries: &[
+                ("kind", Rule::Keep),
+                ("role", Rule::Keep),
+                ("name", Rule::Token($class)),
+                ("class", Rule::Table(&NO_ANSWER_CLASS)),
+                ("retry", Rule::Keep),
+            ],
+        };
+    };
+}
+
+unobtained_table!(
+    UNOBTAINED_ANNOTATOR,
+    "RuntimeEvent::Unobtained(annotator)",
+    Class::Annotator
+);
+unobtained_table!(
+    UNOBTAINED_SOURCE,
+    "RuntimeEvent::Unobtained(audience_source)",
+    Class::Source
+);
+unobtained_table!(
+    UNOBTAINED_SANITIZER,
+    "RuntimeEvent::Unobtained(sanitizer)",
+    Class::Sanitizer
+);
+
+static UNOBTAINED_UNNAMED: Table = Table {
+    name: "RuntimeEvent::Unobtained",
+    entries: &[("kind", Rule::Keep), ("role", Rule::Keep), ("retry", Rule::Keep)],
+};
 
 static CONTROL_CALL: Table = Table {
     name: "ControlCall",
@@ -953,12 +1071,26 @@ static CONTROL_EVENT: Table = Table {
     ],
 };
 
-static RELOAD_EVENT: Table = Table {
-    name: "RuntimeEvent::Reload",
+static POLICY_PUBLISHED_EVENT: Table = Table {
+    name: "RuntimeEvent::PolicyPublished",
     entries: &[
         ("kind", Rule::Keep),
+        ("deployment", Rule::Fingerprint),
+        ("revision", NUMBER),
         ("policy_key", Rule::Fingerprint),
-        ("changed", Rule::Keep),
+    ],
+};
+
+/// A block's cause, through the same gap and narrowing tables as the facts.
+static NO_REMEDY_EVENT: Table = Table {
+    name: "RuntimeEvent::NoRemedy",
+    entries: &[
+        ("kind", Rule::Keep),
+        ("tool", Rule::VouchedTool),
+        ("gaps", Rule::Each(&Rule::Table(&GAP))),
+        ("narrowing", Rule::Table(&NARROWING)),
+        // A closed set the engine defines: `self`, `internal`.
+        ("unanswerable", Rule::Keep),
     ],
 };
 
@@ -977,11 +1109,20 @@ pub(crate) fn event_table(event: &Value) -> Option<&'static Table> {
             "sanitizer" => Some(&EXTERNAL_SANITIZER),
             "annotator" => Some(&EXTERNAL_ANNOTATOR),
             "audience_source" => Some(&EXTERNAL_SOURCE),
+            "context_provider" => Some(&EXTERNAL_CONTEXT),
             _ => None,
         },
         "control" => Some(&CONTROL_EVENT),
-        "reload" => Some(&RELOAD_EVENT),
+        "policy_published" => Some(&POLICY_PUBLISHED_EVENT),
         "store_error" => Some(&STORE_ERROR_EVENT),
+        "no_remedy" => Some(&NO_REMEDY_EVENT),
+        "unobtained" => match event.get("role")?.as_str()? {
+            "annotator" => Some(&UNOBTAINED_ANNOTATOR),
+            "audience_source" => Some(&UNOBTAINED_SOURCE),
+            "sanitizer" => Some(&UNOBTAINED_SANITIZER),
+            "audience_evidence" | "session_busy" => Some(&UNOBTAINED_UNNAMED),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -994,7 +1135,7 @@ mod tests {
 
     use crate::events::{
         ControlCall, ControlOutcome, ExternalOutcome, ExternalRole, HookKind, HookOutcome, NoAnswerClass, RuntimeEvent,
-        StoreOperation,
+        StoreOperation, Unobtained,
     };
     use crate::yell::strip::strip;
     use crate::yell::tokens::{Mode, Tokens};
@@ -1044,9 +1185,16 @@ mod tests {
                 ExternalOutcome::NoAnswer(NoAnswerClass::NonSuccess { status: 502 }),
             ),
             external(
+                ExternalRole::Annotator,
+                ExternalOutcome::NoAnswer(NoAnswerClass::Refused {
+                    retry: appa_runtime_api::RetryHint::Revise,
+                }),
+            ),
+            external(
                 ExternalRole::AudienceSource,
                 ExternalOutcome::NoAnswer(NoAnswerClass::ModulePanicked),
             ),
+            external(ExternalRole::ContextProvider, ExternalOutcome::Answered),
             RuntimeEvent::Control {
                 call: ControlCall::Remedy {
                     offer: "f610dbd5610171965d4de357b2e0acbe".to_string(),
@@ -1055,14 +1203,32 @@ mod tests {
                 outcome: ControlOutcome::Declined,
                 duration_ms: 7,
             },
-            RuntimeEvent::Reload {
+            RuntimeEvent::PolicyPublished {
+                deployment: "default".to_string(),
+                revision: 2,
                 policy_key: "a91f".to_string(),
-                changed: true,
             },
             RuntimeEvent::StoreError {
                 operation: StoreOperation::Append,
                 class: appa_eventlog::StoreErrorClass::Conflict,
             },
+            Unobtained::Annotator {
+                name: "the-name".to_string(),
+                class: NoAnswerClass::Saturated,
+            }
+            .event(),
+            Unobtained::AudienceSource {
+                name: "the-name".to_string(),
+                class: NoAnswerClass::NonSuccess { status: 404 },
+            }
+            .event(),
+            Unobtained::Sanitizer {
+                name: "the-name".to_string(),
+                class: None,
+            }
+            .event(),
+            Unobtained::AudienceEvidence.event(),
+            Unobtained::SessionBusy.event(),
         ]
     }
 

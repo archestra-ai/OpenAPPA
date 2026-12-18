@@ -2,28 +2,19 @@
 //! is on disk.
 
 use crate::config::{Config, ConfigError};
-use std::fs;
 use std::path::Path;
 
 use super::InitError;
 
 /// The policy key of the config file this activation validated.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum ComposedPolicy {
+pub(crate) enum ComposedPolicy {
     /// The key, comparable against the one a runtime serves.
     Key(String),
     /// A `token_env` resolves only where the runtime runs, so this process cannot compose
     /// the file at all. Not knowing is never the same as agreeing: the runtime may be
     /// serving anything, and only a confirmed reload can settle it.
     Unknowable,
-}
-
-/// Remove a file this activation wrote and abandons. Nothing it protects is lost
-/// with it, so a failure is noted beside the error being returned.
-pub(super) fn discard_file(path: &Path) {
-    if let Err(error) = fs::remove_file(path) {
-        tracing::warn!(path = %path.display(), %error, "cannot remove a file the activation abandoned");
-    }
 }
 
 /// The config the runtime will be started against, put through the runtime's
@@ -38,7 +29,7 @@ pub(super) fn discard_file(path: &Path) {
 /// this file has changed.
 /// Answers with the policy key this file composes to, or [`ComposedPolicy::Unknowable`]
 /// when the file resolves only where the runtime runs.
-pub(super) fn verify_config(path: &Path) -> Result<ComposedPolicy, InitError> {
+pub(crate) fn verify_config(path: &Path) -> Result<ComposedPolicy, InitError> {
     let config = match Config::load_local(path, &[]) {
         Ok(config) => config,
         // A `token_env` resolves where the runtime runs, not here. A hook starts
@@ -61,6 +52,7 @@ pub(super) fn verify_config(path: &Path) -> Result<ComposedPolicy, InitError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::path::PathBuf;
 
     const SHIPPED: &str = include_str!(concat!(

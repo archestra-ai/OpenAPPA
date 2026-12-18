@@ -1,7 +1,6 @@
 //! The runtime endpoint: its one validated value, who owns it, and what an
 //! activation may do about it.
 
-use crate::installation::archive::debug_override;
 use crate::loopback_http::{self, Answer, Deadline};
 use crate::runtime_start::STOP_BUDGET;
 #[cfg(unix)]
@@ -24,8 +23,9 @@ use super::powershell;
 ///
 /// One value, validated once before any mutation, delivered explicitly to each
 /// consumer rather than left to per-file default constants. The production
-/// address is fixed; `APPA_ENDPOINT` overrides it in debug builds only, which is
-/// the seam the endpoint tests need.
+/// address is fixed; `APPA_ENDPOINT` overrides it in debug builds only, the seam
+/// the endpoint tests and a second test deployment need
+/// ([`crate::runtime_url::deployment_url`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Endpoint {
     url: String,
@@ -33,13 +33,12 @@ pub struct Endpoint {
 
 impl Endpoint {
     pub(super) fn resolve() -> Result<Self, InitError> {
-        let configured = debug_override("APPA_ENDPOINT");
-        Self::parse(configured.as_deref().unwrap_or(crate::runtime_url::DEFAULT_RUNTIME_URL))
+        Self::parse(&crate::runtime_url::deployment_url())
     }
 
     /// `http://` plus a loopback literal and a port. No path, no trailing slash,
     /// no hostname: anything else is refused up front rather than half-applied.
-    pub(super) fn parse(text: &str) -> Result<Self, InitError> {
+    pub(crate) fn parse(text: &str) -> Result<Self, InitError> {
         let malformed = |reason: &str| InitError::MalformedEndpoint {
             value: text.to_owned(),
             reason: reason.to_owned(),
@@ -64,7 +63,7 @@ impl Endpoint {
         })
     }
 
-    pub(super) fn url(&self) -> &str {
+    pub(crate) fn url(&self) -> &str {
         &self.url
     }
 
@@ -90,7 +89,7 @@ const RELOAD_BUDGET: Duration = Duration::from_secs(10);
 /// policy it loaded at startup. A restart loads this file itself, so the keys agree and
 /// there is nothing to say.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum RuntimeOutcome {
+pub(crate) enum RuntimeOutcome {
     /// Serving the configuration this activation validated, with nothing to reconcile.
     Healthy,
     /// Served an older policy until this activation reloaded it.
@@ -113,7 +112,7 @@ impl RuntimeOutcome {
 /// own appa process, and refuses it by pid otherwise. Stale runtimes are
 /// cleared before this classification through their separate health protocol.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum EndpointOwner {
+pub(crate) enum EndpointOwner {
     /// Nothing answered, or what answered serves no fingerprint. Before the
     /// start this is the ordinary case; after it, it is a failure.
     Unidentified,
@@ -131,7 +130,7 @@ pub(super) enum EndpointOwner {
 const STOP_POLL: Duration = Duration::from_millis(50);
 
 /// The endpoint's health answer; `None` when nothing answers it successfully.
-pub(super) fn endpoint_health(endpoint: &Endpoint) -> Option<String> {
+pub(crate) fn endpoint_health(endpoint: &Endpoint) -> Option<String> {
     match endpoint.ask("GET", "/health", PROBE_BUDGET) {
         Ok(answer) if answer.is_success() => Some(String::from_utf8_lossy(&answer.body).trim().to_owned()),
         Ok(_) | Err(_) => None,
@@ -266,10 +265,7 @@ pub(crate) fn is_owned_appa_runtime(pid: i32) -> Result<bool, InitError> {
     let Some(command_name) = query("comm=") else {
         return Ok(false);
     };
-    if Path::new(&command_name).file_name().and_then(OsStr::to_str) != Some("appa") {
-        return Ok(false);
-    }
-    Ok(true)
+    Ok(Path::new(&command_name).file_name().and_then(OsStr::to_str) == Some("appa"))
 }
 
 #[cfg(unix)]
@@ -339,7 +335,7 @@ pub(crate) fn terminate_appa_pid(pid: i32) -> Result<(), InitError> {
 /// A deployment is a build *and* the configuration it serves. Comparing builds alone makes
 /// every install of one build look like the same deployment, which is how an install ends
 /// up reloading, and reporting on, a runtime that is not its own.
-pub(super) fn endpoint_owner(binary: &Path, config: &Path, endpoint: &Endpoint) -> Result<EndpointOwner, InitError> {
+pub(crate) fn endpoint_owner(binary: &Path, config: &Path, endpoint: &Endpoint) -> Result<EndpointOwner, InitError> {
     let expected = crate::runtime_cli::binary_digest(binary).map_err(|source| InitError::InstallRuntime {
         path: binary.to_path_buf(),
         source,
@@ -397,7 +393,7 @@ fn classify_endpoint_owner(
 /// environment that has it. With no key to compare, the confirmation is the runtime's own:
 /// it validates this file before it swaps, so the key it serves after a reload it accepted
 /// is this file's.
-pub(super) fn reconcile_policy(
+pub(crate) fn reconcile_policy(
     endpoint: &Endpoint,
     config: &Path,
     composed: &ComposedPolicy,
@@ -459,7 +455,7 @@ fn reload_policy(endpoint: &Endpoint, config: &Path) -> Result<(), InitError> {
 
 /// The endpoint answers for this deployment: this build, serving this configuration.
 /// Answers with the pid of the process serving it.
-pub(super) fn verify_runtime_deployment(runtime: &Path, config: &Path, endpoint: &Endpoint) -> Result<i32, InitError> {
+pub(crate) fn verify_runtime_deployment(runtime: &Path, config: &Path, endpoint: &Endpoint) -> Result<i32, InitError> {
     match endpoint_owner(runtime, config, endpoint)? {
         EndpointOwner::Deployment { pid } => Ok(pid),
         EndpointOwner::Unidentified => Err(unidentified(endpoint)),

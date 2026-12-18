@@ -8,7 +8,7 @@ use crate::label::{
     Audience, DeclaredAudience, Evaluation, Label, MembershipContext, MembershipNeeded, SymbolicAtom, Trust,
 };
 use crate::names::{AuthorityName, MarkName, SanitizerName, TagName};
-use crate::registry::MAX_HINT_CHARS;
+use crate::registry::{MAX_CONTEXT_HINT_CHARS, MAX_HINT_CHARS};
 
 /// Trusted deployer prose for a registered component. OpenAPPA includes an Authority or
 /// Sanitizer hint in remedy plans that reference the component. For model-backed components,
@@ -20,18 +20,23 @@ use crate::registry::MAX_HINT_CHARS;
 pub struct Hint(String);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("hint is {len} characters, over the maximum {MAX_HINT_CHARS}")]
+#[error("hint is {len} characters, over the maximum {max}")]
 pub struct HintTooLong {
     pub len: usize,
+    pub max: usize,
+}
+
+fn bounded(text: impl Into<String>, max: usize) -> Result<String, HintTooLong> {
+    let text = text.into();
+    match text.chars().count() {
+        len if len > max => Err(HintTooLong { len, max }),
+        _ => Ok(text),
+    }
 }
 
 impl Hint {
     pub fn new(text: impl Into<String>) -> Result<Hint, HintTooLong> {
-        let text = text.into();
-        match text.chars().count() {
-            len if len > MAX_HINT_CHARS => Err(HintTooLong { len }),
-            _ => Ok(Hint(text)),
-        }
+        bounded(text, MAX_HINT_CHARS).map(Hint)
     }
 
     pub fn as_str(&self) -> &str {
@@ -44,6 +49,32 @@ impl TryFrom<String> for Hint {
 
     fn try_from(text: String) -> Result<Hint, HintTooLong> {
         Hint::new(text)
+    }
+}
+
+/// Trusted deployer prose an Annotator reads beside the call it judges: how to read one
+/// context provider's facts, or what the deployment's environment and trust boundaries are.
+/// Advisory only, as a [`Hint`] is, and never part of the policy identity. Its length is
+/// bounded by [`MAX_CONTEXT_HINT_CHARS`] characters.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct ContextHint(String);
+
+impl ContextHint {
+    pub fn new(text: impl Into<String>) -> Result<ContextHint, HintTooLong> {
+        bounded(text, MAX_CONTEXT_HINT_CHARS).map(ContextHint)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for ContextHint {
+    type Error = HintTooLong;
+
+    fn try_from(text: String) -> Result<ContextHint, HintTooLong> {
+        ContextHint::new(text)
     }
 }
 
@@ -105,7 +136,11 @@ pub struct Mandate {
     /// written here stays symbolic; the operation that validates the mandate resolves what
     /// the comparison needs.
     pub reader_ceiling: Option<DeclaredAudience>,
+    /// Cover a `no_prior` gap: the forbidden effect is already in the trajectory.
     pub waivers: Vec<EffectKind>,
+    /// Cover a `prior` gap: the required effect is not yet in the trajectory.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prior_waivers: Vec<EffectKind>,
     pub attends: Attends,
 }
 
@@ -114,6 +149,7 @@ impl Mandate {
         self.trust_ceiling.is_none()
             && self.reader_ceiling.is_none()
             && self.waivers.is_empty()
+            && self.prior_waivers.is_empty()
             && self.attends.is_empty()
     }
 
@@ -142,7 +178,8 @@ impl Mandate {
 }
 
 /// A component's jurisdiction: the tags it covers. Empty = everything (small configs stay
-/// small). Authorities and sanitizers route by this one shape.
+/// small). Authorities and sanitizers route by this one shape; an authority may also except
+/// tags ([`Authority::in_scope`]).
 /// Attention gaps ignore scope — they route by their own currency (the attended mark).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Scope {
@@ -152,13 +189,6 @@ pub struct Scope {
 impl Scope {
     pub fn covers(&self, call_tags: &[TagName]) -> bool {
         self.tags.is_empty() || self.tags.iter().any(|t| call_tags.contains(t))
-    }
-
-    /// Does this scope cover every value `other` covers? Unscoped covers every
-    /// scope; otherwise coverage is tag-set superset — a scoped component never covers an
-    /// unscoped one.
-    pub fn covers_scope(&self, other: &Scope) -> bool {
-        self.tags.is_empty() || (!other.tags.is_empty() && other.tags.iter().all(|t| self.tags.contains(t)))
     }
 
     pub fn is_unscoped(&self) -> bool {
@@ -173,7 +203,22 @@ pub struct Authority {
     pub name: AuthorityName,
     pub mandate: Mandate,
     pub scope: Scope,
+    /// Tags that put a tool outside this authority's jurisdiction, whatever its scope covers.
+    /// A deployment that keeps some requirements unremediable while one authority covers the
+    /// rest tags the tools carrying them and excepts the tag here.
+    #[serde(default)]
+    pub except: Vec<TagName>,
     pub hint: Option<Hint>,
+}
+
+impl Authority {
+    /// Is a tool carrying `tags` within this authority's jurisdiction: covered by its scope and
+    /// carrying no excepted tag? The one home of the predicate, read by planning, execution and
+    /// the load-time planner count alike. Attention gaps never read it — they route by the
+    /// attended mark.
+    pub(crate) fn in_scope(&self, tags: &[TagName]) -> bool {
+        self.scope.covers(tags) && !self.except.iter().any(|tag| tags.contains(tag))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -290,8 +335,8 @@ impl Sanitizer {
     /// The label this sanitizer's derivation of `raw` would carry at an output point, or `None`
     /// where it does not apply there: it must be registered for output, its scope must
     /// cover the tags of the contract the value originates from, and the source must
-    /// satisfy its declared `from`. The one predicate live admission, the child crossing
-    /// and the transition validator share, so none of them can drift from the others.
+    /// satisfy its declared `from`. The one predicate live admission and the child crossing
+    /// share, so neither can drift from the other.
     pub(crate) fn derive_output(
         &self,
         raw: &crate::label::Label,
@@ -336,6 +381,8 @@ impl Sanitizer {
         let transition = self.transition.applied();
         match transition.admits(raw, context) {
             Evaluation::Holds => Ok(Some(transition.derive(raw))),
+            // A `from` no source can ever settle fails here, never asks: the sanitizer does not
+            // apply, rather than turning every plan beside it into an ask nobody can answer.
             Evaluation::Fails => Ok(None),
             Evaluation::Needs(needed) => Err(needed),
         }
@@ -362,7 +409,8 @@ mod tests {
         assert_eq!(
             Hint::new(overlong.clone()),
             Err(HintTooLong {
-                len: MAX_HINT_CHARS + 1
+                len: MAX_HINT_CHARS + 1,
+                max: MAX_HINT_CHARS
             })
         );
         let decoded: Hint = serde_json::from_value(serde_json::json!(longest)).expect("the longest hint decodes");
@@ -371,6 +419,22 @@ mod tests {
             serde_json::json!(longest)
         );
         assert!(serde_json::from_value::<Hint>(serde_json::json!(overlong)).is_err());
+    }
+
+    #[test]
+    fn a_context_hint_is_bounded_by_its_own_limit() {
+        let longest = "é".repeat(MAX_CONTEXT_HINT_CHARS);
+        assert_eq!(
+            ContextHint::new(longest.clone()).map(|hint| hint.as_str().len()),
+            Ok(longest.len())
+        );
+        assert_eq!(
+            ContextHint::new("é".repeat(MAX_CONTEXT_HINT_CHARS + 1)),
+            Err(HintTooLong {
+                len: MAX_CONTEXT_HINT_CHARS + 1,
+                max: MAX_CONTEXT_HINT_CHARS
+            })
+        );
     }
 
     #[test]

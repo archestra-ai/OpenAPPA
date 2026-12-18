@@ -15,8 +15,8 @@ use std::time::{Duration, SystemTime};
 
 use appa_engine::fact::{Fact, TrajectoryOpening};
 use appa_engine::label::{Audience, Label, Trust};
-use appa_engine::value::{DispatchId, FileBasis, FileSource};
-use appa_eventlog::{HeldNotice, HeldPeerId, HostObservation, Log, LogStore};
+use appa_engine::value::{DispatchId, HeldMessage};
+use appa_eventlog::{HeldNotice, HeldPeerId, HostObservation, Log, LogStore, StoredLabel};
 use appa_runtime_api::{Actor, PeerAddress, PeerDigest, PeerFrame, ProposedCall, SessionTitle, TrajectoryId};
 
 use super::{EventError, Runtime, acting_trajectory};
@@ -59,8 +59,24 @@ pub(crate) enum Received {
     Held(HeldNotice),
 }
 
+/// A send's arguments, or the feedback refusing their shape. Decided by the call alone.
+pub(crate) fn send_arguments(call: &ProposedCall) -> Result<SendArguments, String> {
+    let Ok(arguments) = serde_json::from_str::<SendArguments>(call.arguments.get()) else {
+        return Err("SendMessage takes `to` and `message` as strings".to_string());
+    };
+    if arguments
+        .recipient
+        .as_ref()
+        .is_some_and(|recipient| recipient != &arguments.to)
+    {
+        return Err("`recipient` must equal `to`".to_string());
+    }
+    within_limit(&arguments.message).map_err(|error| error.to_string())?;
+    Ok(arguments)
+}
+
 #[derive(serde::Deserialize)]
-struct SendArguments {
+pub(crate) struct SendArguments {
     to: String,
     message: String,
     recipient: Option<String>,
@@ -80,11 +96,13 @@ fn opening(log: &Log) -> Option<&TrajectoryOpening> {
     }
 }
 
-/// Two families opened under one policy for one principal: a label one records means the
-/// same to the other.
-fn pinned_alike(one: &Log, other: &Log) -> bool {
+/// Two families of one deployment line acting for one principal: both decide at the line's
+/// head, so a label one records means the same to the other.
+pub(super) fn decide_alike(one: &Log, other: &Log) -> bool {
     match (opening(one), opening(other)) {
-        (Some(one), Some(other)) => one.policy_digest == other.policy_digest && one.principal == other.principal,
+        (Some(one_opening), Some(other_opening)) => {
+            one.deployment() == other.deployment() && one_opening.principal == other_opening.principal
+        }
         _ => false,
     }
 }
@@ -116,19 +134,25 @@ pub(crate) fn held_read(call: &ProposedCall) -> Option<HeldPeerId> {
     HeldPeerId::parse(&args.id).ok()
 }
 
-/// The basis a `read_peer_message` call reads under: the held message's digest and label.
-pub(super) fn held_basis(store: &LogStore, root: &TrajectoryId, id: &HeldPeerId) -> Result<FileBasis, EventError> {
+/// The held message a `read_peer_message` call reads: its id and digest, and its label under
+/// `chain`, the trust chain the holding family is judged under.
+pub(super) fn held_message(
+    store: &LogStore,
+    root: &TrajectoryId,
+    id: &HeldPeerId,
+    chain: &appa_engine::registry::TrustChain,
+) -> Result<HeldMessage, EventError> {
     let notice = store
         .peek_peer_message(root, id, SystemTime::now())
         .map_err(|error| EventError::Storage(error.to_string()))?
         .ok_or_else(|| EventError::RemedyArguments {
             detail: format!("no peer message {} is held for this session", id.as_str()),
         })?;
-    Ok(FileBasis::Read(FileSource {
-        version: notice.id.as_str().to_string(),
+    Ok(HeldMessage {
+        id: notice.id.as_str().to_string(),
         digest: notice.digest.to_string(),
-        label: notice.label,
-    }))
+        label: notice.label.under(chain),
+    })
 }
 
 impl Runtime {
@@ -181,11 +205,13 @@ impl Runtime {
         key: &str,
         matches: impl Fn(&Log) -> bool,
     ) -> Result<Option<(TrajectoryId, Log)>, EventError> {
+        let deployment = self.inner.deployment();
+        self.inner.resolve_policy(&deployment, sent)?;
         let found: Vec<_> = self
             .mentioning(key)?
             .into_iter()
             .filter(|(root, log)| {
-                root != sender && matches(log) && pinned_alike(sent, log) && self.live(root, root).is_ok()
+                root != sender && matches(log) && decide_alike(sent, log) && self.live(root, root).is_ok()
             })
             .collect();
         Ok(match found.len() {
@@ -198,25 +224,10 @@ impl Runtime {
     /// a name the policy judges. `recipient` is the same field under another name, and a
     /// call that spells the two apart is refused.
     pub(crate) fn peer_send(&self, sender: &TrajectoryId, call: &ProposedCall) -> Result<PeerSend, EventError> {
-        let Ok(arguments) = serde_json::from_str::<SendArguments>(call.arguments.get()) else {
-            return Ok(PeerSend::Refused {
-                feedback: "SendMessage takes `to` and `message` as strings".to_string(),
-            });
+        let arguments = match send_arguments(call) {
+            Ok(arguments) => arguments,
+            Err(feedback) => return Ok(PeerSend::Refused { feedback }),
         };
-        if arguments
-            .recipient
-            .as_ref()
-            .is_some_and(|recipient| recipient != &arguments.to)
-        {
-            return Ok(PeerSend::Refused {
-                feedback: "`recipient` must equal `to`".to_string(),
-            });
-        }
-        if let Err(error) = within_limit(&arguments.message) {
-            return Ok(PeerSend::Refused {
-                feedback: error.to_string(),
-            });
-        }
         let digest = PeerDigest::of_body(&arguments.message);
         let Ok(address) = PeerAddress::parse(&arguments.to) else {
             return Ok(PeerSend::Judge { digest });
@@ -266,22 +277,21 @@ impl Runtime {
     ) -> Result<(), EventError> {
         let log = self.inner.log(&actor.root)?;
         let label = self.current_label(&log, acting_trajectory(actor))?;
-        self.inner.append_host_with::<EventError, _>(&actor.root, |_| {
-            Ok((
-                Some(HostObservation::PeerSent {
-                    digest,
-                    label: label.clone(),
-                    dispatch: dispatch.clone(),
-                }),
-                (),
-            ))
-        })
+        let chain = self.inner.trust_chain(&self.inner.deployment(), &log)?;
+        self.inner.append_host(
+            &actor.root,
+            &HostObservation::PeerSent {
+                digest,
+                label: StoredLabel::named(&label, &chain),
+                dispatch,
+            },
+        )
     }
 
     pub(crate) fn current_label(&self, log: &Log, trajectory: &TrajectoryId) -> Result<Label, EventError> {
         let deployment = self.inner.deployment();
         let policy = self.inner.resolve_policy(&deployment, log)?;
-        let view = policy.engine().rebuild_view(log).map_err(EventError::from)?;
+        let view = policy.rebuild_view(log).map_err(EventError::from)?;
         view.views(trajectory)
             .map(|views| views.current_label())
             .ok_or(EventError::UnknownTrajectory)
@@ -290,17 +300,19 @@ impl Runtime {
     /// The label every send record of `digest` stands behind, among families pinned like
     /// `receiver`; `None` when none does.
     fn attributed(&self, receiver: &Log, digest: &PeerDigest) -> Result<Option<Label>, EventError> {
+        let deployment = self.inner.deployment();
+        let chain = self.inner.trust_chain(&deployment, receiver)?;
         let labels = self
             .mentioning(&appa_eventlog::peer_sent_key(digest))?
             .into_iter()
-            .filter(|(_, log)| pinned_alike(receiver, log))
+            .filter(|(_, log)| decide_alike(receiver, log))
             .flat_map(|(_, log)| {
                 log.host_records()
                     .iter()
                     .filter_map(|record| match &record.observation {
                         HostObservation::PeerSent {
                             digest: sent, label, ..
-                        } if sent == digest => Some(label.clone()),
+                        } if sent == digest => Some(label.under(&chain)),
                         _ => None,
                     })
                     .collect::<Vec<_>>()
@@ -332,12 +344,14 @@ impl Runtime {
         if let Some(label) = &attributed
             && current.combine(label) == current
         {
-            self.inner.append_host_with::<EventError, _>(root, |_| {
-                Ok((Some(HostObservation::PeerAdmitted { digest }), ()))
-            })?;
+            self.inner
+                .append_host(root, &HostObservation::PeerAdmitted { digest })?;
             return Ok(Received::Direct);
         }
-        let label = attributed.unwrap_or_else(unattributed);
+        let label = StoredLabel::named(
+            &attributed.unwrap_or_else(unattributed),
+            &self.inner.trust_chain(&self.inner.deployment(), &log)?,
+        );
         let notice = self
             .inner
             .store
@@ -362,7 +376,9 @@ impl Runtime {
         let lines: Vec<String> = notices
             .iter()
             .map(|notice| {
-                let label = policy.engine().render_label(&notice.label);
+                let label = policy
+                    .engine()
+                    .render_label(&notice.label.under(policy.engine().trust_chain()));
                 let (trust, audience) = label.map_or(("?".into(), "?".into()), |label| (label.trust, label.audience));
                 format!(
                     "- id {}: reading it brings trust {trust}, audience {audience}",

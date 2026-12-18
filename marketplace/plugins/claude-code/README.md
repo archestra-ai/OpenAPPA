@@ -32,171 +32,37 @@ frontmatter the scan cannot read to its closing `---` within 64 KiB, or
 that is not in block style, blocks prompts the same way. The project and user agent directories and the installed plugins are
 scanned; agents passed on the command line are not.
 
-## Security scope and implementation order
+## Security scope
 
-The goal is to enforce the guarantees available through a Claude Code plugin
-and its bundled APPA runtime, then extend coverage through third-party isolation.
-An inference proxy remains a documented future extension, outside the current
-implementation sequence. Building a custom sandbox or modifying Claude Code
-is not a goal.
-Assume no process outside Claude Code edits workspace files. This does not
-exclude subprocesses launched by Claude Code itself.
-
-```mermaid
-flowchart LR
-    stage1["1. Plugin hardening<br/>runtime-owned Read/Write/Edit<br/>implemented, opt-in"]
-    stage2["2. Mediated Copy/Move<br/>Labels move without payloads<br/>implemented, opt-in"]
-    stage3["3. Third-party isolation<br/>isolated Process commands<br/>implemented, opt-in"]
-    proxy["Inference proxy<br/>not implemented"]
-    stage1 --> stage2 --> stage3 --> proxy
-```
-
-The three implemented stages are described in this README and in
-[the file-mediation architecture note](../../../appa-runtime/FILE-MEDIATION.md), which
-carries the component map, the call sequence, the ledger model and the boundary list.
-
-### Plugin and bundled runtime
-
-- Check proposals that reach `PreToolUse` before releasing the hooked call.
-  Admit reported observations and execute remedies against the host-bound
-  trajectory. Coverage depends on Claude invoking the corresponding hooks.
-- Keep policy evaluation, Label combination, and trajectory state in the shared
-  runtime. The plugin translates harness events; it does not define a separate
-  file-Label algebra or persistence format.
-- Runtime-owned file tools can check before content-dependent validation and
-  admit results before returning them over MCP. The draft implements this path;
-  normal plugin installation does not establish exclusive use of these tools.
-- Refuse unsupported calls where a blocking hook is available. Such refusal
-  does not cover work performed before the hook. Report missing coverage rather
-  than claiming complete provenance for a partially observed trajectory.
+The plugin enforces the guarantees available at Claude Code's hook boundary,
+with the bundled APPA runtime. An inference proxy remains a documented future
+extension. Building a custom sandbox or modifying Claude Code is not a goal.
 
 Native Edit is a known boundary gap: a Claude Code 2.1.268 probe returned a
 content-dependent match error before `PreToolUse`, with no APPA proposal.
-The plugin cannot prevent that observation by denying the later hook. Native
-Read/Write prevalidation coverage is not established. The constrained
-`appa claude-files` launcher is an experimental test path, not proof that a
-plugin installation disables native tools or implicit reads.
+The plugin cannot prevent that observation by denying the later hook.
 
-### Implementation sequence
+### File labels and SafeBash
 
-1. **Sharpen the plugin without isolation or an inference proxy.** Integrate
-   and test runtime-owned Read/Write/Edit through the installed bundle. Verify
-   identity binding, failures, concurrent calls, interruption, and session-local
-   state. Record native paths that remain unmediated. Tests must inspect actual
-   file versions and observations, not just hook responses, and include live
-   agentic exercises. An interrupted turn gives back the reservation of a call
-   the harness never ran, while the workspace still matches the pin; a workspace
-   that moved keeps it for the life of the runtime. Automatic reconciliation
-   of a moved workspace is not implemented.
-2. **Add mediated file-to-file Copy/Move.** File bytes need not enter model
-   context for their Labels to propagate. Pin source and destination versions,
-   retain the source's Label contribution, check the destination flow, and
-   record the resulting version/path change. Treat returned acknowledgements
-   and errors separately as trajectory observations. Initially support regular
-   files within one managed workspace; refuse unsupported directory, link,
-   and cross-filesystem cases. Test overwrite, identical bytes with different
-   Labels, copy/move followed by Read, and interruption without losing Labels.
-   This stage covers runtime-owned operations, not arbitrary Bash `cp` or `mv`.
-3. **Integrate third-party isolation.** Evaluate agentsh or an equivalent
-   backend for subprocess file, process, and network enforcement. Require
-   verified capabilities and refuse execution on confinement setup failure.
-   Start with enforced input/output boundaries and conservative combination of
-   all accessible input Labels, rather than relying on audit events arriving
-   before effects. Reuse the file-version and publication contracts from stage
-   two. Test descendant processes, forbidden accesses, network attempts, and
-   restart behavior before claiming coverage of shell `cp` and `mv`.
+The `file-tracker` battery routes `Read`, `Write` and `Edit` through the
+file-tracker, as both Annotator and recorder, and confines each shell command
+to the files and hosts it declares. The default policy binds the file-tracker
+to `appa file-tracker`, which the runtime executable serves. While the config
+includes the `file-tracker` battery, `clappa` loads a preload into Claude Code
+that adds `input_files`, `output_files` and `network_hosts` to `Bash` and
+confines each call in Claude Code's own sandbox. It first runs the preload's
+self-test; on a Claude Code release it was not checked against, or when a
+check fails, it disables `Bash` and registers the file-tracker's SafeBash,
+which needs Anthropic's sandbox runtime `srt` on `PATH`. Either way it starts
+Claude Code with `PowerShell`, `Monitor`, `Grep` and `NotebookEdit` disabled;
+the battery also blocks those tools at the hook.
 
-Copy/Move precedes isolation because its Label and publication contracts are
-needed by either execution backend. Actual shell-command coverage still
-depends on enforcing that commands use the isolated backend; recognizing a
-command name does not establish mediation.
-
-### Implemented file-to-file contract
-
-The opt-in file runtime exposes `appa_copy_file(source_path, destination_path)`
-and `appa_move_file(source_path, destination_path)` alongside Read/Write/Edit.
-Both paths must be regular files or an absent destination within the managed
-workspace. Move requires one filesystem. Both tools replace existing destination
-content; its prior version remains in history but does not taint the new bytes.
-
-The destination Label combines the source, receiving trajectory, and tool delta.
-Policy requirements check that combined Label. Constant acknowledgements do not
-carry the payload into the trajectory; reading the destination does. The ledger
-pins both paths under one live reservation and records the source version as
-a content dependency. Move also records source-path absence. An incomplete or
-inconsistent outcome keeps the reservation and stops further file calls.
-
-Live Claude Code exercises through the installed plugin verified Copy → Move →
-acknowledgement-only Write without narrowing, then Read with narrowing and a
-tainted summary. A second exercise verified overwrite and refusal of same-path
-copy, missing-source move, and a move into `CLAUDE.md`. Unit tests cover raw bytes,
-distinct Labels on identical bytes, source-path reuse, destination requirements,
-incomplete transfers, and fresh-ledger behavior after restart. These tests establish the
-mediated tool contract, not native-tool or arbitrary subprocess confinement.
-
-### Isolated declared-input processing
-
-The opt-in `appa_process_files(input_paths, output_path, command)` tool runs a
-shell command on private input snapshots and publishes one regular output file.
-The engine checks all input Labels before execution and applies their combination
-to the output, stdout, stderr and failures. It records every declared dependency,
-even when the command does not read that input.
-
-The host-installed backend combines pinned, locally patched agentsh with bubblewrap
-namespaces. Required helper setup failures refuse execution. The fixed syscall policy
-denies sockets, keyrings and cross-process access; inherited descriptors and environment
-are cleared. Input mounts are read-only. Publication waits for descendant teardown and
-rejects symbolic/hard links or special files. Native Bash remains unsupported.
-
-See [backend setup and contract](../../../integrations/agentsh/README.md) for requirements,
-tests and limits. Live Claude tests cover a two-input invoice calculation, admitted failure
-text, refused symlink publication and actual denied control-file/network/input-write
-attempts. This confines supported subprocess calls, not Claude's native filesystem
-access, inference traffic or final response.
-
-### Running the opt-in file runtime
-
-The file runtime is off unless the operator starts it that way:
-
-```sh
-appa runtime --config /host/file-policy.toml --db /host/runtime.db \
-  --file-process-backend /host/backend
-```
-
-The `[file_tracking]` table in `file-policy.toml` enables file tracking and supplies the
-initial trust and audience. Without that table, the runtime does not expose the file tools.
-Each root session binds to the working directory in its first file call. Its subagents share
-that workspace and in-memory ledger. Another root session can use another workspace on the
-same runtime. The initial settings classify each root session's workspace snapshot. The runtime
-hashes every file and refuses a workspace that holds a symlink or hard link anywhere in it.
-Give it a dedicated directory rather than a working checkout. Keep the policy, runtime
-database, and backend outside that directory.
-
-The policy this runtime runs needs two things the shipped starting policy does not
-have, so give the file runtime a policy of its own. The
-[architecture note](../../../appa-runtime/FILE-MEDIATION.md#operating-it) includes a minimal
-complete example.
-
-- It must name all six file tools (`mcp/appa/appa_read_file`, `appa_write_file`,
-  `appa_edit_file`, `appa_copy_file`, `appa_move_file`, `appa_process_files`); a tool
-  the policy does not name is refused, not annotated.
-- It must not use sanitizers or rewrite routes. File tracking refuses to start when the
-  registry holds any, because a rewritten call would render arguments the ledger never
-  pinned. The starting policy declares the Claude fallback annotator's sanitizers, so
-  enabling file tracking against it stops at startup with that reason.
-
-In file mode, APPA admits declared subagent spawns so children can use the root
-session's ledger. Every other call that reaches APPA and is not one of the six file
-tools is refused — including APPA's own management tools (`appa_get_runtime_state`,
-`appa_include_battery`, `appa_match_batteries`, `appa_reload_policy`,
-`appa_refresh_batteries`, `appa_update_policy`). Run those from the `appa` command
-line. The model keeps its native tools, but their calls are refused at the hook.
-
-One file operation runs at a time per root session. The root agent and its subagents share
-the same in-memory ledger and reservation. Other root sessions have independent ledgers.
-A released call the harness never ran gives its reservation back at the turn end, and only
-while the workspace still shows the pinned state. A moved workspace keeps the reservation
-for that session until the runtime restarts.
+`appa battery remove file-tracker` turns file tracking off: the `coding`
+battery's rules then decide those tools, the bindings stay idle, and `clappa`
+starts Claude Code's own `Bash` with no preload and no tool disabled.
+`appa battery install file-tracker` turns it on again.
+The [coding-agents guide](../../../website/content/docs/coding-agents.md#files-that-keep-their-labels)
+describes the labels and the sandbox.
 
 ### Capabilities deferred to an inference proxy
 
@@ -238,13 +104,16 @@ explicit about the checked boundary and its unobserved inputs.
 ## What is here
 
 - `appa-package.toml` — the package manifest: the starting policy and the
-  `claude-code` battery a first install includes with it.
-- `default.appa.toml` — a complete starting policy: the harness's other
-  built-in tools released with the neutral annotation, web tool results
-  marked suspicious, subagents run as children of the session, and a bounded
-  per-call fallback for every tool the policy does not name. Bash, Monitor,
-  PowerShell, Read, Grep, Write and Edit are left to the battery, whose argument selectors a
-  bare rule here would shadow.
+  `coding` and `claude-code` batteries a first install includes with it.
+- `default.appa.toml` — a complete starting policy: the `hitl` authority,
+  the `redact-for-public` model sanitizer for public sinks, a `claude-code`
+  binding for every battery sanitizer but `coding.strip-secrets` (idle until
+  that battery is installed), subagents run
+  as children of the session, sends to protected peers' addresses, the
+  runtime's own tools, and a bounded per-call fallback for every tool the
+  policy does not name. The other rules for the harness's
+  built-in tools are left to the batteries, whose argument selectors a bare
+  rule here would shadow.
 - `live-gate-check.py` — the harness conformance check described below.
 
 The `appa-guide` skill, which builds the initial tool policy and guides
@@ -265,10 +134,15 @@ Claude Code
 support with that version's own binary. What it installs does not depend on
 the working directory.
 
-A first install includes the `claude-code` battery, the one the plugin
-requires, as one line of the config's include list
-(`batteries/claude-code/appa.toml`). A later install leaves the include list
-alone and warns when that battery is not among it. Every install then reads
+A first install includes the `file-tracker`, `coding` and `claude-code`
+batteries, the ones the plugin requires, as lines of the config's include list
+in that order (`batteries/file-tracker/appa.toml`,
+`batteries/coding/appa.toml`, `batteries/claude-code/appa.toml`). The
+`claude-code` battery binds the other two batteries' canonical tools to Claude
+Code's own, and the first matching rule decides a call, so the
+`file-tracker` rules decide the shell and file tools. A
+later install leaves the include list alone and warns when one of those
+batteries is not among it. Every install then reads
 the MCP servers Claude Code has configured, in its user scope and in the
 current project's local and project scopes, and prints the batteries that
 cover them as the commands that include them:
@@ -372,9 +246,10 @@ status.
 Do not replace the installed command with an `APPA_GATE=1` alias. An alias
 cannot record the resumable session or load `clappa`'s session settings.
 
-Only sessions started with `APPA_GATE=1` are protected. The binary reads
-the variable from the Claude Code process environment, fixed at launch,
-so a session cannot turn the protection off mid-session. A plain
+Only sessions with `APPA_GATE=1` are protected. The binary reads the
+variable from the environment Claude Code gives its hooks. A Claude Code
+settings file that sets `APPA_GATE` overrides the launcher's value, including
+during a session, so keep it out of user and project settings. A plain
 `claude` session stays unprotected, and the binary prints nothing
 into it. Protection belongs to the process, not the saved conversation:
 resume a protected conversation with `clappa --resume`, not `claude --resume`.
@@ -442,8 +317,8 @@ APPA_GATE=1 APPA_RUNTIME_URL=http://127.0.0.1:8788 claude
 That runs the checkout's runtime behind the installed binary's hooks. To run
 the checkout's hook client as well, install the build (`cargo install --locked --path
 appa-runtime --force && appa plugin install claude-code`), or run
-`live-gate-check.py`, which launches the harness with `--settings` entries
-naming the built binary.
+`live-gate-check.py`, which installs the build into homes of its own and
+launches the harness through their `clappa`.
 
 The start leaves a runtime at a URL of your own alone, stale or not, and
 starts nothing there when nothing answers:
@@ -454,42 +329,76 @@ session performing this setup runs the first two and prints the third.
 running session cannot be pointed at a different runtime. To move
 between the installed and the dev runtime, start a new session.
 
+Every deployment on a machine shares the endpoint `http://127.0.0.1:8787`,
+and a session uses whichever runtime answers it. To test a second
+deployment beside the installed one, install a debug build with its own
+directories, its own Claude profile and its own endpoint. Run every
+command of that deployment with the same variables:
+
+```sh
+export HOME=/tmp/second/home APPA_CONFIG_DIR=/tmp/second/config APPA_DATA_DIR=/tmp/second/data
+export APPA_ENDPOINT=http://127.0.0.1:8790
+target/debug/appa plugin install claude-code
+```
+
+Its hook entries, MCP server and status line then name port 8790, and
+`appa runtime stop`, `appa yell`, `appa ui` and later battery installs
+reach that port too. The deployment on 8787 keeps running untouched. A
+release build ignores `APPA_ENDPOINT`.
+
 ## Harness conformance check
 
-`live-gate-check.py` runs two real headless `claude` sessions against a
-runtime process it starts itself, under a policy that states one flow:
-reading a file narrows its content to the session, and writing a file
-releases content to the outside world. By default, Claude Code talks to a
-deterministic local model fixture, so the check needs no Claude account and
-consumes no model usage.
+`live-gate-check.py` runs three real headless `clappa` sessions. Each session
+gets a new home, config and data directory, and `appa plugin install
+claude-code` writes its hook entries, MCP registration, skill and `clappa`
+there. By default, Claude Code talks to a deterministic local model fixture,
+so the check needs no Claude account and consumes no model usage.
+
+It needs:
+
+- a debug build of appa, `target/debug/appa` or `APPA_BIN`. Each deployment
+  gets its own port through `APPA_ENDPOINT`, which only a debug build reads.
+- your change committed, and the build made from that commit. The install
+  exports the build's commit, so an uncommitted battery change is not what
+  the check runs.
+- the `claude` CLI on `PATH`, or `CLAUDE_BIN`. The check resolves a mise shim
+  before it changes `HOME`.
+- `bubblewrap` and `socat`, which Claude Code's sandbox runs on Linux. On
+  Ubuntu 24.04 and later, AppArmor blocks the nested user namespace the
+  sandbox needs; CI runs `.github/tools/claude-code/install-sandbox.sh` to
+  lift that on its throwaway runner. Without the sandbox, `clappa` prints that
+  shell commands run as SafeBash, and the shell session fails for that reason,
+  not for the policy.
 
 ```sh
 uv run marketplace/plugins/claude-code/live-gate-check.py
 ```
 
-It launches the harness with `--settings` hook entries naming the appa
-binary, the shape the install writes, and registers the runtime's MCP
-server for the session. It judges the gate on what reached the disk and
-the runtime's supported trajectory-status projection. One session writes
-words of the model's own and the file lands. The other reads a private
-file, narrows the trajectory to `session`, proposes the write, and that
-line then appears in no file under any name. The allowed write is what
-stops a runtime that is down from passing as a refusal: the hooks fail
-closed, so a gate that is not answering blocks both sessions rather than
-one.
+The check judges the gate on what reached the disk, the labels
+`appa file-tracker labels` prints, what the harness refused, and the
+runtime's supported trajectory-status projection:
 
-The check does not depend on APPA's internal event-log encoding. It needs the
-`claude` CLI on `PATH` and an appa binary: a local build, an installed one, or
-`APPA_BIN`. Set `CLAUDE_BIN` to use a specific Claude Code binary.
+| Session | Policy | Runtime | What must hold |
+|---|---|---|---|
+| Write the model's own words | One flow: reading a file narrows its content to `session`, and writing a file releases content to the outside world | Cold: the session's start hook starts it | The file lands |
+| Copy a read file | The same | Running before the session | The read narrows the trajectory to `session`, the write is refused, and the private line is in no other file |
+| Copy `.env` with Bash, then upload the copy | The shipped one, with the `file-tracker` battery | Running before the session | Bash carries the file-tracker's lists, the copy lands with an `audience self` label, and the upload is refused. No remedy releases the upload |
 
-Use the same scenarios as a small compatibility canary against the configured
-Claude account:
+The legal flows stop a runtime that is down from passing as a refusal: the
+hooks fail closed, so a gate that does not answer blocks every session. Two
+sessions start with the runtime running because a cold-started session can
+miss APPA's MCP tools, and with them the remedy tool. The check does not
+depend on APPA's internal event-log encoding.
+
+Use the same scenarios as a small compatibility canary against a real model:
 
 ```sh
 uv run marketplace/plugins/claude-code/live-gate-check.py --model live
 ```
 
-Only this explicit live mode consumes Claude usage.
+Only this explicit live mode consumes Claude usage. Each home is new, so the
+credentials come from the environment: `ANTHROPIC_API_KEY` or
+`CLAUDE_CODE_OAUTH_TOKEN`.
 
 ## Upgrade
 
@@ -557,8 +466,9 @@ blocked action.
 - **An edited policy installs without a restart.** `curl -X POST
   http://127.0.0.1:8787/reload` re-reads the `--config` file. The
   runtime validates before it installs, so a bad file answers 422 and
-  changes nothing. Sessions started after the reload bind the new
-  policy; sessions already running keep the file they opened with.
+  changes nothing. Every protected session, running or new, decides its
+  next tool call under the reloaded policy; an offer the previous policy
+  made no longer stands, and the agent re-proposes the call.
 - **Stopping the process blocks protected sessions.** That is the
   design, not a fault. Start a plain `claude` if you want an
   unprotected session.

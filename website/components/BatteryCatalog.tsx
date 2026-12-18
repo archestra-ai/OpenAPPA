@@ -39,7 +39,7 @@ const BATTERIES = [
   },
   {
     name: "Archestra",
-    description: "Checks shares of projects, apps, knowledge, plugins, and agents against their teams and members.",
+    description: "Rules for every built-in tool: internal reads, trusted control-plane writes, and shares checked against their teams and members.",
     href: "/battery-archestra",
     logo: "/images/batteries/archestra.svg",
   },
@@ -105,7 +105,7 @@ const BATTERIES = [
   },
   {
     name: "xmemory",
-    description: "Rules for 32 instance and admin tools; internal reads, writes from trusted input only, reviewed schema migrations and deletions.",
+    description: "Rules for 41 instance and admin tools; internal reads, writes from trusted input only, reviewed schema migrations, deletions, membership edits and new API keys.",
     href: "/battery-xmemory",
     logo: "/images/batteries/xmemory.svg",
   },

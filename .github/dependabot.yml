@@ -20,8 +20,80 @@ updates:
           - minor
           - patch
 
+  # The website (pnpm), the OpenCode marketplace plugin, the Claude Code CLI
+  # that CI's live harness check installs, and the sandbox runtime appa
+  # installs for SafeBash.
+  - package-ecosystem: npm
+    directories:
+      - /website
+      - /marketplace/plugins/opencode
+      - /.github/tools/claude-code
+      - /appa-file-tracker/sandbox-runtime
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: deps
+      prefix-development: deps
+    groups:
+      npm-dependencies:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: bun
+    directories:
+      - /integrations/opencode
+      - /integrations/opencode/smoke
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: deps
+      prefix-development: deps
+    ignore:
+      # The @opencode packages pin effect to an exact version, and a second
+      # copy of effect breaks the typecheck. Move effect by hand, together
+      # with the @opencode version that requires it.
+      - dependency-name: effect
+    groups:
+      bun-dependencies:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: gomod
+    directory: /integrations/kagent/appa-kagent-adk-go
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: deps
+    ignore:
+      # The kagent module is pinned at the v0.10.0-rc4 commit, which only
+      # compiles against the openai-go that adk v2.3 requires. Lift this
+      # when the kagent pin moves.
+      - dependency-name: google.golang.org/adk/v2
+        versions: [">= 2.4.0"]
+    groups:
+      go-dependencies:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+
   - package-ecosystem: github-actions
-    directory: /
+    directories:
+      - /
+      - /.github/actions/*
     schedule:
       interval: weekly
     cooldown:

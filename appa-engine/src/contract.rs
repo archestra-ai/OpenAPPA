@@ -1,6 +1,6 @@
-//! Tool annotations: what a call commits (`delta`, `emits`) and what it requires (`requires`),
-//! and the declarations that produce them — statically from policy, or per call through a
-//! registered Annotator.
+//! Tool annotations: what a call commits (`delta`, `emits`), what it sends beyond the agent's
+//! arguments (`forwards`), and what it requires (`requires`); and the declarations that
+//! produce them — statically from policy, or per call through a registered Annotator.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -30,6 +30,15 @@ impl Delta {
         trust: None,
         audience: None,
     };
+
+    /// This delta under the chain `crossing` arrives at. A delta labels a value, so a rank the
+    /// arriving chain lacks drops to its lowest; an audience names no rank.
+    pub(crate) fn cross(&mut self, crossing: &crate::label::TrustCrossing) {
+        let Delta { trust, audience: _ } = self;
+        if let Some(trust) = trust {
+            *trust = crossing.value(*trust);
+        }
+    }
 
     /// The delta as a label — the output label a raw result carries, and the meet operand a
     /// successful call narrows the trajectory by. Absent dimensions fill with the fold identity,
@@ -83,15 +92,21 @@ pub(crate) struct StaticAnnotation<'a>(&'a ToolAnnotation);
 #[error("the annotation reads its call's arguments")]
 pub(crate) struct NotStatic;
 
-impl<'a> StaticAnnotation<'a> {
-    pub(crate) fn of(annotation: &'a ToolAnnotation) -> Result<StaticAnnotation<'a>, NotStatic> {
-        let placeholder = annotation.requires.audience_requirements().iter().any(|requirement| {
+impl ToolAnnotation {
+    /// Does an audience `includes` requirement name its recipients from the call's arguments?
+    pub(crate) fn reads_recipients(&self) -> bool {
+        self.requires.audience_requirements().iter().any(|requirement| {
             matches!(
                 requirement,
                 AudienceRequirement::Includes(RecipientSpec::Placeholder(_) | RecipientSpec::Selector(_))
             )
-        });
-        if placeholder || annotation.delta.selector_placeholder().is_some() {
+        })
+    }
+}
+
+impl<'a> StaticAnnotation<'a> {
+    pub(crate) fn of(annotation: &'a ToolAnnotation) -> Result<StaticAnnotation<'a>, NotStatic> {
+        if annotation.reads_recipients() || annotation.delta.selector_placeholder().is_some() {
             return Err(NotStatic);
         }
         Ok(StaticAnnotation(annotation))
@@ -115,7 +130,6 @@ pub enum RecipientSpec {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AudienceRequirement {
     Includes(RecipientSpec),
-    Cap(DeclaredAudience),
 }
 
 /// One segment of a selector placeholder: text written as is, or the name of the call argument
@@ -181,6 +195,28 @@ impl SelectorPlaceholder {
 
     pub(crate) fn provider(&self) -> &str {
         &self.provider
+    }
+
+    /// The same collection keyed by renamed call arguments: each `$argument` segment renamed
+    /// through `arguments`.
+    pub fn respelled(
+        &self,
+        arguments: &std::collections::BTreeMap<String, String>,
+    ) -> Result<SelectorPlaceholder, crate::registry::RespellError> {
+        let segments = self
+            .segments
+            .iter()
+            .map(|segment| match segment {
+                Segment::Literal(literal) => Ok(Segment::Literal(literal.clone())),
+                Segment::Argument(argument) => {
+                    crate::registry::respelled_argument(arguments, argument).map(Segment::Argument)
+                }
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(SelectorPlaceholder {
+            provider: self.provider.clone(),
+            segments,
+        })
     }
 
     /// The call arguments this placeholder reads, in written order.
@@ -325,6 +361,12 @@ pub struct LabelRequirements {
     pub audience: Vec<AudienceRequirement>,
 }
 
+impl LabelRequirements {
+    pub fn is_empty(&self) -> bool {
+        self.trust_floor.is_none() && self.audience.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Requires {
     pub label: LabelRequirements,
@@ -334,6 +376,22 @@ pub struct Requires {
 }
 
 impl Requires {
+    /// These requirements under the chain `crossing` arrives at: the trust floor crosses as a
+    /// requirement, and nothing else names a rank.
+    fn cross(&mut self, crossing: &crate::label::TrustCrossing) {
+        let Requires {
+            label: LabelRequirements {
+                trust_floor,
+                audience: _,
+            },
+            history: _,
+            attention: _,
+        } = self;
+        if let Some(floor) = trust_floor {
+            *floor = crossing.floor(*floor);
+        }
+    }
+
     /// The trust floor, when the policy stated one.
     pub fn trust_floor(&self) -> Option<Trust> {
         self.label.trust_floor
@@ -367,6 +425,11 @@ pub struct ToolAnnotation {
     /// so its unwritten dimensions restrict nothing.
     #[serde(default)]
     pub delta: Delta,
+    /// The content the call itself sends out beyond the agent's arguments — a tool that reads
+    /// a file server-side and mails it. Requirements check it; it never narrows the
+    /// trajectory. An omitted `forwards` is [`Delta::NONE`]: the call sends its arguments only.
+    #[serde(default)]
+    pub forwards: Delta,
     pub emits: EffectSet,
     pub requires: Requires,
 }
@@ -399,15 +462,15 @@ impl ToolAnnotation {
     }
 
     /// Every audience-source provider this annotation names: by a `@provider:selector` mention
-    /// in its delta or requirements, or by a selector placeholder.
+    /// in its delta, `forwards` or requirements, or by a selector placeholder.
     pub fn referenced_providers(&self) -> std::collections::BTreeSet<String> {
         let mentioned = self
             .delta
             .symbolic_atoms()
+            .chain(self.forwards.symbolic_atoms())
             .chain(self.requires.audience_requirements().iter().flat_map(|requirement| {
                 let declared = match requirement {
-                    AudienceRequirement::Includes(RecipientSpec::Static(declared))
-                    | AudienceRequirement::Cap(declared) => Some(declared),
+                    AudienceRequirement::Includes(RecipientSpec::Static(declared)) => Some(declared),
                     AudienceRequirement::Includes(RecipientSpec::Placeholder(_) | RecipientSpec::Selector(_)) => None,
                 };
                 declared.into_iter().flat_map(DeclaredAudience::symbolic_atoms)
@@ -435,46 +498,397 @@ impl ToolAnnotation {
                     .iter()
                     .filter_map(|requirement| match requirement {
                         AudienceRequirement::Includes(RecipientSpec::Selector(placeholder)) => Some(placeholder),
-                        AudienceRequirement::Includes(RecipientSpec::Static(_) | RecipientSpec::Placeholder(_))
-                        | AudienceRequirement::Cap(_) => None,
+                        AudienceRequirement::Includes(RecipientSpec::Static(_) | RecipientSpec::Placeholder(_)) => None,
                     }),
             )
+    }
+}
+
+/// One named input's contribution to an Annotator's `delta`: an opaque label (`of`) paired
+/// with the [`Delta`] that input carries.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LabeledPart {
+    pub of: String,
+    #[serde(default)]
+    pub delta: Delta,
+}
+
+impl LabeledPart {
+    pub const MAX_OF_BYTES: usize = 1024;
+}
+
+/// Why a list of [`LabeledPart`]s does not form a valid [`ProducedDelta::Parts`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum PartsDeltaError {
+    #[error("a labeled part's `of` cannot be empty")]
+    EmptyName,
+    #[error("a labeled part's `of` is at most {} bytes", LabeledPart::MAX_OF_BYTES)]
+    NameTooLong,
+    #[error("a labeled part's delta names a selector placeholder")]
+    Placeholder,
+    #[error("the parts' audiences intersect to more than one clause, which a single delta cannot carry")]
+    UnrepresentableIntersection,
+}
+
+/// Meet static declared audiences into at most one [`DeclaredAudience`]. Public audiences are
+/// the identity; a non-empty set of union clauses canonicalizes via [`Audience::of_clauses`]
+/// and succeeds only when it collapses to a single clause.
+pub fn meet_declared_audiences<'a>(
+    audiences: impl IntoIterator<Item = &'a DeclaredAudience>,
+) -> Result<Option<DeclaredAudience>, PartsDeltaError> {
+    let mut saw_public = false;
+    let mut clauses = Vec::new();
+    for audience in audiences {
+        match audience {
+            DeclaredAudience::Public => saw_public = true,
+            DeclaredAudience::Union(clause) => clauses.push(clause.clone()),
+        }
+    }
+    if clauses.is_empty() {
+        return Ok(saw_public.then_some(DeclaredAudience::Public));
+    }
+    let met = Audience::of_clauses(clauses);
+    let mut iter = met.clauses();
+    let first = iter
+        .next()
+        .expect("non-empty clauses canonicalize to at least one clause")
+        .clone();
+    if iter.next().is_some() {
+        return Err(PartsDeltaError::UnrepresentableIntersection);
+    }
+    Ok(Some(DeclaredAudience::Union(first)))
+}
+
+fn meet_parts(parts: &[LabeledPart]) -> Result<Delta, PartsDeltaError> {
+    let mut trust: Option<Trust> = None;
+    let mut static_audiences = Vec::new();
+    for part in parts {
+        if part.of.is_empty() {
+            return Err(PartsDeltaError::EmptyName);
+        }
+        if part.of.len() > LabeledPart::MAX_OF_BYTES {
+            return Err(PartsDeltaError::NameTooLong);
+        }
+        trust = [trust, part.delta.trust].into_iter().flatten().min();
+        match part.delta.audience.as_ref() {
+            None => {}
+            Some(DeltaAudience::Static(declared)) => static_audiences.push(declared),
+            Some(DeltaAudience::Selector(_)) => return Err(PartsDeltaError::Placeholder),
+        }
+    }
+    let audience = meet_declared_audiences(static_audiences)?.map(DeltaAudience::Static);
+    Ok(Delta { trust, audience })
+}
+
+/// Validated list of [`LabeledPart`]s guaranteed to meet to a single representable [`Delta`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LabeledParts(Vec<LabeledPart>);
+
+impl LabeledParts {
+    pub fn new(parts: Vec<LabeledPart>) -> Result<Self, PartsDeltaError> {
+        let _ = meet_parts(&parts)?;
+        Ok(LabeledParts(parts))
+    }
+
+    pub fn as_slice(&self) -> &[LabeledPart] {
+        &self.0
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, LabeledPart> {
+        self.0.iter()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The call's [`Delta`]: the meet of every part. Derived on demand, never stored.
+    pub fn meet(&self) -> Delta {
+        meet_parts(&self.0).expect("LabeledParts is validated at construction")
+    }
+
+    pub(crate) fn cross(&mut self, crossing: &crate::label::TrustCrossing) {
+        // Crossing rewrites trust ranks only; the validated audience invariant still holds.
+        for part in &mut self.0 {
+            part.delta.cross(crossing);
+        }
+    }
+}
+
+/// How an Annotator stated a call's `delta`: one whole [`Delta`], or a validated list of
+/// named [`LabeledPart`]s whose meet is the call's [`Delta`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProducedDelta {
+    Whole(Delta),
+    Parts(LabeledParts),
+}
+
+impl Default for ProducedDelta {
+    fn default() -> Self {
+        ProducedDelta::Whole(Delta::NONE)
+    }
+}
+
+impl From<Delta> for ProducedDelta {
+    fn from(delta: Delta) -> Self {
+        ProducedDelta::Whole(delta)
+    }
+}
+
+impl ProducedDelta {
+    pub fn whole(delta: Delta) -> Self {
+        ProducedDelta::Whole(delta)
+    }
+
+    pub fn parts(parts: Vec<LabeledPart>) -> Result<Self, PartsDeltaError> {
+        LabeledParts::new(parts).map(ProducedDelta::Parts)
+    }
+
+    /// The effective [`Delta`] enforced for the call: either the whole delta, or the meet of
+    /// every part. Derived on demand so the parts and the enforced delta cannot disagree.
+    pub fn delta(&self) -> Delta {
+        match self {
+            ProducedDelta::Whole(delta) => delta.clone(),
+            ProducedDelta::Parts(parts) => parts.meet(),
+        }
+    }
+
+    /// The named parts when the Annotator gave a breakdown, or empty for a whole delta.
+    pub fn parts_slice(&self) -> &[LabeledPart] {
+        match self {
+            ProducedDelta::Whole(_) => &[],
+            ProducedDelta::Parts(parts) => parts.as_slice(),
+        }
+    }
+
+    /// Every [`Delta`] the Annotator stated: the one whole delta, or each part's delta.
+    /// Mandate validation checks every entry so an out-of-mandate part is refused even when
+    /// another part dominates the meet.
+    pub fn deltas(&self) -> ProducedDeltas<'_> {
+        match self {
+            ProducedDelta::Whole(delta) => ProducedDeltas::Whole(std::iter::once(delta)),
+            ProducedDelta::Parts(parts) => ProducedDeltas::Parts(parts.iter()),
+        }
+    }
+
+    pub(crate) fn cross(&mut self, crossing: &crate::label::TrustCrossing) {
+        match self {
+            ProducedDelta::Whole(delta) => delta.cross(crossing),
+            ProducedDelta::Parts(parts) => parts.cross(crossing),
+        }
+    }
+}
+
+pub enum ProducedDeltas<'a> {
+    Whole(std::iter::Once<&'a Delta>),
+    Parts(std::slice::Iter<'a, LabeledPart>),
+}
+
+impl<'a> Iterator for ProducedDeltas<'a> {
+    type Item = &'a Delta;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            ProducedDeltas::Whole(iter) => iter.next(),
+            ProducedDeltas::Parts(iter) => iter.next().map(|part| &part.delta),
+        }
     }
 }
 
 /// The semantic fields an Annotator produces for one call: the annotation minus the
 /// operational metadata, which is the declaration's to state and is never repeated in an
 /// answer or a record.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProducedAnnotation {
-    /// An omitted `delta` is [`Delta::NONE`]: the call is annotated, so its unwritten
-    /// dimensions restrict nothing.
-    #[serde(default)]
-    pub delta: Delta,
+    /// An omitted `delta` is [`ProducedDelta::Whole(Delta::NONE)`]: the call is annotated, so
+    /// its unwritten dimensions restrict nothing. When given as [`ProducedDelta::Parts`], the
+    /// enforced [`Delta`] is derived as the meet of the parts.
+    pub delta: ProducedDelta,
+    /// An omitted `forwards` is [`Delta::NONE`]: the call sends only its arguments.
+    pub forwards: Delta,
     pub emits: EffectSet,
     pub requires: Requires,
+    /// What the Annotator judged, in its own opaque words: the version of the object it read a
+    /// label from, for instance. Pinned and hashed with the rest of the answer, so the same
+    /// call judged over two versions of an object is two proposal batches; and carried to the
+    /// recorder with the call's records, so the recorder can tell which version a release is
+    /// for. The engine never reads it.
+    pub evidence: Option<AnnotationEvidence>,
 }
 
-/// An Annotator's produced answer pinned to the exact call it judged: the annotator that
-/// produced it, the canonical digest of the rendered call it saw, and the produced semantic
-/// fields. What a proposal carries for an Annotator-routed tool, and what a dispatch record
-/// persists for replay: replay validates the same binding — annotator, digest, mandate
-/// vocabulary — and never re-runs an implementation. The declaration's operational metadata
-/// is not here: replay reads it from the registry, fixed byte-for-byte by the opening's
-/// policy identity.
+impl ProducedAnnotation {
+    /// The call's effective [`Delta`], derived from [`Self::delta`].
+    pub fn delta(&self) -> Delta {
+        self.delta.delta()
+    }
+
+    /// The named input parts of [`Self::delta`], when the Annotator answered with parts.
+    pub fn delta_parts(&self) -> &[LabeledPart] {
+        self.delta.parts_slice()
+    }
+}
+
+impl Serialize for ProducedAnnotation {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // On the wire, always emit the derived `delta` so older binaries rolling back read the
+        // exact enforced meet; emit `delta_parts` only for the `Parts` variant so existing
+        // `Whole` pins and policy identity digests keep their exact JSON shape.
+        #[derive(Serialize)]
+        struct Wire<'a> {
+            delta: Delta,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            delta_parts: Option<&'a [LabeledPart]>,
+            #[serde(skip_serializing_if = "Delta::is_none")]
+            forwards: &'a Delta,
+            emits: &'a EffectSet,
+            requires: &'a Requires,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            evidence: Option<&'a AnnotationEvidence>,
+        }
+        let delta_parts = match &self.delta {
+            ProducedDelta::Whole(_) => None,
+            ProducedDelta::Parts(parts) => Some(parts.as_slice()),
+        };
+        Wire {
+            delta: self.delta.delta(),
+            delta_parts,
+            forwards: &self.forwards,
+            emits: &self.emits,
+            requires: &self.requires,
+            evidence: self.evidence.as_ref(),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ProducedAnnotation {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Wire {
+            #[serde(default)]
+            delta: Option<Delta>,
+            #[serde(default)]
+            delta_parts: Option<Vec<LabeledPart>>,
+            #[serde(default)]
+            forwards: Delta,
+            emits: EffectSet,
+            requires: Requires,
+            #[serde(default)]
+            evidence: Option<AnnotationEvidence>,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        let delta = match wire.delta_parts {
+            None => ProducedDelta::Whole(wire.delta.unwrap_or_default()),
+            Some(raw_parts) => {
+                let parts = LabeledParts::new(raw_parts).map_err(serde::de::Error::custom)?;
+                if let Some(written) = wire.delta
+                    && written != parts.meet()
+                {
+                    return Err(serde::de::Error::custom(
+                        "pinned delta disagrees with the meet of delta_parts",
+                    ));
+                }
+                ProducedDelta::Parts(parts)
+            }
+        };
+        Ok(ProducedAnnotation {
+            delta,
+            forwards: wire.forwards,
+            emits: wire.emits,
+            requires: wire.requires,
+            evidence: wire.evidence,
+        })
+    }
+}
+
+/// An Annotator's opaque evidence: at most [`AnnotationEvidence::MAX_BYTES`] bytes of text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AnnotationEvidence(String);
+
+/// Evidence longer than [`AnnotationEvidence::MAX_BYTES`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("annotation evidence is at most {} bytes", AnnotationEvidence::MAX_BYTES)]
+pub struct EvidenceTooLong;
+
+impl AnnotationEvidence {
+    pub const MAX_BYTES: usize = 1024;
+
+    pub fn new(text: impl Into<String>) -> Result<AnnotationEvidence, EvidenceTooLong> {
+        let text = text.into();
+        match text.len() <= Self::MAX_BYTES {
+            true => Ok(AnnotationEvidence(text)),
+            false => Err(EvidenceTooLong),
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for AnnotationEvidence {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        AnnotationEvidence::new(String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
+}
+
+/// A call's pinned annotation for an Annotator-routed tool: either an Annotator's produced
+/// answer (naming the Annotator that judged it) or the route's declared `on_no_answer`
+/// fallback (naming no Annotator, since none answered). Both bind the exact call by canonical
+/// digest, so a rewrite is annotated afresh and replay never consults again. The declaration's
+/// operational metadata is not here: replay reads it from the registry, fixed byte-for-byte by
+/// the opening's policy identity.
 /// The parts live behind one box: a pin rides proposals, evidence, and dispatch records,
 /// and the parts inline would bloat every enum that carries them.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct PinnedAnnotation(Box<PinnedParts>);
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct PinnedParts {
+/// Logs written before the `NoAnswerFallback` arm stored an Annotator's pin untagged. Stored
+/// logs stay readable, so that spelling still reads as [`PinnedParts::Annotator`].
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UntaggedAnnotatorPin {
     annotator: AnnotatorName,
     call: crate::value::CanonicalDigest,
     produced: ProducedAnnotation,
-    #[serde(default, skip_serializing_if = "AnnotationContext::is_empty")]
+    #[serde(default)]
     context: AnnotationContext,
+}
+
+impl<'de> Deserialize<'de> for PinnedAnnotation {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let stored = serde_json::Value::deserialize(deserializer)?;
+        let parts = match stored.get("annotator") {
+            Some(_) => serde_json::from_value::<UntaggedAnnotatorPin>(stored).map(|pin| PinnedParts::Annotator {
+                annotator: pin.annotator,
+                call: pin.call,
+                produced: pin.produced,
+                context: pin.context,
+            }),
+            None => serde_json::from_value::<PinnedParts>(stored),
+        };
+        parts
+            .map(|parts| PinnedAnnotation(Box::new(parts)))
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum PinnedParts {
+    Annotator {
+        annotator: AnnotatorName,
+        call: crate::value::CanonicalDigest,
+        produced: ProducedAnnotation,
+        #[serde(default, skip_serializing_if = "AnnotationContext::is_empty")]
+        context: AnnotationContext,
+    },
+    NoAnswerFallback {
+        call: crate::value::CanonicalDigest,
+        produced: ProducedAnnotation,
+        #[serde(default, skip_serializing_if = "AnnotationContext::is_empty")]
+        context: AnnotationContext,
+    },
 }
 
 /// What the deployment's context providers answered about a call before its Annotator judged
@@ -509,7 +923,7 @@ impl AnnotationContext {
 
 impl PinnedAnnotation {
     pub fn new(annotator: AnnotatorName, call: crate::value::CanonicalDigest, produced: ProducedAnnotation) -> Self {
-        PinnedAnnotation(Box::new(PinnedParts {
+        PinnedAnnotation(Box::new(PinnedParts::Annotator {
             annotator,
             call,
             produced,
@@ -517,44 +931,112 @@ impl PinnedAnnotation {
         }))
     }
 
+    /// A static `on_no_answer` fallback pinned to the exact call whose Annotator gave no
+    /// usable answer. Carries no Annotator name because none produced it.
+    pub fn no_answer_fallback(call: crate::value::CanonicalDigest, produced: ProducedAnnotation) -> Self {
+        PinnedAnnotation(Box::new(PinnedParts::NoAnswerFallback {
+            call,
+            produced,
+            context: AnnotationContext::default(),
+        }))
+    }
+
+    /// The same answer under the chain `crossing` arrives at. The pin still binds its call:
+    /// a call's digest covers its callee and arguments alone.
+    pub(crate) fn cross(&mut self, crossing: &crate::label::TrustCrossing) {
+        let (PinnedParts::Annotator {
+            annotator: _,
+            call: _,
+            produced,
+            context: _,
+        }
+        | PinnedParts::NoAnswerFallback {
+            call: _,
+            produced,
+            context: _,
+        }) = &mut *self.0;
+        let ProducedAnnotation {
+            delta,
+            forwards,
+            emits: _,
+            requires,
+            evidence: _,
+        } = produced;
+        delta.cross(crossing);
+        forwards.cross(crossing);
+        requires.cross(crossing);
+    }
+
     /// The same pin, recording the context its Annotator was given.
     pub fn with_context(mut self, context: AnnotationContext) -> Self {
-        self.0.context = context;
+        match &mut *self.0 {
+            PinnedParts::Annotator { context: slot, .. } | PinnedParts::NoAnswerFallback { context: slot, .. } => {
+                *slot = context;
+            }
+        }
         self
     }
 
-    /// What the context providers answered about the call before the Annotator judged it.
+    /// What the context providers answered about the call before the Annotator was asked.
     pub fn context(&self) -> &AnnotationContext {
-        &self.0.context
+        match &*self.0 {
+            PinnedParts::Annotator { context, .. } | PinnedParts::NoAnswerFallback { context, .. } => context,
+        }
     }
 
-    /// The Annotator that produced this pin.
-    pub fn annotator(&self) -> &AnnotatorName {
-        &self.0.annotator
+    /// The Annotator that produced this pin, or `None` when this pin is a route's static
+    /// `on_no_answer` fallback.
+    pub fn annotator(&self) -> Option<&AnnotatorName> {
+        match &*self.0 {
+            PinnedParts::Annotator { annotator, .. } => Some(annotator),
+            PinnedParts::NoAnswerFallback { .. } => None,
+        }
     }
 
-    /// The canonical digest of the exact rendered call the Annotator judged.
+    /// The canonical digest of the exact rendered call this pin binds.
     pub fn call(&self) -> &crate::value::CanonicalDigest {
-        &self.0.call
+        match &*self.0 {
+            PinnedParts::Annotator { call, .. } | PinnedParts::NoAnswerFallback { call, .. } => call,
+        }
     }
 
     pub fn produced(&self) -> &ProducedAnnotation {
-        &self.0.produced
+        match &*self.0 {
+            PinnedParts::Annotator { produced, .. } | PinnedParts::NoAnswerFallback { produced, .. } => produced,
+        }
     }
 
     /// The one complete annotation this pin gives the call under its declaration: the
     /// declaration's operational metadata, the proposed name, and the produced semantic
-    /// fields. Derived on demand — never stored — so a record cannot disagree with its
-    /// own registry.
+    /// fields, narrowed by the label floor the declaration writes beside its Annotator — the
+    /// higher trust floor, every audience requirement of both, and the lower delta trust.
+    /// Derived on demand — never stored — so a record cannot disagree with its own registry.
     pub(crate) fn tool_annotation(&self, declaration: &ToolDeclaration, called: &ToolName) -> ToolAnnotation {
+        let produced = self.produced();
+        let mut delta = produced.delta();
+        let mut requires = produced.requires.clone();
+        if let ToolDeclaration::Annotated {
+            requires: floor,
+            delta_trust,
+            ..
+        } = declaration
+        {
+            delta.trust = [delta.trust, *delta_trust].into_iter().flatten().min();
+            requires.label.trust_floor = [requires.label.trust_floor, floor.trust_floor]
+                .into_iter()
+                .flatten()
+                .max();
+            requires.label.audience.extend(floor.audience.iter().cloned());
+        }
         ToolAnnotation {
             name: called.clone(),
             tags: declaration.tags().to_vec(),
             description: declaration.description().map(str::to_string),
             parameters: declaration.parameters().clone(),
-            delta: self.0.produced.delta.clone(),
-            emits: self.0.produced.emits.clone(),
-            requires: self.0.produced.requires.clone(),
+            delta,
+            forwards: produced.forwards.clone(),
+            emits: produced.emits.clone(),
+            requires,
         }
     }
 }
@@ -562,7 +1044,10 @@ impl PinnedAnnotation {
 /// The registry's entry for one tool declaration: how calls selected by it are annotated.
 /// `Declared` carries the complete static annotation — the declaration *is* the annotation.
 /// `Annotated` carries the operational metadata and names the Annotator that produces the
-/// semantic fields per call; a declaration never carries both.
+/// semantic fields per call, and may write a label floor beside it that every answer is
+/// narrowed by: a policy author's floor holds whatever the Annotator answers.
+// The registry holds each declaration once and hands out references, so the size gap costs nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToolDeclaration {
     Declared(ToolAnnotation),
@@ -574,6 +1059,15 @@ pub enum ToolDeclaration {
         #[serde(default = "crate::params::ToolParameters::open")]
         parameters: crate::params::ToolParameters,
         annotator: AnnotatorName,
+        /// What every call it selects requires, beside what the Annotator answers.
+        #[serde(default, skip_serializing_if = "LabelRequirements::is_empty")]
+        requires: LabelRequirements,
+        /// The highest trust its result carries, whatever the Annotator answers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delta_trust: Option<Trust>,
+        /// Static semantics used when the routed Annotator produces no usable answer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_no_answer: Option<ProducedAnnotation>,
     },
 }
 
@@ -621,6 +1115,14 @@ impl ToolDeclaration {
         }
     }
 
+    /// The static fallback annotation used when the routed Annotator gives no answer.
+    pub fn on_no_answer(&self) -> Option<&ProducedAnnotation> {
+        match self {
+            ToolDeclaration::Annotated { on_no_answer, .. } => on_no_answer.as_ref(),
+            ToolDeclaration::Declared(_) => None,
+        }
+    }
+
     /// The static annotation, when the declaration is one.
     pub fn declared(&self) -> Option<&ToolAnnotation> {
         match self {
@@ -641,6 +1143,7 @@ mod tests {
             description: Some("A test tool.".to_string()),
             parameters: crate::params::ToolParameters::open(),
             delta: Delta::NONE,
+            forwards: Delta::NONE,
             emits: EffectSet::default(),
             requires: Requires::default(),
         }
@@ -658,6 +1161,9 @@ mod tests {
             description: None,
             parameters: crate::params::ToolParameters::open(),
             annotator: AnnotatorName::new("bash-classifier"),
+            requires: Default::default(),
+            delta_trust: None,
+            on_no_answer: None,
         };
         assert_eq!(annotated.annotator().map(|name| name.as_str()), Some("bash-classifier"));
         assert!(annotated.declared().is_none());
@@ -689,6 +1195,33 @@ mod tests {
             public
         );
         assert!(serde_json::from_value::<Delta>(serde_json::json!({ "audience": "@slack:user-group/eng" })).is_err());
+    }
+
+    #[test]
+    fn a_respelled_placeholder_names_the_same_collections_from_renamed_arguments() {
+        let placeholder = SelectorPlaceholder::parse("slack:$kind/$id").expect("a placeholder spelling");
+        let renames = BTreeMap::from([
+            ("kind".to_string(), "type".to_string()),
+            ("id".to_string(), "channel".to_string()),
+        ]);
+        let respelled = placeholder.respelled(&renames).expect("every argument is mapped");
+        assert_eq!(respelled.to_string(), "@slack:$type/$channel");
+        assert_eq!(
+            respelled.instantiate(&serde_json::json!({ "type": "channel", "channel": "C1" })),
+            placeholder.instantiate(&serde_json::json!({ "kind": "channel", "id": "C1" }))
+        );
+        assert_eq!(
+            placeholder.respelled(&BTreeMap::from([("kind".to_string(), "type".to_string())])),
+            Err(crate::registry::RespellError::Unmapped("id".to_string()))
+        );
+        let reshaping = BTreeMap::from([
+            ("kind".to_string(), "x/y".to_string()),
+            ("id".to_string(), "id".to_string()),
+        ]);
+        assert_eq!(
+            placeholder.respelled(&reshaping),
+            Err(crate::registry::RespellError::Unspellable("x/y".to_string()))
+        );
     }
 
     /// Every instantiation is a mention the policy could have written and the log can carry:
@@ -767,11 +1300,22 @@ mod tests {
             description: Some("Runs one shell command.".to_string()),
             parameters: crate::params::ToolParameters::open(),
             annotator: AnnotatorName::new("bash-classifier"),
+            requires: Default::default(),
+            delta_trust: None,
+            on_no_answer: None,
         };
         let produced = ProducedAnnotation {
+            evidence: None,
             delta: Delta {
                 trust: Some(Trust::new(1)),
                 audience: None,
+            }
+            .into(),
+            forwards: Delta {
+                trust: Some(Trust::new(0)),
+                audience: Some(DeltaAudience::Static(DeclaredAudience::restricted([
+                    crate::label::ReaderId::new("a"),
+                ]))),
             },
             emits: EffectSet::default(),
             requires: Requires::default(),
@@ -789,9 +1333,71 @@ mod tests {
         );
         assert_eq!(materialized.tags, declaration.tags());
         assert_eq!(materialized.description.as_deref(), declaration.description());
-        assert_eq!(materialized.delta, produced.delta);
+        assert_eq!(materialized.delta, produced.delta());
+        assert_eq!(materialized.forwards, produced.forwards);
         assert_eq!(materialized.emits, produced.emits);
         assert_eq!(materialized.requires, produced.requires);
+    }
+
+    #[test]
+    fn a_label_floor_beside_an_annotator_narrows_every_answer_and_loosens_none() {
+        let readers = |name: &str| {
+            AudienceRequirement::Includes(RecipientSpec::Static(DeclaredAudience::restricted([
+                crate::label::ReaderId::new(name),
+            ])))
+        };
+        let declaration = ToolDeclaration::Annotated {
+            name: ToolName::new("Bash(network_hosts:*)"),
+            tags: Vec::new(),
+            description: None,
+            parameters: crate::params::ToolParameters::open(),
+            annotator: AnnotatorName::new("file-tracker"),
+            requires: LabelRequirements {
+                trust_floor: Some(Trust::new(2)),
+                audience: vec![readers("policy")],
+            },
+            delta_trust: Some(Trust::new(1)),
+            on_no_answer: None,
+        };
+        let answer = |delta: u8, floor: u8| ProducedAnnotation {
+            evidence: None,
+            delta: Delta {
+                trust: Some(Trust::new(delta)),
+                audience: None,
+            }
+            .into(),
+            forwards: Delta::default(),
+            emits: EffectSet::default(),
+            requires: Requires {
+                label: LabelRequirements {
+                    trust_floor: Some(Trust::new(floor)),
+                    audience: vec![readers("annotator")],
+                },
+                ..Requires::default()
+            },
+        };
+        let digest = crate::value::CanonicalDigest::of_call(
+            &ToolName::new("Bash"),
+            &crate::params::test_arguments(&serde_json::json!({ "command": "ls" })),
+        );
+        let materialize = |produced| {
+            PinnedAnnotation::new(AnnotatorName::new("file-tracker"), digest, produced)
+                .tool_annotation(&declaration, &ToolName::new("Bash"))
+        };
+
+        // A looser answer is narrowed to the floor.
+        let loose = materialize(answer(3, 0));
+        assert_eq!(loose.delta.trust, Some(Trust::new(1)));
+        assert_eq!(loose.requires.label.trust_floor, Some(Trust::new(2)));
+        assert_eq!(
+            loose.requires.label.audience,
+            vec![readers("annotator"), readers("policy")]
+        );
+
+        // A stricter answer keeps its own bounds.
+        let strict = materialize(answer(0, 3));
+        assert_eq!(strict.delta.trust, Some(Trust::new(0)));
+        assert_eq!(strict.requires.label.trust_floor, Some(Trust::new(3)));
     }
 
     #[test]
@@ -804,9 +1410,17 @@ mod tests {
             AnnotatorName::new("bash-classifier"),
             digest,
             ProducedAnnotation {
+                evidence: None,
                 delta: Delta {
                     trust: Some(Trust::new(1)),
                     audience: Some(DeltaAudience::Static(DeclaredAudience::Public)),
+                }
+                .into(),
+                forwards: Delta {
+                    trust: None,
+                    audience: Some(DeltaAudience::Static(DeclaredAudience::restricted([
+                        crate::label::ReaderId::new("a"),
+                    ]))),
                 },
                 emits: EffectSet::default(),
                 requires: Requires::default(),
@@ -818,7 +1432,24 @@ mod tests {
             pinned
         );
         assert_eq!(pinned.call(), &digest);
-        assert_eq!(pinned.annotator().as_str(), "bash-classifier");
+        assert_eq!(pinned.annotator().map(AnnotatorName::as_str), Some("bash-classifier"));
+
+        let fallback = PinnedAnnotation::no_answer_fallback(digest, pinned.produced().clone());
+        let fallback_wire = serde_json::to_value(&fallback).expect("a fallback pin serializes");
+        assert!(
+            fallback_wire.get("NoAnswerFallback").is_some(),
+            "a fallback pin uses its own variant: {fallback_wire}"
+        );
+        assert!(
+            fallback_wire["NoAnswerFallback"].get("annotator").is_none(),
+            "a fallback pin names no annotator"
+        );
+        assert_eq!(
+            serde_json::from_value::<PinnedAnnotation>(fallback_wire).expect("a fallback pin reads back"),
+            fallback
+        );
+        assert_eq!(fallback.call(), &digest);
+        assert!(fallback.annotator().is_none());
     }
 
     #[test]
@@ -828,13 +1459,22 @@ mod tests {
             &crate::params::test_arguments(&serde_json::json!({ "command": "gh pr view 1" })),
         );
         let produced = ProducedAnnotation {
-            delta: Delta::NONE,
+            evidence: None,
+            delta: Delta::NONE.into(),
+            forwards: Delta::NONE,
             emits: EffectSet::default(),
             requires: Requires::default(),
         };
         let bare = PinnedAnnotation::new(AnnotatorName::new("bash-classifier"), digest, produced);
         let bare_wire = serde_json::to_value(&bare).expect("a pinned annotation serializes");
-        assert!(bare_wire.get("context").is_none(), "an empty context is not written");
+        assert!(
+            bare_wire["Annotator"].get("context").is_none(),
+            "an empty context is not written"
+        );
+        assert!(
+            bare_wire["Annotator"]["produced"].get("forwards").is_none(),
+            "a pin forwarding nothing is not written a forwards"
+        );
 
         let context = AnnotationContext::new(
             [
@@ -852,7 +1492,7 @@ mod tests {
         let pinned = bare.clone().with_context(context.clone());
         let wire = serde_json::to_value(&pinned).expect("a pinned annotation serializes");
         assert_eq!(
-            wire["context"],
+            wire["Annotator"]["context"],
             serde_json::json!({
                 "databricks": {"error": "timeout"},
                 "github": {"answer": {"repo": {"visibility": "public"}}},
@@ -861,5 +1501,201 @@ mod tests {
         let read = serde_json::from_value::<PinnedAnnotation>(wire).expect("a pinned annotation reads back");
         assert_eq!(read.context(), &context);
         assert_ne!(read, bare, "the context the Annotator saw is part of the pin");
+    }
+
+    #[test]
+    fn an_untagged_annotator_pin_from_an_earlier_log_reads_as_that_pin() {
+        let digest = crate::value::CanonicalDigest::of_call(
+            &ToolName::new("Bash"),
+            &crate::params::test_arguments(&serde_json::json!({ "command": "gh pr view 1" })),
+        );
+        let produced = ProducedAnnotation {
+            evidence: None,
+            delta: Delta {
+                trust: Some(Trust::new(1)),
+                audience: None,
+            }
+            .into(),
+            forwards: Delta::NONE,
+            emits: EffectSet::default(),
+            requires: Requires::default(),
+        };
+        let context = AnnotationContext::new(
+            [(
+                ContextProviderName::new("github"),
+                ContextEntry::Answer(serde_json::json!({"repo": {"visibility": "public"}})),
+            )]
+            .into(),
+        );
+        let pinned = PinnedAnnotation::new(AnnotatorName::new("bash-classifier"), digest, produced.clone())
+            .with_context(context);
+        let bare = PinnedAnnotation::new(AnnotatorName::new("bash-classifier"), digest, produced);
+
+        const CALL: &str = r#""call":"5591cbcc03c4f5977a40abc49c85b652d9009fdbbfe5d08adf91428b2611b0c0""#;
+        const PRODUCED: &str = r#""produced":{"delta":{"audience":null,"trust":1},"emits":[],"requires":{"attention":[],"history":[],"label":{"audience":[],"trust_floor":null}}}"#;
+        let stored = |extra: &str| format!(r#"{{"annotator":"bash-classifier",{CALL},{extra}{PRODUCED}}}"#);
+        let read = |row: String| serde_json::from_str::<PinnedAnnotation>(&row);
+
+        assert_eq!(
+            read(stored(
+                r#""context":{"github":{"answer":{"repo":{"visibility":"public"}}}},"#
+            ))
+            .expect("reads"),
+            pinned
+        );
+        assert_eq!(read(stored("")).expect("reads"), bare);
+        assert!(
+            read(stored(r#""surprise":true,"#)).is_err(),
+            "an untagged pin with a field no earlier log wrote is refused"
+        );
+    }
+
+    #[test]
+    fn produced_delta_parts_derives_its_meet_round_trips_and_rejects_mismatch() {
+        let self_only = DeclaredAudience::parse_entries(&["self".to_string()]).unwrap();
+        let internal = DeclaredAudience::parse_entries(&["internal".to_string()]).unwrap();
+        let finance = DeclaredAudience::parse_entries(&["@finance".to_string()]).unwrap();
+
+        let parts = ProducedDelta::parts(vec![
+            LabeledPart {
+                of: "/repo/app/".to_string(),
+                delta: Delta {
+                    trust: Some(Trust::new(1)),
+                    audience: Some(DeltaAudience::Static(internal.clone())),
+                },
+            },
+            LabeledPart {
+                of: "/repo/.env".to_string(),
+                delta: Delta {
+                    trust: Some(Trust::new(0)),
+                    audience: Some(DeltaAudience::Static(self_only.clone())),
+                },
+            },
+            LabeledPart {
+                of: "/repo/pyproject.toml".to_string(),
+                delta: Delta::NONE,
+            },
+        ])
+        .expect("self ⊆ internal meets to self");
+
+        // Derived meet takes minimum trust and narrowest audience.
+        assert_eq!(
+            parts.delta(),
+            Delta {
+                trust: Some(Trust::new(0)),
+                audience: Some(DeltaAudience::Static(self_only.clone())),
+            }
+        );
+
+        // Wire emits both the derived `delta` (for older binaries rolling back) and `delta_parts`.
+        let produced = ProducedAnnotation {
+            delta: parts.clone(),
+            forwards: Delta::NONE,
+            emits: EffectSet::default(),
+            requires: Requires::default(),
+            evidence: None,
+        };
+        let mut wire = serde_json::to_value(&produced).expect("serializes");
+        assert_eq!(wire["delta"], serde_json::to_value(parts.delta()).unwrap());
+        assert_eq!(wire["delta_parts"].as_array().map(Vec::len), Some(3));
+        assert_eq!(
+            serde_json::from_value::<ProducedAnnotation>(wire.clone()).expect("round-trips"),
+            produced
+        );
+
+        // Tampering with `delta` so it disagrees with `delta_parts` is refused on deserialize.
+        wire["delta"] = serde_json::to_value(Delta::NONE).unwrap();
+        assert!(serde_json::from_value::<ProducedAnnotation>(wire).is_err());
+
+        // Whole variant omits `delta_parts` on the wire.
+        let whole = ProducedAnnotation {
+            delta: ProducedDelta::whole(Delta::NONE),
+            forwards: Delta::NONE,
+            emits: EffectSet::default(),
+            requires: Requires::default(),
+            evidence: None,
+        };
+        let whole_wire = serde_json::to_value(&whole).expect("serializes");
+        assert!(whole_wire.get("delta_parts").is_none());
+        assert_eq!(
+            serde_json::from_value::<ProducedAnnotation>(whole_wire).expect("reads back"),
+            whole
+        );
+
+        // Unrepresentable intersection (self ∩ @finance), empty name, overlong name, and placeholder fail.
+        assert_eq!(
+            ProducedDelta::parts(vec![
+                LabeledPart {
+                    of: "a".to_string(),
+                    delta: Delta {
+                        trust: None,
+                        audience: Some(DeltaAudience::Static(self_only)),
+                    },
+                },
+                LabeledPart {
+                    of: "b".to_string(),
+                    delta: Delta {
+                        trust: None,
+                        audience: Some(DeltaAudience::Static(finance)),
+                    },
+                },
+            ]),
+            Err(PartsDeltaError::UnrepresentableIntersection)
+        );
+        assert_eq!(
+            ProducedDelta::parts(vec![LabeledPart {
+                of: String::new(),
+                delta: Delta::NONE,
+            }]),
+            Err(PartsDeltaError::EmptyName)
+        );
+        assert_eq!(
+            ProducedDelta::parts(vec![LabeledPart {
+                of: "x".repeat(LabeledPart::MAX_OF_BYTES + 1),
+                delta: Delta::NONE,
+            }]),
+            Err(PartsDeltaError::NameTooLong)
+        );
+    }
+
+    #[test]
+    fn crossing_a_parts_pin_crosses_every_part() {
+        let crossing =
+            crate::label::TrustCrossing::between(["low", "high"], &["low", "mid", "high"]).expect("chains differ");
+        let digest = crate::value::CanonicalDigest::of_call(
+            &ToolName::new("Bash"),
+            &crate::params::test_arguments(&serde_json::json!({ "command": "ls" })),
+        );
+        let mut pinned = PinnedAnnotation::new(
+            AnnotatorName::new("file-tracker"),
+            digest,
+            ProducedAnnotation {
+                delta: ProducedDelta::parts(vec![
+                    LabeledPart {
+                        of: "a".to_string(),
+                        delta: Delta {
+                            trust: Some(Trust::new(1)),
+                            audience: None,
+                        },
+                    },
+                    LabeledPart {
+                        of: "b".to_string(),
+                        delta: Delta {
+                            trust: Some(Trust::new(0)),
+                            audience: None,
+                        },
+                    },
+                ])
+                .expect("valid parts"),
+                forwards: Delta::NONE,
+                emits: EffectSet::default(),
+                requires: Requires::default(),
+                evidence: None,
+            },
+        );
+        pinned.cross(&crossing);
+        assert_eq!(pinned.produced().delta_parts()[0].delta.trust, Some(Trust::new(2)));
+        assert_eq!(pinned.produced().delta_parts()[1].delta.trust, Some(Trust::new(0)));
+        assert_eq!(pinned.produced().delta().trust, Some(Trust::new(0)));
     }
 }

@@ -35,11 +35,26 @@ external authorities and sanitizers, never in the engine.
 as implemented, and is the reference for what a term means. Everything
 else, including the website docs, follows it.
 
-## No history, no compatibility
+## Current docs, compatible upgrades
 
-APPA owes nothing to its own past. Docs describe the current model only
-— no retired rules, no "formerly", no migration notes. Config and wire
-surfaces may break without shims or deprecation paths.
+Docs describe the current model only — no retired rules, no "formerly",
+no migration notes in the docs themselves.
+
+APPA runs in production deployments, so an upgrade must not break them:
+
+- A policy that loads today keeps loading and keeps its decisions after an
+  upgrade. A new check on such a policy warns; it refuses only when
+  loading the policy would be unsafe.
+- A config or wire form is removed only after a release that accepts it
+  and warns about it. The breaking release says so in its commit, so the
+  CHANGELOG names the migration.
+- Stored event logs: within the store's supported upgrade path, a later
+  build must still decode the records an earlier build wrote, so an
+  in-flight trajectory survives an upgrade. Families below an explicit
+  cutoff (such as `LegacyFamily`) are refused, not shimmed.
+- Reading a log does not decide its records again: a fixed decision rule
+  applies to new proposals only. A fix that must retire families an
+  older build decided declares a cutoff for them.
 
 ## Policy & Algebra: IFC Monoids First
 
@@ -47,7 +62,7 @@ surfaces may break without shims or deprecation paths.
   the **checked monoid of labels** (`audience × trust`) and the **free monoid of events**.
   Always prefer Information Flow Control (IFC) monoids (`trust` lattice and `self ⊆ internal ⊆ public` audience chain) to express security invariants.
 - **Effects are a hacky workaround**: History/effect tracking (`emits`, `requires = { history = [...] }`) is an imperative state-machine escape hatch, not the primary algebra. Never reach for effects when information flow / label bounding can express the invariant.
-- **Autonomous execution over attention**: Do not use `attention` marks where trust or audience bounding can express the boundary, and avoid default `hitl` requirements that stall autonomous agents. The reserved `blocked` mark, which no authority can permit, is the one way to deny an action outright; use it only for that. Data that is `trusted` and within the target `audience` boundary should flow without human interruption. Attention marks are reserved strictly for real human-in-the-loop decisions (opt-in overlays), or `blocked` where a sanitizer that would make the flow safe does not exist yet.
+- **Autonomous execution over attention**: Do not use `attention` marks where trust or audience bounding can express the boundary, and avoid default `human-approval` requirements that stall autonomous agents. The reserved `blocked` mark, which no authority can permit, is the one way to deny an action outright; use it only for that. Data that is `trusted` and within the target `audience` boundary should flow without human interruption. Attention marks are reserved strictly for real human-in-the-loop decisions (opt-in overlays), or `blocked` where a sanitizer that would make the flow safe does not exist yet.
 
 ## Collaboration
 
@@ -93,8 +108,9 @@ better as a result.
 **Vocabulary**
 
 - Use APPA's defined terms consistently. Terms that readers must type in TOML
-  or use through an API, including `delta`, `requires`, `emits`, `attention`,
-  `contains`, `within`, and `permits`, must be taught rather than paraphrased away.
+  or use through an API, including `delta`, `forwards`, `requires`, `emits`,
+  `attention`, `contains`, `within`, and `permits`, must be taught rather than
+  paraphrased away.
 - Prefer plain technical English and the shortest accurate term. Reference documentation MUST follow ASD-STE100 (Simplified Technical English): short sentences (maximum 20–25 words), active voice, precise technical vocabulary, zero conversational fluff or oversimplification, and strict preservation of technical and modal nuances (such as capability `can` vs action `does`, `MUST`, `MAY`, `MUST NOT`). Gloss specialized IFC or security vocabulary at first use; omit it when it adds no precision.
 - Reader-facing prose may explain a wire term in ordinary language. Show the
   exact wire term where readers need to recognize or type it.
@@ -171,7 +187,7 @@ Mechanics:
 - No `dyn`/`Box` in engine state; no trait without at least two real
   implementations or a real boundary. External backends are closed enums
   dispatched by match (`Stock`, `Implementation`,
-  `AnnotatorImplementation`) beside a serializable descriptor — no capturing
+  `Transport`) beside a serializable descriptor — no capturing
   closures, no registry of callbacks.
 - Minimize the public API surface: a few coarse operations over many tiny
   exported helpers. In core, keep state mutators `pub(crate)` (as

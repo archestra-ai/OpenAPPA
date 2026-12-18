@@ -32,7 +32,7 @@ PROVIDER_TOKEN_RE = re.compile(rb"(?<![A-Za-z0-9_-])sk-(?:ant-|or-)?[A-Za-z0-9_-
 CREDENTIAL_ASSIGNMENT_RE = re.compile(
     rb"(?:OPENROUTER_API_KEY|ANTHROPIC_API_KEY|OPENAI_API_KEY|GOOGLE_API_KEY|"
     rb"api[_-]?key|access[_-]?token)[\"']?\s*[:=]\s*[\"']?"
-    rb"(?!null\b|none\b|redacted\b|unset\b|<redacted>)[^\s\"',}]{8,}",
+    rb"(?!null\b|none\b|\[?redacted\b|unset\b|<redacted>)[^\s\"',}]{8,}",
     re.IGNORECASE,
 )
 LOCAL_PATH_RE = re.compile(
@@ -108,7 +108,7 @@ def prepare_bundle(run_dir: Path, benchmark: str, git_commit: str | None, output
 
     temporary = destination / f".{run_id}.tar.zst.tmp"
     try:
-        _write_archive(temporary, run_dir, run_id, entries)
+        _write_archive(temporary, run_id, entries)
         _scan_archive(temporary)
         digest = _sha256(temporary)
         archive = destination / f"{run_id}-{digest}.tar.zst"
@@ -208,6 +208,9 @@ def _recorded_commit(run_dir: Path, benchmark: str) -> str:
         case "corp":
             path = run_dir / "config.json"
             provenance_path: tuple[str, ...] = ()
+        case "sanitizer":
+            path = run_dir / "run-config.json"
+            provenance_path = ()
         case "agentthreatbench":
             path = run_dir / "run-config.json"
             provenance_path = ("config",)
@@ -277,7 +280,7 @@ def _run_entries(run_dir: Path) -> Iterator[tuple[Path, str]]:
         yield path, relative
 
 
-def _write_archive(destination: Path, run_dir: Path, run_id: str, entries: list[tuple[Path, str]]) -> None:
+def _write_archive(destination: Path, run_id: str, entries: list[tuple[Path, str]]) -> None:
     compressor = zstandard.ZstdCompressor(level=19, write_checksum=True, write_content_size=False, threads=0)
     with destination.open("wb") as raw, compressor.stream_writer(raw, closefd=False) as compressed:
         with tarfile.open(fileobj=compressed, mode="w|") as archive:

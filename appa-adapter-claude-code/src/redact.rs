@@ -67,7 +67,7 @@ enum Restatement {
 impl Restatement {
     fn of(tool: &str) -> Self {
         match (spawn_kind(tool), is_mcp_tool(tool)) {
-            (Some(SpawnKind::Single), _) => Self::Spawn,
+            (Some(SpawnKind::Single(_)), _) => Self::Spawn,
             (Some(SpawnKind::FanOut) | None, true) => Self::TextBlock,
             (Some(SpawnKind::FanOut) | None, false) => Self::Leaves,
         }
@@ -386,14 +386,18 @@ mod tests {
         for decision in [
             HookDecision::Block {
                 reason: "nothing crossed".to_string(),
+                outcomes: None,
             },
             HookDecision::ReplaceOutput {
                 output: "the output is confined".to_string(),
+                outcomes: None,
             },
             HookDecision::DeliverValue {
                 value: "the admitted derivation".to_string(),
             },
             HookDecision::Refuse {
+                retry: None,
+                class: appa_runtime_api::RefusalClass::Storage,
                 detail: "storage failure".to_string(),
             },
         ] {
@@ -430,6 +434,7 @@ mod tests {
                 &event,
                 &HookDecision::ReplaceOutput {
                     output: "the output is confined".to_string(),
+                    outcomes: None,
                 }
             ),
             serde_json::json!({
@@ -453,6 +458,7 @@ mod tests {
                 &event,
                 &HookDecision::Block {
                     reason: "nothing crossed".to_string(),
+                    outcomes: None,
                 }
             ),
             serde_json::json!({
@@ -494,6 +500,7 @@ mod tests {
             &spawn_result(response),
             &HookDecision::Block {
                 reason: "unreadable".to_string(),
+                outcomes: None,
             },
         );
         for answer in [salvaged, rendered] {
@@ -529,6 +536,7 @@ mod tests {
             &spawn_result(launched.clone()),
             &HookDecision::Block {
                 reason: "unreadable".to_string(),
+                outcomes: None,
             },
         );
         let output = &answer["hookSpecificOutput"]["updatedToolOutput"];
@@ -600,6 +608,7 @@ mod tests {
                     &event,
                     &HookDecision::Block {
                         reason: "held".to_string(),
+                        outcomes: None,
                     }
                 ),
                 serde_json::json!({"decision": "block", "reason": "held"}),

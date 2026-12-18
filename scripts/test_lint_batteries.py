@@ -1,6 +1,7 @@
 import tempfile
 from pathlib import Path
 import shutil
+import sys
 import unittest
 
 from scripts.lint_batteries import lint_battery
@@ -63,6 +64,20 @@ class BatteryLinterTests(unittest.TestCase):
                     {"entry.py": source},
                 )
                 self.assertIn("unsupported/dynamic command", self.kinds(directory))
+
+    def test_installed_namespace_package_does_not_break_linting(self):
+        # Debian's setuptools brings the `jaraco` namespace package onto sys.path.
+        site = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, site)
+        (site / "appa_fixture_namespace").mkdir()
+        sys.path.insert(0, str(site))
+        self.addCleanup(sys.path.remove, str(site))
+        directory = self.make_battery(
+            [["python3", "entry.py"]],
+            ["entry.py"],
+            {"entry.py": "import appa_fixture_namespace\n"},
+        )
+        self.assertEqual(self.kinds(directory), [])
 
     def test_orphan_python_script_is_reported(self):
         directory = self.make_battery(
@@ -147,6 +162,35 @@ class BatteryLinterTests(unittest.TestCase):
         policy.write_text('[externals.context.helper]\ncommand = ["python3", "batteries/other/entry.py"]\n')
         self.assertIn("unused manifest helper", self.kinds(battery))
 
+    def test_a_target_policy_reaches_the_helpers_it_binds(self):
+        directory = self.make_battery(
+            [["python3", "entry.py"]],
+            ["entry.py", "multi.py"],
+            {"entry.py": "pass\n", "multi.py": "pass\n"},
+        )
+        self.assertIn("unused manifest helper", self.kinds(directory))
+        manifest = directory / "appa-package.toml"
+        manifest.write_text(manifest.read_text() + '\n[battery.targets.multi-user]\npolicy = "multi-user.toml"\n')
+        (directory / "multi-user.toml").write_text('[externals.context.multi]\ncommand = ["python3", "multi.py"]\n')
+        self.assertEqual(self.kinds(directory), [])
+        (directory / "multi-user.toml").unlink()
+        self.assertEqual(self.kinds(directory), ["invalid manifest"])
+
+    def test_readiness_checks_reach_the_helpers_they_run(self):
+        directory = self.make_battery(
+            [["python3", "entry.py"]],
+            ["entry.py", "check.py", "check_multi.py"],
+            {"entry.py": "pass\n", "check.py": "pass\n", "check_multi.py": "import check\n"},
+        )
+        self.assertIn("unused manifest helper", self.kinds(directory))
+        manifest = directory / "appa-package.toml"
+        manifest.write_text(
+            manifest.read_text()
+            + '\n[battery.readiness]\ncommand = ["python3", "check.py"]\n'
+            + '\n[battery.targets.multi-user]\npolicy = "appa.toml"\nreadiness = ["python3", "check_multi.py"]\n'
+        )
+        self.assertEqual(self.kinds(directory), [])
+
     def test_commands_are_discovered_inside_nested_toml_values(self):
         directory = self.make_battery(
             [],
@@ -155,6 +199,14 @@ class BatteryLinterTests(unittest.TestCase):
         )
         (directory / "appa.toml").write_text(
             '[[bindings]]\nname = "nested"\ncommand = ["python3", "entry.py"]\n'
+        )
+        self.assertEqual(self.kinds(directory), [])
+
+    def test_a_tool_map_argument_named_command_is_not_a_command(self):
+        directory = self.make_battery([], [], {})
+        (directory / "appa.toml").write_text(
+            '[aliases.tool.coding]\n'
+            'shell = [{ name = "host/claude-code/Bash", args = { command = "command" } }]\n'
         )
         self.assertEqual(self.kinds(directory), [])
 

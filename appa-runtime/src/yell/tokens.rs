@@ -56,6 +56,8 @@ pub(crate) enum Class {
     Group,
     Surface,
     Source,
+    /// A context provider: the name one `[externals.context.<name>]` program is bound under.
+    Context,
     /// The selector half of an audience source, wherever it appears.
     ///
     /// In a fact it is what a source *answered*: `includes($argument)` fills the placeholder
@@ -72,6 +74,8 @@ pub(crate) enum Class {
     Field,
     /// A `const` or `enum` literal in that same agent-authored schema.
     Literal,
+    /// The harness's id for one tool call: its own spelling, never the deployment's.
+    CallOccurrence,
 }
 
 impl Class {
@@ -88,6 +92,7 @@ impl Class {
             | Class::Digest
             | Class::Field
             | Class::Literal
+            | Class::CallOccurrence
             | Class::Selector => true,
             Class::Authority
             | Class::Tool
@@ -99,12 +104,13 @@ impl Class {
             | Class::Group
             | Class::Surface
             | Class::Source
+            | Class::Context
             | Class::Trust => false,
         }
     }
 
     /// Every class, so that one can be checked against all of them.
-    const ALL: [Class; 18] = [
+    const ALL: [Class; 20] = [
         Class::Trajectory,
         Class::Reader,
         Class::Argument,
@@ -119,10 +125,12 @@ impl Class {
         Class::Group,
         Class::Surface,
         Class::Source,
+        Class::Context,
         Class::Selector,
         Class::Trust,
         Class::Field,
         Class::Literal,
+        Class::CallOccurrence,
     ];
 
     /// Whether a name is spelled the way this report spells its own tokens.
@@ -158,10 +166,12 @@ impl Class {
             Class::Group => "group",
             Class::Surface => "surface",
             Class::Source => "source",
+            Class::Context => "context",
             Class::Selector => "selector",
             Class::Trust => "trust",
             Class::Field => "field",
             Class::Literal => "literal",
+            Class::CallOccurrence => "call",
         }
     }
 }

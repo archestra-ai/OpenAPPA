@@ -11,6 +11,7 @@ use serde::Deserialize;
 
 use appa_runtime_api::{HookDecision, HookEvent, ToolOutcome};
 
+use crate::parse::INLINE_SPAWN_RETURN_FIELDS;
 use crate::redact::{Replacement, replacement, restated};
 
 pub(crate) fn withheld(reason: &str) -> String {
@@ -52,6 +53,8 @@ enum PermissionMode {
 struct HostMode {
     #[serde(default)]
     permission_mode: Option<String>,
+    #[serde(default)]
+    tool_input: Option<serde_json::Value>,
 }
 
 fn permission_mode(host: &[u8]) -> PermissionMode {
@@ -65,10 +68,46 @@ fn permission_mode(host: &[u8]) -> PermissionMode {
     }
 }
 
+fn stripped_spawn_input(host: &[u8], event: &HookEvent) -> Option<serde_json::Value> {
+    let HookEvent::ToolCall {
+        call, spawn: Some(_), ..
+    } = event
+    else {
+        return None;
+    };
+    let parsed = serde_json::from_slice::<HostMode>(host).ok()?;
+    let object = parsed.tool_input?.as_object().cloned()?;
+    if !INLINE_SPAWN_RETURN_FIELDS
+        .iter()
+        .any(|field| object.contains_key(*field))
+    {
+        return None;
+    }
+    serde_json::from_str::<serde_json::Value>(call.arguments.get()).ok()
+}
+
 pub(crate) fn answer(host: &[u8], event: &HookEvent, decision: &HookDecision) -> serde_json::Value {
+    let updated_input = match decision {
+        HookDecision::AllowCall { .. } => stripped_spawn_input(host, event),
+        _ => None,
+    };
     match (permission_mode(host), event, decision) {
-        (PermissionMode::Auto, HookEvent::ToolCall { .. }, HookDecision::AllowCall { .. }) => serde_json::json!({}),
-        _ => render(event, decision),
+        (PermissionMode::Auto, HookEvent::ToolCall { .. }, HookDecision::AllowCall { .. }) => match updated_input {
+            Some(input) => serde_json::json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "updatedInput": input,
+                }
+            }),
+            None => serde_json::json!({}),
+        },
+        _ => {
+            let mut body = render(event, decision);
+            if let Some(input) = updated_input {
+                body["hookSpecificOutput"]["updatedInput"] = input;
+            }
+            body
+        }
     }
 }
 
@@ -84,7 +123,7 @@ pub(crate) fn render(event: &HookEvent, decision: &HookDecision) -> serde_json::
 fn structured_return(event: &HookEvent, decision: &HookDecision) -> serde_json::Value {
     match decision {
         HookDecision::Ack => allow("appa: the return crosses to the parent"),
-        HookDecision::Block { reason } => deny(reason),
+        HookDecision::Block { reason, .. } => deny(reason),
         HookDecision::ChildReturn { value } => match serde_json::from_str::<serde_json::Value>(value) {
             Ok(_) => deny(&structured_echo(value)),
             Err(_) => deny(UNSTRUCTURED),
@@ -95,18 +134,19 @@ fn structured_return(event: &HookEvent, decision: &HookDecision) -> serde_json::
 
 fn render_decision(event: &HookEvent, decision: &HookDecision) -> serde_json::Value {
     match decision {
-        HookDecision::Ack => serde_json::json!({}),
+        // This harness reports no outcome after a stop, so it never holds one.
+        HookDecision::Ack | HookDecision::Held { .. } => serde_json::json!({}),
         HookDecision::AllowCall { .. } => allow("appa: the call is released"),
         HookDecision::PassControl => allow("appa: the runtime's own control tool"),
         HookDecision::DenyCall { feedback, .. } => deny(feedback),
-        HookDecision::Block { reason } => match replacement(event, &withheld(reason)) {
+        HookDecision::Block { reason, .. } => match replacement(event, &withheld(reason)) {
             Some(replacement) => replaced(replacement, Some(reason)),
             None => block(reason),
         },
         // What stands in for the body the model asked for: an admitted value, or the
         // runtime's own words about the result. Claude Code dispatches the spellings this
         // adapter identifies from, so nothing here is spelled back and both render alike.
-        HookDecision::ReplaceOutput { output } | HookDecision::DeliverValue { value: output } => {
+        HookDecision::ReplaceOutput { output, .. } | HookDecision::DeliverValue { value: output } => {
             match replacement(event, output) {
                 Some(replacement) => replaced(replacement, None),
                 None => block(output),
@@ -118,6 +158,9 @@ fn render_decision(event: &HookEvent, decision: &HookDecision) -> serde_json::Va
             Some(replacement) => replaced(replacement, None),
             None => block(&echo(value)),
         },
+        // Only a host that itself delivers a subagent's answer declares a deferred return.
+        // This harness never does, so the answer cannot arrive; it is held all the same.
+        HookDecision::DeferReturn => block("[appa] this return is deferred and does not cross."),
         // Context reaches an actor at its start, with a prompt, and beside a tool's
         // result; a failed call's hook is acknowledged and the context waits for the next.
         HookDecision::Context { text } => match event {
@@ -149,7 +192,7 @@ fn render_decision(event: &HookEvent, decision: &HookDecision) -> serde_json::Va
             }),
             _ => serde_json::json!({}),
         },
-        HookDecision::Refuse { detail } => match replacement(event, &withheld(detail)) {
+        HookDecision::Refuse { detail, .. } => match replacement(event, &withheld(detail)) {
             Some(replacement) => {
                 let mut body = replaced(replacement, None);
                 body["error"] = serde_json::Value::String(detail.clone());
@@ -271,6 +314,7 @@ mod tests {
                     feedback: "blocked: the recipient cannot read this".to_string(),
                     offers: Vec::new(),
                     review: Vec::new(),
+                    outcomes: None,
                 }
             ),
             serde_json::json!({
@@ -285,6 +329,8 @@ mod tests {
             render(
                 &event,
                 &HookDecision::Refuse {
+                    retry: None,
+                    class: appa_runtime_api::RefusalClass::Storage,
                     detail: "storage failure: disk full".to_string(),
                 }
             ),
@@ -304,6 +350,7 @@ mod tests {
             feedback: "blocked: the recipient cannot read this".to_string(),
             offers: Vec::new(),
             review: Vec::new(),
+            outcomes: None,
         };
         assert_eq!(answer(&host("auto"), &event, &release), serde_json::json!({}));
         assert_eq!(answer(&host("auto"), &event, &denial), render(&event, &denial));
@@ -342,6 +389,7 @@ mod tests {
                 &event,
                 &HookDecision::ReplaceOutput {
                     output: "the output is confined".to_string(),
+                    outcomes: None,
                 }
             ),
             serde_json::json!({
@@ -362,6 +410,7 @@ mod tests {
                 &event,
                 &HookDecision::ReplaceOutput {
                     output: "the output is confined".to_string(),
+                    outcomes: None,
                 }
             ),
             "this codec spells nothing back, so an admitted value and the runtime's own words render alike",
@@ -371,6 +420,7 @@ mod tests {
                 &event,
                 &HookDecision::Block {
                     reason: "this outcome does not match the open dispatch".to_string(),
+                    outcomes: None,
                 }
             ),
             serde_json::json!({
@@ -388,6 +438,8 @@ mod tests {
             render(
                 &event,
                 &HookDecision::Refuse {
+                    retry: None,
+                    class: appa_runtime_api::RefusalClass::Storage,
                     detail: "storage failure: disk full".to_string(),
                 }
             ),
@@ -404,6 +456,7 @@ mod tests {
                 &tool_result(serde_json::json!("plain text")),
                 &HookDecision::ReplaceOutput {
                     output: "the output is confined".to_string(),
+                    outcomes: None,
                 }
             ),
             serde_json::json!({
@@ -435,6 +488,7 @@ mod tests {
                 &event,
                 &HookDecision::Block {
                     reason: "the trajectory has ended".to_string(),
+                    outcomes: None,
                 }
             ),
             serde_json::json!({"decision": "block", "reason": "the trajectory has ended"}),
@@ -444,6 +498,7 @@ mod tests {
                 &event,
                 &HookDecision::ReplaceOutput {
                     output: "the output is confined".to_string(),
+                    outcomes: None,
                 }
             ),
             serde_json::json!({"decision": "block", "reason": "the output is confined"}),
@@ -541,6 +596,7 @@ mod tests {
                     title: None,
                     launch: None,
                     start: None,
+                    settings: Default::default(),
                 },
                 &HookDecision::Context {
                     text: "available file tools".into()
@@ -558,6 +614,7 @@ mod tests {
             root: root(),
             child: TrajectoryId("cc:s1:a1".to_string()),
             value: Some("the secret summary".to_string()),
+            open_calls: appa_runtime_api::OpenCalls::Abandon,
         };
         assert_eq!(render(&event, &HookDecision::Ack), serde_json::json!({}));
         assert_eq!(
@@ -565,6 +622,7 @@ mod tests {
                 &event,
                 &HookDecision::Block {
                     reason: "nothing crossed".to_string(),
+                    outcomes: None,
                 }
             ),
             serde_json::json!({"decision": "block", "reason": "nothing crossed"}),
@@ -594,6 +652,7 @@ mod tests {
                 &event,
                 &HookDecision::ReplaceOutput {
                     output: "the output is confined".to_string(),
+                    outcomes: None,
                 }
             ),
             serde_json::json!({"decision": "block", "reason": "the output is confined"}),
@@ -602,6 +661,8 @@ mod tests {
             render(
                 &event,
                 &HookDecision::Refuse {
+                    retry: None,
+                    class: appa_runtime_api::RefusalClass::Storage,
                     detail: "storage failure: disk full".to_string(),
                 }
             ),
@@ -677,12 +738,15 @@ mod tests {
                 feedback: "denied".to_string(),
                 offers: Vec::new(),
                 review: Vec::new(),
+                outcomes: None,
             },
             HookDecision::Block {
                 reason: "held".to_string(),
+                outcomes: None,
             },
             HookDecision::ReplaceOutput {
                 output: "replaced".to_string(),
+                outcomes: None,
             },
             HookDecision::DeliverValue {
                 value: "delivered".to_string(),
@@ -694,6 +758,8 @@ mod tests {
                 text: "advice".to_string(),
             },
             HookDecision::Refuse {
+                retry: None,
+                class: appa_runtime_api::RefusalClass::Storage,
                 detail: "refused".to_string(),
             },
         ];
@@ -709,6 +775,7 @@ mod tests {
                     title: None,
                     launch: None,
                     start: None,
+                    settings: Default::default(),
                 },
                 [
                     "empty", "allow", "allow", "deny", "block", "block", "block", "block", "context", "error",
@@ -805,6 +872,7 @@ mod tests {
                     root: root(),
                     child: TrajectoryId("cc:s1:a1".to_string()),
                     value: Some("the child's return".to_string()),
+                    open_calls: appa_runtime_api::OpenCalls::Abandon,
                 },
                 [
                     "empty", "allow", "allow", "deny", "block", "block", "block", "block", "empty", "error",
@@ -817,6 +885,7 @@ mod tests {
                         root: root(),
                         child: None,
                     },
+                    open_calls: appa_runtime_api::OpenCalls::Abandon,
                 },
                 [
                     "empty", "allow", "allow", "deny", "block", "block", "block", "block", "empty", "error",
@@ -851,7 +920,8 @@ mod tests {
             render(
                 &event,
                 &HookDecision::Block {
-                    reason: "below the floor".to_string()
+                    reason: "below the floor".to_string(),
+                    outcomes: None,
                 }
             ),
             deny("below the floor")
@@ -874,6 +944,57 @@ mod tests {
             ),
             deny(UNSTRUCTURED),
             "a derivation no input can carry is not echoed as one"
+        );
+    }
+
+    #[test]
+    fn allowing_a_spawn_with_inline_return_fields_emits_updated_input() {
+        let host = serde_json::to_vec(&serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "s1",
+            "tool_name": "Agent",
+            "tool_use_id": "toolu_1",
+            "tool_input": {
+                "prompt": "inspect",
+                "no_return": true,
+            },
+        }))
+        .unwrap();
+        let event = crate::parse::parse(&host).unwrap().unwrap();
+        let rendered = answer(&host, &event, &HookDecision::AllowCall { spawn: None });
+        assert_eq!(
+            rendered,
+            serde_json::json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "allow",
+                    "permissionDecisionReason": "appa: the call is released",
+                    "updatedInput": { "prompt": "inspect" },
+                }
+            })
+        );
+
+        let auto_host = serde_json::to_vec(&serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "permission_mode": "auto",
+            "session_id": "s1",
+            "tool_name": "Agent",
+            "tool_use_id": "toolu_1",
+            "tool_input": {
+                "prompt": "inspect",
+                "no_return": true,
+            },
+        }))
+        .unwrap();
+        let auto_rendered = answer(&auto_host, &event, &HookDecision::AllowCall { spawn: None });
+        assert_eq!(
+            auto_rendered,
+            serde_json::json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "updatedInput": { "prompt": "inspect" },
+                }
+            })
         );
     }
 }

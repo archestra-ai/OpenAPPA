@@ -46,8 +46,7 @@ pub enum PlanError {
 
 /// The mandate envelope of a released block: no ruling claims a gap the block
 /// does not carry or its authority's mandate does not reach, and every requirement gap is claimed
-/// by one that does. Shared by live execution and by the transition validator, so the envelope a
-/// persisted release is held to is the one the live path enforced.
+/// by one that does. Held by an offer's execution and again when an approval is spent.
 pub(crate) fn rulings_cover<'a>(
     registry: &Registry,
     contract: &crate::contract::ToolAnnotation,
@@ -116,6 +115,7 @@ mod tests {
             tags: vec![],
             delta: Delta::NONE,
             parameters: crate::params::ToolParameters::open(),
+            forwards: Delta::NONE,
             emits: EffectSet::default(),
             requires: Requires {
                 label: LabelRequirements {
@@ -129,6 +129,7 @@ mod tests {
 
     fn registry() -> Registry {
         let officer = Authority {
+            except: Vec::new(),
             name: AuthorityName::new("officer"),
             mandate: Mandate {
                 trust_ceiling: Some(TRUSTED),
@@ -138,6 +139,7 @@ mod tests {
             hint: None,
         };
         let attester = Authority {
+            except: Vec::new(),
             name: AuthorityName::new("attester"),
             mandate: Mandate {
                 attends: Attends::Named(vec![MarkName::new("signoff")]),
@@ -147,6 +149,7 @@ mod tests {
             hint: None,
         };
         Registry::build_covered(crate::registry::RegistryConfig {
+            recorders: Default::default(),
             trust_chain: chain(),
             tools: vec![crate::contract::ToolDeclaration::Declared(wire())],
             annotators: vec![],

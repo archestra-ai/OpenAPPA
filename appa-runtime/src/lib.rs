@@ -6,8 +6,6 @@ mod agent_scan;
 mod annotate;
 pub mod api;
 pub mod batteries;
-#[cfg(feature = "daemon")]
-pub mod claude_files;
 pub mod config;
 mod credentials;
 pub mod describe;
@@ -39,6 +37,8 @@ pub mod runtime_start;
 #[cfg(feature = "daemon")]
 pub mod runtime_url;
 #[cfg(feature = "daemon")]
+mod sanitize;
+#[cfg(feature = "daemon")]
 pub mod session_context;
 #[cfg(feature = "daemon")]
 pub mod statusline;
@@ -55,16 +55,20 @@ mod batteries_staging;
 mod builtins;
 pub mod child_process;
 mod consult;
+mod consult_process;
+mod do_something;
 mod elicit;
 mod engine;
 mod events;
 mod external;
+#[cfg(feature = "daemon")]
+mod git_checkout;
 mod label_guide;
 mod model;
 mod process_tree;
-mod recorder;
 mod secrets;
 mod telemetry;
 #[cfg(test)]
 mod test_support;
+mod transcriber;
 pub mod yell;

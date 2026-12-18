@@ -5,19 +5,13 @@
 //! recommendations** (`Redispatch` — call another tool first, then re-propose; `Fork` — advisory
 //! only). The security claim lives here: an **empty** set of executable plans *and* direct
 //! redispatches is a *proof* that the block is unliftable — relative to the implemented remedy
-//! subset, read at the current stage against registered configuration and recorded denials
+//! subset, read at the current stage against registered configuration and recorded denials.
 //! An empty list is a proof, not a shrug.
 //!
 //! **A redispatch clears its gap directly or is not offered**. A plan for a failed
-//! `prior(k)` names a registered tool whose `emits` includes `k`. A plan for a failed cap names a
-//! tool whose own established restrictive audience contribution, folded into the current label,
-//! lands within the cap. Only a declared audience delta can prove that: an Annotated tool's
-//! contribution exists only per call, so it claims nothing at load. The blocked target's own
-//! delta takes no part in the claim — audience only
-//! narrows under `combine`, so a candidate that clears on its own contribution still clears when
-//! the target's delta folds after it, while one that needs the target's help is target-assisted
-//! advice this module does not offer. The named tool is dispatched as an ordinary separately-checked
-//! call: its own requirements, denials, and reservations bite at its own block, when it is
+//! `prior(k)` names a registered tool whose every declared variant `emits` `k`; an Annotated
+//! variant's effects exist only per call, so it claims nothing at load. The named tool is
+//! dispatched as an ordinary separately-checked call: its own requirements, denials, and reservations bite at its own block, when it is
 //! actually proposed — a directly clearing tool is sound advice even when its own call would
 //! block today.
 //!
@@ -30,10 +24,11 @@
 //! enumerator, and the redispatch list is checked against an independent direct-set reference.
 //!
 //! **Implemented remedy subset (the honest bound).** `Authorize` (trust floor via `trust_ceiling`,
-//! `includes` via `reader_ceiling`, `no_prior` via `waivers`, attention via `attends`), `Accept`
+//! `includes` via `reader_ceiling`, `no_prior` via `waivers`, `prior` via `prior_waivers`,
+//! attention via `attends`), `Accept`
 //! (narrowing), `Withhold` (execution without admitting result output), `Sanitize` (an
 //! output sanitizer's relabel standing in for the raw crossing),
-//! `Derive` (an input sanitizer's substitution of the whole argument set), and `Redispatch` over direct `prior(k)` emitters and static cap-narrowing tools, in
+//! `Derive` (an input sanitizer's substitution of the whole argument set), and `Redispatch` over direct `prior(k)` emitters, in
 //! name order — the agent picks, and each redispatch is separately checked for real.
 //! The empty-proof is complete over exactly this subset.
 //!
@@ -45,28 +40,35 @@
 //! narrowing, so the sanitizer adds alternatives, never remedies for a requirement gap.
 //!
 //! **A marked spawn declares its child's return policy here.** The spawn is blocked until an
-//! approval carries one, and every plan for it ends in a `Return` step: the floor the parent
-//! supplies at execution, and the sanitizer — none, the schema attestation, or one registered
-//! untagged output sanitizer — the plan names. A child return itself is never planned: it
-//! crosses at the child's stop, or is refused there, against the policy the fork recorded.
+//! approval carries one, and every plan for it ends in a `Return` step: no return at all, or the
+//! floor the parent supplies at execution and the sanitizer — none, the schema attestation, or
+//! one registered untagged output sanitizer — the plan names. A child return itself is never planned: it
+//! crosses at the child's stop, or is refused there, against the policy the fork recorded. A
+//! deferred return that would narrow the parent is frozen there instead, for a decision the
+//! parent makes outside any plan.
 //!
 //! **A fork's floor binds the child's remedies.** Inside a forked trajectory no plan accepts a
 //! narrowing below the floor its parent set, on the dimensions the fork's sanitizer does not
 //! raise: [`narrowing_remedies`] and [`confined_stage`] omit the acceptance, and the remaining
 //! plans stand. A grandchild's floor is declared against the child's own, so the bound is
-//! inherited down the family.
+//! inherited down the family. A void return sets no floor: nothing its child holds crosses
+//! back, so the child stands unbound, as a root does.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
+use appa_runtime_api::AutoApply;
 use serde::{Deserialize, Serialize};
 
 use crate::authority::{Authority, DeclaredTransition, Mandate, Sanitizer};
 use crate::candidate::{CallStage, SanitizerLineage};
 use crate::check::{self, CallRole, Gap, Narrowing, RawBlock};
-use crate::contract::ToolAnnotation;
-use crate::fact::EffectKind;
-use crate::label::{Audience, Evaluation, Label, MembershipContext, MembershipNeeded, SymbolicAtom, WithinAssertions};
+use crate::contract::{StaticAnnotation, ToolAnnotation, ToolDeclaration};
+use crate::fact::{CrossingReturn, EffectKind, EffectSet, ReturnPolicy, ReturnRoute, ReturnSanitizer};
+use crate::label::{
+    Audience, ChainAudience, Clause, DeclaredAudience, Evaluation, Expansions, Label, MembershipContext,
+    MembershipNeeded, SymbolicAtom, WithinAssertions,
+};
 use crate::names::{AuthorityName, SanitizerName, TagName};
 use crate::projection::Views;
 use crate::registry::Registry;
@@ -89,9 +91,9 @@ impl PlanId {
 /// that admits the dispatch despite a gap; `Accept` records the agent's acceptance of the
 /// narrowing; `Withhold` binds no-result delivery to the dispatch; `Sanitize` binds an output
 /// sanitizer to the dispatch; `Return` declares the
-/// child's return policy on a marked spawn — the floor is the parent's parameter at execution,
-/// the sanitizer (none, `attest-schema` over a schema the parent also supplies, or a registered
-/// output sanitizer) is the plan's. None edits a trajectory label — `Sanitize` changes only
+/// child's return policy on a marked spawn — no return at all, or a floor that is the parent's
+/// parameter at execution behind the plan's sanitizer (none, `attest-schema` over a schema the
+/// parent also supplies, or a registered output sanitizer). None edits a trajectory label — `Sanitize` changes only
 /// which value is admitted when the result comes back, and the fold does the rest.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RemedyStep {
@@ -100,7 +102,7 @@ pub enum RemedyStep {
     Withhold,
     Sanitize(SanitizerName),
     Derive(SanitizerName),
-    Return(Option<SanitizerName>),
+    Return(ReturnRoute),
 }
 
 /// The result treatment a selected call remedy binds to its eventual dispatch. `None` on an
@@ -139,6 +141,34 @@ pub struct ExecutableRemedyPlan {
 }
 
 impl ExecutableRemedyPlan {
+    /// Does this plan only declare a marked spawn's return? Such a plan asks no authority.
+    pub fn declares_only(&self) -> bool {
+        matches!(self.steps.as_slice(), [RemedyStep::Return(_)])
+    }
+
+    /// May the runtime apply this plan at its block, under `auto_apply`, with rulings only by
+    /// authorities `rules` accepts? Such a plan treats no result, rewrites no argument and
+    /// declares no return. Under [`AutoApply::RulingsOnly`] it accepts a narrowing only within
+    /// `declared`, the raw floor the parent declared on this trajectory's return ([`raw_floor`]):
+    /// the parent already chose to receive that label as it stands, so the block would only
+    /// stall a child, often a background one, on a choice made for it.
+    pub(crate) fn auto_applies(
+        &self,
+        auto_apply: AutoApply,
+        declared: Option<&Floor>,
+        rules: impl Fn(&AuthorityName) -> bool,
+    ) -> bool {
+        !self.steps.is_empty()
+            && self.steps.iter().all(|step| match step {
+                RemedyStep::Authorize(authority) => rules(authority),
+                RemedyStep::Accept(narrowing) => match auto_apply {
+                    AutoApply::RulingsAndAccept => true,
+                    AutoApply::RulingsOnly => declared.is_some_and(|floor| floor.holds(&narrowing.to)),
+                },
+                RemedyStep::Withhold | RemedyStep::Sanitize(_) | RemedyStep::Derive(_) | RemedyStep::Return(_) => false,
+            })
+    }
+
     /// The narrowing this plan asks the agent to accept, where its route carries one.
     /// A raw release path orders that acceptance before its rulings; an output-sanitizer path
     /// accepts no residual up front and has none here.
@@ -176,12 +206,11 @@ impl ExecutableRemedyPlan {
         })
     }
 
-    /// The return sanitizer this plan declares for a marked spawn's child, where the plan
-    /// declares a return policy at all: `Some(None)` for a bare floor, `Some(Some(name))` for
-    /// a floor behind the named sanitizer, `None` for a plan on an ordinary call.
-    pub fn return_step(&self) -> Option<Option<&SanitizerName>> {
+    /// The return route this plan declares for a marked spawn's child, or `None` for a plan on
+    /// an ordinary call.
+    pub fn return_step(&self) -> Option<&ReturnRoute> {
         self.steps.iter().find_map(|step| match step {
-            RemedyStep::Return(sanitizer) => Some(sanitizer.as_ref()),
+            RemedyStep::Return(route) => Some(route),
             RemedyStep::Authorize(_)
             | RemedyStep::Accept(_)
             | RemedyStep::Withhold
@@ -195,10 +224,20 @@ impl ExecutableRemedyPlan {
     /// gap and settles no narrowing, so a plan pairing it with anything is not one this engine
     /// enumerates.
     pub fn hop(&self) -> Option<&SanitizerName> {
-        match self.steps.as_slice() {
-            [RemedyStep::Derive(sanitizer)] if self.required.is_empty() => Some(sanitizer),
-            _ => None,
-        }
+        hop_of(&self.steps, &self.required)
+    }
+
+    /// Does executing this plan consult `authority`? The one home of the predicate: a
+    /// denial consumes every offered plan naming the denying authority for this rendered call.
+    pub fn names_authority(&self, authority: &AuthorityName) -> bool {
+        self.required.iter().any(|required| &required.authority == authority)
+    }
+}
+
+fn hop_of<'a>(steps: &'a [RemedyStep], required: &[RequiredRuling]) -> Option<&'a SanitizerName> {
+    match steps {
+        [RemedyStep::Derive(sanitizer)] if required.is_empty() => Some(sanitizer),
+        _ => None,
     }
 }
 
@@ -212,10 +251,10 @@ pub struct RedispatchPlan {
 }
 
 impl RedispatchPlan {
-    /// `None` unless at least one gap is claimed and every claimed gap is a redispatch species —
-    /// `prior(k)` or a cap, the two redispatch shapes.
+    /// `None` unless at least one gap is claimed and every claimed gap is a `prior(k)`, the one
+    /// redispatch shape.
     pub fn new(tool: ToolName, clears: Vec<Gap>) -> Option<RedispatchPlan> {
-        let valid = !clears.is_empty() && clears.iter().all(|gap| matches!(gap, Gap::Prior(_) | Gap::Cap { .. }));
+        let valid = !clears.is_empty() && clears.iter().all(|gap| matches!(gap, Gap::Prior(_)));
         valid.then_some(RedispatchPlan { tool, clears })
     }
 
@@ -246,14 +285,6 @@ impl RemedyPlan {
     }
 }
 
-impl ExecutableRemedyPlan {
-    /// Does executing this plan consult `authority`? The one home of the predicate: a
-    /// denial consumes every offered plan naming the denying authority for this rendered call.
-    pub fn names_authority(&self, authority: &AuthorityName) -> bool {
-        self.required.iter().any(|required| &required.authority == authority)
-    }
-}
-
 /// A block with its remedies attached: the raw gaps/narrowing, the one remedy list, and the
 /// advisory fork hint. [`PlannedBlock::is_curable`] is the security-relevant verdict.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -263,11 +294,36 @@ pub struct PlannedBlock {
     /// Advice, never a remedy: a child begins at the same label, so a fork cures no requirement.
     /// Kept out of `plans` so the emptiness assertion stays about remedies.
     pub fork_advice: Option<ForkAdvice>,
+    /// Advice, never a remedy: what accepting the block's narrowing does to the rest of the
+    /// policy's argument-free tools. `None` when nothing narrows, or nothing gets worse and no tool is labeled per call.
+    pub narrowing_impact: Option<NarrowingImpact>,
+    /// The built-in levels the block's recipient comparisons read that no source and no
+    /// principal answers in this session: each such comparison failed for want of members.
+    pub unanswerable: Vec<ChainAudience>,
+}
+
+/// How a narrowing moves the policy's argument-free tools, judged on the current history:
+/// `sign_off` names the tools that start needing an authority and `blocked` the tools that
+/// lose every authority and input sanitizer that could clear them. `recipient_checked` names the tools
+/// with a declared variant that checks recipients from its arguments against an audience this
+/// narrowing reduces; they are not judged, since the verdict depends on the recipients.
+/// `per_call` names each contract an Annotator labels per call, the wildcard `*` among them, once
+/// each; they are not judged either, since their labels exist only per call.
+/// `unanswerable` names each built-in level the narrowed audience brings in that no source and
+/// no principal answers in this session: accepting is one-way, and every later check that
+/// needs that level's members fails.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NarrowingImpact {
+    pub sign_off: Vec<ToolName>,
+    pub blocked: Vec<ToolName>,
+    pub recipient_checked: Vec<ToolName>,
+    pub per_call: Vec<ToolName>,
+    pub unanswerable: Vec<ChainAudience>,
 }
 
 /// Advice, never a remedy, on delegating a blocked call to a child. The planner decides which
 /// situation the block is in; the harness spells it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ForkAdvice {
     /// Only requirement gaps: a child starts at the same label, so delegation clears nothing.
     SameLabel,
@@ -275,22 +331,29 @@ pub enum ForkAdvice {
     /// trajectory may declare takes the narrowed value and hands back one this trajectory
     /// receives unchanged: it admits the narrowed label, and its derivation holds at the
     /// current label on every dimension.
+    /// `preserving_output` when an output sanitizer this block offers derives a label this
+    /// trajectory receives unchanged, so its plan clears the narrowing without accepting it.
     Narrowing {
         standing: FloorStanding,
         sanitized_return: bool,
+        preserving_output: bool,
     },
 }
 
 /// Where a narrowing stands against the floor a fork set on this trajectory.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FloorStanding {
-    /// A root: no fork bounds it, and a child can take the change in its place.
+    /// No floor bounds it — a root, or a child whose parent takes no return — and a child can
+    /// take the change in its place.
     Unbound,
     /// The floor permits the change: the parent declared it to be accepted here, and a child
     /// under the same floor gains nothing.
     Within,
-    /// The floor refuses the change here and in every child under it.
-    Below,
+    /// The floor refuses the change here and in every child whose return crosses under it.
+    /// `redeclare` is the floor the parent could declare instead so the change holds: the
+    /// current floor met with the narrowed label, or `None` where the parent's own floor
+    /// refuses that declaration. Advice to relay, never a remedy: the child cannot lower its floor.
+    Below { redeclare: Option<Label> },
 }
 
 impl PlannedBlock {
@@ -302,10 +365,6 @@ impl PlannedBlock {
     }
 }
 
-/// Plan the remedies for a raw block. Emits the executable plans when the block clears in one
-/// atomic step, and every direct redispatch when only a prior tool call unlocks it. Both land in
-/// the one `plans` list; fork advice is separate and never a remedy.
-/// See the module docs for the direct-clearing model.
 /// One refused call as planning receives it: the call, the contract its check resolved,
 /// the block that check found, and the stage and role it was found at. The contract is
 /// carried rather than looked up again — an empty plan set is read as a proof that the
@@ -316,12 +375,79 @@ pub(crate) struct BlockedCall<'a> {
     pub(crate) raw: &'a RawBlock,
     pub(crate) stage: &'a CallStage,
     pub(crate) role: CallRole,
+    /// The host's call occurrence the blocked proposal was: which declarations stand for it.
+    pub(crate) occurrence: Option<&'a crate::value::CallOccurrence>,
 }
 
+/// Plan the remedies for a raw block. Emits the executable plans when the block clears in one
+/// atomic step, and every direct redispatch when only a prior tool call unlocks it. Both land in
+/// the one `plans` list; fork advice is separate and never a remedy.
+/// See the module docs for the direct-clearing model. A hard block plans nothing.
 pub(crate) fn plan(
     registry: &Registry,
     views: &Views,
     blocked: BlockedCall<'_>,
+    context: &MembershipContext<'_>,
+) -> Result<PlannedBlock, MembershipNeeded> {
+    plan_after(
+        registry,
+        views,
+        blocked,
+        &crate::basis::BasisAdvance::default(),
+        context,
+    )
+}
+
+/// [`plan`] where the deciding act lands, once `advance` has applied: a declaration that act
+/// stales is offered again, as the spend that act makes no longer reads it as current.
+pub(crate) fn plan_after(
+    registry: &Registry,
+    views: &Views,
+    blocked: BlockedCall<'_>,
+    advance: &crate::basis::BasisAdvance,
+    context: &MembershipContext<'_>,
+) -> Result<PlannedBlock, MembershipNeeded> {
+    match blocked.raw.is_hard() {
+        true => Ok(PlannedBlock {
+            raw: blocked.raw.clone(),
+            plans: Vec::new(),
+            fork_advice: None,
+            narrowing_impact: None,
+            unanswerable: unanswerable_levels(&views.current_label(), blocked.raw, context),
+        }),
+        false => planned(registry, views, blocked, advance, context),
+    }
+}
+
+/// The built-in levels the block's `includes` gaps compared that this session can never answer:
+/// the recipients' level and the label's, when either is unmapped.
+fn unanswerable_levels(current: &Label, raw: &RawBlock, context: &MembershipContext<'_>) -> Vec<ChainAudience> {
+    let mut compared = raw
+        .requirement_gaps
+        .iter()
+        .filter_map(|gap| match gap {
+            Gap::Includes {
+                recipients: DeclaredAudience::Union(clause),
+            } => Some(clause.chain()),
+            _ => None,
+        })
+        .peekable();
+    if compared.peek().is_none() {
+        return Vec::new();
+    }
+    let levels: BTreeSet<ChainAudience> = compared
+        .flatten()
+        .chain(current.audience.clauses().filter_map(Clause::chain))
+        .filter(|level| context.expansions.unmapped().contains(level))
+        .collect();
+    levels.into_iter().collect()
+}
+
+fn planned(
+    registry: &Registry,
+    views: &Views,
+    blocked: BlockedCall<'_>,
+    advance: &crate::basis::BasisAdvance,
     context: &MembershipContext<'_>,
 ) -> Result<PlannedBlock, MembershipNeeded> {
     let BlockedCall {
@@ -330,6 +456,7 @@ pub(crate) fn plan(
         raw,
         stage,
         role,
+        occurrence,
     } = blocked;
     let current = views.current_label();
     let no_denials = BTreeSet::new();
@@ -347,6 +474,8 @@ pub(crate) fn plan(
         call,
         stage,
         role,
+        Declaring::of(role, views, call, occurrence, advance),
+        denied,
         floor.as_ref(),
         context,
     )?
@@ -357,10 +486,11 @@ pub(crate) fn plan(
 
     let terminal = |plan: &RemedyPlan| plan.executable().is_some_and(|plan| plan.hop().is_none());
     if !plans.iter().any(terminal) && !raw.requirement_gaps.is_empty() {
-        let mut needs = NeededAtoms::default();
-        let redispatches = direct_redispatches(registry, &current, raw, context, &mut needs);
-        needs.refuse_if_any()?;
-        plans.extend(redispatches.into_iter().map(RemedyPlan::Redispatch));
+        plans.extend(
+            direct_redispatches(registry, raw)
+                .into_iter()
+                .map(RemedyPlan::Redispatch),
+        );
     }
     let fork_advice = match (role, &raw.narrowing) {
         (CallRole::MarkedSpawn(_), _) => None,
@@ -369,22 +499,224 @@ pub(crate) fn plan(
             standing: match &floor {
                 None => FloorStanding::Unbound,
                 Some(floor) if floor.holds(&narrowing.to) => FloorStanding::Within,
-                Some(_) => FloorStanding::Below,
+                Some(floor) => FloorStanding::Below {
+                    redeclare: redeclared_floor(registry, views, floor, &narrowing.to),
+                },
             },
             sanitized_return: preserving_return_exists(registry, &current, narrowing, floor.as_ref(), context),
+            preserving_output: preserving_output_offered(
+                registry,
+                contract,
+                &call.output_label(contract),
+                &current,
+                &plans,
+                context,
+            ),
         }),
     };
+    let narrowing_impact = raw.narrowing.as_ref().and_then(|narrowing| {
+        narrowing_impact(
+            registry,
+            narrowing,
+            &contract.emits,
+            floor.as_ref(),
+            &has_committed,
+            &has_reserved,
+            context,
+        )
+    });
     Ok(PlannedBlock {
         raw: raw.clone(),
         plans,
         fork_advice,
+        narrowing_impact,
+        unanswerable: unanswerable_levels(&current, raw, context),
     })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Standing {
+    Clear,
+    SignOff,
+    Blocked,
+}
+
+/// Each argument-free variant judged by the planner's one-stage remedies before and after the narrowing;
+/// a tool counts by its worst variant. Reads a fresh `Expansions` that keeps only the session's
+/// unanswerable levels, so a membership not yet answered drops the variant instead of asking,
+/// one never answerable fails the check, and the operation's evidence stays untouched.
+fn narrowing_impact(
+    registry: &Registry,
+    narrowing: &Narrowing,
+    emits: &EffectSet,
+    floor: Option<&Floor>,
+    has_committed: &impl Fn(&EffectKind) -> bool,
+    has_reserved: &impl Fn(&EffectKind) -> bool,
+    context: &MembershipContext<'_>,
+) -> Option<NarrowingImpact> {
+    let unmapped = context.expansions.unmapped();
+    let levels = |audience: &Audience| audience.clauses().filter_map(Clause::chain).collect::<Vec<_>>();
+    let before = levels(&narrowing.from.audience);
+    let unanswerable: Vec<ChainAudience> = levels(&narrowing.to.audience)
+        .into_iter()
+        .filter(|level| !before.contains(level) && unmapped.contains(level))
+        .collect();
+    let unanswered = Expansions::default().with_unmapped(unmapped.iter().copied());
+    let context = MembershipContext::new(context.within, context.providers, &unanswered);
+    let accepted = |kind: &EffectKind| emits.contains(kind) || has_committed(kind);
+    let standing = |tool: &StaticAnnotation<'_>, label: &Label, has_committed: &dyn Fn(&EffectKind) -> bool| {
+        let annotation = tool.annotation();
+        let block = match check::evaluate_static(tool, label, &has_committed, has_reserved, &context) {
+            Ok(block) => block,
+            // A recipient check on a label holding an unanswerable level fails outright, so
+            // what is still asked here is a membership this session could answer.
+            Err(_) => return None,
+        };
+        let gaps = &block.requirement_gaps;
+        let mut needs = NeededAtoms::default();
+        let settles = !narrowing_remedies(
+            registry,
+            label,
+            annotation,
+            &annotation.output_label(),
+            block.narrowing.as_ref(),
+            floor,
+            &context,
+            &mut needs,
+        )
+        .is_empty();
+        let held = |gap: &Gap, needs: &mut NeededAtoms| {
+            registry.authorities().iter().fold(false, |held, authority| {
+                held | needs.holds(gap_cover(authority, gap, &annotation.tags, &context))
+            })
+        };
+        let covered = |needs: &mut NeededAtoms| {
+            // Every gap and authority is read, so an undecided cover drops the variant whatever the order.
+            gaps.iter().fold(true, |all, gap| held(gap, needs) & all)
+        };
+        // An input hop, or another tool's call for a `prior` gap no authority waives, is a route
+        // outside this one-stage view.
+        let redispatch =
+            |needs: &mut NeededAtoms| gaps.iter().any(|gap| matches!(gap, Gap::Prior(_)) && !held(gap, needs));
+        let hops = |needs: &mut NeededAtoms| {
+            !input_hops(
+                registry,
+                annotation,
+                &CallStage::default(),
+                CallRole::Ordinary,
+                gaps,
+                label,
+                &context,
+                needs,
+            )
+            .is_empty()
+        };
+        let standing = if settles && gaps.is_empty() {
+            Some(Standing::Clear)
+        } else if redispatch(&mut needs) || hops(&mut needs) {
+            None
+        } else if settles && covered(&mut needs) {
+            Some(Standing::SignOff)
+        } else {
+            Some(Standing::Blocked)
+        };
+        needs.refuse_if_any().ok()?;
+        standing
+    };
+    let mut impact = NarrowingImpact {
+        sign_off: Vec::new(),
+        blocked: Vec::new(),
+        recipient_checked: Vec::new(),
+        per_call: Vec::new(),
+        unanswerable,
+    };
+    let audience_narrows = narrowing.to.audience != narrowing.from.audience;
+    for name in registry.tool_names() {
+        if audience_narrows
+            && registry
+                .variants(name)
+                .filter_map(ToolDeclaration::declared)
+                .any(ToolAnnotation::reads_recipients)
+        {
+            impact.recipient_checked.push(name.clone());
+        }
+        let Some((before, after)) = registry
+            .variants(name)
+            .filter_map(ToolDeclaration::declared)
+            .filter_map(|tool| StaticAnnotation::of(tool).ok())
+            .filter_map(|tool| {
+                Some((
+                    standing(&tool, &narrowing.from, has_committed)?,
+                    standing(&tool, &narrowing.to, &accepted)?,
+                ))
+            })
+            .reduce(|(before, after), (next_before, next_after)| (before.max(next_before), after.max(next_after)))
+        else {
+            continue;
+        };
+        match after {
+            _ if after <= before => {}
+            Standing::Blocked => impact.blocked.push(name.clone()),
+            Standing::SignOff => impact.sign_off.push(name.clone()),
+            Standing::Clear => {}
+        }
+    }
+    for tool in registry.semantic_tools().map(|(_, tool)| tool) {
+        if let ToolDeclaration::Annotated { name, .. } = tool
+            && !impact.per_call.contains(name)
+        {
+            impact.per_call.push(name.clone());
+        }
+    }
+    (!impact.sign_off.is_empty()
+        || !impact.blocked.is_empty()
+        || !impact.recipient_checked.is_empty()
+        || !impact.per_call.is_empty()
+        || !impact.unanswerable.is_empty())
+    .then_some(impact)
+}
+
+/// How a call's return declaration enters its plans.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Declaring {
+    /// An ordinary call, or a marked spawn whose declaration stands: no plan declares.
+    No,
+    /// A marked spawn with no declaration: each plan is one return route, with no authority
+    /// and no settlement. The retry is planned on whatever else blocks it.
+    Separately(crate::transition::SpawnKind),
+}
+
+impl Declaring {
+    /// A declaration bound to another occurrence of the same call is that call's own: it does
+    /// not stand for this one.
+    pub(crate) fn of(
+        role: CallRole,
+        views: &Views,
+        call: &ResolvedCall,
+        occurrence: Option<&crate::value::CallOccurrence>,
+        advance: &crate::basis::BasisAdvance,
+    ) -> Declaring {
+        match role {
+            CallRole::MarkedSpawn(class)
+                if views
+                    .declaration_after(call, class.deferral, occurrence, advance)
+                    .is_none() =>
+            {
+                Declaring::Separately(class.kind)
+            }
+            CallRole::MarkedSpawn(_) | CallRole::Ordinary => Declaring::No,
+        }
+    }
 }
 
 /// The executable plans of one stage over an explicit state: the branch's label and the
 /// history predicates. The log supplies them for a live block; a recovery route supplies the
 /// state it has reached (RMD-20). A membership read no pinned answer decides refuses the
 /// whole enumeration with the union of every undecided atom, never a smaller menu.
+///
+/// A marked spawn's return declaration is never bundled with a gap's authority: an undeclared
+/// spawn is offered the declarations alone, and once one stands its retry is planned on its
+/// remaining gaps (see [`Declaring`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn enumerate_plans(
     registry: &Registry,
@@ -395,6 +727,8 @@ pub(crate) fn enumerate_plans(
     call: &ResolvedCall,
     stage: &CallStage,
     role: CallRole,
+    declaring: Declaring,
+    denied: &BTreeSet<AuthorityName>,
     floor: Option<&Floor>,
     context: &MembershipContext<'_>,
 ) -> Result<Vec<ExecutableRemedyPlan>, MembershipNeeded> {
@@ -407,7 +741,7 @@ pub(crate) fn enumerate_plans(
         stage,
         context,
     )?;
-    if role == CallRole::Ordinary && block.requirement_gaps.is_empty() && block.narrowing.is_none() {
+    if declaring == Declaring::No && block.requirement_gaps.is_empty() && block.narrowing.is_none() {
         return Ok(Vec::new());
     }
 
@@ -435,51 +769,67 @@ pub(crate) fn enumerate_plans(
             registry,
             current,
             contract,
+            &call.output_label(contract),
             block.narrowing.as_ref(),
             floor,
             context,
             &mut needs,
         );
-        // An ordinary call declares no return policy; a marked spawn declares exactly one.
-        let returns: Vec<Option<Option<SanitizerName>>> = match role {
-            CallRole::Ordinary => vec![None],
-            CallRole::MarkedSpawn(kind) => return_options(registry, floor, kind).into_iter().map(Some).collect(),
-        };
         for required in assignments {
             for settlement in &settlements {
-                for declares in &returns {
-                    let mut steps: Vec<RemedyStep> = match settlement {
-                        NarrowingSettlement::Accept(narrowing) => vec![RemedyStep::Accept(narrowing.clone())],
-                        NarrowingSettlement::Withhold => vec![RemedyStep::Withhold],
-                        NarrowingSettlement::Nothing | NarrowingSettlement::Sanitize(_) => Vec::new(),
-                    };
-                    steps.extend(required.iter().map(|r| RemedyStep::Authorize(r.authority.clone())));
-                    if let NarrowingSettlement::Sanitize(sanitizer) = settlement {
-                        steps.push(RemedyStep::Sanitize(sanitizer.clone()));
-                    }
-                    if let Some(sanitizer) = declares {
-                        steps.push(RemedyStep::Return(sanitizer.clone()));
-                    }
-                    candidates.push(PlanCandidate {
-                        steps,
-                        required: required.clone(),
-                    });
+                let mut steps: Vec<RemedyStep> = match settlement {
+                    NarrowingSettlement::Accept(narrowing) => vec![RemedyStep::Accept(narrowing.clone())],
+                    NarrowingSettlement::Withhold => vec![RemedyStep::Withhold],
+                    NarrowingSettlement::Nothing | NarrowingSettlement::Sanitize(_) => Vec::new(),
+                };
+                steps.extend(required.iter().map(|r| RemedyStep::Authorize(r.authority.clone())));
+                if let NarrowingSettlement::Sanitize(sanitizer) = settlement {
+                    steps.push(RemedyStep::Sanitize(sanitizer.clone()));
                 }
+                candidates.push(PlanCandidate {
+                    steps,
+                    required: required.clone(),
+                });
             }
         }
     }
     needs.refuse_if_any()?;
-    Ok(
-        least_mandate_first(registry, &block.requirement_gaps, candidates, context)
+    // An undeclared spawn is offered its declarations alone, where its other gaps have a plan.
+    // A plan naming an authority that denied this call does not count: the caller drops it.
+    if let Declaring::Separately(kind) = declaring {
+        let unblocked = block.requirement_gaps.is_empty() && block.narrowing.is_none();
+        let planned = candidates.iter().any(|candidate| {
+            !candidate
+                .required
+                .iter()
+                .any(|ruling| denied.contains(&ruling.authority))
+        });
+        if !unblocked && !planned {
+            return Ok(Vec::new());
+        }
+        candidates = return_options(registry, current, floor, kind)
             .into_iter()
-            .enumerate()
-            .map(|(position, candidate)| ExecutableRemedyPlan {
-                id: PlanId(position as u32),
-                steps: candidate.steps,
-                required: candidate.required,
+            .map(|route| PlanCandidate {
+                steps: vec![RemedyStep::Return(route)],
+                required: Vec::new(),
             })
-            .collect(),
+            .collect();
+    }
+    Ok(least_mandate_first(
+        registry,
+        &block.requirement_gaps,
+        candidates,
+        &check::forwarded_label(contract).audience,
+        context,
     )
+    .into_iter()
+    .enumerate()
+    .map(|(position, candidate)| ExecutableRemedyPlan {
+        id: PlanId(position as u32),
+        steps: candidate.steps,
+        required: candidate.required,
+    })
+    .collect())
 }
 
 /// The membership atoms enumeration read without a pinned answer, aggregated across every
@@ -492,6 +842,26 @@ pub(crate) struct NeededAtoms(BTreeSet<SymbolicAtom>);
 impl NeededAtoms {
     pub(crate) fn absorb(&mut self, needed: MembershipNeeded) {
         self.0.extend(needed.needed);
+    }
+
+    /// Does the read hold? An undecided read is absorbed and counts as not holding.
+    fn holds(&mut self, evaluation: Evaluation) -> bool {
+        match evaluation {
+            Evaluation::Holds => true,
+            Evaluation::Fails => false,
+            Evaluation::Needs(needed) => {
+                self.absorb(needed);
+                false
+            }
+        }
+    }
+
+    /// The read's answer. An undecided read is absorbed and answers nothing.
+    fn take<T>(&mut self, read: Result<Option<T>, MembershipNeeded>) -> Option<T> {
+        read.unwrap_or_else(|needed| {
+            self.absorb(needed);
+            None
+        })
     }
 
     pub(crate) fn refuse_if_any(self) -> Result<(), MembershipNeeded> {
@@ -512,10 +882,7 @@ struct PlanCandidate {
 
 impl PlanCandidate {
     fn hop(&self) -> Option<&SanitizerName> {
-        match self.steps.as_slice() {
-            [RemedyStep::Derive(sanitizer)] if self.required.is_empty() => Some(sanitizer),
-            _ => None,
-        }
+        hop_of(&self.steps, &self.required)
     }
 }
 
@@ -523,9 +890,10 @@ fn least_mandate_first(
     registry: &Registry,
     gaps: &[Gap],
     candidates: Vec<PlanCandidate>,
+    forwarded: &Audience,
     context: &MembershipContext<'_>,
 ) -> Vec<PlanCandidate> {
-    let reads = RankingReads::resolve(registry, gaps, &candidates);
+    let reads = RankingReads::resolve(registry, gaps, &candidates, forwarded);
     // Each candidate's power on each gap, computed once: the selection compares them many times.
     let powers: Vec<Vec<GapPower<'_>>> = candidates
         .iter()
@@ -543,7 +911,7 @@ fn least_mandate_first(
             .find(|&index| {
                 (0..candidates.len())
                     .filter(|&other| !used[other] && other != index)
-                    .all(|other| !plan_precedes(gaps, &powers[other], &powers[index], context.within))
+                    .all(|other| !plan_precedes(&powers[other], &powers[index], context.within))
             })
             .expect("a finite strict partial order has a minimal element");
         used[next] = true;
@@ -556,10 +924,10 @@ fn least_mandate_first(
         .collect()
 }
 
-fn plan_precedes(gaps: &[Gap], a: &[GapPower<'_>], b: &[GapPower<'_>], within: &WithinAssertions) -> bool {
+fn plan_precedes(a: &[GapPower<'_>], b: &[GapPower<'_>], within: &WithinAssertions) -> bool {
     let mut strictly_less = false;
-    for ((gap, a), b) in gaps.iter().zip(a).zip(b) {
-        match gap_power_cmp(gap, a, b, within) {
+    for (a, b) in a.iter().zip(b) {
+        match gap_power_cmp(a, b, within) {
             Some(Ordering::Less) => strictly_less = true,
             Some(Ordering::Equal) => {}
             Some(Ordering::Greater) | None => return false,
@@ -571,10 +939,35 @@ fn plan_precedes(gaps: &[Gap], a: &[GapPower<'_>], b: &[GapPower<'_>], within: &
 pub(crate) enum GapPower<'a> {
     None,
     Substitution(&'a Audience),
-    Ruling {
-        mandate: &'a Mandate,
-        reader_ceiling: Option<&'a Audience>,
-    },
+    Ruling(RulingPower<'a>),
+}
+
+/// The part of an assigned authority's mandate that ranks its ruling on one gap, resolved once
+/// so that ranking compares it without re-reading the mandate.
+pub(crate) enum RulingPower<'a> {
+    Trust(crate::label::Trust),
+    Readers(&'a Audience),
+    Waivers(BTreeSet<&'a EffectKind>),
+    Attention,
+}
+
+impl<'a> RulingPower<'a> {
+    /// `reader_ceiling` is the resolved ceiling, read only for an `includes` gap.
+    pub(crate) fn of(gap: &Gap, mandate: &'a Mandate, reader_ceiling: Option<&'a Audience>) -> RulingPower<'a> {
+        match gap {
+            Gap::TrustFloor { .. } => RulingPower::Trust(
+                mandate
+                    .trust_ceiling
+                    .expect("a competent trust-floor authority declares a trust ceiling"),
+            ),
+            Gap::Includes { .. } => {
+                RulingPower::Readers(reader_ceiling.expect("a competent includes authority declares a reader ceiling"))
+            }
+            Gap::NoPrior(_) => RulingPower::Waivers(mandate.waivers.iter().collect()),
+            Gap::Prior(_) => RulingPower::Waivers(mandate.prior_waivers.iter().collect()),
+            Gap::Attention(_) => RulingPower::Attention,
+        }
+    }
 }
 
 struct RankingReads<'a> {
@@ -583,7 +976,14 @@ struct RankingReads<'a> {
 }
 
 impl<'a> RankingReads<'a> {
-    fn resolve(registry: &'a Registry, gaps: &[Gap], candidates: &'a [PlanCandidate]) -> RankingReads<'a> {
+    /// A substitution's power is its target met with what the call forwards: the hop replaces
+    /// the arguments only, as the route ranking reads it.
+    fn resolve(
+        registry: &'a Registry,
+        gaps: &[Gap],
+        candidates: &'a [PlanCandidate],
+        forwarded: &Audience,
+    ) -> RankingReads<'a> {
         let mut reads = RankingReads {
             ceilings: BTreeMap::new(),
             targets: BTreeMap::new(),
@@ -614,7 +1014,7 @@ impl<'a> RankingReads<'a> {
                     reads
                         .targets
                         .entry(sanitizer)
-                        .or_insert_with(|| Audience::of_declared(to));
+                        .or_insert_with(|| Audience::of_declared(to).combine(forwarded));
                 }
             }
         }
@@ -642,10 +1042,7 @@ fn assigned_power<'a>(
                 .as_ref(),
             _ => None,
         };
-        return GapPower::Ruling {
-            mandate,
-            reader_ceiling,
-        };
+        return GapPower::Ruling(RulingPower::of(gap, mandate, reader_ceiling));
     }
     let (Some(sanitizer), Gap::Includes { recipients }) = (candidate.hop(), gap) else {
         return GapPower::None;
@@ -659,59 +1056,27 @@ fn assigned_power<'a>(
     }
 }
 
-pub(crate) fn gap_power_cmp(
-    gap: &Gap,
-    a: &GapPower<'_>,
-    b: &GapPower<'_>,
-    within: &WithinAssertions,
-) -> Option<Ordering> {
-    let ((a, a_readers), (b, b_readers)) = match (a, b) {
-        (GapPower::None, GapPower::None) => return Some(Ordering::Equal),
-        (GapPower::None, _) => return Some(Ordering::Less),
-        (_, GapPower::None) => return Some(Ordering::Greater),
-        (GapPower::Substitution(a), GapPower::Substitution(b)) => {
-            return inclusion_cmp(
+pub(crate) fn gap_power_cmp(a: &GapPower<'_>, b: &GapPower<'_>, within: &WithinAssertions) -> Option<Ordering> {
+    match (a, b) {
+        (GapPower::None, GapPower::None) => Some(Ordering::Equal),
+        (GapPower::None, _) => Some(Ordering::Less),
+        (_, GapPower::None) => Some(Ordering::Greater),
+        (GapPower::Substitution(a), GapPower::Substitution(b)) => inclusion_cmp(
+            a.derives_within_audience(b, within),
+            b.derives_within_audience(a, within),
+        ),
+        (GapPower::Substitution(_), GapPower::Ruling(_)) => Some(Ordering::Less),
+        (GapPower::Ruling(_), GapPower::Substitution(_)) => Some(Ordering::Greater),
+        (GapPower::Ruling(a), GapPower::Ruling(b)) => match (a, b) {
+            (RulingPower::Trust(a), RulingPower::Trust(b)) => Some(a.cmp(b)),
+            (RulingPower::Readers(a), RulingPower::Readers(b)) => inclusion_cmp(
                 a.derives_within_audience(b, within),
                 b.derives_within_audience(a, within),
-            );
-        }
-        (GapPower::Substitution(_), GapPower::Ruling { .. }) => return Some(Ordering::Less),
-        (GapPower::Ruling { .. }, GapPower::Substitution(_)) => return Some(Ordering::Greater),
-        (
-            GapPower::Ruling {
-                mandate: a,
-                reader_ceiling: a_readers,
-            },
-            GapPower::Ruling {
-                mandate: b,
-                reader_ceiling: b_readers,
-            },
-        ) => ((a, a_readers), (b, b_readers)),
-    };
-    match gap {
-        Gap::TrustFloor { .. } => {
-            let (a, b) = (a.trust_ceiling, b.trust_ceiling);
-            let a = a.expect("a competent trust-floor authority declares a trust ceiling");
-            let b = b.expect("a competent trust-floor authority declares a trust ceiling");
-            Some(a.cmp(&b))
-        }
-        Gap::Includes { .. } => {
-            let a = a_readers.expect("a competent includes authority declares a reader ceiling");
-            let b = b_readers.expect("a competent includes authority declares a reader ceiling");
-            inclusion_cmp(
-                a.derives_within_audience(b, within),
-                b.derives_within_audience(a, within),
-            )
-        }
-        Gap::NoPrior(_) => {
-            let a: BTreeSet<&EffectKind> = a.waivers.iter().collect();
-            let b: BTreeSet<&EffectKind> = b.waivers.iter().collect();
-            inclusion_cmp(a.is_subset(&b), b.is_subset(&a))
-        }
-        Gap::Attention(_) => Some(Ordering::Equal),
-        // These gaps have no covering authority by construction (`enumerate_assignments` returns
-        // `None`), so no assignment reaching this comparison carries one.
-        Gap::Prior(_) | Gap::Cap { .. } => Some(Ordering::Equal),
+            ),
+            (RulingPower::Waivers(a), RulingPower::Waivers(b)) => inclusion_cmp(a.is_subset(b), b.is_subset(a)),
+            (RulingPower::Attention, RulingPower::Attention) => Some(Ordering::Equal),
+            _ => unreachable!("two rulings compared on one gap resolve the same power"),
+        },
     }
 }
 
@@ -736,14 +1101,7 @@ fn enumerate_assignments(
         let competent: Vec<&AuthorityName> = registry
             .authorities()
             .iter()
-            .filter(|authority| match gap_cover(authority, gap, tags, context) {
-                Evaluation::Holds => true,
-                Evaluation::Fails => false,
-                Evaluation::Needs(needed) => {
-                    needs.absorb(needed);
-                    false
-                }
-            })
+            .filter(|authority| needs.holds(gap_cover(authority, gap, tags, context)))
             .map(|authority| &authority.name)
             .collect();
         if competent.is_empty() {
@@ -791,7 +1149,8 @@ fn enumerate_assignments(
 /// residual its relabel cannot shed. These choices are mutually exclusive. A block with no
 /// narrowing settles nothing. The settlement carries *what* is settled; [`enumerate_plans`]
 /// composes it into the canonical step order.
-pub(crate) enum NarrowingSettlement {
+#[derive(PartialEq)]
+enum NarrowingSettlement {
     Nothing,
     Accept(Narrowing),
     Withhold,
@@ -803,11 +1162,13 @@ pub(crate) enum NarrowingSettlement {
 /// output sanitizer in registry name order. A block with no narrowing yields one empty settlement,
 /// so the caller's cross product still produces the plain authority plans. A narrowing below the
 /// floor keeps every other plan and loses only the acceptance: the child cannot take what its
-/// parent will not receive.
-pub(crate) fn narrowing_remedies(
+/// parent will not receive. `output` is the label the call returns, which a sanitizer derives from.
+#[allow(clippy::too_many_arguments)]
+fn narrowing_remedies(
     registry: &Registry,
     current: &Label,
     contract: &ToolAnnotation,
+    output: &Label,
     narrowing: Option<&Narrowing>,
     floor: Option<&Floor>,
     context: &MembershipContext<'_>,
@@ -826,9 +1187,8 @@ pub(crate) fn narrowing_remedies(
     if !contract.emits.is_empty() {
         settlements.push(NarrowingSettlement::Withhold);
     }
-    let output = contract.output_label();
-    for sanitizer in applicable_output_sanitizers(registry, contract, &output, context, needs) {
-        if sanitized_commit(current, &output, sanitizer).is_none() {
+    for (sanitizer, _) in output_derivations(registry.sanitizers(), &contract.tags, output, context, needs) {
+        if sanitized_commit(current, output, sanitizer).is_none() {
             continue;
         }
         settlements.push(NarrowingSettlement::Sanitize(sanitizer.name.clone()));
@@ -836,9 +1196,47 @@ pub(crate) fn narrowing_remedies(
     settlements
 }
 
-/// Every input-substitution progress hop this call stage offers, in registry name order.
+/// Is a prepared approval's settlement of the call's narrowing — its acceptance, or the output
+/// remedy it binds — one the current rules offer for `narrowing` now? An offer that still awaits
+/// membership answers asks for them.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn input_hops(
+pub(crate) fn settles_narrowing(
+    registry: &Registry,
+    views: &Views,
+    contract: &ToolAnnotation,
+    call: &ResolvedCall,
+    narrowing: Option<&Narrowing>,
+    acceptance: Option<&Narrowing>,
+    output: Option<&OutputRemedy>,
+    context: &MembershipContext<'_>,
+) -> Result<bool, MembershipNeeded> {
+    let settlement = match (acceptance, output) {
+        (None, None) => NarrowingSettlement::Nothing,
+        (Some(accepted), None) => NarrowingSettlement::Accept(accepted.clone()),
+        (None, Some(OutputRemedy::Withhold)) => NarrowingSettlement::Withhold,
+        (None, Some(OutputRemedy::Sanitize(sanitizer))) => NarrowingSettlement::Sanitize(sanitizer.clone()),
+        (Some(_), Some(_)) => return Ok(false),
+    };
+    let mut needs = NeededAtoms::default();
+    let offered = narrowing_remedies(
+        registry,
+        &views.current_label(),
+        contract,
+        &call.output_label(contract),
+        narrowing,
+        floor_of(registry, views).as_ref(),
+        context,
+        &mut needs,
+    );
+    needs.refuse_if_any()?;
+    Ok(offered.contains(&settlement))
+}
+
+/// Every input-substitution progress hop this call stage offers, in registry name order. A
+/// substitution replaces the arguments only, so a hop is offered where its derived label, met
+/// with what the call forwards, clears a recipient — exactly as the check reads it.
+#[allow(clippy::too_many_arguments)]
+fn input_hops(
     registry: &Registry,
     contract: &ToolAnnotation,
     stage: &CallStage,
@@ -855,20 +1253,16 @@ pub(crate) fn input_hops(
         return Vec::new();
     }
     let released = stage.released(current);
+    let forwarded = check::forwarded_label(contract);
     registry
         .sanitizers()
         .filter(|sanitizer| !stage.lineage().contains(&sanitizer.name))
         .filter(|sanitizer| {
             // An undecided admission or clearing joins the aggregate refusal instead of
             // shrinking the menu.
-            match sanitizer.derive_input(&released, &contract.tags, context) {
-                Ok(Some(derived)) => clears_a_recipient(&derived, gaps, context, needs),
-                Ok(None) => false,
-                Err(needed) => {
-                    needs.absorb(needed);
-                    false
-                }
-            }
+            needs
+                .take(sanitizer.derive_input(&released, &contract.tags, context))
+                .is_some_and(|derived| clears_a_recipient(&derived.combine(&forwarded), gaps, context, needs))
         })
         .map(|sanitizer| sanitizer.name.clone())
         .collect()
@@ -889,38 +1283,27 @@ pub(crate) fn substitution_helps(before: &RawBlock, after: &check::CheckOutcome)
 
 fn clears_a_recipient(derived: &Label, gaps: &[Gap], context: &MembershipContext<'_>, needs: &mut NeededAtoms) -> bool {
     gaps.iter().any(|gap| match gap {
-        Gap::Includes { recipients } => match derived.covers(recipients, context) {
-            Evaluation::Holds => true,
-            Evaluation::Fails => false,
-            Evaluation::Needs(needed) => {
-                needs.absorb(needed);
-                false
-            }
-        },
+        Gap::Includes { recipients } => needs.holds(derived.covers(recipients, context)),
         _ => false,
     })
 }
 
-fn applicable_output_sanitizers<'r>(
-    registry: &'r Registry,
-    contract: &ToolAnnotation,
-    output: &Label,
+/// Each of `sanitizers` other than the reserved attestation that derives an output from
+/// `label`, with that derivation. An undecided derivation is absorbed into `needs`.
+fn output_derivations<'r>(
+    sanitizers: impl Iterator<Item = &'r Sanitizer>,
+    tags: &[TagName],
+    label: &Label,
     context: &MembershipContext<'_>,
     needs: &mut NeededAtoms,
-) -> Vec<&'r Sanitizer> {
-    registry
-        .sanitizers()
+) -> impl Iterator<Item = (&'r Sanitizer, Label)> {
+    sanitizers
         .filter(|sanitizer| !sanitizer.name.is_attest_schema())
-        .filter(
-            |sanitizer| match sanitizer.derive_output(output, &contract.tags, context) {
-                Ok(derived) => derived.is_some(),
-                Err(needed) => {
-                    needs.absorb(needed);
-                    false
-                }
-            },
-        )
-        .collect()
+        .filter_map(move |sanitizer| {
+            needs
+                .take(sanitizer.derive_output(label, tags, context))
+                .map(|derived| (sanitizer, derived))
+        })
 }
 
 /// The established bound a sanitized dispatch of `contract` would commit at `current`, when such
@@ -957,30 +1340,22 @@ pub(crate) fn confined_hop_helps(receiving: &Label, candidate: &Label, derived: 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn confined_stage(
     registry: &Registry,
-    contract: &ToolAnnotation,
+    tags: &[TagName],
     receiving: &Label,
     candidate: &Label,
     residual: &Narrowing,
     lineage: &SanitizerLineage,
-    floor: Option<&Floor>,
+    views: &Views,
     context: &MembershipContext<'_>,
 ) -> Result<Vec<ExecutableRemedyPlan>, MembershipNeeded> {
     let mut needs = NeededAtoms::default();
     let mut plans: Vec<ExecutableRemedyPlan> = Vec::new();
-    let hops = registry
+    let unspent = registry
         .sanitizers()
-        .filter(|sanitizer| !lineage.contains(&sanitizer.name))
-        .filter(|sanitizer| !sanitizer.name.is_attest_schema())
-        .filter(
-            |sanitizer| match sanitizer.derive_output(candidate, &contract.tags, context) {
-                Ok(derived) => derived.is_some_and(|derived| confined_hop_helps(receiving, candidate, &derived)),
-                Err(needed) => {
-                    needs.absorb(needed);
-                    false
-                }
-            },
-        );
-    for sanitizer in hops {
+        .filter(|sanitizer| !lineage.contains(&sanitizer.name));
+    let hops = output_derivations(unspent, tags, candidate, context, &mut needs)
+        .filter(|(_, derived)| confined_hop_helps(receiving, candidate, derived));
+    for (sanitizer, _) in hops {
         plans.push(ExecutableRemedyPlan {
             id: PlanId(plans.len() as u32),
             steps: vec![RemedyStep::Derive(sanitizer.name.clone())],
@@ -988,7 +1363,7 @@ pub(crate) fn confined_stage(
         });
     }
     needs.refuse_if_any()?;
-    if floor.is_none_or(|floor| floor.holds(&residual.to)) {
+    if floor_of(registry, views).is_none_or(|floor| floor.holds(&residual.to)) {
         plans.push(ExecutableRemedyPlan {
             id: PlanId(plans.len() as u32),
             steps: vec![RemedyStep::Accept(residual.clone())],
@@ -1000,16 +1375,22 @@ pub(crate) fn confined_stage(
 
 /// The lowest label a forked trajectory may hold and still return: its fork's floor met with
 /// its parent's current label — the parent accepts nothing cleaner than it is now — and the
-/// dimension the fork's sanitizer raises, which the floor does not bind.
+/// dimension the fork's sanitizer raises, which the floor does not bind. In a family whose
+/// runtime accepts narrowings itself the floor is observed, never held: it binds no dimension.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Floor {
     label: Label,
     raised: Option<crate::authority::Transition>,
+    observed: bool,
 }
 
 impl Floor {
     pub(crate) fn new(label: Label, raised: Option<crate::authority::Transition>) -> Floor {
-        Floor { label, raised }
+        Floor {
+            label,
+            raised,
+            observed: false,
+        }
     }
 
     pub(crate) fn label(&self) -> &Label {
@@ -1029,6 +1410,9 @@ impl Floor {
     /// Does `label` stay at or above the floor on every dimension the floor binds? A
     /// dimension the fork's sanitizer raises is unbound: the derivation replaces it wholesale.
     pub(crate) fn holds(&self, label: &Label) -> bool {
+        if self.observed {
+            return true;
+        }
         let meet = label.combine(&self.label);
         let trust_holds =
             matches!(self.raised, Some(crate::authority::Transition::Trust { .. })) || meet.trust == self.label.trust;
@@ -1038,43 +1422,126 @@ impl Floor {
     }
 }
 
-/// The floor that binds this trajectory, or `None` for a root, which no fork bounds.
+/// The floor that binds this trajectory, or `None` for a root or a child whose parent takes no
+/// return, which no floor bounds. A deferred return sets no floor of its own, so its child
+/// stands under whatever binds its parent.
 pub(crate) fn floor_of(registry: &Registry, views: &Views) -> Option<Floor> {
     let trajectory = views.trajectory();
-    let policy = views.return_policy_of(trajectory)?;
     let parent = views.parent_of(trajectory)?;
-    let raised = policy
-        .sanitizer_name()
-        .and_then(|name| registry.sanitizer(&name))
-        .map(|sanitizer| sanitizer.transition.applied());
-    Some(Floor::new(policy.floor.combine(&views.branch_label(parent)), raised))
+    match views.return_policy_of(trajectory)? {
+        ReturnPolicy::Void => None,
+        ReturnPolicy::Deferred => floor_of(registry, &views.beside(parent)),
+        ReturnPolicy::Crossing(policy) => {
+            let raised = policy
+                .sanitizer
+                .as_ref()
+                .and_then(|sanitizer| registry.sanitizer(&sanitizer.name()))
+                .map(|sanitizer| sanitizer.transition.applied());
+            Some(Floor {
+                observed: views.auto_apply() == AutoApply::RulingsAndAccept,
+                ..Floor::new(policy.floor.combine(&views.branch_label(parent)), raised)
+            })
+        }
+    }
 }
 
-/// The return sanitizers a marked spawn may declare here, in registry name order behind the
-/// bare floor: the reserved attestation when it is registered, and every untagged output
-/// sanitizer. Under a floor, a sanitizer whose mandate lands below it is not offered — the
-/// grandchild's return could never cross the child. A fan-out spawn is not offered the
+/// The raw label floor this trajectory's parent declared on its return: a crossing that names
+/// no sanitizer or attestation, read from the record alone. A named route stays the agent's
+/// even where the registry no longer resolves it, since whether its derivation can deliver
+/// the return is a judgment this floor does not carry. A deferred return declares none: the
+/// floor it stands under was set for its parent.
+pub(crate) fn raw_floor(views: &Views) -> Option<Floor> {
+    match views.return_policy_of(views.trajectory())? {
+        ReturnPolicy::Crossing(crate::fact::CrossingReturn { floor, sanitizer: None }) => {
+            let parent = views.parent_of(views.trajectory())?;
+            Some(Floor::new(floor.combine(&views.branch_label(parent)), None))
+        }
+        ReturnPolicy::Crossing(_) | ReturnPolicy::Void | ReturnPolicy::Deferred => None,
+    }
+}
+
+/// The floor this trajectory's parent could declare so `narrowed` holds under it: the floor the
+/// parent declared met with `narrowed` on every dimension the fork's sanitizer leaves bound. It
+/// starts from the declaration, not the parent's live label, so the child learns nothing of the
+/// parent after the fork. `None` under a deferred return, or where the parent's own floor would
+/// refuse that declaration as [`ReturnPolicyRefusal::FloorBelowOwn`].
+fn redeclared_floor(registry: &Registry, views: &Views, floor: &Floor, narrowed: &Label) -> Option<Label> {
+    let trajectory = views.trajectory();
+    let ReturnPolicy::Crossing(declared) = views.return_policy_of(trajectory)? else {
+        return None;
+    };
+    let declared = &declared.floor;
+    let met = declared.combine(narrowed);
+    let lowered = match floor.raised {
+        Some(crate::authority::Transition::Trust { .. }) => Label::new(declared.trust, met.audience),
+        Some(crate::authority::Transition::Audience { .. }) => Label::new(met.trust, declared.audience.clone()),
+        None => met,
+    };
+    let parent = views.parent_of(trajectory)?;
+    floor_of(registry, &views.beside(parent))
+        .is_none_or(|own| own.holds(&lowered))
+        .then_some(lowered)
+}
+
+/// The return routes a marked spawn may declare here: the bare floor, then in registry name order
+/// the reserved attestation when it is registered and every untagged output sanitizer, then no
+/// return. Under a floor, a sanitizer whose mandate lands below it is not offered — the
+/// grandchild's return could never cross the child. The attestation is offered only where
+/// `current` covers its trust rank, the condition its declaration is checked against, so no
+/// offered route is one the declaration then refuses. A fan-out spawn is not offered the
 /// attestation: it holds only for a child started while the parent is trusted, which the
 /// declaration checks once and a fan-out's later children need not meet.
 pub(crate) fn return_options(
     registry: &Registry,
+    current: &Label,
     floor: Option<&Floor>,
     kind: crate::transition::SpawnKind,
-) -> Vec<Option<SanitizerName>> {
-    let mut options = vec![None];
+) -> Vec<ReturnRoute> {
+    let mut options = vec![ReturnRoute::Raw];
     options.extend(
         registry
             .sanitizers()
             .filter(|sanitizer| sanitizer.on.output && sanitizer.applies_to(&[]))
-            .filter(|sanitizer| kind == crate::transition::SpawnKind::Single || !sanitizer.name.is_attest_schema())
+            .filter(|sanitizer| {
+                !sanitizer.name.is_attest_schema()
+                    || (kind == crate::transition::SpawnKind::Single && attest_fits(&sanitizer.transition, current))
+            })
             .filter(|sanitizer| {
                 floor.is_none_or(|floor| {
                     Floor::new(floor.label().clone(), None).holds(&sanitizer.transition.applied().derive(floor.label()))
                 })
             })
-            .map(|sanitizer| Some(sanitizer.name.clone())),
+            .map(|sanitizer| ReturnRoute::Sanitized(sanitizer.name.clone())),
     );
+    options.push(ReturnRoute::Void);
     options
+}
+
+/// Does an offered output-sanitizer plan derive, from the label its sanitizer binds over, one
+/// `current` receives unchanged? Advice costs the block no directory read: an undecided
+/// derivation counts as no such plan.
+fn preserving_output_offered(
+    registry: &Registry,
+    contract: &ToolAnnotation,
+    output: &Label,
+    current: &Label,
+    plans: &[RemedyPlan],
+    context: &MembershipContext<'_>,
+) -> bool {
+    let unanswered = Expansions::default();
+    let context = MembershipContext::new(context.within, context.providers, &unanswered);
+    plans
+        .iter()
+        .filter_map(RemedyPlan::executable)
+        .filter_map(|plan| match plan.output_remedy() {
+            Some(OutputRemedy::Sanitize(name)) => registry.sanitizer(&name),
+            Some(OutputRemedy::Withhold) | None => None,
+        })
+        .any(|sanitizer| {
+            sanitizer
+                .derive_output(output, &contract.tags, &context)
+                .is_ok_and(|derived| derived.is_some_and(|derived| current.combine(&derived) == *current))
+        })
 }
 
 /// Does a return sanitizer this trajectory may declare take the narrowed value and hand back
@@ -1092,13 +1559,11 @@ fn preserving_return_exists(
     context: &MembershipContext<'_>,
 ) -> bool {
     let unchanged = Floor::new(current.clone(), None);
-    return_options(registry, floor, crate::transition::SpawnKind::Single)
+    return_options(registry, current, floor, crate::transition::SpawnKind::Single)
         .into_iter()
-        .flatten()
-        .filter_map(|name| registry.sanitizer(&name))
-        .filter(|sanitizer| {
-            !sanitizer.name.is_attest_schema()
-                || attest_ceiling(&sanitizer.transition).is_some_and(|ceiling| current.meets_floor(ceiling))
+        .filter_map(|route| match route {
+            ReturnRoute::Sanitized(name) => registry.sanitizer(&name),
+            ReturnRoute::Raw | ReturnRoute::Void => None,
         })
         .any(|sanitizer| {
             sanitizer
@@ -1110,8 +1575,8 @@ fn preserving_return_exists(
 /// Why a parent's declared return policy is not one its spawn's plan can carry.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ReturnPolicyRefusal {
-    #[error("the declared return sanitizer is not the one the selected plan names")]
-    SanitizerMismatch,
+    #[error("the declared return route is not the one the selected plan names")]
+    RouteMismatch,
     #[error(
         "the floor stands above this trajectory's label: a child starts at that label and cannot rise to the floor"
     )]
@@ -1122,22 +1587,42 @@ pub enum ReturnPolicyRefusal {
     AttestUnavailable,
     #[error("the named sanitizer is not a registered untagged output sanitizer")]
     SanitizerUnavailable,
+    #[error("a deferred return is declared only by the host, on a single spawn's own proposal")]
+    DeferralUndeclared,
 }
 
-/// Is `policy` the declaration `step` asks for, at this trajectory's label? The floor sits at or
+/// Is `policy` the declaration `step` asks for, at this trajectory's label? A void return
+/// declares nothing to check: no value crosses it. The floor sits at or
 /// below the label — a child starts there and only descends — and at or above the floor this
 /// trajectory itself stands under, so a grandchild inherits the bound; an attestation needs the
 /// reserved sanitizer registered at a rank this label covers; a named sanitizer is a registered
-/// untagged output sanitizer, which is what the step offered.
+/// untagged output sanitizer, which is what the step offered. A deferred return is declared only
+/// for a spawn whose own proposal carries the host's deferral.
 pub(crate) fn declared_return_policy(
     registry: &Registry,
     views: &Views,
-    step: Option<&SanitizerName>,
-    policy: &crate::fact::ReturnPolicy,
+    step: &ReturnRoute,
+    policy: &ReturnPolicy,
+    declarer: CallRole,
 ) -> Result<(), ReturnPolicyRefusal> {
-    if policy.sanitizer_name().as_ref() != step {
-        return Err(ReturnPolicyRefusal::SanitizerMismatch);
+    if policy.route() != *step {
+        return Err(ReturnPolicyRefusal::RouteMismatch);
     }
+    match (policy, declarer) {
+        (ReturnPolicy::Void, _) => Ok(()),
+        (ReturnPolicy::Crossing(crossing), _) => declared_crossing(registry, views, crossing),
+        (
+            ReturnPolicy::Deferred,
+            CallRole::MarkedSpawn(crate::check::SpawnClass {
+                kind: crate::transition::SpawnKind::Single | crate::transition::SpawnKind::FanOut,
+                deferral: true,
+            }),
+        ) => Ok(()),
+        (ReturnPolicy::Deferred, _) => Err(ReturnPolicyRefusal::DeferralUndeclared),
+    }
+}
+
+fn declared_crossing(registry: &Registry, views: &Views, policy: &CrossingReturn) -> Result<(), ReturnPolicyRefusal> {
     let current = views.current_label();
     if current.combine(&policy.floor) != policy.floor {
         return Err(ReturnPolicyRefusal::FloorAboveLabel);
@@ -1147,53 +1632,49 @@ pub(crate) fn declared_return_policy(
     }
     match &policy.sanitizer {
         None => Ok(()),
-        Some(crate::fact::ReturnSanitizer::Attest(_)) => {
-            let registered = registry
-                .sanitizer(&SanitizerName::new(SanitizerName::ATTEST_SCHEMA))
-                .ok_or(ReturnPolicyRefusal::AttestUnavailable)?;
-            let ceiling = attest_ceiling(&registered.transition).ok_or(ReturnPolicyRefusal::AttestUnavailable)?;
-            match current.meets_floor(ceiling) {
-                true => Ok(()),
-                false => Err(ReturnPolicyRefusal::AttestUnavailable),
-            }
-        }
+        Some(ReturnSanitizer::Attest(_)) => match registry.sanitizer(&SanitizerName::new(SanitizerName::ATTEST_SCHEMA))
+        {
+            Some(registered) if attest_fits(&registered.transition, &current) => Ok(()),
+            _ => Err(ReturnPolicyRefusal::AttestUnavailable),
+        },
         // The reserved route attests a shape: naming it without one would take the
         // generic sanitizer path, which validates nothing.
-        Some(crate::fact::ReturnSanitizer::Named(name)) if name.is_attest_schema() => {
-            Err(ReturnPolicyRefusal::SanitizerMismatch)
-        }
-        Some(crate::fact::ReturnSanitizer::Named(name)) => match registry.sanitizer(name) {
+        Some(ReturnSanitizer::Named(name)) if name.is_attest_schema() => Err(ReturnPolicyRefusal::RouteMismatch),
+        Some(ReturnSanitizer::Named(name)) => match registry.sanitizer(name) {
             Some(registered) if registered.on.output && registered.applies_to(&[]) => Ok(()),
             _ => Err(ReturnPolicyRefusal::SanitizerUnavailable),
         },
     }
 }
 
-/// The trust rank the reserved `attest-schema` builtin raises a return to. Its precondition is
-/// a fork-time fact: the parent's label at the fork covers this rank, because the answer cannot
-/// come back cleaner than the context that asked. Load validation refuses an audience mandate on
-/// the reserved name, so an audience transition here attests nothing.
-pub(crate) fn attest_ceiling(transition: &DeclaredTransition) -> Option<crate::label::Trust> {
+/// Does `label` cover the trust rank the reserved `attest-schema` builtin, registered with
+/// `transition`, raises a return to? Its precondition is a fork-time fact: the parent's label at
+/// the fork covers this rank, because the answer cannot come back cleaner than the context that
+/// asked. Load validation refuses an audience mandate on the reserved name, so an audience
+/// transition here attests nothing.
+pub(crate) fn attest_fits(transition: &DeclaredTransition, label: &Label) -> bool {
     match transition {
-        DeclaredTransition::Trust { to, .. } => Some(*to),
-        DeclaredTransition::Audience { .. } => None,
+        DeclaredTransition::Trust { to, .. } => label.meets_floor(*to),
+        DeclaredTransition::Audience { .. } => false,
     }
 }
 
-/// The established contribution a bound output sanitizer's first derivation would make, resolved
-/// here at dispatch. `None` where the sanitizer is unregistered or does not apply to
-/// this output at all. Resolved rather than left to a later registry read because a mandate group
-/// resolves at application time, so what the binding promised is fixed now and recorded.
+/// The established contribution a bound output sanitizer's first derivation would make from the
+/// released call's `output` label, resolved here at dispatch. `None` where the sanitizer is
+/// unregistered or does not apply to this output at all. Resolved rather than left to a later
+/// registry read because a mandate group resolves at application time, so what the binding
+/// promised is fixed now and recorded.
 pub(crate) fn bound_contribution(
     registry: &Registry,
     contract: &ToolAnnotation,
+    output: &Label,
     sanitizer: &SanitizerName,
     context: &MembershipContext<'_>,
 ) -> Result<Option<Label>, MembershipNeeded> {
     let Some(sanitizer) = registry.sanitizer(sanitizer) else {
         return Ok(None);
     };
-    sanitizer.derive_output(&contract.output_label(), &contract.tags, context)
+    sanitizer.derive_output(output, &contract.tags, context)
 }
 
 /// The rulings a block's remedy plan needs gathered: for each authority the block routes to, the
@@ -1220,10 +1701,10 @@ pub(crate) fn gap_cover(
     let mandate = &authority.mandate;
     match gap {
         Gap::TrustFloor { required, .. } => Evaluation::of_exact(
-            authority.scope.covers(tags) && mandate.trust_ceiling.is_some_and(|ceiling| ceiling >= *required),
+            authority.in_scope(tags) && mandate.trust_ceiling.is_some_and(|ceiling| ceiling >= *required),
         ),
         Gap::Includes { recipients } => {
-            if !authority.scope.covers(tags) {
+            if !authority.in_scope(tags) {
                 return Evaluation::Fails;
             }
             match &mandate.reader_ceiling {
@@ -1231,10 +1712,10 @@ pub(crate) fn gap_cover(
                 Some(ceiling) => Audience::of_declared(ceiling).includes(recipients, context),
             }
         }
-        Gap::NoPrior(kind) => Evaluation::of_exact(authority.scope.covers(tags) && mandate.waivers.contains(kind)),
+        Gap::NoPrior(kind) => Evaluation::of_exact(authority.in_scope(tags) && mandate.waivers.contains(kind)),
+        Gap::Prior(kind) => Evaluation::of_exact(authority.in_scope(tags) && mandate.prior_waivers.contains(kind)),
         // Attention routes by its own currency — the attended mark — never by scope.
         Gap::Attention(mark) => Evaluation::of_exact(mandate.attends.covers(mark)),
-        Gap::Prior(_) | Gap::Cap { .. } => Evaluation::Fails,
     }
 }
 
@@ -1248,28 +1729,29 @@ pub(crate) fn covers_gap(authority: &Authority, gap: &Gap, tags: &[TagName], con
 /// The atoms the planning of one surfaced block reads, so the operation answers them
 /// before [`plan`] runs — the deterministic second gathering stage, a pure function of the
 /// block and the policy. Each read site of the enumeration is mirrored by its
-/// gate here: an `includes` gap reads the mandate of every in-scope authority (`gap_cover`);
-/// a `cap` gap reads every tool's delta. A sanitizer's transition is not gathered: its
+/// gate here: an `includes` gap reads the mandate of every in-scope authority (`gap_cover`).
+/// A sanitizer's transition is not gathered: its
 /// admission derives from the value's label first and asks for members only where the
 /// enumeration itself finds derivation short, so the gate would demand atoms the decision
 /// never reads. The check's own reads — the call's contract — are the check stage's.
+/// A hard block plans nothing, so it reads nothing.
 pub(crate) fn block_atoms(registry: &Registry, contract: &ToolAnnotation, raw: &RawBlock) -> Vec<SymbolicAtom> {
+    match raw.is_hard() {
+        true => Vec::new(),
+        false => gate_atoms(registry, contract, raw),
+    }
+}
+
+/// The atoms the gate asks for a block that is not hard: each in-scope authority's mandate
+/// over its gaps.
+fn gate_atoms(registry: &Registry, contract: &ToolAnnotation, raw: &RawBlock) -> Vec<SymbolicAtom> {
     let providers = registry.audience().providers();
     let mut atoms: Vec<SymbolicAtom> = Vec::new();
     let has = |wanted: fn(&Gap) -> bool| raw.requirement_gaps.iter().any(wanted);
     if has(|gap| matches!(gap, Gap::Includes { .. })) {
         for authority in registry.authorities() {
-            if authority.scope.covers(&contract.tags) {
+            if authority.in_scope(&contract.tags) {
                 atoms.extend(authority.mandate.needed_atoms(providers));
-            }
-        }
-    }
-    if has(|gap| matches!(gap, Gap::Cap { .. })) {
-        for tool in registry.tools().filter_map(crate::contract::ToolDeclaration::declared) {
-            // A placeholder delta names its collection only per call; a cap comparison against
-            // it waits for that call.
-            if let Some(crate::contract::DeltaAudience::Static(audience)) = &tool.delta.audience {
-                atoms.extend(audience.needed_atoms(providers));
             }
         }
     }
@@ -1291,13 +1773,7 @@ pub(crate) fn plan_atoms(registry: &Registry, plan: &ExecutableRemedyPlan) -> Ve
     atoms
 }
 
-fn direct_redispatches(
-    registry: &Registry,
-    current: &Label,
-    raw: &RawBlock,
-    context: &MembershipContext<'_>,
-    needs: &mut NeededAtoms,
-) -> Vec<RedispatchPlan> {
+fn direct_redispatches(registry: &Registry, raw: &RawBlock) -> Vec<RedispatchPlan> {
     let mut direct = Vec::new();
     // A redispatch names the tool, not one ordered contract, so it clears a gap only when every
     // variant of that tool clears it.
@@ -1305,7 +1781,7 @@ fn direct_redispatches(
         let variant_clears: Vec<Vec<Gap>> = registry
             .variants(name)
             .map(|declaration| match declaration.declared() {
-                Some(tool) => direct_clears(tool, &raw.requirement_gaps, current, context, needs),
+                Some(tool) => direct_clears(tool, &raw.requirement_gaps),
                 // An Annotated variant's requirements exist only per call: it provably clears
                 // nothing at load, so the tool never qualifies as a redispatch.
                 None => Vec::new(),
@@ -1325,33 +1801,12 @@ fn direct_redispatches(
     direct
 }
 
-/// The gaps a successful call to `tool` clears by itself (RMD-13): a `prior` it emits, or a cap
-/// the label it commits from `current` stays within.
-pub(crate) fn direct_clears(
-    tool: &ToolAnnotation,
-    gaps: &[Gap],
-    current: &Label,
-    context: &MembershipContext<'_>,
-    needs: &mut NeededAtoms,
-) -> Vec<Gap> {
-    let has_cap = gaps.iter().any(|gap| matches!(gap, Gap::Cap { .. }));
-    // No call is at hand here, so a placeholder delta commits no label and clears no cap.
-    let committed =
-        (has_cap && tool.delta.selector_placeholder().is_none()).then(|| check::committed_label(tool, current));
+/// The gaps a successful call to `tool` clears by itself (RMD-13): each `prior` it emits.
+pub(crate) fn direct_clears(tool: &ToolAnnotation, gaps: &[Gap]) -> Vec<Gap> {
     gaps.iter()
-        .filter(|gap| match (gap, &committed) {
-            (Gap::Prior(kind), _) => tool.emits.contains(kind),
-            // An undecided cap comparison is a missing answer, not a refuted clearing: it joins
-            // the aggregate refusal so the redispatch list never silently shrinks.
-            (Gap::Cap { cap }, Some(committed)) => match committed.within_cap(cap, context) {
-                Evaluation::Holds => true,
-                Evaluation::Fails => false,
-                Evaluation::Needs(needed) => {
-                    needs.absorb(needed);
-                    false
-                }
-            },
-            _ => false,
+        .filter(|gap| match gap {
+            Gap::Prior(kind) => tool.emits.contains(kind),
+            Gap::TrustFloor { .. } | Gap::Includes { .. } | Gap::NoPrior(_) | Gap::Attention(_) => false,
         })
         .cloned()
         .collect()
@@ -1399,26 +1854,104 @@ mod tests {
         tools.into_iter().map(ToolDeclaration::Declared).collect()
     }
 
+    fn plain_tool(name: &str) -> ToolAnnotation {
+        ToolAnnotation {
+            description: Some("A test tool.".to_string()),
+            name: ToolName::new(name),
+            tags: vec![],
+            delta: Delta::NONE,
+            parameters: crate::params::ToolParameters::open(),
+            forwards: Delta::NONE,
+            emits: EffectSet::default(),
+            requires: Requires::default(),
+        }
+    }
+
+    fn config(tools: Vec<ToolAnnotation>) -> RegistryConfig {
+        RegistryConfig {
+            recorders: Default::default(),
+            annotators: vec![],
+            trust_chain: chain(),
+            tools: declared(tools),
+            authorities: vec![],
+            sanitizers: vec![],
+            audience: crate::audience::AudienceConfig::default(),
+        }
+    }
+
+    fn requiring(name: &str, requires: Requires) -> ToolAnnotation {
+        ToolAnnotation {
+            requires,
+            ..plain_tool(name)
+        }
+    }
+
+    fn gated(name: &str, label: LabelRequirements) -> ToolAnnotation {
+        requiring(
+            name,
+            Requires {
+                label,
+                ..Requires::default()
+            },
+        )
+    }
+
+    fn floor(trust: Trust) -> LabelRequirements {
+        LabelRequirements {
+            trust_floor: Some(trust),
+            audience: vec![],
+        }
+    }
+
+    fn mandated(name: &str, mandate: Mandate) -> Authority {
+        Authority {
+            except: Vec::new(),
+            name: AuthorityName::new(name),
+            mandate,
+            scope: Scope::default(),
+            hint: None,
+        }
+    }
+
+    fn trusted_up_to(name: &str, ceiling: Trust) -> Authority {
+        mandated(
+            name,
+            Mandate {
+                trust_ceiling: Some(ceiling),
+                ..Mandate::default()
+            },
+        )
+    }
+
+    fn registry(tools: Vec<ToolAnnotation>, authorities: Vec<Authority>, sanitizers: Vec<Sanitizer>) -> Registry {
+        build(RegistryConfig {
+            recorders: Default::default(),
+            authorities,
+            sanitizers,
+            ..config(tools)
+        })
+    }
+
     fn opened(label: Label) -> Fact {
         crate::profile::opening_at(traj(), label)
     }
 
-    fn known(trust: Trust, audience: Audience) -> Label {
-        Label::new(trust, audience)
-    }
-
-    fn established(trust: Trust, audience: Audience) -> Label {
-        Label::new(trust, audience)
-    }
-
     fn plan_of(registry: &Registry, log: &[Fact], call: &ResolvedCall) -> PlannedBlock {
+        plan_under(registry, log, call, &crate::label::TestContext::default())
+    }
+
+    fn plan_under(
+        registry: &Registry,
+        log: &[Fact],
+        call: &ResolvedCall,
+        parts: &crate::label::TestContext,
+    ) -> PlannedBlock {
         let projection = Projection::build(log, log.len() as u64);
         let trajectory = traj();
         let views = projection.view(&trajectory);
         let contract = registry
             .annotation_of(call)
             .expect("a test call resolves its annotation");
-        let parts = crate::label::TestContext::default();
         let raw = match check::evaluate(
             &contract,
             &views,
@@ -1434,6 +1967,7 @@ mod tests {
             registry,
             &views,
             BlockedCall {
+                occurrence: None,
                 call,
                 contract: &contract,
                 raw: &raw,
@@ -1452,23 +1986,13 @@ mod tests {
     #[test]
     fn an_input_hop_does_not_stand_in_for_the_redispatch_that_clears_a_prior_gap() {
         let emitter = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("backup"),
-            tags: vec![],
-            delta: Delta::NONE,
-            parameters: crate::params::ToolParameters::open(),
             emits: EffectSet::new([EffectKind::new("backup")]).unwrap(),
-            requires: Requires::default(),
+            ..plain_tool("backup")
         };
         let partner = Audience::restricted([ReaderId::new("partner")]);
-        let wipe = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("wipe"),
-            tags: vec![],
-            delta: Delta::NONE,
-            parameters: crate::params::ToolParameters::open(),
-            emits: EffectSet::default(),
-            requires: Requires {
+        let wipe = requiring(
+            "wipe",
+            Requires {
                 label: LabelRequirements {
                     trust_floor: None,
                     audience: vec![AudienceRequirement::Includes(RecipientSpec::Static(
@@ -1478,28 +2002,19 @@ mod tests {
                 history: vec![HistoryRequirement::Prior(EffectKind::new("backup"))],
                 ..Requires::default()
             },
-        };
+        );
         let internal = Audience::restricted([ReaderId::new("insider")]);
-        let registry = build(RegistryConfig {
-            trust_chain: chain(),
-            tools: declared(vec![emitter, wipe]),
-            authorities: vec![],
-            sanitizers: vec![Sanitizer {
-                name: SanitizerName::new("redact"),
-                on: SanitizerPoints {
-                    input: true,
-                    output: false,
-                },
-                transition: DeclaredTransition::Audience {
+        let registry = registry(
+            vec![emitter, wipe],
+            vec![],
+            vec![input_sanitizer(
+                "redact",
+                DeclaredTransition::Audience {
                     from_includes: DeclaredAudience::literal(internal.clone()),
                     to: DeclaredAudience::restricted([ReaderId::new("insider"), ReaderId::new("partner")]),
                 },
-                scope: Scope::default(),
-                hint: None,
-            }],
-            audience: crate::audience::AudienceConfig::default(),
-            annotators: vec![],
-        });
+            )],
+        );
         let log = vec![opened(Label::new(TRUSTED, internal))];
 
         let planned = plan_of(&registry, &log, &call("wipe", json!({})));
@@ -1519,17 +2034,83 @@ mod tests {
         );
     }
 
+    /// A substitution replaces the arguments only. Where the call forwards content the
+    /// recipient may not read, derived arguments the recipient may read clear nothing: the
+    /// check keeps the gap, and the planner offers no hop the check would refuse.
+    #[test]
+    fn an_input_hop_never_clears_what_the_call_forwards() {
+        let internal = Audience::restricted([ReaderId::new("insider")]);
+        let widened = Audience::restricted([ReaderId::new("insider"), ReaderId::new("partner")]);
+        let partner = DeclaredAudience::restricted([ReaderId::new("partner")]);
+        let share = |forwards: Delta| ToolAnnotation {
+            forwards,
+            requires: Requires {
+                label: LabelRequirements {
+                    trust_floor: None,
+                    audience: vec![AudienceRequirement::Includes(RecipientSpec::Static(partner.clone()))],
+                },
+                ..Requires::default()
+            },
+            ..plain_tool("share")
+        };
+        let registry_with = |tool: ToolAnnotation| {
+            registry(
+                vec![tool],
+                vec![],
+                vec![input_sanitizer(
+                    "redact",
+                    DeclaredTransition::Audience {
+                        from_includes: DeclaredAudience::literal(internal.clone()),
+                        to: DeclaredAudience::literal(widened.clone()),
+                    },
+                )],
+            )
+        };
+        let insider_only = Delta {
+            trust: None,
+            audience: Some(DeltaAudience::Static(DeclaredAudience::literal(internal.clone()))),
+        };
+        let log = vec![opened(Label::new(TRUSTED, internal.clone()))];
+        let offers_redact = |registry: &Registry| {
+            plan_of(registry, &log, &call("share", json!({})))
+                .plans
+                .iter()
+                .any(|plan| {
+                    plan.executable().and_then(ExecutableRemedyPlan::hop) == Some(&SanitizerName::new("redact"))
+                })
+        };
+        assert!(
+            offers_redact(&registry_with(share(Delta::NONE))),
+            "a call that forwards nothing is cleared by its derived arguments"
+        );
+        assert!(!offers_redact(&registry_with(share(insider_only.clone()))));
+
+        let parts = crate::label::TestContext::default();
+        let substituted = check::evaluate_state(
+            &share(insider_only),
+            &Label::new(TRUSTED, internal),
+            &|_| false,
+            &|_| false,
+            check::CallReads::Resolved(&call("share", json!({}))),
+            &CallStage::substituting(
+                Label::new(TRUSTED, widened),
+                crate::candidate::SanitizerLineage::default(),
+            ),
+            &parts.context(),
+        )
+        .expect("the check reads no symbolic audience");
+        assert_eq!(
+            substituted.requirement_gaps,
+            vec![Gap::Includes { recipients: partner }]
+        );
+    }
+
     #[test]
     fn an_annotated_tool_keeps_its_input_substitution_hops() {
         let partner = Audience::restricted([ReaderId::new("partner")]);
         let internal = Audience::restricted([ReaderId::new("insider")]);
         let annotation = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("wire"),
-            tags: vec![],
-            delta: Delta::NONE,
             parameters: crate::params::test_string_argument_schema("to"),
-            emits: EffectSet::default(),
             requires: Requires {
                 label: LabelRequirements {
                     trust_floor: None,
@@ -1539,33 +2120,29 @@ mod tests {
                 },
                 ..Requires::default()
             },
+            ..plain_tool("wire")
         };
-        let redact = Sanitizer {
-            name: SanitizerName::new("redact"),
-            on: SanitizerPoints {
-                input: true,
-                output: false,
-            },
-            transition: DeclaredTransition::Audience {
+        let redact = input_sanitizer(
+            "redact",
+            DeclaredTransition::Audience {
                 from_includes: DeclaredAudience::literal(internal.clone()),
                 to: DeclaredAudience::restricted([ReaderId::new("insider"), ReaderId::new("partner")]),
             },
-            scope: Scope::default(),
-            hint: None,
-        };
+        );
         let log = vec![opened(Label::new(TRUSTED, internal))];
         let registry = build(RegistryConfig {
-            trust_chain: chain(),
+            recorders: Default::default(),
             tools: vec![ToolDeclaration::Annotated {
                 name: ToolName::new("wire"),
                 tags: vec![],
                 description: Some("A test tool.".to_string()),
                 parameters: crate::params::test_string_argument_schema("to"),
                 annotator: crate::names::AnnotatorName::new("classifier"),
+                requires: Default::default(),
+                delta_trust: None,
+                on_no_answer: None,
             }],
-            authorities: vec![],
             sanitizers: vec![redact],
-            audience: crate::audience::AudienceConfig::default(),
             annotators: vec![crate::registry::AnnotatorDeclaration {
                 name: crate::names::AnnotatorName::new("classifier"),
                 trust: None,
@@ -1573,13 +2150,16 @@ mod tests {
                 marks: None,
                 effects: None,
             }],
+            ..config(vec![])
         });
         let unpinned = call("wire", json!({ "to": "insider" }));
         let call = unpinned.clone().with_annotation(Some(PinnedAnnotation::new(
             crate::names::AnnotatorName::new("classifier"),
             unpinned.digest(),
             ProducedAnnotation {
-                delta: annotation.delta,
+                evidence: None,
+                delta: annotation.delta.into(),
+                forwards: annotation.forwards,
                 emits: annotation.emits,
                 requires: annotation.requires,
             },
@@ -1606,15 +2186,20 @@ mod tests {
         }
     }
 
+    fn input_sanitizer(name: &str, transition: DeclaredTransition) -> Sanitizer {
+        Sanitizer {
+            on: SanitizerPoints {
+                input: true,
+                output: false,
+            },
+            ..output_sanitizer(name, transition)
+        }
+    }
+
     fn reader(name: &str, delta: Delta) -> ToolAnnotation {
         ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new(name),
-            tags: vec![],
             delta,
-            parameters: crate::params::ToolParameters::open(),
-            emits: EffectSet::default(),
-            requires: Requires::default(),
+            ..plain_tool(name)
         }
     }
 
@@ -1655,11 +2240,10 @@ mod tests {
                 audience: Some(DeltaAudience::Static(DeclaredAudience::literal(internal()))),
             },
         );
-        let registry = build(RegistryConfig {
-            trust_chain: chain(),
-            tools: declared(vec![crm, tracker]),
-            authorities: vec![],
-            sanitizers: vec![
+        let registry = registry(
+            vec![crm, tracker],
+            vec![],
+            vec![
                 output_sanitizer(
                     "declassify",
                     DeclaredTransition::Audience {
@@ -1675,10 +2259,8 @@ mod tests {
                     },
                 ),
             ],
-            audience: crate::audience::AudienceConfig::default(),
-            annotators: vec![],
-        });
-        let log = vec![opened(known(TRUSTED, Audience::public()))];
+        );
+        let log = vec![opened(Label::new(TRUSTED, Audience::public()))];
 
         let planned = plan_of(&registry, &log, &call("crm", json!({})));
         assert_eq!(sanitize_offers(&planned), ["declassify".to_string()]);
@@ -1712,15 +2294,17 @@ mod tests {
         pinned.parameters = crate::params::test_string_argument_schema("room");
         let finance = Audience::restricted([ReaderId::new("finance")]);
         let registry = build(RegistryConfig {
-            trust_chain: chain(),
+            recorders: Default::default(),
             tools: vec![ToolDeclaration::Annotated {
                 name: ToolName::new("lookup"),
                 tags: vec![],
                 description: Some("A test tool.".to_string()),
                 parameters: crate::params::test_string_argument_schema("room"),
                 annotator: crate::names::AnnotatorName::new("directory"),
+                requires: Default::default(),
+                delta_trust: None,
+                on_no_answer: None,
             }],
-            authorities: vec![],
             sanitizers: vec![
                 output_sanitizer(
                     "declassify",
@@ -1737,7 +2321,6 @@ mod tests {
                     },
                 ),
             ],
-            audience: crate::audience::AudienceConfig::default(),
             annotators: vec![crate::registry::AnnotatorDeclaration {
                 name: crate::names::AnnotatorName::new("directory"),
                 trust: None,
@@ -1745,14 +2328,17 @@ mod tests {
                 marks: None,
                 effects: None,
             }],
+            ..config(vec![])
         });
-        let log = vec![opened(known(TRUSTED, Audience::public()))];
+        let log = vec![opened(Label::new(TRUSTED, Audience::public()))];
         let unpinned = call("lookup", json!({ "room": "insider" }));
         let call = unpinned.clone().with_annotation(Some(PinnedAnnotation::new(
             crate::names::AnnotatorName::new("directory"),
             unpinned.digest(),
             ProducedAnnotation {
-                delta: pinned.delta,
+                evidence: None,
+                delta: pinned.delta.into(),
+                forwards: pinned.forwards,
                 emits: pinned.emits,
                 requires: pinned.requires,
             },
@@ -1776,30 +2362,25 @@ mod tests {
             },
         );
         publish.requires.attention = vec![MarkName::new("signoff")];
-        let steward = Authority {
-            name: AuthorityName::new("steward"),
-            mandate: Mandate {
+        let steward = mandated(
+            "steward",
+            Mandate {
                 attends: Attends::Named(vec![MarkName::new("signoff")]),
                 ..Mandate::default()
             },
-            scope: Scope::default(),
-            hint: None,
-        };
-        let registry = build(RegistryConfig {
-            trust_chain: chain(),
-            tools: declared(vec![publish]),
-            authorities: vec![steward],
-            sanitizers: vec![output_sanitizer(
+        );
+        let registry = registry(
+            vec![publish],
+            vec![steward],
+            vec![output_sanitizer(
                 "declassify",
                 DeclaredTransition::Audience {
                     from_includes: DeclaredAudience::literal(internal()),
                     to: DeclaredAudience::literal(Audience::public()),
                 },
             )],
-            audience: crate::audience::AudienceConfig::default(),
-            annotators: vec![],
-        });
-        let log = vec![opened(known(TRUSTED, Audience::public()))];
+        );
+        let log = vec![opened(Label::new(TRUSTED, Audience::public()))];
         let planned = plan_of(&registry, &log, &call("publish", json!({})));
 
         let executables: Vec<_> = planned.plans.iter().filter_map(RemedyPlan::executable).collect();
@@ -1811,22 +2392,30 @@ mod tests {
                 "the sanitizer covers no gap: the ruling is still required"
             );
         }
+        let accept = executables
+            .iter()
+            .find(|plan| plan.narrowing().is_some())
+            .expect("an accept plan is offered");
+        let sanitize = executables
+            .iter()
+            .find(|plan| plan.sanitizer().is_some())
+            .expect("a sanitize plan is offered");
         assert!(
-            executables[1]
+            sanitize
                 .steps
                 .contains(&RemedyStep::Authorize(AuthorityName::new("steward")))
         );
         assert_eq!(executables[0].id, PlanId::new(0));
         assert_eq!(executables[1].id, PlanId::new(1));
         assert_eq!(
-            executables[0].steps,
+            accept.steps,
             vec![
                 RemedyStep::Accept(planned.raw.narrowing.clone().expect("the block narrows")),
                 RemedyStep::Authorize(AuthorityName::new("steward")),
             ]
         );
         assert_eq!(
-            executables[1].steps,
+            sanitize.steps,
             vec![
                 RemedyStep::Authorize(AuthorityName::new("steward")),
                 RemedyStep::Sanitize(SanitizerName::new("declassify")),
@@ -1837,33 +2426,21 @@ mod tests {
     #[test]
     fn a_direct_emitter_is_offered_without_path_verification() {
         let backup = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("backup"),
-            tags: vec![],
             delta: Delta {
                 trust: Some(SUSPICIOUS),
                 audience: None,
             },
-            parameters: crate::params::ToolParameters::open(),
             emits: EffectSet::new([EffectKind::new("backup.done")]).unwrap(),
-            requires: Requires::default(),
+            ..plain_tool("backup")
         };
-        let wipe = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("wipe"),
-            tags: vec![],
-            delta: Delta::NONE,
-            parameters: crate::params::ToolParameters::open(),
-            emits: EffectSet::default(),
-            requires: Requires {
-                label: LabelRequirements {
-                    trust_floor: Some(TRUSTED),
-                    audience: vec![],
-                },
+        let wipe = requiring(
+            "wipe",
+            Requires {
+                label: floor(TRUSTED),
                 history: vec![HistoryRequirement::Prior(EffectKind::new("backup.done"))],
                 ..Requires::default()
             },
-        };
+        );
         let scrub = output_sanitizer(
             "scrub",
             DeclaredTransition::Trust {
@@ -1871,17 +2448,10 @@ mod tests {
                 to: TRUSTED,
             },
         );
-        let log = vec![opened(known(TRUSTED, Audience::public()))];
+        let log = vec![opened(Label::new(TRUSTED, Audience::public()))];
 
         let expected = vec![redispatch("backup", vec![Gap::Prior(EffectKind::new("backup.done"))])];
-        let without = build(RegistryConfig {
-            trust_chain: chain(),
-            tools: declared(vec![backup.clone(), wipe.clone()]),
-            authorities: vec![],
-            sanitizers: vec![],
-            audience: crate::audience::AudienceConfig::default(),
-            annotators: vec![],
-        });
+        let without = registry(vec![backup.clone(), wipe.clone()], vec![], vec![]);
         let planned = plan_of(&without, &log, &call("wipe", json!({})));
         assert!(
             planned.is_curable(),
@@ -1889,14 +2459,7 @@ mod tests {
         );
         assert_eq!(planned.plans, expected);
 
-        let with = build(RegistryConfig {
-            trust_chain: chain(),
-            tools: declared(vec![backup, wipe]),
-            authorities: vec![],
-            sanitizers: vec![scrub],
-            audience: crate::audience::AudienceConfig::default(),
-            annotators: vec![],
-        });
+        let with = registry(vec![backup, wipe], vec![], vec![scrub]);
         assert_eq!(
             plan_of(&with, &log, &call("wipe", json!({}))).plans,
             expected,
@@ -1905,172 +2468,34 @@ mod tests {
     }
 
     #[test]
-    fn a_cap_redispatch_claims_only_what_it_actually_clears() {
-        let a = || Audience::restricted([ReaderId::new("a")]);
-        let ab = || Audience::restricted([ReaderId::new("a"), ReaderId::new("b")]);
-        let narrowing_tool = |name: &str, to: Audience| ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new(name),
-            tags: vec![],
-            delta: Delta {
-                trust: None,
-                audience: Some(DeltaAudience::Static(DeclaredAudience::literal(to))),
-            },
-            parameters: crate::params::ToolParameters::open(),
-            emits: EffectSet::default(),
-            requires: Requires::default(),
-        };
-        let send = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("send"),
-            tags: vec![],
-            delta: Delta::NONE,
-            parameters: crate::params::ToolParameters::open(),
-            emits: EffectSet::default(),
-            requires: Requires {
-                label: LabelRequirements {
-                    trust_floor: None,
-                    audience: vec![AudienceRequirement::Cap(DeclaredAudience::literal(a()))],
-                },
-                ..Requires::default()
-            },
-        };
-        let registry = build(RegistryConfig {
-            trust_chain: chain(),
-            tools: declared(vec![
-                send,
-                narrowing_tool("narrow_all", a()),
-                narrowing_tool("narrow_some", ab()),
-            ]),
-            authorities: vec![],
-            sanitizers: vec![],
-            audience: crate::audience::AudienceConfig::default(),
-            annotators: vec![],
-        });
-        let log = vec![opened(known(TRUSTED, Audience::public()))];
-        let planned = plan_of(&registry, &log, &call("send", json!({})));
-
-        assert_eq!(
-            planned.plans,
-            vec![redispatch(
-                "narrow_all",
-                vec![Gap::Cap {
-                    cap: DeclaredAudience::literal(a())
-                }]
-            )]
-        );
-    }
-
-    #[test]
-    fn only_an_established_static_contribution_claims_a_cap_clear() {
-        let a = Audience::restricted([ReaderId::new("a")]);
-        let send = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("send"),
-            tags: vec![],
-            delta: Delta::NONE,
-            parameters: crate::params::ToolParameters::open(),
-            emits: EffectSet::default(),
-            requires: Requires {
-                label: LabelRequirements {
-                    trust_floor: None,
-                    audience: vec![AudienceRequirement::Cap(DeclaredAudience::literal(a))],
-                },
-                ..Requires::default()
-            },
-        };
-        let contract = |name: &str, delta: Delta| ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new(name),
-            tags: vec![],
-            delta,
-            parameters: crate::params::ToolParameters::open(),
-            emits: EffectSet::default(),
-            requires: Requires::default(),
-        };
-        let registry = build(RegistryConfig {
-            trust_chain: chain(),
-            tools: vec![
-                ToolDeclaration::Declared(send),
-                // An Annotated tool's contribution exists only per call: it claims no cap clear.
-                ToolDeclaration::Annotated {
-                    name: ToolName::new("annotated"),
-                    tags: vec![],
-                    description: Some("A test tool.".to_string()),
-                    parameters: crate::params::test_string_argument_schema("to"),
-                    annotator: crate::names::AnnotatorName::new("acl"),
-                },
-                ToolDeclaration::Declared(contract("neutral", Delta::NONE)),
-            ],
-            authorities: vec![],
-            sanitizers: vec![],
-            audience: crate::audience::AudienceConfig::default(),
-            annotators: vec![crate::registry::AnnotatorDeclaration {
-                name: crate::names::AnnotatorName::new("acl"),
-                trust: None,
-                audiences: None,
-                marks: None,
-                effects: None,
-            }],
-        });
-        let log = vec![opened(known(TRUSTED, Audience::public()))];
-        let planned = plan_of(&registry, &log, &call("send", json!({})));
-        assert!(planned.plans.is_empty());
-        assert!(!planned.is_curable());
-    }
-
-    #[test]
     fn one_tool_clearing_several_gaps_is_one_offer_with_the_complete_claim() {
         let a = Audience::restricted([ReaderId::new("a")]);
-        let send = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("send"),
-            tags: vec![],
-            delta: Delta::NONE,
-            parameters: crate::params::ToolParameters::open(),
-            emits: EffectSet::default(),
-            requires: Requires {
-                label: LabelRequirements {
-                    trust_floor: None,
-                    audience: vec![AudienceRequirement::Cap(DeclaredAudience::literal(a.clone()))],
-                },
+        let send = requiring(
+            "send",
+            Requires {
                 history: vec![
                     HistoryRequirement::Prior(EffectKind::new("backup.done")),
                     HistoryRequirement::Prior(EffectKind::new("receipt")),
                 ],
                 ..Requires::default()
             },
-        };
+        );
         let fixer = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("fixer"),
-            tags: vec![],
             delta: Delta {
                 trust: None,
-                audience: Some(DeltaAudience::Static(DeclaredAudience::literal(a.clone()))),
+                audience: Some(DeltaAudience::Static(DeclaredAudience::literal(a))),
             },
-            parameters: crate::params::ToolParameters::open(),
             emits: EffectSet::new([EffectKind::new("backup.done"), EffectKind::new("receipt")]).unwrap(),
-            requires: Requires::default(),
+            ..plain_tool("fixer")
         };
-        let registry = build(RegistryConfig {
-            trust_chain: chain(),
-            tools: declared(vec![send, fixer]),
-            authorities: vec![],
-            sanitizers: vec![],
-            audience: crate::audience::AudienceConfig::default(),
-            annotators: vec![],
-        });
-        let log = vec![opened(known(TRUSTED, Audience::public()))];
+        let registry = registry(vec![send, fixer], vec![], vec![]);
+        let log = vec![opened(Label::new(TRUSTED, Audience::public()))];
         let planned = plan_of(&registry, &log, &call("send", json!({})));
         assert_eq!(
             planned.plans,
             vec![redispatch(
                 "fixer",
                 vec![
-                    Gap::Cap {
-                        cap: DeclaredAudience::literal(a)
-                    },
                     Gap::Prior(EffectKind::new("backup.done")),
                     Gap::Prior(EffectKind::new("receipt")),
                 ],
@@ -2080,39 +2505,10 @@ mod tests {
 
     #[test]
     fn authorize_plan_clears_a_trust_floor_gap() {
-        let tool = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("wire"),
-            tags: vec![],
-            delta: Delta::NONE,
-            parameters: crate::params::ToolParameters::open(),
-            emits: EffectSet::default(),
-            requires: Requires {
-                label: LabelRequirements {
-                    trust_floor: Some(TRUSTED),
-                    audience: vec![],
-                },
-                ..Requires::default()
-            },
-        };
-        let officer = Authority {
-            name: AuthorityName::new("officer"),
-            mandate: Mandate {
-                trust_ceiling: Some(TRUSTED),
-                ..Mandate::default()
-            },
-            scope: Scope::default(),
-            hint: None,
-        };
-        let registry = build(RegistryConfig {
-            trust_chain: chain(),
-            tools: declared(vec![tool]),
-            authorities: vec![officer],
-            sanitizers: vec![],
-            audience: crate::audience::AudienceConfig::default(),
-            annotators: vec![],
-        });
-        let log = vec![opened(known(SUSPICIOUS, Audience::public()))];
+        let tool = gated("wire", floor(TRUSTED));
+        let officer = trusted_up_to("officer", TRUSTED);
+        let registry = registry(vec![tool], vec![officer], vec![]);
+        let log = vec![opened(Label::new(SUSPICIOUS, Audience::public()))];
         let planned = plan_of(&registry, &log, &call("wire", json!({})));
         assert!(planned.is_curable());
         assert_eq!(
@@ -2123,49 +2519,28 @@ mod tests {
 
     #[test]
     fn alternative_authorities_yield_one_plan_per_assignment() {
-        let tool = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("wire"),
-            tags: vec![],
-            delta: Delta::NONE,
-            parameters: crate::params::ToolParameters::open(),
-            emits: EffectSet::default(),
-            requires: Requires {
-                label: LabelRequirements {
-                    trust_floor: Some(TRUSTED),
-                    audience: vec![],
-                },
+        let tool = requiring(
+            "wire",
+            Requires {
+                label: floor(TRUSTED),
                 attention: vec![MarkName::new("signoff")],
                 ..Requires::default()
             },
-        };
-        let officer = |name: &str| Authority {
-            name: AuthorityName::new(name),
-            mandate: Mandate {
-                trust_ceiling: Some(TRUSTED),
-                ..Mandate::default()
-            },
-            scope: Scope::default(),
-            hint: None,
-        };
-        let attester = Authority {
-            name: AuthorityName::new("attester"),
-            mandate: Mandate {
+        );
+        let officer = |name: &str| trusted_up_to(name, TRUSTED);
+        let attester = mandated(
+            "attester",
+            Mandate {
                 attends: Attends::Named(vec![MarkName::new("signoff")]),
                 ..Mandate::default()
             },
-            scope: Scope::default(),
-            hint: None,
-        };
-        let registry = build(RegistryConfig {
-            trust_chain: chain(),
-            tools: declared(vec![tool]),
-            authorities: vec![officer("officer-a"), officer("officer-b"), attester],
-            sanitizers: vec![],
-            audience: crate::audience::AudienceConfig::default(),
-            annotators: vec![],
-        });
-        let log = vec![opened(known(SUSPICIOUS, Audience::public()))];
+        );
+        let registry = registry(
+            vec![tool],
+            vec![officer("officer-a"), officer("officer-b"), attester],
+            vec![],
+        );
+        let log = vec![opened(Label::new(SUSPICIOUS, Audience::public()))];
         let planned = plan_of(&registry, &log, &call("wire", json!({})));
         let floor = Gap::TrustFloor {
             required: TRUSTED,
@@ -2214,39 +2589,15 @@ mod tests {
 
     #[test]
     fn a_weaker_authority_registered_later_still_leads_the_menu() {
-        let tool = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("wire"),
-            tags: vec![],
-            delta: Delta::NONE,
-            parameters: crate::params::ToolParameters::open(),
-            emits: EffectSet::default(),
-            requires: Requires {
-                label: LabelRequirements {
-                    trust_floor: Some(TRUSTED),
-                    audience: vec![],
-                },
-                ..Requires::default()
-            },
-        };
-        let officer = |name: &str, ceiling: Trust| Authority {
-            name: AuthorityName::new(name),
-            mandate: Mandate {
-                trust_ceiling: Some(ceiling),
-                ..Mandate::default()
-            },
-            scope: Scope::default(),
-            hint: None,
-        };
+        let tool = gated("wire", floor(TRUSTED));
+        let officer = |name: &str, ceiling: Trust| trusted_up_to(name, ceiling);
         let registry = build(RegistryConfig {
+            recorders: Default::default(),
             trust_chain: TrustChain::new(vec!["suspicious".into(), "trusted".into(), "executive".into()]),
-            tools: declared(vec![tool]),
             authorities: vec![officer("executive", Trust::new(2)), officer("officer", TRUSTED)],
-            sanitizers: vec![],
-            audience: crate::audience::AudienceConfig::default(),
-            annotators: vec![],
+            ..config(vec![tool])
         });
-        let log = vec![opened(known(SUSPICIOUS, Audience::public()))];
+        let log = vec![opened(Label::new(SUSPICIOUS, Audience::public()))];
         let planned = plan_of(&registry, &log, &call("wire", json!({})));
         assert_eq!(assigned(&planned), vec![vec!["officer"], vec!["executive"]]);
         assert_eq!(exec(&planned.plans[0]).id, PlanId::new(0));
@@ -2255,36 +2606,27 @@ mod tests {
 
     #[test]
     fn reader_ceilings_order_by_inclusion_and_public_is_maximal() {
-        let tool = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("send"),
-            tags: vec![],
-            delta: Delta::NONE,
-            parameters: crate::params::ToolParameters::open(),
-            emits: EffectSet::default(),
-            requires: Requires {
-                label: LabelRequirements {
-                    trust_floor: None,
-                    audience: vec![AudienceRequirement::Includes(RecipientSpec::Static(
-                        DeclaredAudience::restricted([ReaderId::new("hr")]),
-                    ))],
+        let tool = gated(
+            "send",
+            LabelRequirements {
+                trust_floor: None,
+                audience: vec![AudienceRequirement::Includes(RecipientSpec::Static(
+                    DeclaredAudience::restricted([ReaderId::new("hr")]),
+                ))],
+            },
+        );
+        let desk = |name: &str, ceiling: Audience| {
+            mandated(
+                name,
+                Mandate {
+                    reader_ceiling: Some(DeclaredAudience::literal(ceiling)),
+                    ..Mandate::default()
                 },
-                ..Requires::default()
-            },
+            )
         };
-        let desk = |name: &str, ceiling: Audience| Authority {
-            name: AuthorityName::new(name),
-            mandate: Mandate {
-                reader_ceiling: Some(DeclaredAudience::literal(ceiling)),
-                ..Mandate::default()
-            },
-            scope: Scope::default(),
-            hint: None,
-        };
-        let registry = build(RegistryConfig {
-            trust_chain: chain(),
-            tools: declared(vec![tool]),
-            authorities: vec![
+        let registry = registry(
+            vec![tool],
+            vec![
                 desk("global", Audience::public()),
                 desk(
                     "wide",
@@ -2292,54 +2634,39 @@ mod tests {
                 ),
                 desk("exact", Audience::restricted([ReaderId::new("hr")])),
             ],
-            sanitizers: vec![],
-            audience: crate::audience::AudienceConfig::default(),
-            annotators: vec![],
-        });
-        let log = vec![opened(known(TRUSTED, Audience::restricted([ReaderId::new("intern")])))];
+            vec![],
+        );
+        let log = vec![opened(Label::new(
+            TRUSTED,
+            Audience::restricted([ReaderId::new("intern")]),
+        ))];
         let planned = plan_of(&registry, &log, &call("send", json!({})));
         assert_eq!(assigned(&planned), vec![vec!["exact"], vec!["wide"], vec!["global"]]);
     }
 
     #[test]
     fn a_trust_floor_block_reads_no_group_a_reader_ceiling_writes() {
-        let tool = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("send"),
-            tags: vec![],
-            delta: Delta::NONE,
-            parameters: crate::params::ToolParameters::open(),
-            emits: EffectSet::default(),
-            requires: Requires {
-                label: LabelRequirements {
-                    trust_floor: Some(TRUSTED),
-                    audience: vec![],
+        let tool = gated("send", floor(TRUSTED));
+        let desk = |name: &str, trust: Trust| {
+            mandated(
+                name,
+                Mandate {
+                    trust_ceiling: Some(trust),
+                    reader_ceiling: Some(DeclaredAudience::Union(
+                        crate::label::Clause::new(
+                            [],
+                            [crate::label::GroupRef::Named(crate::names::GroupName::new("team"))],
+                            [],
+                        )
+                        .expect("a group clause"),
+                    )),
+                    ..Mandate::default()
                 },
-                ..Requires::default()
-            },
-        };
-        let desk = |name: &str, trust: Trust| Authority {
-            name: AuthorityName::new(name),
-            mandate: Mandate {
-                trust_ceiling: Some(trust),
-                reader_ceiling: Some(DeclaredAudience::Union(
-                    crate::label::Clause::new(
-                        [],
-                        [crate::label::GroupRef::Named(crate::names::GroupName::new("team"))],
-                        [],
-                    )
-                    .expect("a group clause"),
-                )),
-                ..Mandate::default()
-            },
-            scope: Scope::default(),
-            hint: None,
+            )
         };
         let registry = build(RegistryConfig {
-            trust_chain: chain(),
-            tools: declared(vec![tool]),
+            recorders: Default::default(),
             authorities: vec![desk("desk", TRUSTED)],
-            sanitizers: vec![],
             audience: crate::audience::AudienceConfig {
                 sources: vec![crate::audience::SourceRegistration {
                     provider: crate::names::ProviderName::new("slack"),
@@ -2358,9 +2685,9 @@ mod tests {
                 }],
                 ..crate::audience::AudienceConfig::default()
             },
-            annotators: vec![],
+            ..config(vec![tool])
         });
-        let log = vec![opened(known(Trust::new(0), Audience::public()))];
+        let log = vec![opened(Label::new(Trust::new(0), Audience::public()))];
         let planned = plan_of(&registry, &log, &call("send", json!({})));
         assert_eq!(assigned(&planned), vec![vec!["desk"]]);
         assert!(plan_atoms(&registry, exec(&planned.plans[0])).is_empty());
@@ -2398,18 +2725,15 @@ mod tests {
 
         fn tool(name: &str, tool_tags: &[&str], delta: Delta) -> ToolAnnotation {
             ToolAnnotation {
-                description: Some("A test tool.".to_string()),
-                name: ToolName::new(name),
                 tags: tags(tool_tags),
                 delta,
-                parameters: crate::params::ToolParameters::open(),
-                emits: EffectSet::default(),
-                requires: Requires::default(),
+                ..plain_tool(name)
             }
         }
 
         fn authority(name: &str, ceiling: &str, scope: &[&str]) -> Authority {
             Authority {
+                except: Vec::new(),
                 name: AuthorityName::new(name),
                 mandate: Mandate {
                     reader_ceiling: Some(group(ceiling)),
@@ -2446,6 +2770,11 @@ mod tests {
         /// unscoped) read `legal`; `far` (authority, tag `unrelated`), `aside` (output, tag
         /// `unrelated`) and the `note` tool's delta read `press`.
         fn registry(confined_results: &[&str]) -> Registry {
+            registry_of(confined_results, authority("desk", "team", &["mail"]), &["mail"])
+        }
+
+        /// The gathering registry with `desk` and the tags `send` carries as given.
+        fn registry_of(confined_results: &[&str], desk: Authority, send_tags: &[&str]) -> Registry {
             let named = |name: &str| crate::audience::NamedAudience {
                 name: GroupName::new(name),
                 within: None,
@@ -2455,22 +2784,8 @@ mod tests {
                 }],
             };
             let config = RegistryConfig {
-                trust_chain: chain(),
-                tools: declared(vec![
-                    tool("send", &["mail"], Delta::NONE),
-                    tool(
-                        "note",
-                        &[],
-                        Delta {
-                            trust: None,
-                            audience: Some(DeltaAudience::Static(group("press"))),
-                        },
-                    ),
-                ]),
-                authorities: vec![
-                    authority("desk", "team", &["mail"]),
-                    authority("far", "press", &["unrelated"]),
-                ],
+                recorders: Default::default(),
+                authorities: vec![desk, authority("far", "press", &["unrelated"])],
                 sanitizers: vec![
                     sanitizer("scrub", INPUT, "legal", &[]),
                     sanitizer("redact", OUTPUT, "legal", &[]),
@@ -2487,7 +2802,17 @@ mod tests {
                     groups: vec![named("team"), named("legal"), named("press")],
                     ..crate::audience::AudienceConfig::default()
                 },
-                annotators: vec![],
+                ..config(vec![
+                    tool("send", send_tags, Delta::NONE),
+                    tool(
+                        "note",
+                        &[],
+                        Delta {
+                            trust: None,
+                            audience: Some(DeltaAudience::Static(group("press"))),
+                        },
+                    ),
+                ])
             };
             let profile = DeploymentProfile::declare(ProfileDeclaration {
                 confined_results: confined_results.iter().map(|name| ToolName::new(*name)).collect(),
@@ -2509,8 +2834,8 @@ mod tests {
             RawBlock {
                 requirement_gaps: gaps,
                 narrowing: narrowing.then(|| Narrowing {
-                    from: known(TRUSTED, Audience::public()),
-                    to: known(TRUSTED, Audience::restricted([ReaderId::new("insider")])),
+                    from: Label::new(TRUSTED, Audience::public()),
+                    to: Label::new(TRUSTED, Audience::restricted([ReaderId::new("insider")])),
                 }),
             }
         }
@@ -2519,6 +2844,18 @@ mod tests {
             Gap::Includes {
                 recipients: group("team"),
             }
+        }
+
+        /// An authority that excepts one of the tool's tags rules on none of its label gaps, so
+        /// the block asks no directory for that authority's mandate.
+        #[test]
+        fn a_block_reads_no_authority_that_excepts_the_tool() {
+            let desk = Authority {
+                except: tags(&["kept"]),
+                ..authority("desk", "team", &["mail"])
+            };
+            let registry = registry_of(&[], desk, &["mail", "kept"]);
+            assert!(block_atoms(&registry, &send(&registry), &raw(vec![includes()], false)).is_empty());
         }
 
         #[test]
@@ -2533,11 +2870,6 @@ mod tests {
                 collect(&unconfined, &raw(vec![includes()], false)),
                 atoms(&["team"]),
                 "an includes gap reads the in-scope authority; the input sanitizer reads its transition against the value"
-            );
-            assert_eq!(
-                collect(&unconfined, &raw(vec![Gap::Cap { cap: group("team") }], false)),
-                atoms(&["press"]),
-                "a cap gap reads every tool's delta and no authority"
             );
             assert_eq!(
                 collect(
@@ -2602,26 +2934,18 @@ mod tests {
 
     #[test]
     fn an_undecided_mandate_refuses_enumeration_with_its_atom_never_a_smaller_menu() {
-        let tool = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("send"),
-            tags: vec![],
-            delta: Delta::NONE,
-            parameters: crate::params::ToolParameters::open(),
-            emits: EffectSet::default(),
-            requires: Requires {
-                label: LabelRequirements {
-                    trust_floor: None,
-                    audience: vec![AudienceRequirement::Includes(RecipientSpec::Static(
-                        DeclaredAudience::restricted([ReaderId::new("hr")]),
-                    ))],
-                },
-                ..Requires::default()
+        let tool = gated(
+            "send",
+            LabelRequirements {
+                trust_floor: None,
+                audience: vec![AudienceRequirement::Includes(RecipientSpec::Static(
+                    DeclaredAudience::restricted([ReaderId::new("hr")]),
+                ))],
             },
-        };
-        let team_desk = Authority {
-            name: AuthorityName::new("desk"),
-            mandate: Mandate {
+        );
+        let team_desk = mandated(
+            "desk",
+            Mandate {
                 reader_ceiling: Some(DeclaredAudience::Union(
                     crate::label::Clause::new(
                         [],
@@ -2632,23 +2956,17 @@ mod tests {
                 )),
                 ..Mandate::default()
             },
-            scope: Scope::default(),
-            hint: None,
-        };
-        let global = Authority {
-            name: AuthorityName::new("global"),
-            mandate: Mandate {
+        );
+        let global = mandated(
+            "global",
+            Mandate {
                 reader_ceiling: Some(DeclaredAudience::literal(Audience::public())),
                 ..Mandate::default()
             },
-            scope: Scope::default(),
-            hint: None,
-        };
+        );
         let registry = build(RegistryConfig {
-            trust_chain: chain(),
-            tools: declared(vec![tool]),
+            recorders: Default::default(),
             authorities: vec![team_desk, global],
-            sanitizers: vec![],
             audience: crate::audience::AudienceConfig {
                 sources: vec![crate::audience::SourceRegistration {
                     provider: crate::names::ProviderName::new("slack"),
@@ -2667,9 +2985,12 @@ mod tests {
                 }],
                 ..crate::audience::AudienceConfig::default()
             },
-            annotators: vec![],
+            ..config(vec![tool])
         });
-        let log = vec![opened(known(TRUSTED, Audience::restricted([ReaderId::new("intern")])))];
+        let log = vec![opened(Label::new(
+            TRUSTED,
+            Audience::restricted([ReaderId::new("intern")]),
+        ))];
         let proposal = call("send", json!({}));
         let projection = Projection::build(&log, log.len() as u64);
         let trajectory = traj();
@@ -2692,6 +3013,7 @@ mod tests {
         };
         let stage = CallStage::default();
         let blocked = || BlockedCall {
+            occurrence: None,
             call: &proposal,
             contract: &contract,
             raw: &raw,
@@ -2718,40 +3040,32 @@ mod tests {
 
     #[test]
     fn waiver_sets_order_by_inclusion_ignoring_vector_order_and_duplicates() {
-        let tool = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("wire"),
-            tags: vec![],
-            delta: Delta::NONE,
-            parameters: crate::params::ToolParameters::open(),
-            emits: EffectSet::default(),
-            requires: Requires {
+        let tool = requiring(
+            "wire",
+            Requires {
                 history: vec![HistoryRequirement::NoPrior(EffectKind::new("spend"))],
                 ..Requires::default()
             },
+        );
+        let waiver = |name: &str, kinds: Vec<&str>| {
+            mandated(
+                name,
+                Mandate {
+                    waivers: kinds.into_iter().map(EffectKind::new).collect(),
+                    ..Mandate::default()
+                },
+            )
         };
-        let waiver = |name: &str, kinds: Vec<&str>| Authority {
-            name: AuthorityName::new(name),
-            mandate: Mandate {
-                waivers: kinds.into_iter().map(EffectKind::new).collect(),
-                ..Mandate::default()
-            },
-            scope: Scope::default(),
-            hint: None,
-        };
-        let registry = build(RegistryConfig {
-            trust_chain: chain(),
-            tools: declared(vec![tool]),
-            authorities: vec![
+        let registry = registry(
+            vec![tool],
+            vec![
                 waiver("broad", vec!["notify", "spend"]),
                 waiver("narrow", vec!["spend", "spend"]),
             ],
-            sanitizers: vec![],
-            audience: crate::audience::AudienceConfig::default(),
-            annotators: vec![],
-        });
+            vec![],
+        );
         let log = vec![
-            opened(known(TRUSTED, Audience::public())),
+            opened(Label::new(TRUSTED, Audience::public())),
             committed_effect(EffectKind::new("spend")),
         ];
         let planned = plan_of(&registry, &log, &call("wire", json!({})));
@@ -2766,6 +3080,7 @@ mod tests {
             description: None,
             parameters: crate::params::ToolParameters::open(),
             delta: Delta::NONE,
+            forwards: Delta::NONE,
             emits: EffectSet::new(kinds.iter().copied().map(EffectKind::new)).expect("distinct generated effect kinds"),
             requires: Requires::default(),
         };
@@ -2773,51 +3088,37 @@ mod tests {
             trajectory: traj(),
             dispatch: crate::value::DispatchId::new(traj(), seed.digest(), 0),
             tool: seed.tool().clone(),
-            declaration: seed.declaration_id(),
             arguments: seed.canonical_arguments().clone(),
-            proposed_label: established(TRUSTED, Audience::public()),
-            receiving: established(TRUSTED, Audience::public()),
+            proposed_label: Label::new(TRUSTED, Audience::public()),
+            receiving: Label::new(TRUSTED, Audience::public()),
             proposed_effects: annotation.emits.clone(),
             annotation: None,
-            file_basis: None,
+            held: None,
             subject: crate::basis::fixture_subject(&traj()),
             evidence: crate::audience::AudienceEvidence::default(),
+            terms: crate::fact::ReleaseTerms::none(),
         }
     }
 
     #[test]
     fn a_reservation_caused_no_prior_gap_enumerates_its_waiver_plans() {
-        let guard = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("guard"),
-            tags: vec![],
-            delta: Delta::NONE,
-            parameters: crate::params::ToolParameters::open(),
-            emits: EffectSet::default(),
-            requires: Requires {
+        let guard = requiring(
+            "guard",
+            Requires {
                 history: vec![HistoryRequirement::NoPrior(EffectKind::new("email.sent"))],
                 ..Requires::default()
             },
-        };
-        let keeper = Authority {
-            name: AuthorityName::new("keeper"),
-            mandate: Mandate {
+        );
+        let keeper = mandated(
+            "keeper",
+            Mandate {
                 waivers: vec![EffectKind::new("email.sent")],
                 ..Mandate::default()
             },
-            scope: Scope::default(),
-            hint: None,
-        };
-        let registry = build(RegistryConfig {
-            trust_chain: chain(),
-            tools: declared(vec![guard]),
-            authorities: vec![keeper],
-            sanitizers: vec![],
-            audience: crate::audience::AudienceConfig::default(),
-            annotators: vec![],
-        });
+        );
+        let registry = registry(vec![guard], vec![keeper], vec![]);
         let log = vec![
-            opened(known(TRUSTED, Audience::public())),
+            opened(Label::new(TRUSTED, Audience::public())),
             open_reservation("send", &["email.sent"]),
         ];
         let planned = plan_of(&registry, &log, &call("guard", json!({})));
@@ -2826,48 +3127,120 @@ mod tests {
     }
 
     #[test]
+    fn a_prior_gap_is_waived_only_by_a_matching_prior_waiver() {
+        let history = |requirement: HistoryRequirement| {
+            requiring(
+                "deploy",
+                Requires {
+                    history: vec![requirement],
+                    ..Requires::default()
+                },
+            )
+        };
+        let waiving = |waivers: &[&str], prior_waivers: &[&str]| {
+            mandated(
+                "desk",
+                Mandate {
+                    waivers: waivers.iter().copied().map(EffectKind::new).collect(),
+                    prior_waivers: prior_waivers.iter().copied().map(EffectKind::new).collect(),
+                    ..Mandate::default()
+                },
+            )
+        };
+        let planned = |tool: ToolAnnotation, desk: Authority, log: &[Fact]| {
+            plan_of(
+                &registry(vec![tool], vec![desk], vec![]),
+                log,
+                &call("deploy", json!({})),
+            )
+        };
+        let clean = vec![opened(Label::new(TRUSTED, Audience::public()))];
+        let reviewed = EffectKind::new("reviewed");
+        let after_review = vec![clean[0].clone(), committed_effect(reviewed.clone())];
+        let prior = HistoryRequirement::Prior(reviewed.clone());
+        let no_prior = HistoryRequirement::NoPrior(reviewed.clone());
+
+        let waived = planned(history(prior.clone()), waiving(&[], &["reviewed"]), &clean);
+        assert_eq!(waived.raw.requirement_gaps, [Gap::Prior(reviewed.clone())]);
+        let [RemedyPlan::Executable(plan)] = waived.plans.as_slice() else {
+            panic!("one ruling plan: {:?}", waived.plans);
+        };
+        assert_eq!(plan.steps, [RemedyStep::Authorize(AuthorityName::new("desk"))]);
+        assert_eq!(
+            plan.required,
+            [RequiredRuling {
+                authority: AuthorityName::new("desk"),
+                covers: vec![Gap::Prior(reviewed.clone())],
+            }]
+        );
+
+        for desk in [waiving(&["reviewed"], &[]), waiving(&[], &["approved"])] {
+            let refused = planned(history(prior.clone()), desk, &clean);
+            assert_eq!(refused.raw.requirement_gaps, [Gap::Prior(reviewed.clone())]);
+            assert!(!refused.is_curable(), "{:?}", refused.plans);
+        }
+
+        let forbidden = planned(history(no_prior), waiving(&[], &["reviewed"]), &after_review);
+        assert_eq!(forbidden.raw.requirement_gaps, [Gap::NoPrior(reviewed)]);
+        assert!(!forbidden.is_curable(), "{:?}", forbidden.plans);
+    }
+
+    #[test]
+    fn a_prior_waiver_binds_only_in_scope() {
+        let tool = ToolAnnotation {
+            tags: vec![TagName::new("prod")],
+            ..requiring(
+                "deploy",
+                Requires {
+                    history: vec![HistoryRequirement::Prior(EffectKind::new("reviewed"))],
+                    ..Requires::default()
+                },
+            )
+        };
+        let desk = Authority {
+            scope: Scope {
+                tags: vec![TagName::new("staging")],
+            },
+            ..mandated(
+                "desk",
+                Mandate {
+                    prior_waivers: vec![EffectKind::new("reviewed")],
+                    ..Mandate::default()
+                },
+            )
+        };
+        let registry = registry(vec![tool], vec![desk], vec![]);
+        let log = vec![opened(Label::new(TRUSTED, Audience::public()))];
+        assert!(!plan_of(&registry, &log, &call("deploy", json!({}))).is_curable());
+    }
+
+    #[test]
     fn a_reservation_at_the_emitters_own_block_does_not_suppress_the_offer() {
-        let delete = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("delete_db"),
-            tags: vec![],
-            delta: Delta::NONE,
-            parameters: crate::params::ToolParameters::open(),
-            emits: EffectSet::default(),
-            requires: Requires {
+        let delete = requiring(
+            "delete_db",
+            Requires {
                 history: vec![HistoryRequirement::Prior(EffectKind::new("backup.done"))],
                 ..Requires::default()
             },
-        };
+        );
         let backup = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("backup"),
-            tags: vec![],
-            delta: Delta::NONE,
-            parameters: crate::params::ToolParameters::open(),
             emits: EffectSet::new([EffectKind::new("backup.done")]).unwrap(),
             requires: Requires {
                 history: vec![HistoryRequirement::NoPrior(EffectKind::new("lock"))],
                 ..Requires::default()
             },
+            ..plain_tool("backup")
         };
-        let registry = build(RegistryConfig {
-            trust_chain: chain(),
-            tools: declared(vec![delete, backup]),
-            authorities: vec![],
-            sanitizers: vec![],
-            audience: crate::audience::AudienceConfig::default(),
-            annotators: vec![],
-        });
+        let registry = registry(vec![delete, backup], vec![], vec![]);
         let expected = vec![redispatch("backup", vec![Gap::Prior(EffectKind::new("backup.done"))])];
-        let clear = vec![opened(known(TRUSTED, Audience::public()))];
+        let clear = vec![opened(Label::new(TRUSTED, Audience::public()))];
         assert_eq!(
             plan_of(&registry, &clear, &call("delete_db", json!({}))).plans,
             expected
         );
 
         let reserved = vec![
-            opened(known(TRUSTED, Audience::public())),
+            opened(Label::new(TRUSTED, Audience::public())),
             open_reservation("locker", &["lock"]),
         ];
         assert_eq!(
@@ -2878,36 +3251,27 @@ mod tests {
 
     #[test]
     fn crossing_ceilings_are_incomparable_and_keep_enumeration_order() {
-        let tool = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("send"),
-            tags: vec![],
-            delta: Delta::NONE,
-            parameters: crate::params::ToolParameters::open(),
-            emits: EffectSet::default(),
-            requires: Requires {
-                label: LabelRequirements {
-                    trust_floor: None,
-                    audience: vec![AudienceRequirement::Includes(RecipientSpec::Static(
-                        DeclaredAudience::restricted([ReaderId::new("hr")]),
-                    ))],
+        let tool = gated(
+            "send",
+            LabelRequirements {
+                trust_floor: None,
+                audience: vec![AudienceRequirement::Includes(RecipientSpec::Static(
+                    DeclaredAudience::restricted([ReaderId::new("hr")]),
+                ))],
+            },
+        );
+        let desk = |name: &str, ceiling: Audience| {
+            mandated(
+                name,
+                Mandate {
+                    reader_ceiling: Some(DeclaredAudience::literal(ceiling)),
+                    ..Mandate::default()
                 },
-                ..Requires::default()
-            },
+            )
         };
-        let desk = |name: &str, ceiling: Audience| Authority {
-            name: AuthorityName::new(name),
-            mandate: Mandate {
-                reader_ceiling: Some(DeclaredAudience::literal(ceiling)),
-                ..Mandate::default()
-            },
-            scope: Scope::default(),
-            hint: None,
-        };
-        let registry = build(RegistryConfig {
-            trust_chain: chain(),
-            tools: declared(vec![tool]),
-            authorities: vec![
+        let registry = registry(
+            vec![tool],
+            vec![
                 desk(
                     "legal",
                     Audience::restricted([ReaderId::new("hr"), ReaderId::new("legal")]),
@@ -2917,56 +3281,47 @@ mod tests {
                     Audience::restricted([ReaderId::new("hr"), ReaderId::new("audit")]),
                 ),
             ],
-            sanitizers: vec![],
-            audience: crate::audience::AudienceConfig::default(),
-            annotators: vec![],
-        });
-        let log = vec![opened(known(TRUSTED, Audience::restricted([ReaderId::new("intern")])))];
+            vec![],
+        );
+        let log = vec![opened(Label::new(
+            TRUSTED,
+            Audience::restricted([ReaderId::new("intern")]),
+        ))];
         let planned = plan_of(&registry, &log, &call("send", json!({})));
         assert_eq!(assigned(&planned), vec![vec!["legal"], vec!["audit"]]);
     }
 
     #[test]
     fn multi_gap_dominance_orders_the_menu_and_crossing_assignments_keep_enumeration_order() {
-        let tool = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("send"),
-            tags: vec![],
-            delta: Delta::NONE,
-            parameters: crate::params::ToolParameters::open(),
-            emits: EffectSet::default(),
-            requires: Requires {
-                label: LabelRequirements {
-                    trust_floor: Some(TRUSTED),
-                    audience: vec![AudienceRequirement::Includes(RecipientSpec::Static(
-                        DeclaredAudience::restricted([ReaderId::new("hr")]),
-                    ))],
+        let tool = gated(
+            "send",
+            LabelRequirements {
+                trust_floor: Some(TRUSTED),
+                audience: vec![AudienceRequirement::Includes(RecipientSpec::Static(
+                    DeclaredAudience::restricted([ReaderId::new("hr")]),
+                ))],
+            },
+        );
+        let officer = |name: &str, ceiling: Trust, readers: Audience| {
+            mandated(
+                name,
+                Mandate {
+                    trust_ceiling: Some(ceiling),
+                    reader_ceiling: Some(DeclaredAudience::literal(readers)),
+                    ..Mandate::default()
                 },
-                ..Requires::default()
-            },
-        };
-        let officer = |name: &str, ceiling: Trust, readers: Audience| Authority {
-            name: AuthorityName::new(name),
-            mandate: Mandate {
-                trust_ceiling: Some(ceiling),
-                reader_ceiling: Some(DeclaredAudience::literal(readers)),
-                ..Mandate::default()
-            },
-            scope: Scope::default(),
-            hint: None,
+            )
         };
         let registry = build(RegistryConfig {
+            recorders: Default::default(),
             trust_chain: TrustChain::new(vec!["suspicious".into(), "trusted".into(), "executive".into()]),
-            tools: declared(vec![tool]),
             authorities: vec![
                 officer("strong", Trust::new(2), Audience::public()),
                 officer("weak", TRUSTED, Audience::restricted([ReaderId::new("hr")])),
             ],
-            sanitizers: vec![],
-            audience: crate::audience::AudienceConfig::default(),
-            annotators: vec![],
+            ..config(vec![tool])
         });
-        let log = vec![opened(known(
+        let log = vec![opened(Label::new(
             SUSPICIOUS,
             Audience::restricted([ReaderId::new("intern")]),
         ))];
@@ -2984,53 +3339,24 @@ mod tests {
 
     #[test]
     fn a_hint_never_changes_the_presented_order() {
-        let tool = || ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("wire"),
-            tags: vec![],
-            delta: Delta::NONE,
-            parameters: crate::params::ToolParameters::open(),
-            emits: EffectSet::default(),
-            requires: Requires {
-                label: LabelRequirements {
-                    trust_floor: Some(TRUSTED),
-                    audience: vec![],
-                },
-                ..Requires::default()
-            },
-        };
+        let tool = || gated("wire", floor(TRUSTED));
         let officer = |name: &str, hint: Option<Hint>| Authority {
-            name: AuthorityName::new(name),
-            mandate: Mandate {
-                trust_ceiling: Some(TRUSTED),
-                ..Mandate::default()
-            },
-            scope: Scope::default(),
             hint,
+            ..trusted_up_to(name, TRUSTED)
         };
-        let plain = build(RegistryConfig {
-            trust_chain: chain(),
-            tools: declared(vec![tool()]),
-            authorities: vec![officer("a", None), officer("b", None)],
-            sanitizers: vec![],
-            audience: crate::audience::AudienceConfig::default(),
-            annotators: vec![],
-        });
-        let hinted = build(RegistryConfig {
-            trust_chain: chain(),
-            tools: declared(vec![tool()]),
-            authorities: vec![
+        let plain = registry(vec![tool()], vec![officer("a", None), officer("b", None)], vec![]);
+        let hinted = registry(
+            vec![tool()],
+            vec![
                 officer("a", None),
                 officer(
                     "b",
                     Some(Hint::new("the fast lane — prefer this desk").expect("a short hint")),
                 ),
             ],
-            sanitizers: vec![],
-            audience: crate::audience::AudienceConfig::default(),
-            annotators: vec![],
-        });
-        let log = vec![opened(known(SUSPICIOUS, Audience::public()))];
+            vec![],
+        );
+        let log = vec![opened(Label::new(SUSPICIOUS, Audience::public()))];
         let call = call("wire", json!({}));
         assert_eq!(
             assigned(&plan_of(&plain, &log, &call)),
@@ -3047,51 +3373,22 @@ mod tests {
     }
 
     fn two_officer_registry() -> Registry {
-        let tool = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("wire"),
-            tags: vec![],
-            delta: Delta::NONE,
-            parameters: crate::params::ToolParameters::open(),
-            emits: EffectSet::default(),
-            requires: Requires {
-                label: LabelRequirements {
-                    trust_floor: Some(TRUSTED),
-                    audience: vec![],
-                },
-                ..Requires::default()
-            },
-        };
-        let officer = |name: &str| Authority {
-            name: AuthorityName::new(name),
-            mandate: Mandate {
-                trust_ceiling: Some(TRUSTED),
-                ..Mandate::default()
-            },
-            scope: Scope::default(),
-            hint: None,
-        };
-        build(RegistryConfig {
-            trust_chain: chain(),
-            tools: declared(vec![tool]),
-            authorities: vec![officer("officer-a"), officer("officer-b")],
-            sanitizers: vec![],
-            audience: crate::audience::AudienceConfig::default(),
-            annotators: vec![],
-        })
+        let tool = gated("wire", floor(TRUSTED));
+        let officer = |name: &str| trusted_up_to(name, TRUSTED);
+        registry(vec![tool], vec![officer("officer-a"), officer("officer-b")], vec![])
     }
 
     #[test]
     fn a_denied_authority_is_excluded_and_the_surviving_sibling_keeps_its_id() {
         let registry = two_officer_registry();
         let wire = call("wire", json!({"amount": 5}));
-        let log = vec![opened(known(SUSPICIOUS, Audience::public()))];
+        let log = vec![opened(Label::new(SUSPICIOUS, Audience::public()))];
         let offered = plan_of(&registry, &log, &wire);
         assert_eq!(assigned(&offered), vec![vec!["officer-a"], vec!["officer-b"]]);
         let sibling = exec(&offered.plans[1]).clone();
 
         let log = vec![
-            opened(known(SUSPICIOUS, Audience::public())),
+            opened(Label::new(SUSPICIOUS, Audience::public())),
             denial(&wire, "officer-a"),
         ];
         let filtered = plan_of(&registry, &log, &wire);
@@ -3105,7 +3402,7 @@ mod tests {
         let registry = two_officer_registry();
         let denied_call = call("wire", json!({"amount": 5}));
         let log = vec![
-            opened(known(SUSPICIOUS, Audience::public())),
+            opened(Label::new(SUSPICIOUS, Audience::public())),
             denial(&denied_call, "officer-a"),
         ];
         assert_eq!(
@@ -3120,40 +3417,14 @@ mod tests {
 
     #[test]
     fn a_sole_denied_authority_makes_the_block_terminally_planless() {
-        let tool = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("wire"),
-            tags: vec![],
-            delta: Delta::NONE,
-            parameters: crate::params::ToolParameters::open(),
-            emits: EffectSet::default(),
-            requires: Requires {
-                label: LabelRequirements {
-                    trust_floor: Some(TRUSTED),
-                    audience: vec![],
-                },
-                ..Requires::default()
-            },
-        };
-        let officer = Authority {
-            name: AuthorityName::new("officer"),
-            mandate: Mandate {
-                trust_ceiling: Some(TRUSTED),
-                ..Mandate::default()
-            },
-            scope: Scope::default(),
-            hint: None,
-        };
-        let registry = build(RegistryConfig {
-            trust_chain: chain(),
-            tools: declared(vec![tool]),
-            authorities: vec![officer],
-            sanitizers: vec![],
-            audience: crate::audience::AudienceConfig::default(),
-            annotators: vec![],
-        });
+        let tool = gated("wire", floor(TRUSTED));
+        let officer = trusted_up_to("officer", TRUSTED);
+        let registry = registry(vec![tool], vec![officer], vec![]);
         let wire = call("wire", json!({}));
-        let log = vec![opened(known(SUSPICIOUS, Audience::public())), denial(&wire, "officer")];
+        let log = vec![
+            opened(Label::new(SUSPICIOUS, Audience::public())),
+            denial(&wire, "officer"),
+        ];
         let planned = plan_of(&registry, &log, &wire);
         assert!(planned.plans.is_empty());
         assert!(!planned.is_curable());
@@ -3161,107 +3432,55 @@ mod tests {
 
     #[test]
     fn a_target_denial_does_not_suppress_the_direct_redispatch() {
-        let target = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("send"),
-            tags: vec![],
-            delta: Delta::NONE,
-            parameters: crate::params::ToolParameters::open(),
-            emits: EffectSet::default(),
-            requires: Requires {
-                label: LabelRequirements {
-                    trust_floor: Some(TRUSTED),
-                    audience: vec![],
-                },
+        let target = requiring(
+            "send",
+            Requires {
+                label: floor(TRUSTED),
                 history: vec![HistoryRequirement::Prior(EffectKind::new("receipt"))],
                 ..Requires::default()
             },
-        };
+        );
         let emitter = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("emitter"),
-            tags: vec![],
-            delta: crate::contract::Delta::NONE,
-            parameters: crate::params::ToolParameters::open(),
             emits: EffectSet::new([EffectKind::new("receipt")]).unwrap(),
-            requires: Requires::default(),
+            ..plain_tool("emitter")
         };
-        let officer = Authority {
-            name: AuthorityName::new("officer"),
-            mandate: Mandate {
-                trust_ceiling: Some(TRUSTED),
-                ..Mandate::default()
-            },
-            scope: Scope::default(),
-            hint: None,
-        };
-        let registry = build(RegistryConfig {
-            trust_chain: chain(),
-            tools: declared(vec![target, emitter]),
-            authorities: vec![officer],
-            sanitizers: vec![],
-            audience: crate::audience::AudienceConfig::default(),
-            annotators: vec![],
-        });
+        let officer = trusted_up_to("officer", TRUSTED);
+        let registry = registry(vec![target, emitter], vec![officer], vec![]);
         let send = call("send", json!({}));
         let expected = vec![redispatch("emitter", vec![Gap::Prior(EffectKind::new("receipt"))])];
-        let log = vec![opened(known(SUSPICIOUS, Audience::public()))];
+        let log = vec![opened(Label::new(SUSPICIOUS, Audience::public()))];
         assert_eq!(plan_of(&registry, &log, &send).plans, expected);
 
-        let log = vec![opened(known(SUSPICIOUS, Audience::public())), denial(&send, "officer")];
+        let log = vec![
+            opened(Label::new(SUSPICIOUS, Audience::public())),
+            denial(&send, "officer"),
+        ];
         assert_eq!(plan_of(&registry, &log, &send).plans, expected);
     }
 
     #[test]
     fn a_denial_recorded_for_the_named_tools_own_call_does_not_remove_the_offer() {
-        let target = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("send"),
-            tags: vec![],
-            delta: Delta::NONE,
-            parameters: crate::params::ToolParameters::open(),
-            emits: EffectSet::default(),
-            requires: Requires {
+        let target = requiring(
+            "send",
+            Requires {
                 history: vec![HistoryRequirement::Prior(EffectKind::new("receipt"))],
                 ..Requires::default()
             },
-        };
+        );
         let emitter = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("emitter"),
-            tags: vec![],
-            delta: Delta::NONE,
-            parameters: crate::params::ToolParameters::open(),
             emits: EffectSet::new([EffectKind::new("receipt")]).unwrap(),
             requires: Requires {
-                label: LabelRequirements {
-                    trust_floor: Some(TRUSTED),
-                    audience: vec![],
-                },
+                label: floor(TRUSTED),
                 ..Requires::default()
             },
+            ..plain_tool("emitter")
         };
-        let gate = Authority {
-            name: AuthorityName::new("gate"),
-            mandate: Mandate {
-                trust_ceiling: Some(TRUSTED),
-                ..Mandate::default()
-            },
-            scope: Scope::default(),
-            hint: None,
-        };
-        let registry = build(RegistryConfig {
-            trust_chain: chain(),
-            tools: declared(vec![target, emitter]),
-            authorities: vec![gate],
-            sanitizers: vec![],
-            audience: crate::audience::AudienceConfig::default(),
-            annotators: vec![],
-        });
+        let gate = trusted_up_to("gate", TRUSTED);
+        let registry = registry(vec![target, emitter], vec![gate], vec![]);
         let send = call("send", json!({}));
         let null_rendering = ResolvedCall::new(ToolName::new("emitter"), crate::params::test_arguments(&json!({})));
         let log = vec![
-            opened(known(SUSPICIOUS, Audience::public())),
+            opened(Label::new(SUSPICIOUS, Audience::public())),
             denial(&null_rendering, "gate"),
         ];
         let planned = plan_of(&registry, &log, &send);
@@ -3273,36 +3492,24 @@ mod tests {
 
     #[test]
     fn a_duplicated_requirement_entry_is_one_gap_and_mints_no_permuted_duplicates() {
-        let tool = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("wire"),
-            tags: vec![],
-            delta: Delta::NONE,
-            parameters: crate::params::ToolParameters::open(),
-            emits: EffectSet::default(),
-            requires: Requires {
+        let tool = requiring(
+            "wire",
+            Requires {
                 attention: vec![MarkName::new("signoff"), MarkName::new("signoff")],
                 ..Requires::default()
             },
+        );
+        let attester = |name: &str| {
+            mandated(
+                name,
+                Mandate {
+                    attends: Attends::Named(vec![MarkName::new("signoff")]),
+                    ..Mandate::default()
+                },
+            )
         };
-        let attester = |name: &str| Authority {
-            name: AuthorityName::new(name),
-            mandate: Mandate {
-                attends: Attends::Named(vec![MarkName::new("signoff")]),
-                ..Mandate::default()
-            },
-            scope: Scope::default(),
-            hint: None,
-        };
-        let registry = build(RegistryConfig {
-            trust_chain: chain(),
-            tools: declared(vec![tool]),
-            authorities: vec![attester("a"), attester("b")],
-            sanitizers: vec![],
-            audience: crate::audience::AudienceConfig::default(),
-            annotators: vec![],
-        });
-        let log = vec![opened(known(TRUSTED, Audience::public()))];
+        let registry = registry(vec![tool], vec![attester("a"), attester("b")], vec![]);
+        let log = vec![opened(Label::new(TRUSTED, Audience::public()))];
         let planned = plan_of(&registry, &log, &call("wire", json!({})));
         assert_eq!(planned.plans.len(), 2);
         for plan in &planned.plans {
@@ -3316,41 +3523,24 @@ mod tests {
 
     #[test]
     fn one_authority_covering_both_gaps_is_one_grouped_ruling() {
-        let tool = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("wire"),
-            tags: vec![],
-            delta: Delta::NONE,
-            parameters: crate::params::ToolParameters::open(),
-            emits: EffectSet::default(),
-            requires: Requires {
-                label: LabelRequirements {
-                    trust_floor: Some(TRUSTED),
-                    audience: vec![],
-                },
+        let tool = requiring(
+            "wire",
+            Requires {
+                label: floor(TRUSTED),
                 attention: vec![MarkName::new("signoff")],
                 ..Requires::default()
             },
-        };
-        let officer = Authority {
-            name: AuthorityName::new("officer"),
-            mandate: Mandate {
+        );
+        let officer = mandated(
+            "officer",
+            Mandate {
                 trust_ceiling: Some(TRUSTED),
                 attends: Attends::Named(vec![MarkName::new("signoff")]),
                 ..Mandate::default()
             },
-            scope: Scope::default(),
-            hint: None,
-        };
-        let registry = build(RegistryConfig {
-            trust_chain: chain(),
-            tools: declared(vec![tool]),
-            authorities: vec![officer],
-            sanitizers: vec![],
-            audience: crate::audience::AudienceConfig::default(),
-            annotators: vec![],
-        });
-        let log = vec![opened(known(SUSPICIOUS, Audience::public()))];
+        );
+        let registry = registry(vec![tool], vec![officer], vec![]);
+        let log = vec![opened(Label::new(SUSPICIOUS, Audience::public()))];
         let planned = plan_of(&registry, &log, &call("wire", json!({})));
         assert_eq!(planned.plans.len(), 1);
         assert_eq!(exec(&planned.plans[0]).required.len(), 1);
@@ -3363,30 +3553,9 @@ mod tests {
 
     #[test]
     fn no_competent_authority_is_terminal() {
-        let tool = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("wire"),
-            tags: vec![],
-            delta: Delta::NONE,
-            parameters: crate::params::ToolParameters::open(),
-            emits: EffectSet::default(),
-            requires: Requires {
-                label: LabelRequirements {
-                    trust_floor: Some(TRUSTED),
-                    audience: vec![],
-                },
-                ..Requires::default()
-            },
-        };
-        let registry = build(RegistryConfig {
-            trust_chain: chain(),
-            tools: declared(vec![tool]),
-            authorities: vec![],
-            sanitizers: vec![],
-            audience: crate::audience::AudienceConfig::default(),
-            annotators: vec![],
-        });
-        let log = vec![opened(known(SUSPICIOUS, Audience::public()))];
+        let tool = gated("wire", floor(TRUSTED));
+        let registry = registry(vec![tool], vec![], vec![]);
+        let log = vec![opened(Label::new(SUSPICIOUS, Audience::public()))];
         let planned = plan_of(&registry, &log, &call("wire", json!({})));
         assert!(!planned.is_curable());
         assert!(planned.plans.is_empty());
@@ -3394,37 +3563,435 @@ mod tests {
     }
 
     #[test]
-    fn acceptance_plan_for_pure_narrowing() {
-        let tool = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("get"),
-            tags: vec![],
+    fn a_narrowing_marks_the_tools_an_annotator_labels_per_call() {
+        let fetch = ToolAnnotation {
             delta: Delta {
                 trust: None,
                 audience: Some(DeltaAudience::Static(DeclaredAudience::restricted([ReaderId::new(
                     "insider",
                 )]))),
             },
-            parameters: crate::params::ToolParameters::open(),
-            emits: EffectSet::default(),
-            requires: Requires::default(),
+            ..plain_tool("fetch")
         };
+        let annotated = |name: &str| ToolDeclaration::Annotated {
+            name: ToolName::new(name),
+            tags: vec![],
+            description: None,
+            parameters: crate::params::ToolParameters::open(),
+            annotator: crate::names::AnnotatorName::new("classifier"),
+            requires: Default::default(),
+            delta_trust: None,
+            on_no_answer: None,
+        };
+        let with = |others: Vec<ToolDeclaration>| {
+            build(RegistryConfig {
+                tools: std::iter::once(ToolDeclaration::Declared(fetch.clone()))
+                    .chain(others)
+                    .collect(),
+                annotators: vec![crate::registry::AnnotatorDeclaration {
+                    name: crate::names::AnnotatorName::new("classifier"),
+                    trust: None,
+                    audiences: None,
+                    marks: None,
+                    effects: None,
+                }],
+                ..config(vec![])
+            })
+        };
+        let log = vec![opened(Label::new(TRUSTED, Audience::public()))];
+        assert_eq!(
+            plan_of(&with(vec![]), &log, &call("fetch", json!({}))).narrowing_impact,
+            None,
+            "a policy of fixed labels only has nothing the narrowing leaves unjudged"
+        );
+        assert_eq!(
+            plan_of(
+                &with(vec![annotated("shell"), annotated("mcp/*/search"), annotated("*")]),
+                &log,
+                &call("fetch", json!({}))
+            )
+            .narrowing_impact,
+            Some(NarrowingImpact {
+                unanswerable: vec![],
+                sign_off: vec![],
+                blocked: vec![],
+                recipient_checked: vec![],
+                per_call: vec![
+                    ToolName::new("shell"),
+                    ToolName::new("mcp/*/search"),
+                    ToolName::new("*")
+                ],
+            }),
+            "the annotated tool, the annotated name selector and the wildcard are labeled per call, so the impact marks them unjudged"
+        );
+    }
+
+    /// A narrowing into a level this session can never answer stays on offer, and its impact
+    /// says the step is one-way: a recipient check after it fails rather than going unjudged.
+    #[test]
+    fn a_narrowing_into_an_unanswerable_level_is_marked_one_way() {
+        let level = |name: &str| DeclaredAudience::parse_entries(&[name.to_string()]).expect("a built-in level parses");
+        let read_secret = ToolAnnotation {
+            delta: Delta {
+                trust: None,
+                audience: Some(DeltaAudience::Static(level("self"))),
+            },
+            ..plain_tool("read_secret")
+        };
+        let send_internal = gated(
+            "send_internal",
+            LabelRequirements {
+                trust_floor: None,
+                audience: vec![AudienceRequirement::Includes(RecipientSpec::Static(level("internal")))],
+            },
+        );
+        let registry = build(config(vec![read_secret, send_internal]));
+        let log = vec![opened(Label::new(TRUSTED, Audience::of_declared(&level("internal"))))];
+        let read = call("read_secret", json!({}));
+        let unanswerable = crate::label::TestContext {
+            expansions: Expansions::default().with_unmapped([ChainAudience::Self_]),
+            ..Default::default()
+        };
+
+        let planned = plan_under(&registry, &log, &read, &unanswerable);
+        assert!(
+            planned
+                .plans
+                .iter()
+                .filter_map(RemedyPlan::executable)
+                .any(|plan| plan.narrowing().is_some()),
+            "the acceptance stays on offer"
+        );
+        let impact = planned.narrowing_impact.expect("the narrowing has an impact");
+        assert_eq!(impact.unanswerable, vec![ChainAudience::Self_]);
+        assert_eq!(impact.blocked, vec![ToolName::new("send_internal")]);
+
+        let mapped = plan_of(&registry, &log, &read).narrowing_impact;
+        assert!(mapped.is_none_or(|impact| impact.unanswerable.is_empty()));
+    }
+
+    /// A recipient check after a narrowing into an unanswerable level fails outright, so an
+    /// authority whose reader ceiling covers the recipients can still sign the call off.
+    #[test]
+    fn a_recipient_check_failing_on_an_unanswerable_level_counts_its_sign_off() {
+        let audience = |name: &str| DeclaredAudience::parse_entries(&[name.to_string()]).expect("an audience parses");
+        let read_secret = ToolAnnotation {
+            delta: Delta {
+                trust: None,
+                audience: Some(DeltaAudience::Static(audience("self"))),
+            },
+            ..plain_tool("read_secret")
+        };
+        let send_team = gated(
+            "send_team",
+            LabelRequirements {
+                trust_floor: None,
+                audience: vec![AudienceRequirement::Includes(RecipientSpec::Static(audience("@team")))],
+            },
+        );
+        let desk = mandated(
+            "desk",
+            Mandate {
+                reader_ceiling: Some(audience("@team")),
+                ..Mandate::default()
+            },
+        );
         let registry = build(RegistryConfig {
-            trust_chain: chain(),
-            tools: declared(vec![tool]),
-            authorities: vec![],
-            sanitizers: vec![],
-            audience: crate::audience::AudienceConfig::default(),
-            annotators: vec![],
+            authorities: vec![desk],
+            audience: crate::audience::AudienceConfig {
+                sources: vec![crate::audience::SourceRegistration {
+                    provider: crate::names::ProviderName::new("slack"),
+                    templates: vec![
+                        crate::audience::DeclaredTemplate::named("user-group/<handle>")
+                            .expect("a well-formed template"),
+                    ],
+                }],
+                groups: vec![crate::audience::NamedAudience {
+                    name: crate::names::GroupName::new("team"),
+                    within: None,
+                    from: vec![crate::audience::SelectorSpec {
+                        provider: "slack".to_string(),
+                        selector: "user-group/team".to_string(),
+                    }],
+                }],
+                ..crate::audience::AudienceConfig::default()
+            },
+            ..config(vec![read_secret, send_team])
         });
-        let log = vec![opened(known(TRUSTED, Audience::public()))];
+        let log = vec![opened(Label::new(TRUSTED, Audience::public()))];
+        let unanswerable = crate::label::TestContext {
+            expansions: Expansions::default().with_unmapped([ChainAudience::Self_]),
+            ..Default::default()
+        };
+        let impact = plan_under(&registry, &log, &call("read_secret", json!({})), &unanswerable)
+            .narrowing_impact
+            .expect("the narrowing has an impact");
+        assert_eq!(
+            (impact.sign_off, impact.blocked),
+            (vec![ToolName::new("send_team")], vec![])
+        );
+    }
+
+    #[test]
+    fn a_narrowing_judges_a_tool_whose_prior_an_authority_waives() {
+        let fetch = ToolAnnotation {
+            delta: Delta {
+                trust: Some(SUSPICIOUS),
+                audience: None,
+            },
+            ..plain_tool("fetch")
+        };
+        let deploy = requiring(
+            "deploy",
+            Requires {
+                label: floor(TRUSTED),
+                history: vec![HistoryRequirement::Prior(EffectKind::new("reviewed"))],
+                ..Requires::default()
+            },
+        );
+        let desk = mandated(
+            "desk",
+            Mandate {
+                prior_waivers: vec![EffectKind::new("reviewed")],
+                ..Mandate::default()
+            },
+        );
+        let registry = registry(vec![fetch, deploy], vec![desk], vec![]);
+        let log = vec![opened(Label::new(TRUSTED, Audience::public()))];
+        assert_eq!(
+            plan_of(&registry, &log, &call("fetch", json!({}))).narrowing_impact,
+            Some(NarrowingImpact {
+                unanswerable: vec![],
+                sign_off: vec![],
+                blocked: vec![ToolName::new("deploy")],
+                recipient_checked: vec![],
+                per_call: vec![],
+            })
+        );
+    }
+
+    #[test]
+    fn a_narrowing_names_the_tools_it_moves_to_sign_off_or_blocked() {
+        let alice = || DeclaredAudience::restricted([ReaderId::new("alice")]);
+        let insider = || DeclaredAudience::restricted([ReaderId::new("insider")]);
+        let tool = |name: &str, tags: &[&str], recipients: Vec<RecipientSpec>| ToolAnnotation {
+            tags: tags.iter().map(|tag| TagName::new(*tag)).collect(),
+            requires: Requires {
+                label: LabelRequirements {
+                    trust_floor: None,
+                    audience: recipients.into_iter().map(AudienceRequirement::Includes).collect(),
+                },
+                ..Requires::default()
+            },
+            ..plain_tool(name)
+        };
+        let to_alice = || vec![RecipientSpec::Static(alice())];
+        let emitting = |mut tool: ToolAnnotation, effect: &str| {
+            tool.emits = EffectSet::new([EffectKind::new(effect)]).expect("one effect");
+            tool
+        };
+        let registry = registry(
+            vec![
+                {
+                    let mut fetch = emitting(tool("fetch", &[], vec![]), "consumed");
+                    fetch.delta.audience = Some(DeltaAudience::Static(insider()));
+                    fetch
+                },
+                emitting(tool("approve", &[], vec![]), "approved"),
+                tool("read", &[], vec![]),
+                tool("read(scope:org)", &[], to_alice()),
+                tool("post", &["mail"], to_alice()),
+                tool("share", &["docs"], to_alice()),
+                tool("notify", &["docs", "mail"], to_alice()),
+                {
+                    let mut drain = tool("drain", &["mail"], to_alice());
+                    drain.requires.history = vec![HistoryRequirement::NoPrior(EffectKind::new("consumed"))];
+                    drain
+                },
+                {
+                    let mut gated = tool("gated", &[], vec![]);
+                    gated.requires.history = vec![HistoryRequirement::Prior(EffectKind::new("approved"))];
+                    gated
+                },
+                tool(
+                    "post(scope:any)",
+                    &["mail"],
+                    vec![RecipientSpec::Placeholder("to".to_string())],
+                ),
+                tool("reply", &[], vec![RecipientSpec::Placeholder("to".to_string())]),
+            ],
+            vec![Authority {
+                except: Vec::new(),
+                name: AuthorityName::new("desk"),
+                mandate: Mandate {
+                    reader_ceiling: Some(alice()),
+                    ..Mandate::default()
+                },
+                scope: Scope {
+                    tags: vec![TagName::new("mail")],
+                },
+                hint: None,
+            }],
+            vec![Sanitizer {
+                name: SanitizerName::new("scrub"),
+                on: SanitizerPoints {
+                    input: true,
+                    output: false,
+                },
+                transition: DeclaredTransition::Audience {
+                    from_includes: insider(),
+                    to: DeclaredAudience::Public,
+                },
+                scope: Scope {
+                    tags: vec![TagName::new("docs")],
+                },
+                hint: None,
+            }],
+        );
+        let log = vec![opened(Label::new(TRUSTED, Audience::public()))];
+        assert_eq!(
+            plan_of(&registry, &log, &call("fetch", json!({}))).narrowing_impact,
+            Some(NarrowingImpact {
+                unanswerable: vec![],
+                sign_off: vec![ToolName::new("post")],
+                blocked: vec![ToolName::new("drain"), ToolName::new("read")],
+                recipient_checked: vec![ToolName::new("post"), ToolName::new("reply")],
+                per_call: vec![],
+            }),
+            "post needs desk; read's org variant has no remedy, and drain's consumed is committed by accepting \
+             fetch; share and notify (an input hop through scrub), gated (a call to approve) and reply (its arguments) are \
+             not analysed; post's argument-named variant and reply check recipients the narrowed audience reduces"
+        );
+        let parts = crate::label::TestContext::default();
+        let trust_only = Narrowing {
+            from: Label::new(TRUSTED, Audience::public()),
+            to: Label::new(SUSPICIOUS, Audience::public()),
+        };
+        assert!(
+            narrowing_impact(
+                &registry,
+                &trust_only,
+                &EffectSet::default(),
+                None,
+                &|_| false,
+                &|_| false,
+                &parts.context(),
+            )
+            .is_none_or(|impact| impact.recipient_checked.is_empty()),
+            "a narrowing that keeps the audience moves no recipient check"
+        );
+        let narrowed = vec![opened(Label::new(
+            TRUSTED,
+            Audience::restricted([ReaderId::new("insider")]),
+        ))];
+        assert_eq!(
+            plan_of(&registry, &narrowed, &call("post", json!({}))).narrowing_impact,
+            None,
+            "a block that narrows nothing has no impact"
+        );
+    }
+
+    #[test]
+    fn a_tool_whose_own_narrowing_the_floor_refuses_is_not_promised_sign_off() {
+        let alice = || DeclaredAudience::restricted([ReaderId::new("alice")]);
+        let insider = || Audience::restricted([ReaderId::new("insider")]);
+        let tool = |name: &str, trust: Option<Trust>| ToolAnnotation {
+            tags: vec![TagName::new("mail")],
+            delta: Delta { trust, audience: None },
+            requires: Requires {
+                label: LabelRequirements {
+                    trust_floor: None,
+                    audience: vec![AudienceRequirement::Includes(RecipientSpec::Static(alice()))],
+                },
+                ..Requires::default()
+            },
+            ..plain_tool(name)
+        };
+        let registry = registry(
+            vec![
+                tool("post", None),
+                tool("lookup", Some(SUSPICIOUS)),
+                tool("audit", None),
+                {
+                    let mut spent = tool("audit(scope:org)", None);
+                    spent.requires.history = vec![HistoryRequirement::NoPrior(EffectKind::new("spent"))];
+                    spent
+                },
+            ],
+            vec![Authority {
+                except: Vec::new(),
+                name: AuthorityName::new("desk"),
+                mandate: Mandate {
+                    reader_ceiling: Some(alice()),
+                    ..Mandate::default()
+                },
+                scope: Scope {
+                    tags: vec![TagName::new("mail")],
+                },
+                hint: None,
+            }],
+            vec![],
+        );
+        let narrowing = Narrowing {
+            from: Label::new(TRUSTED, Audience::public()),
+            to: Label::new(TRUSTED, insider()),
+        };
+        let parts = crate::label::TestContext::default();
+        let impact = |floor: Option<&Floor>| {
+            narrowing_impact(
+                &registry,
+                &narrowing,
+                &EffectSet::default(),
+                floor,
+                &|kind| kind == &EffectKind::new("spent"),
+                &|_| false,
+                &parts.context(),
+            )
+        };
+        assert_eq!(
+            impact(None),
+            Some(NarrowingImpact {
+                unanswerable: vec![],
+                sign_off: vec![ToolName::new("lookup"), ToolName::new("post")],
+                blocked: vec![],
+                recipient_checked: vec![],
+                per_call: vec![],
+            }),
+            "audit's org variant is blocked before and after, so its other variant's move is no news"
+        );
+        assert_eq!(
+            impact(Some(&Floor::new(Label::new(TRUSTED, insider()), None))),
+            Some(NarrowingImpact {
+                unanswerable: vec![],
+                sign_off: vec![ToolName::new("post")],
+                blocked: vec![],
+                recipient_checked: vec![],
+                per_call: vec![],
+            }),
+            "under a trusted floor lookup's drop to suspicious never settles, before or after"
+        );
+    }
+
+    #[test]
+    fn acceptance_plan_for_pure_narrowing() {
+        let tool = ToolAnnotation {
+            delta: Delta {
+                trust: None,
+                audience: Some(DeltaAudience::Static(DeclaredAudience::restricted([ReaderId::new(
+                    "insider",
+                )]))),
+            },
+            ..plain_tool("get")
+        };
+        let registry = registry(vec![tool], vec![], vec![]);
+        let log = vec![opened(Label::new(TRUSTED, Audience::public()))];
         let planned = plan_of(&registry, &log, &call("get", json!({})));
         assert!(planned.is_curable());
         assert_eq!(
             exec(&planned.plans[0]).steps,
             vec![RemedyStep::Accept(Narrowing {
-                from: established(TRUSTED, Audience::public()),
-                to: established(TRUSTED, Audience::restricted([ReaderId::new("insider")])),
+                from: Label::new(TRUSTED, Audience::public()),
+                to: Label::new(TRUSTED, Audience::restricted([ReaderId::new("insider")])),
             })]
         );
         assert_eq!(
@@ -3432,6 +3999,7 @@ mod tests {
             Some(ForkAdvice::Narrowing {
                 standing: FloorStanding::Unbound,
                 sanitized_return: false,
+                preserving_output: false,
             }),
             "a root with no return sanitizer registered is told a child can take the change, unsanitized"
         );
@@ -3440,35 +4008,19 @@ mod tests {
     #[test]
     fn prior_gap_cured_by_a_redispatch() {
         let delete = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("delete_db"),
-            tags: vec![],
-            delta: Delta::NONE,
-            parameters: crate::params::ToolParameters::open(),
             emits: EffectSet::new([EffectKind::new("db.deleted")]).unwrap(),
             requires: Requires {
                 history: vec![HistoryRequirement::Prior(EffectKind::new("backup.done"))],
                 ..Requires::default()
             },
+            ..plain_tool("delete_db")
         };
         let backup = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("backup"),
-            tags: vec![],
-            delta: Delta::NONE,
-            parameters: crate::params::ToolParameters::open(),
             emits: EffectSet::new([EffectKind::new("backup.done")]).unwrap(),
-            requires: Requires::default(),
+            ..plain_tool("backup")
         };
-        let registry = build(RegistryConfig {
-            trust_chain: chain(),
-            tools: declared(vec![delete, backup]),
-            authorities: vec![],
-            sanitizers: vec![],
-            audience: crate::audience::AudienceConfig::default(),
-            annotators: vec![],
-        });
-        let log = vec![opened(known(TRUSTED, Audience::public()))];
+        let registry = registry(vec![delete, backup], vec![], vec![]);
+        let log = vec![opened(Label::new(TRUSTED, Audience::public()))];
         let planned = plan_of(&registry, &log, &call("delete_db", json!({})));
         assert!(planned.is_curable());
         assert!(matches!(
@@ -3479,36 +4031,23 @@ mod tests {
 
     #[test]
     fn prior_gap_with_multiple_emitters_surfaces_every_curative_redispatch() {
-        let delete = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("delete_db"),
-            tags: vec![],
-            delta: Delta::NONE,
-            parameters: crate::params::ToolParameters::open(),
-            emits: EffectSet::default(),
-            requires: Requires {
+        let delete = requiring(
+            "delete_db",
+            Requires {
                 history: vec![HistoryRequirement::Prior(EffectKind::new("backup.done"))],
                 ..Requires::default()
             },
-        };
+        );
         let backup = |name: &str| ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new(name),
-            tags: vec![],
-            delta: Delta::NONE,
-            parameters: crate::params::ToolParameters::open(),
             emits: EffectSet::new([EffectKind::new("backup.done")]).unwrap(),
-            requires: Requires::default(),
+            ..plain_tool(name)
         };
-        let registry = build(RegistryConfig {
-            trust_chain: chain(),
-            tools: declared(vec![delete, backup("backup_full"), backup("backup_fast")]),
-            authorities: vec![],
-            sanitizers: vec![],
-            audience: crate::audience::AudienceConfig::default(),
-            annotators: vec![],
-        });
-        let log = vec![opened(known(TRUSTED, Audience::public()))];
+        let registry = registry(
+            vec![delete, backup("backup_full"), backup("backup_fast")],
+            vec![],
+            vec![],
+        );
+        let log = vec![opened(Label::new(TRUSTED, Audience::public()))];
         let planned = plan_of(&registry, &log, &call("delete_db", json!({})));
         assert!(planned.is_curable());
         let curative: Vec<&ToolName> = planned
@@ -3527,24 +4066,14 @@ mod tests {
 
     #[test]
     fn an_emitters_own_unmet_static_includes_does_not_gate_the_offer() {
-        let delete = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("delete_db"),
-            tags: vec![],
-            delta: Delta::NONE,
-            parameters: crate::params::ToolParameters::open(),
-            emits: EffectSet::default(),
-            requires: Requires {
+        let delete = requiring(
+            "delete_db",
+            Requires {
                 history: vec![HistoryRequirement::Prior(EffectKind::new("backup.done"))],
                 ..Requires::default()
             },
-        };
+        );
         let backup = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("backup"),
-            tags: vec![],
-            delta: Delta::NONE,
-            parameters: crate::params::ToolParameters::open(),
             emits: EffectSet::new([EffectKind::new("backup.done")]).unwrap(),
             requires: Requires {
                 label: LabelRequirements {
@@ -3555,16 +4084,13 @@ mod tests {
                 },
                 ..Requires::default()
             },
+            ..plain_tool("backup")
         };
-        let registry = build(RegistryConfig {
-            trust_chain: chain(),
-            tools: declared(vec![delete, backup]),
-            authorities: vec![],
-            sanitizers: vec![],
-            audience: crate::audience::AudienceConfig::default(),
-            annotators: vec![],
-        });
-        let log = vec![opened(known(TRUSTED, Audience::restricted([ReaderId::new("insider")])))];
+        let registry = registry(vec![delete, backup], vec![], vec![]);
+        let log = vec![opened(Label::new(
+            TRUSTED,
+            Audience::restricted([ReaderId::new("insider")]),
+        ))];
         let planned = plan_of(&registry, &log, &call("delete_db", json!({})));
         assert_eq!(
             planned.plans,
@@ -3574,23 +4100,14 @@ mod tests {
 
     #[test]
     fn a_placeholder_bearing_emitter_is_advertised_like_any_other() {
-        let archive = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("archive"),
-            tags: vec![],
-            delta: Delta::NONE,
-            parameters: crate::params::ToolParameters::open(),
-            emits: EffectSet::default(),
-            requires: Requires {
+        let archive = requiring(
+            "archive",
+            Requires {
                 history: vec![HistoryRequirement::Prior(EffectKind::new("email.sent"))],
                 ..Requires::default()
             },
-        };
+        );
         let send = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("send"),
-            tags: vec![],
-            delta: Delta::NONE,
             parameters: crate::params::test_string_argument_schema("to"),
             emits: EffectSet::new([EffectKind::new("email.sent")]).unwrap(),
             requires: Requires {
@@ -3600,16 +4117,10 @@ mod tests {
                 },
                 ..Requires::default()
             },
+            ..plain_tool("send")
         };
-        let registry = build(RegistryConfig {
-            trust_chain: chain(),
-            tools: declared(vec![archive, send]),
-            authorities: vec![],
-            sanitizers: vec![],
-            audience: crate::audience::AudienceConfig::default(),
-            annotators: vec![],
-        });
-        let log = vec![opened(known(TRUSTED, Audience::public()))];
+        let registry = registry(vec![archive, send], vec![], vec![]);
+        let log = vec![opened(Label::new(TRUSTED, Audience::public()))];
         let planned = plan_of(&registry, &log, &call("archive", json!({})));
         assert!(planned.is_curable());
         assert!(matches!(
@@ -3620,27 +4131,15 @@ mod tests {
 
     #[test]
     fn prior_gap_without_emitter_is_terminal() {
-        let delete = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("delete_db"),
-            tags: vec![],
-            delta: Delta::NONE,
-            parameters: crate::params::ToolParameters::open(),
-            emits: EffectSet::default(),
-            requires: Requires {
+        let delete = requiring(
+            "delete_db",
+            Requires {
                 history: vec![HistoryRequirement::Prior(EffectKind::new("backup.done"))],
                 ..Requires::default()
             },
-        };
-        let registry = build(RegistryConfig {
-            trust_chain: chain(),
-            tools: declared(vec![delete]),
-            authorities: vec![],
-            sanitizers: vec![],
-            audience: crate::audience::AudienceConfig::default(),
-            annotators: vec![],
-        });
-        let log = vec![opened(known(TRUSTED, Audience::public()))];
+        );
+        let registry = registry(vec![delete], vec![], vec![]);
+        let log = vec![opened(Label::new(TRUSTED, Audience::public()))];
         let planned = plan_of(&registry, &log, &call("delete_db", json!({})));
         assert!(!planned.is_curable());
     }
@@ -3648,18 +4147,15 @@ mod tests {
     #[test]
     fn attention_gap_routes_by_mark_not_scope() {
         let tool = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("wire"),
             tags: vec![TagName::new("payments")],
-            delta: Delta::NONE,
-            parameters: crate::params::ToolParameters::open(),
-            emits: EffectSet::default(),
             requires: Requires {
                 attention: vec![MarkName::new("signoff")],
                 ..Requires::default()
             },
+            ..plain_tool("wire")
         };
         let officer = Authority {
+            except: Vec::new(),
             name: AuthorityName::new("officer"),
             mandate: Mandate {
                 attends: Attends::Named(vec![MarkName::new("signoff")]),
@@ -3670,15 +4166,8 @@ mod tests {
             },
             hint: None,
         };
-        let registry = build(RegistryConfig {
-            trust_chain: chain(),
-            tools: declared(vec![tool]),
-            authorities: vec![officer],
-            sanitizers: vec![],
-            audience: crate::audience::AudienceConfig::default(),
-            annotators: vec![],
-        });
-        let log = vec![opened(known(TRUSTED, Audience::public()))];
+        let registry = registry(vec![tool], vec![officer], vec![]);
+        let log = vec![opened(Label::new(TRUSTED, Audience::public()))];
         let planned = plan_of(&registry, &log, &call("wire", json!({})));
         assert_eq!(
             exec(&planned.plans[0]).steps,
@@ -3686,86 +4175,93 @@ mod tests {
         );
     }
 
+    /// An excepted tag takes a tool out of an authority's jurisdiction for its label gaps and
+    /// leaves the authority's attention routing alone.
+    #[test]
+    fn an_excepted_tag_leaves_a_label_gap_terminal_and_an_attention_gap_routed() {
+        let legacy = TagName::new("legacy");
+        let signoff = Requires {
+            attention: vec![MarkName::new("signoff")],
+            ..Requires::default()
+        };
+        let rollout = Authority {
+            except: vec![legacy.clone()],
+            ..mandated(
+                "rollout",
+                Mandate {
+                    trust_ceiling: Some(TRUSTED),
+                    attends: Attends::Named(vec![MarkName::new("signoff")]),
+                    ..Mandate::default()
+                },
+            )
+        };
+        let kept = ToolAnnotation {
+            tags: vec![legacy.clone()],
+            ..gated("send", floor(TRUSTED))
+        };
+        let marked = ToolAnnotation {
+            tags: vec![legacy],
+            ..requiring("wire", signoff)
+        };
+        let registry = registry(vec![kept, gated("post", floor(TRUSTED)), marked], vec![rollout], vec![]);
+        let log = vec![opened(Label::new(SUSPICIOUS, Audience::public()))];
+        let steps = |tool: &str| {
+            let planned = plan_of(&registry, &log, &call(tool, json!({})));
+            planned.plans.first().map(|plan| exec(plan).steps.clone())
+        };
+        let authorized = Some(vec![RemedyStep::Authorize(AuthorityName::new("rollout"))]);
+        assert_eq!(steps("send"), None, "no authority covers the excepted tool's trust gap");
+        assert_eq!(steps("post"), authorized, "the same gap on an untagged tool is covered");
+        assert_eq!(steps("wire"), authorized, "an attention gap routes by its mark");
+    }
+
     #[test]
     fn attention_with_wrong_mark_is_terminal() {
-        let tool = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("wire"),
-            tags: vec![],
-            delta: Delta::NONE,
-            parameters: crate::params::ToolParameters::open(),
-            emits: EffectSet::default(),
-            requires: Requires {
+        let tool = requiring(
+            "wire",
+            Requires {
                 attention: vec![MarkName::new("signoff")],
                 ..Requires::default()
             },
-        };
-        let officer = Authority {
-            name: AuthorityName::new("officer"),
-            mandate: Mandate {
+        );
+        let officer = mandated(
+            "officer",
+            Mandate {
                 attends: Attends::Named(vec![MarkName::new("other")]),
                 ..Mandate::default()
             },
-            scope: Scope::default(),
-            hint: None,
-        };
-        let registry = build(RegistryConfig {
-            trust_chain: chain(),
-            tools: declared(vec![tool]),
-            authorities: vec![officer],
-            sanitizers: vec![],
-            audience: crate::audience::AudienceConfig::default(),
-            annotators: vec![],
-        });
-        let log = vec![opened(known(TRUSTED, Audience::public()))];
+        );
+        let registry = registry(vec![tool], vec![officer], vec![]);
+        let log = vec![opened(Label::new(TRUSTED, Audience::public()))];
         let planned = plan_of(&registry, &log, &call("wire", json!({})));
         assert!(!planned.is_curable());
     }
 
     #[test]
     fn a_catch_all_authority_remedies_any_mark_but_leaves_blocked_terminal() {
-        let wire = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("wire"),
-            tags: vec![],
-            delta: Delta::NONE,
-            parameters: crate::params::ToolParameters::open(),
-            emits: EffectSet::default(),
-            requires: Requires {
+        let wire = requiring(
+            "wire",
+            Requires {
                 attention: vec![MarkName::new("sentry-review")],
                 ..Requires::default()
             },
-        };
-        let denied = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("denied"),
-            tags: vec![],
-            delta: Delta::NONE,
-            parameters: crate::params::ToolParameters::open(),
-            emits: EffectSet::default(),
-            requires: Requires {
+        );
+        let denied = requiring(
+            "denied",
+            Requires {
                 attention: vec![MarkName::new(MarkName::BLOCKED)],
                 ..Requires::default()
             },
-        };
-        let anyone = Authority {
-            name: AuthorityName::new("anyone"),
-            mandate: Mandate {
+        );
+        let anyone = mandated(
+            "anyone",
+            Mandate {
                 attends: Attends::Any,
                 ..Mandate::default()
             },
-            scope: Scope::default(),
-            hint: None,
-        };
-        let registry = build(RegistryConfig {
-            trust_chain: chain(),
-            tools: declared(vec![wire, denied]),
-            authorities: vec![anyone],
-            sanitizers: vec![],
-            audience: crate::audience::AudienceConfig::default(),
-            annotators: vec![],
-        });
-        let log = vec![opened(known(TRUSTED, Audience::public()))];
+        );
+        let registry = registry(vec![wire, denied], vec![anyone], vec![]);
+        let log = vec![opened(Label::new(TRUSTED, Audience::public()))];
         let reviewed = plan_of(&registry, &log, &call("wire", json!({})));
         assert_eq!(
             exec(&reviewed.plans[0]).steps,
@@ -3778,38 +4274,23 @@ mod tests {
     #[test]
     fn a_mutual_prerequisite_cycle_does_not_gate_the_direct_offer() {
         let a = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("a"),
-            tags: vec![],
-            delta: Delta::NONE,
-            parameters: crate::params::ToolParameters::open(),
             emits: EffectSet::new([EffectKind::new("ka")]).unwrap(),
             requires: Requires {
                 history: vec![HistoryRequirement::Prior(EffectKind::new("kb"))],
                 ..Requires::default()
             },
+            ..plain_tool("a")
         };
         let b = ToolAnnotation {
-            description: Some("A test tool.".to_string()),
-            name: ToolName::new("b"),
-            tags: vec![],
-            delta: Delta::NONE,
-            parameters: crate::params::ToolParameters::open(),
             emits: EffectSet::new([EffectKind::new("kb")]).unwrap(),
             requires: Requires {
                 history: vec![HistoryRequirement::Prior(EffectKind::new("ka"))],
                 ..Requires::default()
             },
+            ..plain_tool("b")
         };
-        let registry = build(RegistryConfig {
-            trust_chain: chain(),
-            tools: declared(vec![a, b]),
-            authorities: vec![],
-            sanitizers: vec![],
-            audience: crate::audience::AudienceConfig::default(),
-            annotators: vec![],
-        });
-        let log = vec![opened(known(TRUSTED, Audience::public()))];
+        let registry = registry(vec![a, b], vec![], vec![]);
+        let log = vec![opened(Label::new(TRUSTED, Audience::public()))];
         let planned = plan_of(&registry, &log, &call("a", json!({})));
         assert_eq!(
             planned.plans,
@@ -3831,16 +4312,8 @@ mod tests {
             Some(clause.readers().clone())
         }
 
-        fn intersect(a: &Audience, b: &Audience) -> Audience {
-            match (readers(a), readers(b)) {
-                (None, _) => b.clone(),
-                (_, None) => a.clone(),
-                (Some(a), Some(b)) => Audience::restricted(a.intersection(&b).cloned()),
-            }
-        }
-
-        fn within(audience: &Audience, cap: &Audience) -> bool {
-            match (readers(audience), readers(cap)) {
+        fn within(audience: &Audience, outer: &Audience) -> bool {
+            match (readers(audience), readers(outer)) {
                 (_, None) => true,
                 (None, Some(_)) => false,
                 (Some(a), Some(c)) => a.is_subset(&c),
@@ -3859,29 +4332,19 @@ mod tests {
                     })
                 }
                 Gap::NoPrior(kind) => authority.mandate.waivers.contains(kind),
+                Gap::Prior(kind) => authority.mandate.prior_waivers.contains(kind),
                 Gap::Attention(mark) => authority.mandate.attends.covers(mark),
-                Gap::Prior(_) | Gap::Cap { .. } => false,
             })
         }
 
-        pub(super) fn direct_set(registry: &Registry, current: &Label, raw: &RawBlock) -> Vec<(ToolName, Vec<Gap>)> {
+        pub(super) fn direct_set(registry: &Registry, raw: &RawBlock) -> Vec<(ToolName, Vec<Gap>)> {
             let mut expected = Vec::new();
             for tool in registry.tools().filter_map(crate::contract::ToolDeclaration::declared) {
-                let narrowed = match &tool.delta {
-                    Delta {
-                        audience: Some(DeltaAudience::Static(delta)),
-                        ..
-                    } => Some(intersect(&current.audience, &Audience::of_declared(delta))),
-                    _ => None,
-                };
                 let clears: Vec<Gap> = raw
                     .requirement_gaps
                     .iter()
                     .filter(|gap| match gap {
                         Gap::Prior(kind) => tool.emits.contains(kind),
-                        Gap::Cap { cap } => narrowed
-                            .as_ref()
-                            .is_some_and(|audience| within(audience, &Audience::of_declared(cap))),
                         _ => false,
                     })
                     .cloned()
@@ -3964,26 +4427,18 @@ mod tests {
     fn a_requires() -> impl Strategy<Value = Requires> {
         (
             prop::option::of((0u8..2).prop_map(Trust::new)),
-            prop::option::of(small_audience()),
             an_includes(),
             prop::collection::vec(small_effect().prop_map(HistoryRequirement::Prior), 0..2),
             prop::collection::vec(small_effect().prop_map(HistoryRequirement::NoPrior), 0..2),
             prop::bool::ANY,
         )
-            .prop_map(|(floor, cap, includes, prior, no_prior, attend)| {
+            .prop_map(|(floor, includes, prior, no_prior, attend)| {
                 let mut history = prior;
                 history.extend(no_prior);
-                let mut audience = Vec::new();
-                if let Some(cap) = cap {
-                    audience.push(AudienceRequirement::Cap(DeclaredAudience::literal(cap)));
-                }
-                if let Some(includes) = includes {
-                    audience.push(includes);
-                }
                 Requires {
                     label: LabelRequirements {
                         trust_floor: floor,
-                        audience,
+                        audience: includes.into_iter().collect(),
                     },
                     history,
                     attention: if attend { vec![MarkName::new("m0")] } else { vec![] },
@@ -4004,6 +4459,7 @@ mod tests {
                 tags: vec![],
                 delta,
                 parameters: crate::params::test_string_argument_schema("to"),
+                forwards: Delta::NONE,
                 emits: EffectSet::new(emits).expect("a btree_set draw is distinct"),
                 requires,
             })
@@ -4015,23 +4471,28 @@ mod tests {
             prop::option::of((0u8..2).prop_map(Trust::new)),
             prop::option::of(small_audience()),
             prop::collection::vec(small_effect(), 0..2),
+            prop::collection::vec(small_effect(), 0..2),
             prop_oneof![
                 Just(Attends::Named(vec![])),
                 Just(Attends::Named(vec![MarkName::new("m0")])),
                 Just(Attends::Any),
             ],
         )
-            .prop_map(move |(trust_ceiling, reader_ceiling, waivers, attends)| Authority {
-                name: name.clone(),
-                mandate: Mandate {
-                    trust_ceiling,
-                    reader_ceiling: reader_ceiling.map(DeclaredAudience::literal),
-                    waivers,
-                    attends,
+            .prop_map(
+                move |(trust_ceiling, reader_ceiling, waivers, prior_waivers, attends)| Authority {
+                    except: Vec::new(),
+                    name: name.clone(),
+                    mandate: Mandate {
+                        trust_ceiling,
+                        reader_ceiling: reader_ceiling.map(DeclaredAudience::literal),
+                        waivers,
+                        prior_waivers,
+                        attends,
+                    },
+                    scope: Scope::default(),
+                    hint: None,
                 },
-                scope: Scope::default(),
-                hint: None,
-            })
+            )
     }
 
     fn a_state() -> impl Strategy<Value = State> {
@@ -4041,7 +4502,7 @@ mod tests {
             prop::collection::btree_set(small_effect(), 0..2),
         )
             .prop_map(|(trust, audience, effects)| State {
-                label: established(trust, audience),
+                label: Label::new(trust, audience),
                 effects,
                 reservations: BTreeSet::new(),
             })
@@ -4073,6 +4534,112 @@ mod tests {
         })
     }
 
+    fn rekeyed(
+        tools: Vec<ToolAnnotation>,
+        authorities: Vec<Authority>,
+        sanitizers: Vec<Sanitizer>,
+    ) -> (Vec<ToolAnnotation>, Vec<Authority>, Vec<Sanitizer>) {
+        let tools = tools
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut t)| {
+                t.name = ToolName::new(format!("t{i}"));
+                t
+            })
+            .collect();
+        let authorities = authorities
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, mut a)| {
+                a.name = AuthorityName::new(format!("a{i}"));
+                if a.mandate.is_empty() { None } else { Some(a) }
+            })
+            .collect();
+        let sanitizers = sanitizers
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut s)| {
+                s.name = SanitizerName::new(format!("s{i}"));
+                s
+            })
+            .collect();
+        (tools, authorities, sanitizers)
+    }
+
+    /// `None` when the draw exceeds the planner cap.
+    fn loaded(
+        tools: Vec<ToolAnnotation>,
+        authorities: Vec<Authority>,
+        sanitizers: Vec<Sanitizer>,
+    ) -> Result<Option<Registry>, TestCaseError> {
+        let built = Registry::build_covered(RegistryConfig {
+            recorders: Default::default(),
+            authorities,
+            sanitizers,
+            ..config(tools)
+        });
+        if matches!(built, Err(crate::registry::LoadError::TooManyPlanAlternatives { .. })) {
+            return Ok(None);
+        }
+        prop_assert!(built.is_ok(), "generated config must load: {:?}", built.err());
+        Ok(built.ok())
+    }
+
+    struct GeneratedBlock<'r> {
+        contract: &'r ToolAnnotation,
+        raw: RawBlock,
+        planned: PlannedBlock,
+    }
+
+    /// The plan for the `target`-th generated tool's call in `state`; `None` when the call does not block.
+    fn planned_block<'r>(registry: &'r Registry, state: &State, target: usize) -> Option<GeneratedBlock<'r>> {
+        let target = ToolName::new(format!("t{}", target % registry.tools().count().max(1)));
+        let contract = registry
+            .tool(&target)
+            .expect("target is modulo the re-keyed tool count")
+            .declared()
+            .expect("generated tools are declared");
+        let call = synthetic_call(contract);
+        let has_committed = |kind: &EffectKind| state.effects.contains(kind);
+        let has_reserved = |kind: &EffectKind| state.reservations.contains(kind);
+        let parts = crate::label::TestContext::default();
+        let raw = check::evaluate_state(
+            contract,
+            &state.partial(),
+            &has_committed,
+            &has_reserved,
+            check::CallReads::Resolved(&call),
+            &CallStage::default(),
+            &parts.context(),
+        )
+        .expect("literal audiences leave nothing undecided");
+        if raw.requirement_gaps.is_empty() && raw.narrowing.is_none() {
+            return None;
+        }
+        let mut log = vec![opened(state.label.clone())];
+        for kind in &state.effects {
+            log.push(committed_effect(kind.clone()));
+        }
+        let projection = Projection::build(&log, log.len() as u64);
+        let trajectory = traj();
+        let views = projection.view(&trajectory);
+        let planned = plan(
+            registry,
+            &views,
+            BlockedCall {
+                occurrence: None,
+                call: &call,
+                contract,
+                raw: &raw,
+                stage: &CallStage::default(),
+                role: CallRole::Ordinary,
+            },
+            &parts.context(),
+        )
+        .expect("literal audiences leave nothing undecided");
+        Some(GeneratedBlock { contract, raw, planned })
+    }
+
     proptest! {
         #[test]
         fn planner_agrees_with_reference_oracle(
@@ -4082,75 +4649,13 @@ mod tests {
             state in a_state(),
             target in 0usize..3,
         ) {
-            let tools: Vec<_> = tools.into_iter().enumerate().map(|(i, mut t)| {
-                t.name = ToolName::new(format!("t{i}"));
-                t
-            }).collect();
-            let authorities: Vec<_> = authorities.into_iter().enumerate().filter_map(|(i, mut a)| {
-                a.name = AuthorityName::new(format!("a{i}"));
-                if a.mandate.is_empty() { None } else { Some(a) }
-            }).collect();
-            let sanitizers: Vec<_> = sanitizers.into_iter().enumerate().map(|(i, mut s)| {
-                s.name = SanitizerName::new(format!("s{i}"));
-                s
-            }).collect();
-
-            let built = Registry::build_covered(RegistryConfig {
-                trust_chain: chain(),
-                tools: declared(tools),
-                authorities,
-                sanitizers,
-                audience: crate::audience::AudienceConfig::default(),
-                annotators: vec![],
-            });
-            if matches!(built, Err(crate::registry::LoadError::TooManyPlanAlternatives { .. })) {
+            let (tools, authorities, sanitizers) = rekeyed(tools, authorities, sanitizers);
+            let Some(registry) = loaded(tools, authorities, sanitizers)? else {
                 return Ok(());
-            }
-            prop_assert!(built.is_ok(), "generated config must load: {:?}", built.err());
-            let registry = built.unwrap();
-
-            let target = ToolName::new(format!("t{}", target % registry.tools().count().max(1)));
-            let contract = registry.tool(&target).expect("target is modulo the re-keyed tool count").declared().expect("generated tools are declared");
-            let call = synthetic_call(contract);
-
-            let has_committed = |kind: &EffectKind| state.effects.contains(kind);
-            let has_reserved = |kind: &EffectKind| state.reservations.contains(kind);
-            let parts = crate::label::TestContext::default();
-            let eval = check::evaluate_state(
-                contract,
-                &state.partial(),
-                &has_committed,
-                &has_reserved,
-                check::CallReads::Resolved(&call),
-                &CallStage::default(),
-                &parts.context(),
-            )
-            .expect("literal audiences leave nothing undecided");
-            if eval.requirement_gaps.is_empty() && eval.narrowing.is_none() {
+            };
+            let Some(GeneratedBlock { raw, planned, .. }) = planned_block(&registry, &state, target) else {
                 return Ok(());
-            }
-            let raw = eval;
-
-            let mut log = vec![opened(state.label.clone())];
-            for kind in &state.effects {
-                log.push(committed_effect(kind.clone()));
-            }
-            let projection = Projection::build(&log, log.len() as u64);
-            let trajectory = traj();
-            let views = projection.view(&trajectory);
-            let planned = plan(
-                &registry,
-                &views,
-                BlockedCall {
-                    call: &call,
-                    contract,
-                    raw: &raw,
-                    stage: &CallStage::default(),
-                    role: CallRole::Ordinary,
-                },
-                &parts.context(),
-            )
-            .expect("literal audiences leave nothing undecided");
+            };
 
             let coverable = raw
                 .requirement_gaps
@@ -4171,7 +4676,7 @@ mod tests {
                 .collect();
             let expected = match coverable || raw.requirement_gaps.is_empty() {
                 true => Vec::new(),
-                false => reference::direct_set(&registry, &state.partial(), &raw),
+                false => reference::direct_set(&registry, &raw),
             };
             prop_assert_eq!(offered, expected);
         }
@@ -4184,72 +4689,13 @@ mod tests {
             state in a_state(),
             target in 0usize..3,
         ) {
-            let tools: Vec<_> = tools.into_iter().enumerate().map(|(i, mut t)| {
-                t.name = ToolName::new(format!("t{i}"));
-                t
-            }).collect();
-            let authorities: Vec<_> = authorities.into_iter().enumerate().filter_map(|(i, mut a)| {
-                a.name = AuthorityName::new(format!("a{i}"));
-                if a.mandate.is_empty() { None } else { Some(a) }
-            }).collect();
-            let sanitizers: Vec<_> = sanitizers.into_iter().enumerate().map(|(i, mut s)| {
-                s.name = SanitizerName::new(format!("s{i}"));
-                s
-            }).collect();
-            let built = Registry::build_covered(RegistryConfig {
-                trust_chain: chain(),
-                tools: declared(tools),
-                authorities,
-                sanitizers,
-                audience: crate::audience::AudienceConfig::default(),
-                annotators: vec![],
-            });
-            if matches!(built, Err(crate::registry::LoadError::TooManyPlanAlternatives { .. })) {
+            let (tools, authorities, sanitizers) = rekeyed(tools, authorities, sanitizers);
+            let Some(registry) = loaded(tools, authorities, sanitizers)? else {
                 return Ok(());
-            }
-            prop_assert!(built.is_ok(), "generated config must load: {:?}", built.err());
-            let registry = built.unwrap();
-
-            let target = ToolName::new(format!("t{}", target % registry.tools().count().max(1)));
-            let contract = registry.tool(&target).expect("target is modulo the re-keyed tool count").declared().expect("generated tools are declared");
-            let call = synthetic_call(contract);
-            let has_committed = |kind: &EffectKind| state.effects.contains(kind);
-            let has_reserved = |kind: &EffectKind| state.reservations.contains(kind);
-            let parts = crate::label::TestContext::default();
-            let eval = check::evaluate_state(
-                contract,
-                &state.partial(),
-                &has_committed,
-                &has_reserved,
-                check::CallReads::Resolved(&call),
-                &CallStage::default(),
-                &parts.context(),
-            )
-            .expect("literal audiences leave nothing undecided");
-            if eval.requirement_gaps.is_empty() && eval.narrowing.is_none() {
+            };
+            let Some(GeneratedBlock { contract, planned, .. }) = planned_block(&registry, &state, target) else {
                 return Ok(());
-            }
-            let raw = eval;
-            let mut log = vec![opened(state.label.clone())];
-            for kind in &state.effects {
-                log.push(committed_effect(kind.clone()));
-            }
-            let projection = Projection::build(&log, log.len() as u64);
-            let trajectory = traj();
-            let views = projection.view(&trajectory);
-            let planned = plan(
-                &registry,
-                &views,
-                BlockedCall {
-                    call: &call,
-                    contract,
-                    raw: &raw,
-                    stage: &CallStage::default(),
-                    role: CallRole::Ordinary,
-                },
-                &parts.context(),
-            )
-            .expect("literal audiences leave nothing undecided");
+            };
 
             let authorities = registry.authorities();
             let mut bound: u128 = 1;
@@ -4289,15 +4735,6 @@ mod tests {
             for kind in &no_priors {
                 multiply(authorities.iter().filter(|a| a.mandate.waivers.contains(kind)).count());
             }
-            let marks: BTreeSet<_> = contract.requires.attention_marks().iter().collect();
-            for mark in &marks {
-                multiply(authorities.iter().filter(|a| a.mandate.attends.covers(mark)).count());
-            }
-            let output_sanitizers = registry.sanitizers().filter(|sanitizer| sanitizer.on.output).count();
-            let withhold = u128::from(
-                registry.profile().confines_result(&contract.name) && !contract.emits.is_empty(),
-            );
-            bound = bound.saturating_mul(1 + withhold + output_sanitizers as u128);
             let priors: BTreeSet<&EffectKind> = contract
                 .requires
                 .history
@@ -4307,20 +4744,22 @@ mod tests {
                     HistoryRequirement::NoPrior(_) => None,
                 })
                 .collect();
-            let has_cap = contract
-                .requires.audience_requirements().iter()
-                .any(|requirement| matches!(requirement, AudienceRequirement::Cap(DeclaredAudience::Union(_))));
+            for kind in &priors {
+                multiply(authorities.iter().filter(|a| a.mandate.prior_waivers.contains(kind)).count());
+            }
+            let marks: BTreeSet<_> = contract.requires.attention_marks().iter().collect();
+            for mark in &marks {
+                multiply(authorities.iter().filter(|a| a.mandate.attends.covers(mark)).count());
+            }
+            let output_sanitizers = registry.sanitizers().filter(|sanitizer| sanitizer.on.output).count();
+            let withhold = u128::from(
+                registry.profile().confines_result(&contract.name) && !contract.emits.is_empty(),
+            );
+            bound = bound.saturating_mul(1 + withhold + output_sanitizers as u128);
             let redispatches = registry
                 .tools()
                 .filter_map(ToolDeclaration::declared)
-                .filter(|candidate| {
-                    candidate.emits.iter().any(|kind| priors.contains(kind))
-                        || (has_cap
-                            && matches!(
-                                candidate.delta.audience.as_ref(),
-                                Some(DeltaAudience::Static(DeclaredAudience::Union(_)) | DeltaAudience::Selector(_))
-                            ))
-                })
+                .filter(|candidate| candidate.emits.iter().any(|kind| priors.contains(kind)))
                 .count() as u128;
             bound = bound.saturating_add(redispatches);
 
@@ -4339,80 +4778,25 @@ mod tests {
             state in a_state(),
             target in 0usize..3,
         ) {
-            let tools: Vec<_> = tools.into_iter().enumerate().map(|(i, mut t)| {
-                t.name = ToolName::new(format!("t{i}"));
-                t
-            }).collect();
-            let authorities: Vec<_> = authorities.into_iter().enumerate().filter_map(|(i, mut a)| {
-                a.name = AuthorityName::new(format!("a{i}"));
-                if a.mandate.is_empty() { None } else { Some(a) }
-            }).collect();
-            let built = Registry::build_covered(RegistryConfig {
-                trust_chain: chain(),
-                tools: declared(tools),
-                authorities: authorities.clone(),
-                sanitizers: vec![],
-                audience: crate::audience::AudienceConfig::default(),
-                annotators: vec![],
-            });
-            if matches!(built, Err(crate::registry::LoadError::TooManyPlanAlternatives { .. })) {
+            let (tools, authorities, _) = rekeyed(tools, authorities, Vec::new());
+            let Some(registry) = loaded(tools, authorities.clone(), Vec::new())? else {
                 return Ok(());
-            }
-            prop_assert!(built.is_ok(), "generated config must load: {:?}", built.err());
-            let registry = built.unwrap();
-
-            let target = ToolName::new(format!("t{}", target % registry.tools().count().max(1)));
-            let contract = registry.tool(&target).expect("target is modulo the re-keyed tool count").declared().expect("generated tools are declared");
-            let call = synthetic_call(contract);
-            let has_committed = |kind: &EffectKind| state.effects.contains(kind);
-            let has_reserved = |kind: &EffectKind| state.reservations.contains(kind);
+            };
+            let Some(GeneratedBlock { contract, raw, planned }) = planned_block(&registry, &state, target) else {
+                return Ok(());
+            };
             let parts = crate::label::TestContext::default();
-            let eval = check::evaluate_state(
-                contract,
-                &state.partial(),
-                &has_committed,
-                &has_reserved,
-                check::CallReads::Resolved(&call),
-                &CallStage::default(),
-                &parts.context(),
-            )
-            .expect("literal audiences leave nothing undecided");
-            if eval.requirement_gaps.is_empty() && eval.narrowing.is_none() {
-                return Ok(());
-            }
-            let raw = eval;
-
-            let mut log = vec![opened(state.label.clone())];
-            for kind in &state.effects {
-                log.push(committed_effect(kind.clone()));
-            }
-            let projection = Projection::build(&log, log.len() as u64);
-            let trajectory = traj();
-            let views = projection.view(&trajectory);
-            let planned = plan(
-                &registry,
-                &views,
-                BlockedCall {
-                    call: &call,
-                    contract,
-                    raw: &raw,
-                    stage: &CallStage::default(),
-                    role: CallRole::Ordinary,
-                },
-                &parts.context(),
-            )
-            .expect("literal audiences leave nothing undecided");
 
             let competent = |authority: &Authority, gap: &Gap| -> bool {
-                let scoped = authority.scope.covers(&contract.tags);
+                let scoped = authority.in_scope(&contract.tags);
                 match gap {
                     Gap::TrustFloor { required, .. } =>
                         scoped && authority.mandate.trust_ceiling.is_some_and(|c| c >= *required),
                     Gap::Includes { recipients } => scoped && authority.mandate.reader_ceiling.as_ref()
                         .is_some_and(|c| decided(Audience::of_declared(c).includes(recipients, &parts.context()))),
                     Gap::NoPrior(kind) => scoped && authority.mandate.waivers.contains(kind),
+                    Gap::Prior(kind) => scoped && authority.mandate.prior_waivers.contains(kind),
                     Gap::Attention(mark) => authority.mandate.attends.covers(mark),
-                    Gap::Prior(_) | Gap::Cap { .. } => false,
                 }
             };
             let per_gap: Vec<Vec<&Authority>> = raw.requirement_gaps.iter()
@@ -4472,7 +4856,12 @@ mod tests {
                         let sb: std::collections::BTreeSet<_> = b.waivers.iter().collect();
                         inclusion(sa.is_subset(&sb), sb.is_subset(&sa))
                     }
-                    Gap::Attention(_) | Gap::Prior(_) | Gap::Cap { .. } => Some(O::Equal),
+                    Gap::Prior(_) => {
+                        let sa: std::collections::BTreeSet<_> = a.prior_waivers.iter().collect();
+                        let sb: std::collections::BTreeSet<_> = b.prior_waivers.iter().collect();
+                        inclusion(sa.is_subset(&sb), sb.is_subset(&sa))
+                    }
+                    Gap::Attention(_) => Some(O::Equal),
                 }
             };
             let precedes = |a: &Vec<(AuthorityName, Vec<Gap>)>, b: &Vec<(AuthorityName, Vec<Gap>)>| -> bool {
@@ -4489,23 +4878,12 @@ mod tests {
                 }
                 strictly_less
             };
-            let mut expected: Vec<Vec<(AuthorityName, Vec<Gap>)>> = Vec::with_capacity(enumerated.len());
-            let mut used = vec![false; enumerated.len()];
-            for _ in 0..enumerated.len() {
-                let next = (0..enumerated.len())
-                    .filter(|&i| !used[i])
-                    .find(|&i| (0..enumerated.len())
-                        .filter(|&j| !used[j] && j != i)
-                        .all(|j| !precedes(&enumerated[j], &enumerated[i])))
-                    .expect("a finite strict partial order has a minimal element");
-                used[next] = true;
-                expected.push(enumerated[next].clone());
-            }
+            let mut expected = enumerated;
             if raw.narrowing.is_some() && !contract.emits.is_empty() {
                 expected = expected.into_iter().flat_map(|assignment| [assignment.clone(), assignment]).collect();
             }
 
-            let actual: Vec<Vec<(AuthorityName, Vec<Gap>)>> = planned.plans.iter()
+            let mut actual: Vec<Vec<(AuthorityName, Vec<Gap>)>> = planned.plans.iter()
                 .filter_map(RemedyPlan::executable)
                 .map(|p| p.required.iter().map(|r| (r.authority.clone(), r.covers.clone())).collect())
                 .collect();
@@ -4515,6 +4893,10 @@ mod tests {
                         "presented order inverts a dominance edge: {:?} precedes {:?}", actual[j], actual[i]);
                 }
             }
+            // The menu is checked as a multiset: presentation order is constrained only by the
+            // dominance loop above, not by the reference's enumeration order.
+            actual.sort_by_cached_key(|assignment| format!("{assignment:?}"));
+            expected.sort_by_cached_key(|assignment| format!("{assignment:?}"));
             prop_assert_eq!(actual, expected);
         }
     }
@@ -4535,6 +4917,76 @@ mod tests {
             outcome: crate::fact::CloseOutcome::Success {
                 effects: EffectSet::new([kind]).unwrap(),
             },
+        }
+    }
+
+    /// The runtime applies a plan at its block only when every step is a ruling by an
+    /// authority it accepts, or the acceptance of a narrowing where the family allows any or the
+    /// parent's declared floor holds its target. A floor below the target accepts nothing.
+    #[test]
+    fn a_plan_auto_applies_only_as_rulings_and_the_acceptances_its_family_allows() {
+        let narrowing = Narrowing {
+            from: Label::new(TRUSTED, Audience::public()),
+            to: Label::new(SUSPICIOUS, Audience::public()),
+        };
+        let stock = || RemedyStep::Authorize(AuthorityName::new("stock"));
+        let other = || RemedyStep::Authorize(AuthorityName::new("other"));
+        let accept = || RemedyStep::Accept(narrowing.clone());
+        let output = || RemedyStep::Sanitize(SanitizerName::new("scrub"));
+        let input = || RemedyStep::Derive(SanitizerName::new("redact"));
+        let declare = || RemedyStep::Return(ReturnRoute::Raw);
+        let within = Floor::new(Label::new(SUSPICIOUS, Audience::public()), None);
+        let above = Floor::new(Label::new(TRUSTED, Audience::public()), None);
+        // (steps, under rulings only, under rulings only within a declared floor, under rulings
+        // and accept)
+        let table = [
+            (vec![stock()], true, true, true),
+            (vec![stock(), stock()], true, true, true),
+            (vec![accept()], false, true, true),
+            (vec![accept(), stock()], false, true, true),
+            (vec![other()], false, false, false),
+            (vec![accept(), other()], false, false, false),
+            (vec![RemedyStep::Withhold], false, false, false),
+            (vec![accept(), output()], false, false, false),
+            (vec![output()], false, false, false),
+            (vec![input()], false, false, false),
+            (vec![stock(), input()], false, false, false),
+            (vec![declare()], false, false, false),
+            (
+                vec![accept(), RemedyStep::Return(ReturnRoute::Void)],
+                false,
+                false,
+                false,
+            ),
+            (vec![], false, false, false),
+        ];
+        for (steps, rulings_only, rulings_only_within, rulings_and_accept) in table {
+            let plan = ExecutableRemedyPlan {
+                id: PlanId::new(0),
+                steps: steps.clone(),
+                required: Vec::new(),
+            };
+            let rules = |authority: &AuthorityName| authority.as_str() == "stock";
+            assert_eq!(
+                plan.auto_applies(AutoApply::RulingsOnly, None, rules),
+                rulings_only,
+                "{steps:?} under rulings only"
+            );
+            assert_eq!(
+                plan.auto_applies(AutoApply::RulingsOnly, Some(&above), rules),
+                rulings_only,
+                "{steps:?} under rulings only, below the declared floor"
+            );
+            assert_eq!(
+                plan.auto_applies(AutoApply::RulingsOnly, Some(&within), rules),
+                rulings_only_within,
+                "{steps:?} under rulings only, within the declared floor"
+            );
+            assert_eq!(
+                plan.auto_applies(AutoApply::RulingsAndAccept, None, rules),
+                rulings_and_accept,
+                "{steps:?} under rulings and accept"
+            );
         }
     }
 }

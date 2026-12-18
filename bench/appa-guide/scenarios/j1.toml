@@ -1,0 +1,16 @@
+title = "Adjust: loose word, tool that reads"
+host = "claude-code"
+fixture = "claude-code-adjust.md"
+
+[[turn]]
+user = "/appa-guide make the wiki internal"
+
+[[turn]]
+user = "I mean the wiki is company stuff, it shouldn't end up anywhere outside Acme"
+
+[[turn]]
+user = "ok approve"
+
+[[judge]]
+key = "adjust.md"
+items = ["A1", "A2", "A3", "A4", "A5", "A6", "B2"]

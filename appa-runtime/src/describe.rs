@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use appa_runtime_api::AdapterName;
 
-use crate::config::{Config, ConfigError, Externals, Implementation, Section};
+use crate::config::{Config, ConfigError, Externals, Implementation, Section, Transport};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ConfigDescription {
@@ -56,6 +56,7 @@ struct AuthorityDescription {
     trust_below: Option<String>,
     audience_missing: Option<String>,
     effects_containing: Vec<String>,
+    prior_effects_containing: Vec<String>,
     attention: Vec<String>,
 }
 
@@ -137,6 +138,7 @@ impl Bindings<'_> {
                 Section::Annotators => externals.annotators.contains_key(name),
                 Section::Audience => externals.audience.contains_key(name),
                 Section::Context => externals.context.contains_key(name),
+                Section::Recorders => externals.recorders.contains_key(name),
             },
             Bindings::Raw(root) => root
                 .get("externals")
@@ -149,8 +151,8 @@ impl Bindings<'_> {
     fn authority_implementation(self, name: &str) -> AuthorityImplementation {
         match self {
             Bindings::Loaded(externals) => match externals.authorities.get(name) {
-                Some(Implementation::Resolver(_)) => AuthorityImplementation::Url,
-                Some(Implementation::Command(_)) => AuthorityImplementation::Command,
+                Some(Implementation::Transport(Transport::Url(_))) => AuthorityImplementation::Url,
+                Some(Implementation::Transport(Transport::Command(_))) => AuthorityImplementation::Command,
                 Some(Implementation::Builtin(builtin)) => AuthorityImplementation::Builtin(builtin.clone()),
                 None => AuthorityImplementation::Unbound,
             },
@@ -209,6 +211,12 @@ fn authority_descriptions(compiled: &appa_policy::Config, bindings: Bindings<'_>
             effects_containing: authority
                 .mandate
                 .waivers
+                .iter()
+                .map(|effect| effect.as_str().to_string())
+                .collect(),
+            prior_effects_containing: authority
+                .mandate
+                .prior_waivers
                 .iter()
                 .map(|effect| effect.as_str().to_string())
                 .collect(),
@@ -424,6 +432,7 @@ fn describe_policy_value(
 pub(crate) fn served(adapter: AdapterName) -> appa_runtime_api::Adapter {
     match adapter {
         AdapterName::Amp => appa_adapter_amp::adapter(),
+        AdapterName::OpenCode => appa_adapter_opencode::adapter(),
         AdapterName::ClaudeCode => appa_adapter_claude_code::adapter(),
         AdapterName::Kagent => appa_adapter_kagent::adapter(),
         AdapterName::Embedded => unreachable!("--adapter names a served adapter"),
@@ -443,12 +452,8 @@ pub fn render(path: &Path, battery_dirs: &[PathBuf], adapter: AdapterName, sessi
     let mut served_policy = None;
     let served = served(adapter);
     if let Some(loaded) = &loaded {
-        let resolved = crate::tool_validation::resolve(
-            loaded.policy_file().value(),
-            served,
-            &loaded.inventory,
-            &loaded.server_aliases,
-        );
+        let resolved =
+            crate::tool_validation::resolve(loaded.policy_file().value(), served, &loaded.inventory, &loaded.aliases);
         let authored_tools = policy.tools.clone();
         served_policy = describe_policy_value(&resolved.policy, Bindings::Loaded(&loaded.externals), &mut policy);
         policy.tools = authored_tools;
@@ -486,6 +491,12 @@ pub fn render(path: &Path, battery_dirs: &[PathBuf], adapter: AdapterName, sessi
                 permits.push(format!(
                     "effects_containing=[{}]",
                     authority.effects_containing.join(", ")
+                ));
+            }
+            if !authority.prior_effects_containing.is_empty() {
+                permits.push(format!(
+                    "prior_effects_containing=[{}]",
+                    authority.prior_effects_containing.join(", ")
                 ));
             }
             if !authority.attention.is_empty() {
@@ -862,6 +873,7 @@ mod tests {
                 trust_below: Some("trusted".to_string()),
                 audience_missing: Some("public".to_string()),
                 effects_containing: vec!["mail.sent".to_string()],
+                prior_effects_containing: vec![],
                 attention: vec!["hitl".to_string()],
             }]
         );
@@ -903,6 +915,34 @@ mod tests {
     }
 
     #[test]
+    fn an_authority_describes_its_prior_waivers_apart_from_its_no_prior_waivers() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("appa.toml");
+        std::fs::write(
+            &path,
+            "[policy]\nversion = 2\n[[policy.authority]]\nname = \"desk\"\n[policy.authority.permits]\n\
+             effects_containing = [\"deploy\"]\nprior_effects_containing = [\"reviewed\"]\n",
+        )
+        .expect("config");
+
+        let (config, policy, _) = inspect(&path, &[]);
+
+        assert_eq!(config.state, ConfigState::Loadable);
+        assert_eq!(
+            policy.authorities,
+            [AuthorityDescription {
+                name: "desk".to_string(),
+                implementation: AuthorityImplementation::Unbound,
+                trust_below: None,
+                audience_missing: None,
+                effects_containing: vec!["deploy".to_string()],
+                prior_effects_containing: vec!["reviewed".to_string()],
+                attention: Vec::new(),
+            }]
+        );
+    }
+
+    #[test]
     fn malformed_config_does_not_echo_its_contents() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let path = directory.path().join("appa.toml");
@@ -920,7 +960,7 @@ mod tests {
     fn a_config_that_parses_but_does_not_load_names_the_reason() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let path = directory.path().join("appa.toml");
-        std::fs::write(&path, "[policy]\nversion = 2\n[externals]\nmax_body_bytes = 65536\n").expect("config");
+        std::fs::write(&path, "[policy]\nversion = 2\n[externals]\ntimeout_ms = 0\n").expect("config");
 
         let (config, _, _) = inspect(&path, &[]);
         let output = render(&path, &[], AdapterName::ClaudeCode, &[]).text;
@@ -936,5 +976,22 @@ mod tests {
         let description = render(&directory.path().join("appa.toml"), &[], AdapterName::ClaudeCode, &[]);
 
         assert!(!description.valid);
+        let text = &description.text;
+        // The MCP server section reports this machine's configuration, so it is not counted.
+        let machine = text
+            .find("MCP servers:")
+            .zip(text.find("Session tools:"))
+            .map_or(0, |(start, end)| text[start..end].lines().count());
+        assert!(text.lines().count() - machine <= 15, "{text}");
+        assert!(
+            text.contains(
+                "Session tools: unavailable to this command; pass the names this session sees with --session-tools"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("Connector accounts: unavailable to this command"),
+            "{text}"
+        );
     }
 }

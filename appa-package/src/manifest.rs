@@ -7,6 +7,7 @@ use thiserror::Error;
 
 use crate::digest::TreeDigestParseError;
 use crate::names::{Host, NameError, NamespaceError, RelativePathError};
+use crate::package::BatteryTarget;
 
 /// The only manifest schema this build reads.
 pub const SCHEMA: u32 = 1;
@@ -36,8 +37,12 @@ pub enum ManifestError {
     RepeatedDetect { path: PathBuf, name: String },
     #[error("{path}: `battery.benefit` must be one non-empty line")]
     Benefit { path: PathBuf },
-    #[error("{path}: `battery.setup` step {step} must be one non-empty line")]
-    Setup { path: PathBuf, step: usize },
+    #[error("{path}: `{field}` step {step} must be one non-empty line")]
+    Setup {
+        path: PathBuf,
+        field: &'static str,
+        step: usize,
+    },
     #[error("{path} is not valid TOML: {source}")]
     Syntax {
         path: PathBuf,
@@ -78,6 +83,16 @@ pub enum ManifestError {
         second: String,
         shared: String,
     },
+    #[error("{path}: `battery.targets.{target}` is not a target: a target is `single-user` or `multi-user`")]
+    Target { path: PathBuf, target: String },
+    #[error(
+        "{path}: one target in `[battery.targets]` has its own policy file, so `{missing}` needs its own policy file too"
+    )]
+    PartialTargets { path: PathBuf, missing: BatteryTarget },
+    #[error(
+        "{path}: `battery.targets.{target}` uses the base policy, so it uses the base's `readiness` and `setup` too; remove them from the target"
+    )]
+    BaseTargetSettings { path: PathBuf, target: BatteryTarget },
     #[error("{path} declares neither `[battery]` nor `[plugin]`")]
     NoRole { path: PathBuf },
     #[error("{path} declares both `[battery]` and `[plugin]`")]

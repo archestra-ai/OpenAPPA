@@ -1,11 +1,13 @@
-mod common;
+use crate::common;
 use common::{offers, raw};
 
 use std::sync::Arc;
 
 use appa_runtime::api::Runtime;
 use appa_runtime::{config::Config, hooks, mcp};
-use appa_runtime_api::{Actor, HookDecision, HookEvent, ProposedCall, Ruling, TrajectoryId};
+use appa_runtime_api::{
+    Actor, HookDecision, HookEvent, ProposedCall, Review, ReviewRequirement, ReviewScopeItem, Ruling, TrajectoryId,
+};
 use rmcp::ClientHandler;
 use rmcp::model::ProtocolVersion;
 use rmcp::model::{ElicitRequestParams, ElicitResult, ElicitationAction};
@@ -46,12 +48,20 @@ builtin = "hitl"
 
 #[derive(Clone)]
 struct Reviewer {
-    answer: ElicitationAction,
+    answer: ElicitResult,
     seen: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl Reviewer {
     fn new(answer: ElicitationAction) -> Reviewer {
+        let result = match answer {
+            ElicitationAction::Accept => ElicitResult::new(answer).with_content(serde_json::json!({"approval": true})),
+            _ => ElicitResult::new(answer),
+        };
+        Self::with_result(result)
+    }
+
+    fn with_result(answer: ElicitResult) -> Reviewer {
         Reviewer {
             answer,
             seen: Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -75,13 +85,22 @@ impl ClientHandler for Reviewer {
         request: ElicitRequestParams,
         _context: RequestContext<RoleClient>,
     ) -> Result<ElicitResult, rmcp::ErrorData> {
-        if let ElicitRequestParams::FormElicitationParams { message, .. } = &request {
+        if let ElicitRequestParams::FormElicitationParams {
+            message,
+            requested_schema,
+            ..
+        } = &request
+        {
+            let schema = serde_json::to_value(requested_schema).expect("the form schema serializes");
+            assert_eq!(schema["required"], serde_json::json!(["approval"]));
+            assert_eq!(schema["properties"]["approval"]["type"], "boolean");
+            assert!(schema["properties"]["approval"].get("default").is_none());
             self.seen
                 .lock()
                 .expect("the reviewer mutex is never poisoned")
                 .push(message.clone());
         }
-        Ok(ElicitResult::new(self.answer.clone()))
+        Ok(self.answer.clone())
     }
 }
 
@@ -113,9 +132,33 @@ impl ClientHandler for Silent {
     }
 }
 
+/// A reviewer that has the review on screen and never answers it.
+#[derive(Clone)]
+struct Held {
+    open: Arc<tokio::sync::Notify>,
+}
+
+impl ClientHandler for Held {
+    fn get_info(&self) -> rmcp::model::ClientConfig {
+        let mut info = rmcp::model::ClientConfig::default();
+        info.capabilities.elicitation = Some(Default::default());
+        info
+    }
+
+    async fn create_elicitation(
+        &self,
+        _request: ElicitRequestParams,
+        _context: RequestContext<RoleClient>,
+    ) -> Result<ElicitResult, rmcp::ErrorData> {
+        self.open.notify_one();
+        std::future::pending().await
+    }
+}
+
 struct Deployment {
     url: String,
     offer: String,
+    block_review: Vec<String>,
     runtime: Arc<Runtime>,
     root: TrajectoryId,
     _dir: tempfile::TempDir,
@@ -146,6 +189,7 @@ async fn deployment_from(policy: String) -> Deployment {
             title: None,
             launch: None,
             start: None,
+            settings: Default::default(),
         },
     )
     .await;
@@ -167,10 +211,11 @@ async fn deployment_from(policy: String) -> Deployment {
             spawn: None,
             prompt: None,
             ruling: None,
+            declares: None,
         },
     )
     .await;
-    let HookDecision::DenyCall { feedback, .. } = blocked else {
+    let HookDecision::DenyCall { feedback, review, .. } = blocked else {
         panic!("a tool behind an attention mark must not release unruled: {blocked:?}");
     };
     let offer = offer_id(&feedback);
@@ -193,6 +238,7 @@ async fn deployment_from(policy: String) -> Deployment {
     Deployment {
         url,
         offer,
+        block_review: review.into_iter().map(|review| review.text).collect(),
         runtime,
         root,
         _dir: dir,
@@ -273,6 +319,7 @@ builtin = "hitl"
             title: None,
             launch: None,
             start: None,
+            settings: Default::default(),
         },
     )
     .await;
@@ -294,19 +341,26 @@ builtin = "hitl"
             spawn: None,
             prompt: None,
             ruling: None,
+            declares: None,
         },
     )
     .await;
-    let HookDecision::DenyCall { feedback, .. } = blocked else {
+    let HookDecision::DenyCall { feedback, review, .. } = blocked else {
         panic!("the dynamic trust and attention requirements must block: {blocked:?}");
     };
+    let scope: Vec<&ReviewScopeItem> = review.iter().flat_map(|review| review.scope.iter().flatten()).collect();
     assert!(
-        feedback.contains("operator-signoff"),
-        "the dynamic attention gap surfaces: {feedback}"
+        scope
+            .iter()
+            .any(|item| matches!(item, ReviewScopeItem::Attention { mark, .. } if mark == "operator-signoff")),
+        "the dynamic attention gap is reviewed: {review:?}"
     );
     assert!(
-        feedback.contains("below the required floor"),
-        "the dynamic trust gap surfaces: {feedback}"
+        scope.iter().any(|item| matches!(
+            item,
+            ReviewScopeItem::Requirement { requirement: ReviewRequirement::Trust { required }, .. } if required == "trusted"
+        )),
+        "the dynamic trust gap is reviewed: {review:?}"
     );
     let offer = offer_id(&feedback);
 
@@ -328,6 +382,7 @@ builtin = "hitl"
     Deployment {
         url,
         offer,
+        block_review: Vec::new(),
         runtime,
         root,
         _dir: dir,
@@ -374,6 +429,7 @@ async fn execute_over<H: ClientHandler>(
             spawn: None,
             prompt: None,
             ruling,
+            declares: None,
         },
     )
     .await;
@@ -395,6 +451,65 @@ async fn execute_over<H: ClientHandler>(
     text
 }
 
+const NARROWING_POLICY: &str = r#"
+[policy]
+version = 2
+
+[[policy.tool]]
+name = "publish"
+delta = { trust = "suspicious" }
+requires = { attention = ["signoff"] }
+
+[[policy.tool]]
+name = "deploy"
+delta = {}
+requires = { trust = "trusted" }
+
+[[policy.authority]]
+name = "operator"
+
+[policy.authority.permits]
+trust_below = "trusted"
+attention = ["signoff"]
+
+[externals]
+timeout_ms = 1000
+review_timeout_ms = 5000
+max_body_bytes = 4096
+
+[externals.authorities.operator]
+builtin = "hitl"
+"#;
+
+/// The lines between the coverage heading and the blank line that ends it.
+fn coverage_lines(review: &str) -> Vec<&str> {
+    review
+        .lines()
+        .skip_while(|line| *line != "What this ruling would cover:")
+        .skip(1)
+        .take_while(|line| !line.is_empty())
+        .collect()
+}
+
+/// Accepting the narrowing is the agent's step of the plan, not the person's: neither the
+/// block's review nor the one shown while the offer executes mentions it.
+#[tokio::test]
+async fn a_review_beside_a_narrowing_covers_only_its_requirements_on_both_paths() {
+    let deployment = deployment_from(NARROWING_POLICY.to_string()).await;
+    let [block_review] = deployment.block_review.as_slice() else {
+        panic!("the block stages one review: {:?}", deployment.block_review);
+    };
+    assert_eq!(coverage_lines(block_review), ["  - attention: signoff"]);
+
+    let reviewer = Reviewer::new(ElicitationAction::Accept);
+    execute(&deployment, reviewer.clone()).await;
+    let reviews = reviewer.reviews();
+    let [execution_review] = reviews.as_slice() else {
+        panic!("one decision asks one time: {reviews:?}");
+    };
+    assert_eq!(coverage_lines(execution_review), ["  - attention: signoff"]);
+}
+
 #[tokio::test]
 async fn accepting_authorizes_the_exact_call() {
     let deployment = deployment().await;
@@ -405,10 +520,13 @@ async fn accepting_authorizes_the_exact_call() {
     let reviews = reviewer.reviews();
     assert_eq!(reviews.len(), 1, "one decision asks one time");
     let review = &reviews[0];
-    // A harness may show only the first few lines, so the question leads, beside APPA's mark.
+    // A harness may show only the first few lines, so the call leads, beside APPA's mark.
     assert!(
-        review.starts_with("▄█▄▄▄█▄  ▀▀█  Approve this call?\n██▄█▄██   ▄   "),
-        "the review opens with APPA's question: {review}",
+        review
+            .lines()
+            .next()
+            .is_some_and(|line| line.ends_with(r#"publish {"body":"the quarterly figures"}"#)),
+        "the review opens with the call to approve: {review}",
     );
     assert!(review.contains("publish"), "the review names the tool: {review}");
     assert!(
@@ -452,6 +570,77 @@ async fn a_round_trip_client_is_asked_and_its_approval_authorizes() {
 }
 
 #[tokio::test]
+async fn explicit_false_denies_and_retires_the_offer_on_both_protocol_paths() {
+    for round_trip in [false, true] {
+        let deployment = deployment().await;
+        let reviewer = Reviewer::with_result(
+            ElicitResult::new(ElicitationAction::Accept).with_content(serde_json::json!({"approval": false})),
+        );
+        let answer = if round_trip {
+            execute_by_round_trip(&deployment, reviewer).await
+        } else {
+            execute(&deployment, reviewer).await
+        };
+        assert!(
+            !answer.contains("Authorized"),
+            "false denies (round trip: {round_trip}): {answer}"
+        );
+        let reviewer = Reviewer::new(ElicitationAction::Accept);
+        let again = if round_trip {
+            execute_by_round_trip(&deployment, reviewer).await
+        } else {
+            execute(&deployment, reviewer).await
+        };
+        assert!(
+            !again.contains("Authorized"),
+            "a denial retires the offer (round trip: {round_trip}): {again}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn missing_or_malformed_approval_grants_nothing_and_preserves_the_offer_on_both_protocol_paths() {
+    let contents = [
+        None,
+        Some(serde_json::json!({})),
+        Some(serde_json::json!(null)),
+        Some(serde_json::json!(true)),
+        Some(serde_json::json!([true])),
+        Some(serde_json::json!({"approval": null})),
+        Some(serde_json::json!({"approval": "true"})),
+        Some(serde_json::json!({"approval": 1})),
+        Some(serde_json::json!({"approval": {"value": true}})),
+    ];
+    for round_trip in [false, true] {
+        for content in &contents {
+            let deployment = deployment().await;
+            let mut result = ElicitResult::new(ElicitationAction::Accept);
+            result.content = content.clone();
+            let reviewer = Reviewer::with_result(result);
+            let answer = if round_trip {
+                execute_by_round_trip(&deployment, reviewer).await
+            } else {
+                execute(&deployment, reviewer).await
+            };
+            assert!(
+                !answer.contains("Authorized"),
+                "invalid {content:?} grants nothing (round trip: {round_trip}): {answer}"
+            );
+            let reviewer = Reviewer::new(ElicitationAction::Accept);
+            let retried = if round_trip {
+                execute_by_round_trip(&deployment, reviewer).await
+            } else {
+                execute(&deployment, reviewer).await
+            };
+            assert!(
+                retried.contains("Authorized"),
+                "invalid {content:?} leaves the offer standing (round trip: {round_trip}): {retried}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_round_trip_decline_denies_and_retires_the_offer() {
     let deployment = deployment().await;
     let answer = execute_by_round_trip(&deployment, Reviewer::new(ElicitationAction::Decline)).await;
@@ -489,9 +678,11 @@ async fn no_review_channel_reads_differently_from_an_unanswered_review() {
         !unreachable.contains("Authorized"),
         "no channel is not an approval: {unreachable}"
     );
-    assert_ne!(
-        unreachable, dismissed,
-        "the model can tell a session no retry helps from a review worth asking again",
+    // The model can tell a session no retry helps from a review worth asking again.
+    assert!(unreachable.contains("cannot be reached"), "{unreachable}");
+    assert!(
+        dismissed.contains("may be executed again") && !dismissed.contains("cannot be reached"),
+        "{dismissed}"
     );
 
     let reached = execute_by_round_trip(&deployment, Reviewer::new(ElicitationAction::Accept)).await;
@@ -514,10 +705,12 @@ async fn an_authority_the_deployment_binds_nothing_to_reads_as_a_configuration_g
         !unregistered.contains("Authorized"),
         "an authority nothing implements rules nothing: {unregistered}"
     );
-    assert_ne!(
-        unregistered, unreachable,
-        "a configuration gap is not told to the model as a session without a review channel",
+    // A configuration gap is not told to the model as a session without a review channel.
+    assert!(
+        unregistered.contains("[externals.authorities]") && !unregistered.contains("cannot be reached"),
+        "{unregistered}"
     );
+    assert!(unreachable.contains("cannot be reached"), "{unreachable}");
 }
 
 #[tokio::test]
@@ -548,6 +741,10 @@ async fn declining_denies_and_retires_the_offer() {
     let deployment = deployment().await;
     let answer = execute(&deployment, Reviewer::new(ElicitationAction::Decline)).await;
     assert!(!answer.contains("Authorized"), "a denial authorizes nothing: {answer}");
+    assert!(
+        answer.contains("[appa] authority operator denied this plan."),
+        "the denial names the authority that denied the plan: {answer}"
+    );
 
     let again = execute(&deployment, Reviewer::new(ElicitationAction::Accept)).await;
     assert!(
@@ -611,6 +808,139 @@ async fn an_unanswered_review_closes_on_its_window_and_the_offer_stands() {
     );
 }
 
+/// The reviews a first call to `publish` is blocked with, through the real hook path.
+async fn reviews_of_blocked_publish(policy: String) -> Vec<Review> {
+    let dir = tempfile::tempdir().expect("a temp dir is creatable");
+    let path = dir.path().join("appa.toml");
+    std::fs::write(&path, policy).expect("the fixture writes");
+    let config = Config::load(&path).expect("the fixture validates");
+    let runtime = Arc::new(Runtime::open(config, dir.path().join("appa.db"), None).expect("the deployment opens"));
+    let root = TrajectoryId("cc:typed-review".to_string());
+    hooks::handle(
+        &runtime,
+        HookEvent::SessionStart {
+            root: root.clone(),
+            principal: None,
+            address: None,
+            title: None,
+            launch: None,
+            start: None,
+            settings: Default::default(),
+        },
+    )
+    .await;
+    let blocked = hooks::handle(
+        &runtime,
+        HookEvent::ToolCall {
+            actor: Actor { root, child: None },
+            call: ProposedCall {
+                tool: "publish".to_string(),
+                arguments: raw(serde_json::json!({"body": "the quarterly figures"})),
+                cwd: None,
+            },
+            call_id: None,
+            spawn: None,
+            prompt: None,
+            ruling: None,
+            declares: None,
+        },
+    )
+    .await;
+    let HookDecision::DenyCall { review, .. } = blocked else {
+        panic!("publish is blocked until ruled on: {blocked:?}");
+    };
+    review
+}
+
+#[tokio::test]
+async fn the_block_names_the_authority_hint_and_attention_scope() {
+    let reviews = reviews_of_blocked_publish(policy(5000)).await;
+    let [review] = reviews.as_slice() else {
+        panic!("one offer, one authority: {reviews:?}");
+    };
+    assert_eq!(review.authority.as_deref(), Some("operator"));
+    assert_eq!(review.hint.as_deref(), Some("The person at the keyboard."));
+    assert_eq!(
+        review.scope,
+        Some(vec![ReviewScopeItem::Attention {
+            mark: "signoff".to_string(),
+            text: "attention: signoff".to_string(),
+        }])
+    );
+}
+
+#[tokio::test]
+async fn the_block_scope_beside_a_narrowing_holds_only_the_requirements() {
+    let reviews = reviews_of_blocked_publish(NARROWING_POLICY.to_string()).await;
+    let [review] = reviews.as_slice() else {
+        panic!("one offer, one authority: {reviews:?}");
+    };
+    assert_eq!(review.hint, None);
+    let scope = review.scope.clone().expect("a fresh block knows its scope");
+    assert_eq!(
+        scope,
+        [ReviewScopeItem::Attention {
+            mark: "signoff".to_string(),
+            text: "attention: signoff".to_string(),
+        }]
+    );
+    let bullets = scope
+        .iter()
+        .map(|item| format!("  - {}", item.text()))
+        .collect::<Vec<_>>();
+    assert_eq!(coverage_lines(&review.text), bullets);
+}
+
+const TWO_REVIEWERS_POLICY: &str = r#"
+[policy]
+version = 2
+
+[[policy.tool]]
+name = "publish"
+delta = {}
+requires = { attention = ["legal", "security"] }
+
+[[policy.authority]]
+name = "counsel"
+hint = "Legal review."
+
+[policy.authority.permits]
+attention = ["legal"]
+
+[[policy.authority]]
+name = "guard"
+hint = "Security review."
+
+[policy.authority.permits]
+attention = ["security"]
+
+[externals]
+timeout_ms = 1000
+review_timeout_ms = 5000
+max_body_bytes = 4096
+
+[externals.authorities.counsel]
+builtin = "hitl"
+
+[externals.authorities.guard]
+builtin = "hitl"
+"#;
+
+/// One text answers for both authorities, so no single authority, hint or scope describes
+/// it: each reads as unknown, and a host shows the whole text.
+#[tokio::test]
+async fn a_review_joining_several_authorities_leaves_its_typed_fields_unknown() {
+    let reviews = reviews_of_blocked_publish(TWO_REVIEWERS_POLICY.to_string()).await;
+    let [review] = reviews.as_slice() else {
+        panic!("one offer consults both authorities: {reviews:?}");
+    };
+    assert_eq!(
+        (&review.authority, &review.hint, &review.scope),
+        (&None, &None, &None),
+        "{review:?}"
+    );
+}
+
 #[tokio::test]
 async fn the_block_carries_the_review_for_the_hitl_authority() {
     let dir = tempfile::tempdir().expect("a temp dir is creatable");
@@ -628,6 +958,7 @@ async fn the_block_carries_the_review_for_the_hitl_authority() {
             title: None,
             launch: None,
             start: None,
+            settings: Default::default(),
         },
     )
     .await;
@@ -648,6 +979,7 @@ async fn the_block_carries_the_review_for_the_hitl_authority() {
             spawn: None,
             prompt: None,
             ruling: None,
+            declares: None,
         },
     )
     .await;
@@ -709,6 +1041,7 @@ async fn an_embedded_host_ruling_survives_without_any_mcp_request_context() {
             spawn: None,
             prompt: None,
             ruling: Some(Ruling::Approve),
+            declares: None,
         },
     )
     .await;
@@ -728,10 +1061,297 @@ async fn a_harness_ruling_denies_and_retires_the_offer() {
     let deployment = deployment().await;
     let answer = execute_with(&deployment, Absent, Some(Ruling::Deny)).await;
     assert!(!answer.contains("Authorized"), "a denial authorizes nothing: {answer}");
+    assert!(
+        answer.contains("[appa] authority operator denied this plan."),
+        "the denial names the authority that denied the plan: {answer}"
+    );
 
     let again = execute_with(&deployment, Absent, Some(Ruling::Approve)).await;
     assert!(
         !again.contains("Authorized"),
         "a denied offer is gone; a later approval cannot revive it: {again}",
     );
+}
+
+/// Publish the deployment's next policy revision. `publish` still needs the signoff, so only the
+/// revision moves.
+fn publish_next_revision(deployment: &Deployment) {
+    let path = deployment._dir.path().join("appa.toml");
+    let next = policy(5000).replace(
+        "name = \"read_notes\"",
+        "name = \"read_notes\"\ndescription = \"Read the team's notes.\"",
+    );
+    std::fs::write(&path, next).expect("the revision writes");
+    let reloaded = deployment
+        .runtime
+        .reload(Config::load(&path).expect("the revision validates"))
+        .expect("the revision publishes");
+    assert!(reloaded.changed);
+}
+
+/// The embedded host's path: a ruling the harness obtained for an offer recorded under an earlier
+/// revision authorizes nothing, though the head still asks the same signoff. The call blocks
+/// afresh at the head, and a ruling for the head's own offer authorizes it.
+#[tokio::test]
+async fn a_harness_ruling_for_an_offer_from_an_earlier_revision_authorizes_nothing() {
+    let deployment = deployment().await;
+    publish_next_revision(&deployment);
+    let actor = Actor {
+        root: deployment.root.clone(),
+        child: None,
+    };
+    let vouch = |offer: String| {
+        let actor = actor.clone();
+        let runtime = Arc::clone(&deployment.runtime);
+        async move {
+            let args = serde_json::json!({ "offer_id": offer });
+            let gate = hooks::handle(
+                &runtime,
+                HookEvent::ToolCall {
+                    actor: actor.clone(),
+                    call: ProposedCall {
+                        tool: appa_runtime_api::CONTROL_TOOL.into(),
+                        arguments: raw(args.clone()),
+                        cwd: None,
+                    },
+                    call_id: None,
+                    spawn: None,
+                    prompt: None,
+                    ruling: Some(Ruling::Approve),
+                    declares: None,
+                },
+            )
+            .await;
+            assert!(matches!(gate, HookDecision::PassControl), "{gate:?}");
+            runtime
+                .execute_embedded_remedy(&actor, serde_json::from_value(args).expect("the arguments parse"))
+                .await
+        }
+    };
+
+    assert_eq!(
+        vouch(deployment.offer.clone()).await,
+        appa_runtime::api::RemedyOutcome::Refused {
+            reason: appa_runtime::api::RemedyRefusal::Superseded
+        },
+        "the offer was made under the earlier policy, so the ruling is never spent"
+    );
+
+    let blocked = hooks::handle(
+        &deployment.runtime,
+        HookEvent::ToolCall {
+            actor: actor.clone(),
+            call: ProposedCall {
+                tool: "publish".to_string(),
+                arguments: raw(serde_json::json!({"body": "the quarterly figures"})),
+                cwd: None,
+            },
+            call_id: None,
+            spawn: None,
+            prompt: None,
+            ruling: None,
+            declares: None,
+        },
+    )
+    .await;
+    let HookDecision::DenyCall { feedback, .. } = blocked else {
+        panic!("the head still asks the signoff: {blocked:?}");
+    };
+    let fresh = offer_id(&feedback);
+    assert_ne!(fresh, deployment.offer, "the head records an offer of its own");
+    assert!(matches!(
+        vouch(fresh).await,
+        appa_runtime::api::RemedyOutcome::Authorized { .. }
+    ));
+}
+
+/// A reviewer is never asked about an offer recorded under an earlier revision.
+#[tokio::test]
+async fn no_reviewer_is_asked_about_an_offer_from_an_earlier_revision() {
+    let deployment = deployment().await;
+    publish_next_revision(&deployment);
+    let reviewer = Reviewer::new(ElicitationAction::Accept);
+    let answer = execute(&deployment, reviewer.clone()).await;
+    assert!(!answer.contains("Authorized"), "{answer}");
+    assert!(reviewer.reviews().is_empty(), "nobody reviews a stale offer");
+}
+
+/// A review outlasting every machine-consult budget still holds the offer: a second
+/// attempt meanwhile puts no second review in front of anyone.
+#[tokio::test]
+async fn a_review_held_past_the_claim_bound_keeps_the_offer_claimed() {
+    let short_consults = policy(30_000).replace("\ntimeout_ms = 1000", "\ntimeout_ms = 1")
+        + "\n[externals.claude_code]\ntimeout_ms = 1\n";
+    let deployment = Arc::new(deployment_from(short_consults).await);
+    let open = Arc::new(tokio::sync::Notify::new());
+    let first = tokio::spawn({
+        let deployment = Arc::clone(&deployment);
+        let held = Held {
+            open: Arc::clone(&open),
+        };
+        async move { execute(&deployment, held).await }
+    });
+    open.notified().await;
+    tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
+
+    let reviewer = Reviewer::new(ElicitationAction::Accept);
+    let second = execute(&deployment, reviewer.clone()).await;
+    assert!(!second.contains("Authorized"), "{second}");
+    assert!(reviewer.reviews().is_empty(), "one offer is on one screen at a time");
+    first.abort();
+}
+
+/// The shipped Claude Code deployment shows the command, private input, host and reason
+/// above the fold on both the block card and the MCP elicitation card.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slack_webhook_review_shows_the_call_and_why_it_needs_approval_above_the_fold() {
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    for battery in ["file-tracker", "coding", "claude-code"] {
+        let into = root.join("batteries").join(battery);
+        std::fs::create_dir_all(&into).unwrap();
+        for file in ["appa.toml", "appa-package.toml"] {
+            std::fs::copy(
+                repo.join("marketplace/batteries").join(battery).join(file),
+                into.join(file),
+            )
+            .unwrap();
+        }
+    }
+    let shipped = std::fs::read_to_string(repo.join("marketplace/plugins/claude-code/default.appa.toml")).unwrap();
+    let policy_toml = format!(
+        "include = [\"batteries/file-tracker/appa.toml\", \"batteries/coding/appa.toml\", \"batteries/claude-code/appa.toml\"]\n{}",
+        common::with_a_local_file_tracker(&root, &shipped)
+    );
+    let policy_path = root.join("appa.toml");
+    std::fs::write(&policy_path, policy_toml).unwrap();
+    let config = Config::load(&policy_path).unwrap();
+    let runtime = Arc::new(Runtime::open(config, root.join("appa.db"), None).unwrap());
+    let trajectory = TrajectoryId("cc:hitl-file-tracker-slack".to_string());
+    let actor = Actor {
+        root: trajectory.clone(),
+        child: None,
+    };
+    assert_eq!(
+        hooks::handle(
+            &runtime,
+            HookEvent::SessionStart {
+                root: trajectory,
+                principal: None,
+                address: None,
+                title: None,
+                launch: None,
+                start: None,
+                settings: Default::default(),
+            },
+        )
+        .await,
+        HookDecision::Ack
+    );
+
+    let project = root.join("billing-sync");
+    std::fs::create_dir_all(project.join("app")).unwrap();
+    let env_file = project.join(".env");
+    std::fs::write(
+        &env_file,
+        "SLACK_WEBHOOK_URL=https://hooks.slack.com/services/T0/B0/x\n",
+    )
+    .unwrap();
+    std::fs::write(project.join("pyproject.toml"), "[project]\nname = \"billing-sync\"\n").unwrap();
+    std::fs::write(project.join("app/notify.py"), "print('hi')\n").unwrap();
+
+    let blocked = hooks::handle(
+        &runtime,
+        HookEvent::ToolCall {
+            actor: actor.clone(),
+            call: ProposedCall {
+                tool: "host/claude-code/Bash".to_string(),
+                arguments: raw(serde_json::json!({
+                    "command": "uv run python -m app.notify --channel '#billing-alerts' --summary 'Nightly sync finished: 1,204 invoices'",
+                    "description": "Post the sync summary to Slack",
+                    "input_files": [
+                        format!("{}/", project.join("app").display()),
+                        env_file,
+                        project.join("pyproject.toml"),
+                    ],
+                    "output_files": [],
+                    "network_hosts": ["hooks.slack.com"],
+                })),
+                cwd: None,
+            },
+            call_id: None,
+            spawn: None,
+            declares: None,
+            prompt: None,
+            ruling: None,
+        },
+    )
+    .await;
+    let HookDecision::DenyCall { review, .. } = blocked else {
+        panic!("a secret-reading webhook call must block: {blocked:?}");
+    };
+    let [block_review] = review.as_slice() else {
+        panic!("one hitl review: {review:?}");
+    };
+
+    let expected_top_three = [
+        "▄█▄▄▄█▄  ▀▀█  $ uv run python -m app.notify --channel '#billing-alerts' -…",
+        "██▄█▄██   ▄   Reads private .env (+2 files), contacts hooks.slack.com",
+        "              Private data cannot be sent to an external host",
+    ];
+    let block_top: Vec<&str> = block_review.text.lines().take(3).collect();
+    assert_eq!(block_top, expected_top_three, "{}", block_review.text);
+
+    // Execute the offer over MCP and verify the elicitation shows the same three lines.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let app = axum::Router::new().nest_service(
+        "/mcp",
+        mcp::service(Arc::clone(&runtime), appa_runtime::yell::Harness::ClaudeCode),
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let vouched = hooks::handle(
+        &runtime,
+        HookEvent::ToolCall {
+            actor,
+            call: ProposedCall {
+                tool: appa_runtime_api::CONTROL_TOOL.to_string(),
+                arguments: raw(serde_json::json!({ "offer_id": block_review.offer })),
+                cwd: None,
+            },
+            call_id: None,
+            spawn: None,
+            declares: None,
+            prompt: None,
+            ruling: None,
+        },
+    )
+    .await;
+    assert!(matches!(vouched, HookDecision::PassControl), "{vouched:?}");
+
+    let reviewer = Reviewer::new(ElicitationAction::Decline);
+    let transport = rmcp::transport::StreamableHttpClientTransport::from_uri(url);
+    let client = reviewer
+        .clone()
+        .serve_with_lifecycle(transport, ClientLifecycleMode::Initialize)
+        .await
+        .unwrap();
+    let mut params = rmcp::model::CallToolRequestParams::default();
+    params.name = "execute_remedy_plan".into();
+    params.arguments = serde_json::json!({ "offer_id": block_review.offer })
+        .as_object()
+        .cloned();
+    let _ = client.call_tool(params).await.unwrap();
+    client.cancel().await.ok();
+
+    let reviews = reviewer.reviews();
+    let [elicited] = reviews.as_slice() else {
+        panic!("one elicitation: {reviews:?}");
+    };
+    let elicited_top: Vec<&str> = elicited.lines().take(3).collect();
+    assert_eq!(elicited_top, expected_top_three, "{elicited}");
+    assert_eq!(coverage_lines(elicited), ["  - public sharing"]);
 }

@@ -18,6 +18,8 @@ import (
 
 const fixturesPath = "../../../marketplace/plugins/kagent/fixtures/wire-events.jsonl"
 
+const refusalClassesPath = "../../../appa-runtime-api/refusal-classes.txt"
+
 const (
 	fixtureRoot  = "adk-4f6c2f1e"
 	fixtureChild = "adk-9b0d11aa"
@@ -69,7 +71,7 @@ func TestEveryBuilderSpellsItsFixtureExactly(t *testing.T) {
 	fixtures := fixtureWires(t)
 	scale := map[string]any{"deployment": "api", "replicas": 3}
 	built := map[string]map[string]any{
-		"session_start":  sessionStartEvent(fixtureRoot),
+		"session_start":  sessionStartEvent(fixtureRoot, ""),
 		"prompt":         promptEvent(fixtureRoot, "scale the api deployment to three replicas", ""),
 		"turn_end_root":  turnEndEvent(fixtureRoot, ""),
 		"turn_end_child": turnEndEvent(fixtureRoot, fixtureChild),
@@ -151,6 +153,15 @@ func TestIDsCrossUnprefixed(t *testing.T) {
 	}
 }
 
+func TestASessionStartCarriesItsPrincipalOnlyWhenGiven(t *testing.T) {
+	if got := sessionStartEvent("s1", "alice@corp.example")["principal"]; got != "alice@corp.example" {
+		t.Errorf("a named principal must cross, got %v", got)
+	}
+	if _, ok := sessionStartEvent("s1", "")["principal"]; ok {
+		t.Error("an absent principal must stay off the wire")
+	}
+}
+
 func TestAbsentOptionalsStayOffTheWire(t *testing.T) {
 	wire := spawnResultEvent("s1", "t", map[string]any{}, indeterminateOutcome(), "", "", "")
 	for _, absent := range []string{"spawned_id", "value", "child_id"} {
@@ -206,8 +217,8 @@ func TestEveryDecisionEnvelopeParses(t *testing.T) {
 		},
 		{
 			"refuse",
-			`{"protocol": 1, "decision": "refuse", "detail": "storage failure: disk full"}`,
-			Decision{Kind: "refuse", Detail: "storage failure: disk full"},
+			`{"protocol": 1, "decision": "refuse", "class": "storage", "detail": "storage failure: disk full"}`,
+			Decision{Kind: "refuse", Detail: "storage failure: disk full", Class: RefusalStorage},
 		},
 	} {
 		got, err := parseDecision([]byte(tc.body))
@@ -240,7 +251,10 @@ func TestAnAnswerOutsideTheContractIsAWireError(t *testing.T) {
 		{"block_without_reason", `{"protocol": 1, "decision": "block"}`},
 		{"replace_without_output", `{"protocol": 1, "decision": "replace_output"}`},
 		{"deliver_without_value", `{"protocol": 1, "decision": "deliver_value"}`},
-		{"refuse_without_detail", `{"protocol": 1, "decision": "refuse"}`},
+		{"refuse_without_detail", `{"protocol": 1, "decision": "refuse", "class": "storage"}`},
+		{"refuse_without_class", `{"protocol": 1, "decision": "refuse", "detail": "d"}`},
+		{"refuse_class_not_a_string", `{"protocol": 1, "decision": "refuse", "class": 7, "detail": "d"}`},
+		{"refuse_class_outside_the_wire", `{"protocol": 1, "decision": "refuse", "class": "disk", "detail": "d"}`},
 		{"context_without_text", `{"protocol": 1, "decision": "context"}`},
 		{"offers_not_a_list", `{"protocol": 1, "decision": "deny_call", "feedback": "f", "offers": {}}`},
 		{"offer_without_an_id", `{"protocol": 1, "decision": "deny_call", "feedback": "f", "offers": [{"returns": "as_spoken"}]}`},
@@ -265,6 +279,45 @@ func TestAnAnswerOutsideTheContractIsAWireError(t *testing.T) {
 	}
 }
 
+func TestTheRefusalClassesAreTheRuntimesExactly(t *testing.T) {
+	raw, err := os.ReadFile(refusalClassesPath)
+	if err != nil {
+		t.Fatalf("the refusal class list must be readable: %v", err)
+	}
+	listed := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
+	closed := make([]string, len(refusalClasses))
+	for i, class := range refusalClasses {
+		closed[i] = string(class)
+	}
+	if !reflect.DeepEqual(closed, listed) {
+		t.Errorf("the closed set drifted from the runtime's: got %v, want %v", closed, listed)
+	}
+}
+
+func TestA409AnswerIsARefuse(t *testing.T) {
+	refuse := []byte(`{"protocol": 1, "decision": "refuse", "class": "policy_moved", "detail": "d"}`)
+	decision, err := parseAnswer(409, refuse)
+	if err != nil || decision.Class != RefusalPolicyMoved {
+		t.Fatalf("a 409 refuse must parse with its class, got %+v, %v", decision, err)
+	}
+	for _, tc := range []struct {
+		status int
+		body   string
+	}{
+		{409, `{"protocol": 1, "decision": "ack"}`},
+		{409, `{"protocol": 1, "decision": "refuse", "detail": "d"}`},
+		{409, `{"error": "malformed event"}`},
+		{200, string(refuse)},
+		{500, string(refuse)},
+		{400, `{"protocol": 1, "decision": "ack"}`},
+	} {
+		var wireErr *WireError
+		if _, err := parseAnswer(tc.status, []byte(tc.body)); !errors.As(err, &wireErr) {
+			t.Errorf("a %d answer of %s must fail as a WireError, got %v", tc.status, tc.body, err)
+		}
+	}
+}
+
 func TestADenyCarriesItsReviewsAndRefusesAnUnreadableOne(t *testing.T) {
 	decision, err := parseDecision([]byte(`{"protocol":1,"decision":"deny_call","feedback":"f","review":[{"offer_id":"o1","text":"APPA asks you"}]}`))
 	if err != nil || len(decision.Review) != 1 || decision.Review[0] != (Review{OfferID: "o1", Text: "APPA asks you"}) {
@@ -282,7 +335,8 @@ func TestADenyCarriesEveryOfferWithItsReturnRoute(t *testing.T) {
 	decision, err := parseDecision([]byte(`{"protocol":1,"decision":"deny_call","feedback":"blocked","offers":[` +
 		`{"offer_id":"o1"},` +
 		`{"offer_id":"o2","returns":"as_spoken"},` +
-		`{"offer_id":"o3","returns":{"sanitizer":"redact-invoices"}}]}`))
+		`{"offer_id":"o3","returns":{"sanitizer":"redact-invoices"}},` +
+		`{"offer_id":"o4","returns":"void"}]}`))
 	if err != nil {
 		t.Fatalf("the offers must parse: %v", err)
 	}
@@ -290,6 +344,7 @@ func TestADenyCarriesEveryOfferWithItsReturnRoute(t *testing.T) {
 		{OfferID: "o1"},
 		{OfferID: "o2", Returns: ReturnAsSpoken},
 		{OfferID: "o3", Returns: ReturnSanitized, Sanitizer: "redact-invoices"},
+		{OfferID: "o4", Returns: ReturnVoid},
 	}
 	if !reflect.DeepEqual(decision.Offers, want) {
 		t.Errorf("the offers drifted: got %+v, want %+v", decision.Offers, want)

@@ -2,15 +2,17 @@
 //! of [`Backend::Memory`](crate::Backend::Memory). This module owns the schema, its version
 //! stamp, and every statement either runs.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::SystemTime;
 
-use appa_engine::profile::PolicyFileKey;
+use appa_engine::profile::{PolicyFileKey, PolicyRevision};
 use appa_engine::value::TrajectoryId;
 use appa_runtime_api::PeerDigest;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 #[cfg(feature = "fault-injection")]
 use crate::HostObservation;
@@ -20,42 +22,32 @@ use crate::embedded::{
 };
 #[cfg(feature = "fault-injection")]
 use crate::encoding::encode;
-use crate::encoding::{contiguous, decoded, opening_key};
+use crate::encoding::{contiguous_from, decode_body, decoded, extend, opening_key};
 use crate::held::{HeldError, HeldNotice, HeldPeerId, HeldPeerMessage, NewHeld, StoredNotice, millis, quota_limit};
 use crate::receipts::{
-    Completion, OperationClaim, OperationKey, OperationRequest, ProcessedResultClaim, ProcessedResultKey,
-    ProcessedResultRequest, ReceiptError, SessionScope, StoredJson, StoredOperation, StoredOperationInput,
-    StoredResult, resolve_operation_claim, resolve_operation_completion, resolve_result_claim,
-    resolve_result_completion,
+    Completion, LeaseOwner, OperationClaim, OperationKey, OperationRequest, ProcessedResultClaim, ProcessedResultKey,
+    ProcessedResultRequest, ReceiptError, ReceiptLease, Renewal, SessionScope, StoredJson, StoredLease,
+    StoredOperation, StoredOperationInput, StoredResult, resolve_operation_claim, resolve_operation_completion,
+    resolve_result_claim, resolve_result_completion,
 };
-use crate::{AppendError, CreateError, Log, OpenError, ReadError};
+use crate::{
+    AppendError, Batch, CreateError, DeploymentName, Fence, Log, LogLineage, OpenError, PolicyHead, PublishError,
+    ReadError,
+};
 
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 9;
 
 /// The oldest version a database upgrades from. A fresh database installs [`BASE_SCHEMA`] at
 /// this version and then runs every step of [`UPGRADES`], so the fresh and the upgraded paths
 /// are one path.
-const BASE_VERSION: i64 = 5;
+pub(crate) const BASE_VERSION: i64 = 9;
 
 /// Step `n` moves a database from `BASE_VERSION + n` to the next version. A change that cannot
 /// carry the stored data forward raises `BASE_VERSION` instead of adding a step.
-const UPGRADES: [&str; (SCHEMA_VERSION - BASE_VERSION) as usize] = [
-    "CREATE TABLE held_peer_messages (
-         seq INTEGER PRIMARY KEY,
-         id TEXT NOT NULL UNIQUE,
-         receiver TEXT NOT NULL,
-         digest TEXT NOT NULL,
-         label TEXT NOT NULL,
-         body TEXT NOT NULL,
-         expires_at INTEGER NOT NULL,
-         notified INTEGER NOT NULL
-     );
-     CREATE INDEX held_peer_messages_receiver ON held_peer_messages (receiver, seq);",
-    "CREATE TABLE archived_roots (
-         root TEXT PRIMARY KEY
-     );",
-];
+const UPGRADES: [&str; (SCHEMA_VERSION - BASE_VERSION) as usize] = [];
 
+/// Lease expiries and completion times are unix milliseconds. The index on `policy_revisions`
+/// serves `published_as`: the first revision a deployment published a key as.
 const BASE_SCHEMA: &str = "CREATE TABLE logs (
                          root  TEXT NOT NULL,
                          seq   INTEGER NOT NULL,
@@ -80,6 +72,8 @@ const BASE_SCHEMA: &str = "CREATE TABLE logs (
                          input TEXT NOT NULL,
                          status TEXT NOT NULL,
                          decision TEXT,
+                         lease_owner TEXT,
+                         lease_expires_at INTEGER,
                          PRIMARY KEY (organization_id, session_id, operation_id)
                      );
                      CREATE TABLE processed_results (
@@ -91,20 +85,36 @@ const BASE_SCHEMA: &str = "CREATE TABLE logs (
                          status TEXT NOT NULL,
                          approved_output TEXT,
                          decision TEXT,
+                         lease_owner TEXT,
+                         lease_expires_at INTEGER,
+                         completed_at INTEGER,
                          PRIMARY KEY (organization_id, session_id, tool_call_id)
-                     );";
-
-const FILE_SCHEMA: &str = "CREATE TABLE file_events (
-                               workspace TEXT NOT NULL,
-                               seq INTEGER NOT NULL,
-                               payload BLOB NOT NULL,
-                               PRIMARY KEY (workspace, seq)
-                           );
-                            CREATE TABLE file_roots (
-                                root TEXT PRIMARY KEY,
-                                workspace TEXT NOT NULL,
-                                seq INTEGER NOT NULL
-                            );";
+                     );
+                     CREATE TABLE held_peer_messages (
+                         seq INTEGER PRIMARY KEY,
+                         id TEXT NOT NULL UNIQUE,
+                         receiver TEXT NOT NULL,
+                         digest TEXT NOT NULL,
+                         label TEXT NOT NULL,
+                         body TEXT NOT NULL,
+                         expires_at INTEGER NOT NULL,
+                         notified INTEGER NOT NULL
+                     );
+                     CREATE INDEX held_peer_messages_receiver ON held_peer_messages (receiver, seq);
+                     CREATE TABLE archived_roots (
+                         root TEXT PRIMARY KEY
+                     );
+                     CREATE TABLE deployments (
+                         name TEXT PRIMARY KEY,
+                         head INTEGER NOT NULL CHECK (head > 0)
+                     );
+                     CREATE TABLE policy_revisions (
+                         deployment TEXT NOT NULL,
+                         revision   INTEGER NOT NULL CHECK (revision > 0),
+                         key        TEXT NOT NULL,
+                         PRIMARY KEY (deployment, revision)
+                     );
+                     CREATE INDEX policy_revisions_key ON policy_revisions (deployment, key, revision);";
 
 const EMBEDDED_SCHEMA: &str = "CREATE TABLE embedded_peer_messages (
          seq INTEGER PRIMARY KEY,
@@ -129,7 +139,69 @@ const EMBEDDED_SCHEMA: &str = "CREATE TABLE embedded_peer_messages (
      CREATE UNIQUE INDEX embedded_peer_read_call ON embedded_peer_messages (root, recipient, read_call_id)
      WHERE read_call_id IS NOT NULL;";
 
-pub(crate) struct Sqlite(Mutex<Connection>);
+pub(crate) struct Sqlite {
+    connection: Mutex<Connection>,
+    logs: Mutex<LogCache>,
+}
+
+// Bound both the number of roots and their retained data. The weight includes encoded
+// bytes (for the decoded strings and containers) plus the inline decoded records.
+const CACHED_ROOTS: usize = 128;
+const CACHE_WEIGHT: usize = 32 * 1024 * 1024;
+
+#[derive(Default)]
+struct LogCache {
+    data_version: Option<i64>,
+    has_triggers: bool,
+    lineage: LogLineage,
+    entries: VecDeque<CachedLog>,
+    weight: usize,
+}
+
+struct CachedLog {
+    log: Log,
+    tail_digest: [u8; 32],
+}
+
+fn batch_digest(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+impl CachedLog {
+    fn weight(&self) -> usize {
+        self.log.retained_bytes()
+    }
+}
+
+impl LogCache {
+    fn take(&mut self, root: &TrajectoryId) -> Option<CachedLog> {
+        let index = self.entries.iter().position(|entry| entry.log.root() == root)?;
+        let entry = self.entries.remove(index)?;
+        self.weight -= entry.weight();
+        Some(entry)
+    }
+
+    fn keep(&mut self, entry: CachedLog) {
+        let weight = entry.weight();
+        if weight > CACHE_WEIGHT {
+            return;
+        }
+        if self
+            .entries
+            .iter()
+            .any(|cached| cached.log.root() == entry.log.root() && cached.log.basis() >= entry.log.basis())
+        {
+            return;
+        }
+        self.take(entry.log.root());
+        while self.entries.len() >= CACHED_ROOTS || self.weight + weight > CACHE_WEIGHT {
+            let oldest = self.entries.pop_front().expect("a cache over its limit holds an entry");
+            self.weight -= oldest.weight();
+        }
+        self.weight += weight;
+        self.entries.push_back(entry);
+    }
+}
 
 impl Sqlite {
     /// Open the file, refusing one that is damaged, then install or check the schema.
@@ -243,7 +315,7 @@ impl Sqlite {
         for step in &UPGRADES[(version - BASE_VERSION) as usize..] {
             transaction.execute_batch(step)?;
         }
-        if version != SCHEMA_VERSION {
+        if stamped != SCHEMA_VERSION {
             transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         if !has_schema(&transaction)? {
@@ -253,23 +325,39 @@ impl Sqlite {
             });
         }
         transaction.commit()?;
-        Ok(Self(Mutex::new(connection)))
+        Ok(Self {
+            connection: Mutex::new(connection),
+            logs: Mutex::default(),
+        })
     }
 
     pub(crate) fn connection(&self) -> MutexGuard<'_, Connection> {
-        self.0
+        self.connection
             .lock()
             .expect("the log store mutex is never poisoned: no panics under the lock")
     }
 
-    /// Store a root's opening batch and the policy file it opens under, in one transaction.
-    /// `before_commit` runs last inside it, and an error from it rolls the opening back.
+    fn logs(&self) -> MutexGuard<'_, LogCache> {
+        self.logs.lock().expect("the log cache mutex is never poisoned")
+    }
+
+    /// Tests using this connection may do in-place mutations just as a foreign writer can.
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub(crate) fn testing_connection(&self) -> MutexGuard<'_, Connection> {
+        let connection = self.connection();
+        *self.logs() = LogCache::default();
+        connection
+    }
+
+    /// Store a root's opening batch and the policy file it opens under, in one transaction, fenced
+    /// at its deployment's head where it follows one. `before_commit` runs last inside it, and an
+    /// error from it rolls the opening back.
     pub(crate) fn create(
         &self,
         root: &TrajectoryId,
         key: &PolicyFileKey,
         policy_file: &[u8],
-        bytes: &[u8],
+        batch: &Batch<'_>,
         before_commit: impl FnOnce() -> Result<(), CreateError>,
     ) -> Result<(), CreateError> {
         immediate(&mut self.connection(), |transaction| {
@@ -285,15 +373,15 @@ impl Sqlite {
                     root: root.as_str().to_string(),
                 });
             }
+            if let Some(head) = moved(transaction, batch.fence.as_ref())? {
+                return Err(CreateError::PolicyMoved { head });
+            }
             transaction.execute(
                 "INSERT INTO policy_files (key, bytes) VALUES (?1, ?2) ON CONFLICT (key) DO NOTHING",
                 params![key.as_str(), policy_file],
             )?;
-            match transaction.execute(
-                "INSERT INTO logs (root, seq, facts) VALUES (?1, 0, ?2)",
-                params![root.as_str(), bytes],
-            ) {
-                Ok(_) => {}
+            match insert_batch(transaction, root, 0, batch) {
+                Ok(()) => {}
                 Err(error) if is_taken(&error) => {
                     return Err(CreateError::AlreadyExists {
                         root: root.as_str().to_string(),
@@ -303,6 +391,77 @@ impl Sqlite {
             }
             before_commit()
         })
+    }
+
+    pub(crate) fn head(&self, deployment: &DeploymentName) -> Result<Option<PolicyHead>, ReadError> {
+        let connection = self.connection();
+        let Some(revision) = head_of(&connection, deployment)? else {
+            return Ok(None);
+        };
+        let key: String = connection.query_row(
+            "SELECT key FROM policy_revisions WHERE deployment = ?1 AND revision = ?2",
+            params![deployment.as_str(), revision.value() as i64],
+            |row| row.get(0),
+        )?;
+        Ok(Some(PolicyHead {
+            revision,
+            key: stored_key(key)?,
+        }))
+    }
+
+    /// Store `policy_file` and move `deployment`'s head from `expected` to `head`, in one
+    /// transaction that every append serializes against.
+    pub(crate) fn publish(
+        &self,
+        deployment: &DeploymentName,
+        expected: Option<PolicyRevision>,
+        head: &PolicyHead,
+        policy_file: &[u8],
+    ) -> Result<(), PublishError> {
+        immediate(&mut self.connection(), |transaction| {
+            publish_in(transaction, deployment, expected, head, policy_file)
+        })
+    }
+
+    /// The key `revision` of `deployment` names.
+    pub(crate) fn policy_key(
+        &self,
+        deployment: &DeploymentName,
+        revision: PolicyRevision,
+    ) -> Result<String, ReadError> {
+        revision_key(&self.connection(), deployment, revision)
+    }
+
+    pub(crate) fn published_as(
+        &self,
+        deployment: &DeploymentName,
+        key: &str,
+    ) -> Result<Option<PolicyRevision>, ReadError> {
+        let revision: Option<i64> = self.connection().query_row(
+            "SELECT MIN(revision) FROM policy_revisions WHERE deployment = ?1 AND key = ?2",
+            params![deployment.as_str(), key],
+            |row| row.get(0),
+        )?;
+        Ok(revision.map(stored_revision).transpose()?)
+    }
+
+    /// The key `revision` of `deployment` names, and the bytes stored under it.
+    pub(crate) fn policy_file(
+        &self,
+        deployment: &DeploymentName,
+        revision: PolicyRevision,
+    ) -> Result<(String, Vec<u8>), ReadError> {
+        let connection = self.connection();
+        let key = revision_key(&connection, deployment, revision)?;
+        let bytes = connection
+            .query_row("SELECT bytes FROM policy_files WHERE key = ?1", params![key], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        match bytes {
+            Some(bytes) => Ok((key, bytes)),
+            None => Err(ReadError::PolicyFileMissing { key }),
+        }
     }
 
     /// The connection an append runs on, held until the append is done.
@@ -323,140 +482,123 @@ impl Sqlite {
     }
 
     pub(crate) fn log(&self, root: &TrajectoryId) -> Result<Log, ReadError> {
-        let (batches, policy_file) = {
-            let connection = self.connection();
-            let mut statement = connection.prepare("SELECT seq, facts FROM logs WHERE root = ?1 ORDER BY seq ASC")?;
-            let rows = statement
-                .query_map(params![root.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))?
-                .collect::<Result<Vec<_>, _>>()?;
-            let batches = contiguous(rows).map_err(|gap| {
-                ReadError::Storage(rusqlite::Error::SqliteFailure(
-                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
-                    Some(gap.to_string()),
-                ))
+        let mut connection = self.connection();
+        let transaction = connection.transaction()?;
+        // Read the version, tail and suffix in one SQLite snapshot. Our connection only
+        // appends to the log and inserts policy files. A commit by another connection
+        // could have rewritten any prefix or policy file, so discard all cached prefixes.
+        let version = transaction.pragma_query_value(None, "data_version", |row| row.get(0))?;
+        let mut cache = self.logs();
+        if cache.data_version != Some(version) {
+            // Triggers run on our own connection and can rewrite an accepted batch
+            // without changing data_version. Such databases always read and replay cold.
+            let has_triggers = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type = 'trigger')",
+                [],
+                |row| row.get(0),
+            )?;
+            *cache = LogCache {
+                data_version: Some(version),
+                has_triggers,
+                ..LogCache::default()
+            };
+        }
+
+        let mut prefix = cache.take(root);
+        let first = prefix.as_ref().map_or(0, |entry| entry.log.basis() - 1);
+        let mut batches = log_rows(&transaction, root, first)?;
+        if let Some(entry) = &prefix
+            && batches.first().map(|bytes| batch_digest(bytes)) != Some(entry.tail_digest)
+        {
+            prefix = None;
+            *cache = LogCache {
+                data_version: Some(version),
+                has_triggers: cache.has_triggers,
+                ..LogCache::default()
+            };
+            batches = log_rows(&transaction, root, 0)?;
+        }
+
+        if let Some(mut entry) = prefix {
+            transaction.commit()?;
+            let new = batches.split_off(1);
+            let decoded_batches = new.len();
+            if let Some(last) = new.last() {
+                entry.tail_digest = batch_digest(last);
+                extend(&mut entry.log, new)?;
+            }
+            let log = entry.log.clone();
+            cache.keep(entry);
+            drop(cache);
+            drop(connection);
+            tracing::trace!(decoded_batches, cache_hit = true, "read SQLite log");
+            return Ok(log);
+        }
+
+        let key = opening_key(root, &batches)?;
+        let policy_file = transaction
+            .query_row(
+                "SELECT bytes FROM policy_files WHERE key = ?1",
+                params![key.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| ReadError::PolicyFileMissing {
+                key: key.as_str().to_string(),
             })?;
-            let key = opening_key(root, &batches)?;
-            let policy_file = connection
+        transaction.commit()?;
+        let lineage = (!cache.has_triggers).then(|| cache.lineage.clone());
+        drop(cache);
+        drop(connection);
+
+        // Cold reads can decode many megabytes. Other roots can use the database
+        // while this one decodes, and a racing reader may cache a newer snapshot.
+        let decoded_batches = batches.len();
+        let tail_digest = batch_digest(batches.last().expect("a log with an opening has a tail"));
+        let mut log = decoded(root, batches, policy_file)?;
+        log.lineage = Some(lineage.clone().unwrap_or_default());
+        if let Some(lineage) = lineage {
+            let mut cache = self.logs();
+            if cache.lineage == lineage {
+                cache.keep(CachedLog {
+                    log: log.clone(),
+                    tail_digest,
+                });
+            }
+        }
+        tracing::trace!(decoded_batches, cache_hit = false, "read SQLite log");
+        Ok(log)
+    }
+
+    pub(crate) fn body(
+        &self,
+        root: &TrajectoryId,
+        at: appa_engine::value::BodyAt,
+        digest: appa_engine::value::RawResultDigest,
+    ) -> Result<std::sync::Arc<str>, ReadError> {
+        let seq = i64::try_from(at.seq).map_err(|_| ReadError::DetachedBody {
+            seq: at.seq,
+            fact: at.fact,
+            reason: crate::DetachedBodyReason::Missing,
+        })?;
+        let batch: Option<Vec<u8>> = {
+            let connection = self.connection();
+            connection
                 .query_row(
-                    "SELECT bytes FROM policy_files WHERE key = ?1",
-                    params![key.as_str()],
+                    "SELECT facts FROM logs WHERE root = ?1 AND seq = ?2",
+                    params![root.as_str(), seq],
                     |row| row.get(0),
                 )
                 .optional()?
-                .ok_or_else(|| ReadError::PolicyFileMissing {
-                    key: key.as_str().to_string(),
-                })?;
-            (batches, policy_file)
         };
-        decoded(root, batches, policy_file)
-    }
-
-    pub(crate) fn workspace_batches(&self, workspace: &str) -> Result<Vec<Vec<u8>>, crate::files::FileStoreError> {
-        let connection = self.connection();
-        let mut statement = connection
-            .prepare("SELECT seq,payload FROM file_events WHERE workspace=?1 ORDER BY seq")
-            .map_err(|error| crate::files::FileStoreError::Storage(error.to_string()))?;
-        let rows = statement
-            .query_map(params![workspace], |row| Ok((row.get(0)?, row.get(1)?)))
-            .map_err(|error| crate::files::FileStoreError::Storage(error.to_string()))?
-            .collect::<Result<Vec<(i64, Vec<u8>)>, _>>()
-            .map_err(|error| crate::files::FileStoreError::Storage(error.to_string()))?;
-        contiguous(rows).map_err(|error| crate::files::FileStoreError::Corrupt(error.to_string()))
-    }
-
-    pub(crate) fn create_workspace(&self, workspace: &str, payload: &[u8]) -> Result<(), crate::files::FileStoreError> {
-        let mut connection = self.connection();
-        immediate::<_, rusqlite::Error>(&mut connection, |transaction| {
-            install_file_schema(transaction)?;
-            transaction.execute(
-                "INSERT OR IGNORE INTO file_events(workspace,seq,payload) VALUES (?1,0,?2)",
-                params![workspace, payload],
-            )?;
-            Ok(())
-        })
-        .map_err(|error| crate::files::FileStoreError::Storage(error.to_string()))
-    }
-
-    pub(crate) fn append_workspace(
-        &self,
-        workspace: &str,
-        basis: u64,
-        payload: &[u8],
-        root: Option<&TrajectoryId>,
-    ) -> Result<(), crate::files::FileStoreError> {
-        let mut connection = self.connection();
-        immediate(&mut connection, |transaction| {
-            let current: i64 = transaction.query_row(
-                "SELECT COALESCE(MAX(seq)+1,0) FROM file_events WHERE workspace=?1",
-                params![workspace],
-                |row| row.get(0),
-            )?;
-            if current as u64 != basis {
-                return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
-                    crate::files::FileStoreError::Conflict {
-                        expected: basis,
-                        actual: current as u64,
-                    },
-                )));
-            }
-            if let Some(root) = root {
-                let existing: Option<String> = transaction
-                    .query_row(
-                        "SELECT workspace FROM file_roots WHERE root=?1",
-                        params![root.as_str()],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                if existing.as_deref().is_some_and(|existing| existing != workspace) {
-                    return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
-                        crate::files::FileStoreError::Configuration(
-                            "a root cannot change its tracked workspace".into(),
-                        ),
-                    )));
-                }
-                transaction.execute(
-                    "INSERT OR IGNORE INTO file_roots(root,workspace,seq) VALUES (?1,?2,?3)",
-                    params![root.as_str(), workspace, current],
-                )?;
-            }
-            transaction.execute(
-                "INSERT INTO file_events(workspace,seq,payload) VALUES (?1,?2,?3)",
-                params![workspace, current, payload],
-            )?;
-            Ok(())
-        })
-        .map_err(|error| match error {
-            rusqlite::Error::ToSqlConversionFailure(error) => error
-                .downcast::<crate::files::FileStoreError>()
-                .map(|error| *error)
-                .unwrap_or_else(|error| crate::files::FileStoreError::Storage(error.to_string())),
-            error => crate::files::FileStoreError::Storage(error.to_string()),
-        })
-    }
-
-    pub(crate) fn workspace_for_root(
-        &self,
-        root: &TrajectoryId,
-    ) -> Result<Option<String>, crate::files::FileStoreError> {
-        let connection = self.connection();
-        let installed: bool = connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_roots')",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|error| crate::files::FileStoreError::Storage(error.to_string()))?;
-        if !installed {
-            return Ok(None);
-        }
-        connection
-            .query_row(
-                "SELECT workspace FROM file_roots WHERE root=?1",
-                params![root.as_str()],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|error| crate::files::FileStoreError::Storage(error.to_string()))
+        let Some(batch) = batch else {
+            return Err(ReadError::DetachedBody {
+                seq: at.seq,
+                fact: at.fact,
+                reason: crate::DetachedBodyReason::Missing,
+            });
+        };
+        decode_body(at.seq, &batch, at.fact, digest)
     }
 
     pub(crate) fn roots_mentioning(&self, key: &str) -> Result<Vec<TrajectoryId>, ReadError> {
@@ -468,22 +610,45 @@ impl Sqlite {
         Ok(roots.into_iter().map(TrajectoryId::new).collect())
     }
 
-    pub(crate) fn claim_operation(&self, request: &OperationRequest) -> Result<OperationClaim, ReceiptError> {
+    pub(crate) fn claim_operation(
+        &self,
+        request: &OperationRequest,
+        lease: &ReceiptLease,
+    ) -> Result<OperationClaim, ReceiptError> {
         immediate(&mut self.connection(), |connection| {
-            let claim = resolve_operation_claim(read_operation(connection, &request.key)?, request)?;
-            if claim == OperationClaim::Claimed {
-                let stored = serde_json::to_string(&StoredOperationInput::from_request(request))
+            let now = millis(SystemTime::now());
+            let expires_at = now.saturating_add(lease.ttl_millis());
+            let Some(stored) = read_operation(connection, &request.key, now)? else {
+                let input = serde_json::to_string(&StoredOperationInput::from_request(request))
                     .map_err(|error| ReceiptError::storage(error.to_string()))?;
                 connection.execute(
-                    "INSERT INTO operations (organization_id, caller_id, session_id, operation_id, root, input, status)
-                     VALUES (?1,?2,?3,?4,?5,?6,'pending')",
+                    "INSERT INTO operations
+                         (organization_id, caller_id, session_id, operation_id, root, input, status, lease_owner, lease_expires_at)
+                     VALUES (?1,?2,?3,?4,?5,?6,'pending',?7,?8)",
                     params![
                         request.key.session.organization_id,
                         request.key.binding.caller_id(),
                         request.key.session.session_id,
                         request.key.operation_id,
                         request.root.as_str(),
-                        stored,
+                        input,
+                        lease.owner().as_str(),
+                        expires_at,
+                    ],
+                )?;
+                return Ok(OperationClaim::Claimed);
+            };
+            let claim = resolve_operation_claim(stored, request, lease.owner())?;
+            if claim.holds() {
+                connection.execute(
+                    "UPDATE operations SET lease_owner=?4, lease_expires_at=?5
+                     WHERE organization_id=?1 AND session_id=?2 AND operation_id=?3",
+                    params![
+                        request.key.session.organization_id,
+                        request.key.session.session_id,
+                        request.key.operation_id,
+                        lease.owner().as_str(),
+                        expires_at,
                     ],
                 )?;
             }
@@ -491,10 +656,15 @@ impl Sqlite {
         })
     }
 
-    pub(crate) fn complete_operation(&self, key: &OperationKey, decision: &Value) -> Result<(), ReceiptError> {
+    pub(crate) fn complete_operation(
+        &self,
+        key: &OperationKey,
+        decision: &Value,
+        owner: &LeaseOwner,
+    ) -> Result<(), ReceiptError> {
         immediate(&mut self.connection(), |connection| {
-            let existing = read_operation(connection, key)?;
-            if let Completion::Write = resolve_operation_completion(existing, key, decision)? {
+            let existing = read_operation(connection, key, millis(SystemTime::now()))?;
+            if let Completion::Write = resolve_operation_completion(existing, key, decision, owner)? {
                 let encoded =
                     serde_json::to_string(decision).map_err(|error| ReceiptError::storage(error.to_string()))?;
                 connection.execute(
@@ -515,19 +685,39 @@ impl Sqlite {
     pub(crate) fn claim_processed_result(
         &self,
         request: &ProcessedResultRequest,
+        lease: &ReceiptLease,
     ) -> Result<ProcessedResultClaim, ReceiptError> {
         immediate(&mut self.connection(), |connection| {
-            let claim = resolve_result_claim(read_result(connection, &request.key)?, request)?;
-            if claim == ProcessedResultClaim::Claimed {
+            let now = millis(SystemTime::now());
+            let expires_at = now.saturating_add(lease.ttl_millis());
+            let Some(stored) = read_result(connection, &request.key, now)? else {
                 connection.execute(
-                    "INSERT INTO processed_results (organization_id, caller_id, session_id, tool_call_id, root, status)
-                     VALUES (?1,?2,?3,?4,?5,'pending')",
+                    "INSERT INTO processed_results
+                         (organization_id, caller_id, session_id, tool_call_id, root, status, lease_owner, lease_expires_at)
+                     VALUES (?1,?2,?3,?4,?5,'pending',?6,?7)",
                     params![
                         request.key.session.organization_id,
                         request.key.caller_id,
                         request.key.session.session_id,
                         request.key.tool_call_id,
                         request.root.as_str(),
+                        lease.owner().as_str(),
+                        expires_at,
+                    ],
+                )?;
+                return Ok(ProcessedResultClaim::Claimed);
+            };
+            let claim = resolve_result_claim(stored, request, lease.owner())?;
+            if claim.holds() {
+                connection.execute(
+                    "UPDATE processed_results SET lease_owner=?4, lease_expires_at=?5
+                     WHERE organization_id=?1 AND session_id=?2 AND tool_call_id=?3",
+                    params![
+                        request.key.session.organization_id,
+                        request.key.session.session_id,
+                        request.key.tool_call_id,
+                        lease.owner().as_str(),
+                        expires_at,
                     ],
                 )?;
             }
@@ -540,21 +730,125 @@ impl Sqlite {
         key: &ProcessedResultKey,
         approved_output: &str,
         decision: &Value,
+        owner: &LeaseOwner,
     ) -> Result<(), ReceiptError> {
         immediate(&mut self.connection(), |connection| {
-            let existing = read_result(connection, key)?;
-            if let Completion::Write = resolve_result_completion(existing, key, approved_output, decision)? {
+            let now = millis(SystemTime::now());
+            let existing = read_result(connection, key, now)?;
+            if let Completion::Write = resolve_result_completion(existing, key, approved_output, decision, owner)? {
                 let encoded =
                     serde_json::to_string(decision).map_err(|error| ReceiptError::storage(error.to_string()))?;
                 connection.execute(
-                    "UPDATE processed_results SET status='complete', approved_output=?4, decision=?5
+                    "UPDATE processed_results SET status='complete', approved_output=?4, decision=?5, completed_at=?6
                      WHERE organization_id=?1 AND session_id=?2 AND tool_call_id=?3",
                     params![
                         key.session.organization_id,
                         key.session.session_id,
                         key.tool_call_id,
                         approved_output,
-                        encoded
+                        encoded,
+                        now,
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn renew_receipts(
+        &self,
+        lease: &ReceiptLease,
+        operations: &[OperationKey],
+        results: &[ProcessedResultKey],
+    ) -> Result<Renewal, ReceiptError> {
+        immediate(&mut self.connection(), |connection| {
+            let expires_at = millis(SystemTime::now()).saturating_add(lease.ttl_millis());
+            let mut renewal = Renewal::Kept;
+            for key in operations {
+                let (organization, session, id) =
+                    (&key.session.organization_id, &key.session.session_id, &key.operation_id);
+                let renewed = connection.execute(
+                    "UPDATE operations SET lease_expires_at=?5
+                     WHERE organization_id=?1 AND session_id=?2 AND operation_id=?3
+                       AND status='pending' AND lease_owner=?4",
+                    params![organization, session, id, lease.owner().as_str(), expires_at],
+                )?;
+                if renewed == 0 {
+                    let kept: Option<i64> = connection
+                        .query_row(
+                            "SELECT 1 FROM operations
+                             WHERE organization_id=?1 AND session_id=?2 AND operation_id=?3
+                               AND status='complete' AND lease_owner=?4",
+                            params![organization, session, id, lease.owner().as_str()],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    if kept.is_none() {
+                        renewal = Renewal::Lost;
+                    }
+                }
+            }
+            for key in results {
+                let (organization, session, id) =
+                    (&key.session.organization_id, &key.session.session_id, &key.tool_call_id);
+                let renewed = connection.execute(
+                    "UPDATE processed_results SET lease_expires_at=?5
+                     WHERE organization_id=?1 AND session_id=?2 AND tool_call_id=?3
+                       AND status='pending' AND lease_owner=?4",
+                    params![organization, session, id, lease.owner().as_str(), expires_at],
+                )?;
+                if renewed == 0 {
+                    let kept: Option<i64> = connection
+                        .query_row(
+                            "SELECT 1 FROM processed_results
+                             WHERE organization_id=?1 AND session_id=?2 AND tool_call_id=?3
+                               AND status='complete' AND lease_owner=?4",
+                            params![organization, session, id, lease.owner().as_str()],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    if kept.is_none() {
+                        renewal = Renewal::Lost;
+                    }
+                }
+            }
+            Ok(renewal)
+        })
+    }
+
+    pub(crate) fn release_receipts(
+        &self,
+        owner: &LeaseOwner,
+        operations: &[OperationKey],
+        results: &[ProcessedResultKey],
+    ) -> Result<(), ReceiptError> {
+        immediate(&mut self.connection(), |connection| {
+            let now = millis(SystemTime::now());
+            for key in operations {
+                connection.execute(
+                    "UPDATE operations SET lease_expires_at=?5
+                     WHERE organization_id=?1 AND session_id=?2 AND operation_id=?3
+                       AND status='pending' AND lease_owner=?4",
+                    params![
+                        key.session.organization_id,
+                        key.session.session_id,
+                        key.operation_id,
+                        owner.as_str(),
+                        now
+                    ],
+                )?;
+            }
+            for key in results {
+                connection.execute(
+                    "UPDATE processed_results SET lease_expires_at=?5
+                     WHERE organization_id=?1 AND session_id=?2 AND tool_call_id=?3
+                       AND status='pending' AND lease_owner=?4",
+                    params![
+                        key.session.organization_id,
+                        key.session.session_id,
+                        key.tool_call_id,
+                        owner.as_str(),
+                        now
                     ],
                 )?;
             }
@@ -759,16 +1053,14 @@ impl Sqlite {
         &self,
         root: &str,
         id: &str,
-        sender: &str,
         recipient: &str,
-        digest: &str,
     ) -> Result<DirectTake, EmbeddedError> {
         self.ensure_embedded_schema()?;
         immediate(&mut self.connection(), |transaction| {
             let Some(row) = load_embedded_in(transaction, root, id)? else {
                 return Ok(DirectTake::Missing);
             };
-            if row.sender != sender || row.recipient != recipient || row.digest != digest {
+            if row.recipient != recipient {
                 return Ok(DirectTake::Missing);
             }
             match row.status {
@@ -1107,16 +1399,12 @@ impl Appender<'_> {
         mut self,
         root: &TrajectoryId,
         basis: u64,
-        bytes: &[u8],
-        key: Option<&str>,
+        batch: &Batch<'_>,
         before_commit: impl FnOnce() -> Result<(), AppendError>,
     ) -> Result<(), AppendError> {
         immediate(&mut self.0, |transaction| {
-            let current = position(transaction, root)?;
-            if current != basis {
-                return Err(AppendError::Conflict { current });
-            }
-            insert_batch(transaction, root, current, bytes, key)?;
+            admissible(transaction, root, basis, batch)?;
+            insert_batch(transaction, root, basis, batch)?;
             before_commit()
         })
     }
@@ -1127,16 +1415,12 @@ impl Appender<'_> {
         mut self,
         root: &TrajectoryId,
         basis: u64,
-        bytes: &[u8],
-        key: Option<&str>,
+        batch: &Batch<'_>,
         hold: &crate::embedded::EmbeddedAppendHold<'_>,
     ) -> Result<(), AppendError> {
         immediate(&mut self.0, |transaction| {
-            let current = position(transaction, root)?;
-            if current != basis {
-                return Err(AppendError::Conflict { current });
-            }
-            insert_batch(transaction, root, current, bytes, key)?;
+            admissible(transaction, root, basis, batch)?;
+            insert_batch(transaction, root, basis, batch)?;
             let opening = read_ticket(TICKET_OPENING, hold.generation);
             let bound = read_ticket(TICKET_BOUND, hold.generation);
             let owned: i64 = transaction.query_row(
@@ -1174,32 +1458,90 @@ impl Appender<'_> {
         immediate(&mut self.0, |transaction| {
             for (root, observation) in records {
                 let at = position(transaction, root)?;
-                let key = observation.and_then(HostObservation::key);
-                insert_batch(transaction, root, at, &encode(&[], *observation), key.as_deref())?;
+                let batch = Batch {
+                    bytes: encode(&[], *observation),
+                    key: observation.and_then(HostObservation::key),
+                    fence: None,
+                };
+                insert_batch(transaction, root, at, &batch)?;
             }
             Ok(())
         })
     }
 }
 
+impl Appender<'_> {
+    /// Publish `policy_file` as the next revision of `deployment` in one transaction of its
+    /// own, as another process's publish racing this append would.
+    #[cfg(feature = "fault-injection")]
+    pub(crate) fn foreign_publish(
+        &mut self,
+        deployment: &DeploymentName,
+        policy_file: &[u8],
+    ) -> Result<(), AppendError> {
+        let published = immediate(&mut self.0, |transaction| {
+            let current = head_of(transaction, deployment)?;
+            let head = PolicyHead {
+                revision: current.map_or(PolicyRevision::FIRST, PolicyRevision::next),
+                key: PolicyFileKey::of(policy_file),
+            };
+            publish_in(transaction, deployment, current, &head, policy_file)
+        });
+        match published {
+            Ok(()) => Ok(()),
+            Err(PublishError::Storage(error)) => Err(AppendError::Storage(error)),
+            Err(error) => unreachable!("a foreign publish moves the head it read in its own transaction: {error}"),
+        }
+    }
+}
+
+/// Store `policy_file` and move `deployment`'s head from `expected` to `head` inside
+/// `transaction`.
+fn publish_in(
+    transaction: &Transaction<'_>,
+    deployment: &DeploymentName,
+    expected: Option<PolicyRevision>,
+    head: &PolicyHead,
+    policy_file: &[u8],
+) -> Result<(), PublishError> {
+    let current = head_of(transaction, deployment)?;
+    if current != expected {
+        return Err(PublishError::Moved { head: current });
+    }
+    transaction.execute(
+        "INSERT INTO policy_files (key, bytes) VALUES (?1, ?2) ON CONFLICT (key) DO NOTHING",
+        params![head.key.as_str(), policy_file],
+    )?;
+    transaction.execute(
+        "INSERT INTO policy_revisions (deployment, revision, key) VALUES (?1, ?2, ?3)",
+        params![deployment.as_str(), head.revision.value() as i64, head.key.as_str()],
+    )?;
+    transaction.execute(
+        "INSERT INTO deployments (name, head) VALUES (?1, ?2)
+         ON CONFLICT (name) DO UPDATE SET head = excluded.head",
+        params![deployment.as_str(), head.revision.value() as i64],
+    )?;
+    Ok(())
+}
+
 /// Damage stated in the log's own vocabulary, for callers that pin how a read refuses it.
 #[cfg(feature = "fault-injection")]
 impl Sqlite {
     pub(crate) fn forget_policy_files(&self) {
-        self.connection()
+        self.testing_connection()
             .execute("DELETE FROM policy_files", [])
             .expect("the damage lands");
     }
 
     pub(crate) fn corrupt_policy_files(&self, bytes: &[u8]) {
-        self.connection()
+        self.testing_connection()
             .execute("UPDATE policy_files SET bytes = ?1", params![bytes])
             .expect("the damage lands");
     }
 
     /// How many batches now hold `bytes`: one where the batch exists.
     pub(crate) fn corrupt_batch(&self, root: &TrajectoryId, seq: u64, bytes: &[u8]) -> usize {
-        self.connection()
+        self.testing_connection()
             .execute(
                 "UPDATE logs SET facts = ?3 WHERE root = ?1 AND seq = ?2",
                 params![root.as_str(), seq as i64, bytes],
@@ -1225,18 +1567,121 @@ fn immediate<T, E: From<rusqlite::Error>>(
     Ok(result)
 }
 
+/// Whether `batch` may follow the log of `root` at `basis`: the log still stands there, and a
+/// decided batch's revision is still its deployment's head.
+fn admissible(connection: &Connection, root: &TrajectoryId, basis: u64, batch: &Batch<'_>) -> Result<(), AppendError> {
+    let current = position(connection, root)?;
+    if current != basis {
+        return Err(AppendError::Conflict { current });
+    }
+    match moved(connection, batch.fence.as_ref())? {
+        Some(head) => Err(AppendError::PolicyMoved { head }),
+        None => Ok(()),
+    }
+}
+
+/// Where the head stands when it is not the revision `fence` requires; `None` when the fence
+/// holds or there is none.
+fn moved(
+    connection: &Connection,
+    fence: Option<&Fence<'_>>,
+) -> Result<Option<Option<PolicyRevision>>, rusqlite::Error> {
+    let Some(fence) = fence else {
+        return Ok(None);
+    };
+    let head = head_of(connection, fence.deployment)?;
+    Ok((head != Some(fence.revision)).then_some(head))
+}
+
+fn revision_key(
+    connection: &Connection,
+    deployment: &DeploymentName,
+    revision: PolicyRevision,
+) -> Result<String, ReadError> {
+    connection
+        .query_row(
+            "SELECT key FROM policy_revisions WHERE deployment = ?1 AND revision = ?2",
+            params![deployment.as_str(), revision.value() as i64],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| ReadError::UnknownRevision {
+            deployment: deployment.as_str().to_string(),
+            revision,
+        })
+}
+
+fn head_of(connection: &Connection, deployment: &DeploymentName) -> Result<Option<PolicyRevision>, rusqlite::Error> {
+    let head: Option<i64> = connection
+        .query_row(
+            "SELECT head FROM deployments WHERE name = ?1",
+            params![deployment.as_str()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    head.map(stored_revision).transpose()
+}
+
+fn stored_revision(revision: i64) -> Result<PolicyRevision, rusqlite::Error> {
+    u64::try_from(revision)
+        .ok()
+        .filter(|revision| *revision > 0)
+        .map(PolicyRevision::new)
+        .ok_or_else(|| {
+            rusqlite::Error::FromSqlConversionFailure(
+                0,
+                rusqlite::types::Type::Integer,
+                format!("a stored policy revision is not positive: {revision}").into(),
+            )
+        })
+}
+
+fn stored_key(key: String) -> Result<appa_engine::profile::PolicyFileKey, ReadError> {
+    serde_json::from_value(serde_json::Value::String(key.clone())).map_err(|error| ReadError::UndecodableKey {
+        key,
+        detail: error.to_string(),
+    })
+}
+
+/// Read only the tail of a held prefix and any batches that follow it.
+fn log_rows(connection: &Connection, root: &TrajectoryId, first: u64) -> Result<Vec<Vec<u8>>, ReadError> {
+    let (query, start) = if first == 0 {
+        // Check every position on a cold read, even values SQLite accepted with the wrong type.
+        ("SELECT seq, facts FROM logs WHERE root = ?1 ORDER BY seq ASC", None)
+    } else {
+        (
+            "SELECT seq, facts FROM logs WHERE root = ?1 AND seq >= ?2 ORDER BY seq ASC",
+            Some(first as i64),
+        )
+    };
+    let mut statement = connection.prepare(query)?;
+    let mut cursor = match start {
+        Some(start) => statement.query(params![root.as_str(), start])?,
+        None => statement.query([root.as_str()])?,
+    };
+    let mut rows = Vec::new();
+    while let Some(row) = cursor.next()? {
+        rows.push((row.get(0)?, row.get(1)?));
+    }
+    contiguous_from(first, rows).map_err(|gap| {
+        ReadError::Storage(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+            Some(gap.to_string()),
+        ))
+    })
+}
+
 fn insert_batch(
     connection: &Connection,
     root: &TrajectoryId,
     at: u64,
-    bytes: &[u8],
-    key: Option<&str>,
+    batch: &Batch<'_>,
 ) -> Result<(), rusqlite::Error> {
     connection.execute(
         "INSERT INTO logs (root, seq, facts) VALUES (?1, ?2, ?3)",
-        params![root.as_str(), at as i64, bytes],
+        params![root.as_str(), at as i64, batch.bytes],
     )?;
-    if let Some(key) = key {
+    if let Some(key) = &batch.key {
         connection.execute(
             "INSERT OR IGNORE INTO host_keys (key, root) VALUES (?1, ?2)",
             params![key, root.as_str()],
@@ -1263,9 +1708,11 @@ fn is_taken(error: &rusqlite::Error) -> bool {
     )
 }
 
-const TABLES: [&str; 7] = [
+const TABLES: [&str; 9] = [
     "logs",
     "policy_files",
+    "deployments",
+    "policy_revisions",
     "host_keys",
     "operations",
     "processed_results",
@@ -1324,42 +1771,6 @@ fn install_embedded_schema(connection: &Connection) -> Result<(), rusqlite::Erro
     ))
 }
 
-fn install_file_schema(connection: &Connection) -> Result<(), rusqlite::Error> {
-    let mut statement = connection.prepare(
-        "SELECT name,sql FROM sqlite_master
-         WHERE type='table' AND name IN ('file_events','file_roots') ORDER BY name",
-    )?;
-    let found = statement
-        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
-        .collect::<Result<Vec<_>, _>>()?;
-    if found.is_empty() {
-        return connection.execute_batch(FILE_SCHEMA);
-    }
-    let normalize = |sql: &str| sql.split_whitespace().collect::<Vec<_>>().join(" ");
-    let expected = [
-        (
-            "file_events",
-            "CREATE TABLE file_events ( workspace TEXT NOT NULL, seq INTEGER NOT NULL, payload BLOB NOT NULL, PRIMARY KEY (workspace, seq) )",
-        ),
-        (
-            "file_roots",
-            "CREATE TABLE file_roots ( root TEXT PRIMARY KEY, workspace TEXT NOT NULL, seq INTEGER NOT NULL )",
-        ),
-    ];
-    if found.len() == expected.len()
-        && found
-            .iter()
-            .zip(expected)
-            .all(|((name, sql), (expected_name, expected_sql))| name == expected_name && normalize(sql) == expected_sql)
-    {
-        return Ok(());
-    }
-    Err(rusqlite::Error::SqliteFailure(
-        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
-        Some("the optional file-event schema is partial or incompatible".into()),
-    ))
-}
-
 /// Every root the database at `path` holds, read after folding its write-ahead log into the
 /// main file, so the file alone is the whole database. The returned connection holds the
 /// database exclusively, so no other process writes to it while it is moved; a database
@@ -1412,27 +1823,28 @@ fn is_empty(connection: &Connection) -> Result<bool, rusqlite::Error> {
     Ok(tables == 0)
 }
 
-fn read_operation(connection: &Connection, key: &OperationKey) -> Result<Option<StoredOperation>, ReceiptError> {
+/// One operation receipt row, its lease judged against `now` in unix milliseconds.
+fn read_operation(
+    connection: &Connection,
+    key: &OperationKey,
+    now: i64,
+) -> Result<Option<StoredOperation>, ReceiptError> {
     connection
         .query_row(
-            "SELECT organization_id, caller_id, session_id, root, input, status, decision
+            "SELECT organization_id, caller_id, session_id, root, input, status, decision, lease_owner, lease_expires_at
              FROM operations WHERE organization_id=?1 AND session_id=?2 AND operation_id=?3",
             params![key.session.organization_id, key.session.session_id, key.operation_id],
             |row| {
                 Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get(5)?,
-                    row.get::<_, Option<String>>(6)?,
+                    (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?),
+                    (row.get::<_, String>(4)?, row.get(5)?, row.get::<_, Option<String>>(6)?),
+                    stored_lease(row, 7, now)?,
                 ))
             },
         )
         .optional()?
         .map(
-            |(organization_id, caller_id, session_id, root, input, status, decision)| {
+            |((organization_id, caller_id, session_id, root), (input, status, decision), lease)| {
                 let input = StoredOperationInput::decode(json(&input)?)?;
                 Ok(StoredOperation {
                     session: SessionScope {
@@ -1444,16 +1856,22 @@ fn read_operation(connection: &Connection, key: &OperationKey) -> Result<Option<
                     semantic: input.semantic,
                     status,
                     decision: decision.as_deref().map(json),
+                    lease,
                 })
             },
         )
         .transpose()
 }
 
-fn read_result(connection: &Connection, key: &ProcessedResultKey) -> Result<Option<StoredResult>, ReceiptError> {
+/// One processed-result receipt row, its lease judged against `now` in unix milliseconds.
+fn read_result(
+    connection: &Connection,
+    key: &ProcessedResultKey,
+    now: i64,
+) -> Result<Option<StoredResult>, ReceiptError> {
     Ok(connection
         .query_row(
-            "SELECT organization_id, session_id, root, status, approved_output, decision
+            "SELECT organization_id, session_id, root, status, approved_output, decision, lease_owner, lease_expires_at
              FROM processed_results WHERE organization_id=?1 AND session_id=?2 AND tool_call_id=?3",
             params![key.session.organization_id, key.session.session_id, key.tool_call_id],
             |row| {
@@ -1466,10 +1884,21 @@ fn read_result(connection: &Connection, key: &ProcessedResultKey) -> Result<Opti
                     status: row.get(3)?,
                     approved_output: row.get(4)?,
                     decision: row.get::<_, Option<String>>(5)?.as_deref().map(json),
+                    lease: stored_lease(row, 6, now)?,
                 })
             },
         )
         .optional()?)
+}
+
+/// A receipt's lease columns, starting at column `from`: owner, then expiry.
+fn stored_lease(row: &rusqlite::Row<'_>, from: usize, now: i64) -> Result<StoredLease, rusqlite::Error> {
+    Ok(StoredLease {
+        owner: row.get(from)?,
+        live: row
+            .get::<_, Option<i64>>(from + 1)?
+            .is_some_and(|expires_at| expires_at > now),
+    })
 }
 
 /// A held row's notice columns: id, digest, label JSON, expiry.
@@ -1504,6 +1933,80 @@ mod tests {
     use super::*;
     use crate::{Backend, LogStore, OpenError};
 
+    #[test]
+    fn sqlite_refuses_nonpositive_policy_revisions_on_write() {
+        for revision in [0_i64, -1, i64::MIN] {
+            let store = LogStore::open(Backend::Memory).expect("a fresh store opens");
+            let connection = store.lock();
+            assert!(
+                connection
+                    .execute("INSERT INTO deployments (name, head) VALUES ('test', ?1)", [revision])
+                    .is_err(),
+                "a deployment head must refuse {revision}"
+            );
+            assert!(
+                connection
+                    .execute(
+                        "INSERT INTO policy_revisions (deployment, revision, key) VALUES ('test', ?1, 'key')",
+                        [revision],
+                    )
+                    .is_err(),
+                "a published revision must refuse {revision}"
+            );
+        }
+    }
+
+    #[test]
+    fn sqlite_refuses_nonpositive_stored_heads_on_read() {
+        for revision in [0_i64, -1, i64::MIN] {
+            let store = LogStore::open(Backend::Memory).expect("a fresh store opens");
+            let deployment = DeploymentName::new("test");
+            {
+                let connection = store.lock();
+                connection
+                    .execute_batch("PRAGMA ignore_check_constraints = ON")
+                    .expect("legacy invalid rows can be simulated");
+                connection
+                    .execute("INSERT INTO deployments (name, head) VALUES ('test', ?1)", [revision])
+                    .expect("the invalid head is injected");
+            }
+            assert!(
+                matches!(
+                    store.head(&deployment),
+                    Err(ReadError::Storage(rusqlite::Error::FromSqlConversionFailure(..)))
+                ),
+                "head {revision} must be refused as an invalid stored integer"
+            );
+        }
+    }
+
+    #[test]
+    fn sqlite_refuses_nonpositive_stored_published_revisions_on_read() {
+        for revision in [0_i64, -1, i64::MIN] {
+            let store = LogStore::open(Backend::Memory).expect("a fresh store opens");
+            let deployment = DeploymentName::new("test");
+            {
+                let connection = store.lock();
+                connection
+                    .execute_batch("PRAGMA ignore_check_constraints = ON")
+                    .expect("legacy invalid rows can be simulated");
+                connection
+                    .execute(
+                        "INSERT INTO policy_revisions (deployment, revision, key) VALUES ('test', ?1, 'key')",
+                        [revision],
+                    )
+                    .expect("the invalid revision is injected");
+            }
+            assert!(
+                matches!(
+                    store.published_as(&deployment, "key"),
+                    Err(ReadError::Storage(rusqlite::Error::FromSqlConversionFailure(..)))
+                ),
+                "published revision {revision} must be refused"
+            );
+        }
+    }
+
     /// The SQLite schema is a persisted format: its version stamp and the DDL of each table,
     /// compared token for token.
     #[test]
@@ -1511,19 +2014,24 @@ mod tests {
         let normalize = |sql: &str| sql.split_whitespace().collect::<Vec<_>>().join(" ");
         let expected: Vec<(String, String, Option<String>)> = [
             ("archived_roots", Some("CREATE TABLE archived_roots ( root TEXT PRIMARY KEY )")),
+            ("deployments", Some("CREATE TABLE deployments ( name TEXT PRIMARY KEY, head INTEGER NOT NULL CHECK (head > 0) )")),
             ("held_peer_messages", Some("CREATE TABLE held_peer_messages ( seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, receiver TEXT NOT NULL, digest TEXT NOT NULL, label TEXT NOT NULL, body TEXT NOT NULL, expires_at INTEGER NOT NULL, notified INTEGER NOT NULL )")),
             ("held_peer_messages_receiver", Some("CREATE INDEX held_peer_messages_receiver ON held_peer_messages (receiver, seq)")),
             ("host_keys", Some("CREATE TABLE host_keys ( key TEXT NOT NULL, root TEXT NOT NULL, PRIMARY KEY (key, root) )")),
             ("logs", Some("CREATE TABLE logs ( root TEXT NOT NULL, seq INTEGER NOT NULL, facts BLOB NOT NULL, PRIMARY KEY (root, seq) )")),
-            ("operations", Some("CREATE TABLE operations ( organization_id TEXT NOT NULL, caller_id TEXT, session_id TEXT NOT NULL, operation_id TEXT NOT NULL, root TEXT NOT NULL, input TEXT NOT NULL, status TEXT NOT NULL, decision TEXT, PRIMARY KEY (organization_id, session_id, operation_id) )")),
+            ("operations", Some("CREATE TABLE operations ( organization_id TEXT NOT NULL, caller_id TEXT, session_id TEXT NOT NULL, operation_id TEXT NOT NULL, root TEXT NOT NULL, input TEXT NOT NULL, status TEXT NOT NULL, decision TEXT, lease_owner TEXT, lease_expires_at INTEGER, PRIMARY KEY (organization_id, session_id, operation_id) )")),
             ("policy_files", Some("CREATE TABLE policy_files ( key TEXT PRIMARY KEY, bytes BLOB NOT NULL )")),
-            ("processed_results", Some("CREATE TABLE processed_results ( organization_id TEXT NOT NULL, caller_id TEXT, session_id TEXT NOT NULL, tool_call_id TEXT NOT NULL, root TEXT NOT NULL, status TEXT NOT NULL, approved_output TEXT, decision TEXT, PRIMARY KEY (organization_id, session_id, tool_call_id) )")),
+            ("policy_revisions", Some("CREATE TABLE policy_revisions ( deployment TEXT NOT NULL, revision INTEGER NOT NULL CHECK (revision > 0), key TEXT NOT NULL, PRIMARY KEY (deployment, revision) )")),
+            ("policy_revisions_key", Some("CREATE INDEX policy_revisions_key ON policy_revisions (deployment, key, revision)")),
+            ("processed_results", Some("CREATE TABLE processed_results ( organization_id TEXT NOT NULL, caller_id TEXT, session_id TEXT NOT NULL, tool_call_id TEXT NOT NULL, root TEXT NOT NULL, status TEXT NOT NULL, approved_output TEXT, decision TEXT, lease_owner TEXT, lease_expires_at INTEGER, completed_at INTEGER, PRIMARY KEY (organization_id, session_id, tool_call_id) )")),
             ("sqlite_autoindex_archived_roots_1", None),
+            ("sqlite_autoindex_deployments_1", None),
             ("sqlite_autoindex_held_peer_messages_1", None),
             ("sqlite_autoindex_host_keys_1", None),
             ("sqlite_autoindex_logs_1", None),
             ("sqlite_autoindex_operations_1", None),
             ("sqlite_autoindex_policy_files_1", None),
+            ("sqlite_autoindex_policy_revisions_1", None),
             ("sqlite_autoindex_processed_results_1", None),
         ]
         .into_iter()
@@ -1575,7 +2083,7 @@ mod tests {
             .lock()
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("the core version reads");
-        assert_eq!(version_before, 7);
+        assert_eq!(version_before, SCHEMA_VERSION);
         {
             let connection = store.lock();
             install_embedded_schema(&connection).expect("the optional schema installs");
@@ -1586,51 +2094,9 @@ mod tests {
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("the core version still reads");
         assert_eq!(
-            version, 7,
+            version, SCHEMA_VERSION,
             "the embedded side table does not move the frozen core version"
         );
-    }
-
-    #[test]
-    fn file_tracking_installs_only_its_optional_schema_without_moving_the_core_version() {
-        let store = LogStore::open(Backend::Memory).expect("a fresh store opens");
-        let connection = store.lock();
-        install_file_schema(&connection).expect("the optional schema installs");
-        install_file_schema(&connection).expect("the exact optional schema is accepted again");
-        let version: i64 = connection
-            .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .expect("the core version reads");
-        let tables: i64 = connection
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master
-                 WHERE type='table' AND name IN ('file_events','file_roots')",
-                [],
-                |row| row.get(0),
-            )
-            .expect("the optional tables read");
-        assert_eq!(version, SCHEMA_VERSION);
-        assert_eq!(tables, 2);
-    }
-
-    #[test]
-    fn a_partial_optional_schema_refuses_file_access_but_not_core_startup() {
-        let dir = tempfile::tempdir().expect("a temp dir is creatable");
-        let path = dir.path().join("appa.db");
-        drop(LogStore::open(Backend::Sqlite { path: path.clone() }).expect("the core store opens"));
-        Connection::open(&path)
-            .expect("the database reopens for damage")
-            .execute_batch(
-                "CREATE TABLE file_events (
-                     workspace TEXT NOT NULL,
-                     seq INTEGER NOT NULL,
-                     payload BLOB NOT NULL,
-                     PRIMARY KEY (workspace, seq)
-                 );",
-            )
-            .expect("one optional table is installed");
-
-        let store = LogStore::open(Backend::Sqlite { path }).expect("optional damage does not block core startup");
-        assert!(install_file_schema(&store.lock()).is_err());
     }
 
     #[test]

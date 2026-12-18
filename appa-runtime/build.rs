@@ -2,11 +2,12 @@
 mod batteries_layout;
 #[path = "src/batteries_staging.rs"]
 mod batteries_staging;
+#[path = "src/git_checkout.rs"]
+mod git_checkout;
 
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=APPA_BATTERIES_SHA256");
@@ -50,11 +51,13 @@ fn main() {
     if committed.exists() {
         fs::remove_dir_all(&committed).expect("remove the previous committed batteries source");
     }
-    let identity_source = if commit.is_some() && !dirty {
-        export_committed_repository(repository, &committed).expect("export the committed batteries source");
-        committed.as_path()
-    } else {
-        repository
+    // The commit stamped above is the one archived, not wherever HEAD is by now.
+    let identity_source = match (&commit, dirty) {
+        (Some(commit), false) => {
+            export_committed_repository(repository, commit, &committed).expect("export the committed batteries source");
+            committed.as_path()
+        }
+        _ => repository,
     };
     batteries_staging::stage_repository(identity_source, &staged)
         .expect("stage the batteries source for build identity");
@@ -153,14 +156,12 @@ fn batteries_are_dirty(repository: &Path) -> bool {
     git(repository, &arguments).is_none_or(|output| !output.trim().is_empty())
 }
 
-fn export_committed_repository(repository: &Path, destination: &Path) -> std::io::Result<()> {
-    let mut command = Command::new("git");
+fn export_committed_repository(repository: &Path, commit: &str, destination: &Path) -> std::io::Result<()> {
+    let mut command = git_checkout::git_in(repository);
     command
-        .arg("-C")
-        .arg(repository)
         // The source archive must carry committed bytes, regardless of Git for Windows' checkout setting.
         .args(["-c", "core.autocrlf=false"])
-        .args(["archive", "--format=tar", "HEAD", "--", batteries_staging::SOURCE]);
+        .args(["archive", "--format=tar", commit, "--", batteries_staging::SOURCE]);
     let output = command.output()?;
     if !output.status.success() {
         return Err(std::io::Error::other(
@@ -207,12 +208,7 @@ fn export_committed_repository(repository: &Path, destination: &Path) -> std::io
 }
 
 fn git(repository: &Path, arguments: &[&str]) -> Option<String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repository)
-        .args(arguments)
-        .output()
-        .ok()?;
+    let output = git_checkout::git_in(repository).args(arguments).output().ok()?;
     output
         .status
         .success()
@@ -232,7 +228,20 @@ fn watch_git_identity(repository: &Path) {
             } else {
                 repository.join(path)
             };
-            println!("cargo:rerun-if-changed={}", path.display());
+            if path.is_file() {
+                println!("cargo:rerun-if-changed={}", path.display());
+                continue;
+            }
+            // A packed ref has no file of its own, and Cargo reruns this script on every
+            // build while a watched path is missing. Its value lives in `packed-refs`; the
+            // nearest existing directory sees the loose file the next commit writes.
+            let packed = git(repository, &["rev-parse", "--git-path", "packed-refs"]).map(|path| repository.join(path));
+            if let Some(packed) = packed.filter(|packed| packed.is_file()) {
+                println!("cargo:rerun-if-changed={}", packed.display());
+            }
+            if let Some(directory) = path.ancestors().skip(1).find(|ancestor| ancestor.is_dir()) {
+                println!("cargo:rerun-if-changed={}", directory.display());
+            }
         }
     }
 }

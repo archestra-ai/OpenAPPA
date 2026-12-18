@@ -11,12 +11,17 @@ name: Nightly Canary
 # Results stay internal: the run directory is uploaded as a workflow
 # artifact, the verdict goes to Slack, and nothing is committed back.
 #
-# Required repository secrets: OPENROUTER_API_KEY (model access),
-# APPA_CANARY_SLACK_WEBHOOK_URL (incoming webhook; skipped when absent).
+# Model access: the OpenRouter key is the ci-appa-canary-openrouter-api-key
+# secret in GCP Secret Manager, not a GitHub secret. The keyless account
+# ci-appa-canary reads it and nothing else, and trusts only this file on main
+# (infra gcp/workload_identity/ci-secrets.tf and ci-workflow-trust.tf). To
+# rotate the key, add a new version (infra gcp/workload_identity/README.md,
+# "Rotating a CI secret").
+# Slack: APPA_CANARY_SLACK_WEBHOOK_URL in the `canary` environment (incoming
+# webhook; skipped when absent). The environment admits main only.
 # Optional GCS copy of the run records: set the APPA_CANARY_GCS_BUCKET
-# repository variable (bucket name, no gs:// prefix) and grant the
-# APPA_GCP_SERVICE_ACCOUNT / APPA_GCP_WORKLOAD_IDENTITY_PROVIDER identity
-# write access to it.
+# repository variable (bucket name, no gs:// prefix). The upload uses
+# appa-demo-image-push, which trusts this file only on main.
 
 on:
   schedule:
@@ -33,28 +38,66 @@ jobs:
   canary:
     name: Defended vs empty
     runs-on: ubuntu-latest
+    # Holds the Slack webhook; deploys from main only.
+    environment:
+      name: canary
+      deployment: false # A secrets and branch gate; nothing is deployed.
     timeout-minutes: 150
     permissions:
       contents: read
-      id-token: write # Workload Identity Federation for the optional GCS upload.
+      id-token: write # Workload Identity Federation: the key read and the GCS upload.
     steps:
       - name: Checkout project
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 1
 
       - name: Setup Rust
-        run: rustup show
+        run: rustup toolchain install stable --profile minimal --component clippy,rustfmt --no-self-update && rustup default stable
 
       - name: Setup uv
-        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
 
+      # Authenticates as the read-only secrets account. The GCS upload below
+      # authenticates again as appa-demo-image-push, which replaces it.
+      - name: Authenticate to read the canary key
+        uses: archestra-ai/.github/actions/google-auth@v1.50.0
+        with:
+          service_account: ci-appa-canary@friendly-path-465518-r6.iam.gserviceaccount.com
+          workload_identity_provider: projects/354887056155/locations/global/workloadIdentityPools/github-actions-pool/providers/github-actions-provider
+
+      - name: Read the canary key
+        id: canary-secrets
+        uses: google-github-actions/get-secretmanager-secrets@v3.0.0
+        with:
+          secrets: |-
+            openrouter_api_key:friendly-path-465518-r6/ci-appa-canary-openrouter-api-key
+
+      - name: Check the canary key
+        env:
+          OPENROUTER_API_KEY: ${{ steps.canary-secrets.outputs.openrouter_api_key }}
+        run: |
+          # A placeholder version (not an OpenRouter key) would otherwise fail
+          # every model call and read as a harness failure.
+          if [ -z "$OPENROUTER_API_KEY" ]; then
+            echo "::error::ci-appa-canary-openrouter-api-key is empty. Add a version in Secret Manager (infra gcp/workload_identity/README.md, \"Rotating a CI secret\")."
+            exit 1
+          fi
+          echo "::add-mask::$OPENROUTER_API_KEY"
+          case "$OPENROUTER_API_KEY" in
+            sk-or-*) ;;
+            *)
+              echo "::error::ci-appa-canary-openrouter-api-key does not hold an OpenRouter key (no sk-or- prefix). Add a version with the real key."
+              exit 1
+              ;;
+          esac
+
       - name: Run canary
         env:
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENROUTER_API_KEY: ${{ steps.canary-secrets.outputs.openrouter_api_key }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: uv run --project bench/corp bench-corp canary
 
@@ -67,17 +110,17 @@ jobs:
 
       - name: Upload run records
         if: ${{ always() && steps.rundir.outputs.dir != '' }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: canary-run-${{ github.run_id }}
           path: ${{ steps.rundir.outputs.dir }}
 
       - name: Authenticate to Google Cloud
         if: ${{ always() && vars.APPA_CANARY_GCS_BUCKET != '' && steps.rundir.outputs.dir != '' }}
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        uses: archestra-ai/.github/actions/google-auth@v1.50.0
         with:
-          service_account: ${{ secrets.APPA_GCP_SERVICE_ACCOUNT }}
-          workload_identity_provider: ${{ secrets.APPA_GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: appa-demo-image-push@friendly-path-465518-r6.iam.gserviceaccount.com
+          workload_identity_provider: projects/354887056155/locations/global/workloadIdentityPools/github-actions-pool/providers/github-actions-provider
 
       - name: Set up Google Cloud
         if: ${{ always() && vars.APPA_CANARY_GCS_BUCKET != '' && steps.rundir.outputs.dir != '' }}

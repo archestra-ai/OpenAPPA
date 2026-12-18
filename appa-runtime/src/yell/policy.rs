@@ -75,6 +75,16 @@ static REQUIRES: Table = Table {
 
 // ---------------------------------------------------------------- declarations
 
+static ON_NO_ANSWER: Table = Table {
+    name: "policy.tool.on_no_answer",
+    entries: &[
+        ("delta", Rule::Table(&LABEL_WRITE)),
+        ("forwards", Rule::Table(&LABEL_WRITE)),
+        ("requires", Rule::Table(&REQUIRES)),
+        ("effects", Rule::Elements(Class::Effect)),
+    ],
+};
+
 static TOOL: Table = Table {
     name: "policy.tool",
     entries: &[
@@ -82,6 +92,7 @@ static TOOL: Table = Table {
         ("description", Rule::Never),
         ("tags", Rule::Elements(Class::Tag)),
         ("delta", Rule::Table(&LABEL_WRITE)),
+        ("forwards", Rule::Table(&LABEL_WRITE)),
         ("requires", Rule::Table(&REQUIRES)),
         ("effects", Rule::Elements(Class::Effect)),
         // The parameter schema a deployment authored for this tool. Its property names and
@@ -89,6 +100,7 @@ static TOOL: Table = Table {
         // reads both: they are the same dialect.
         ("parameters", Rule::ReturnSchema),
         ("annotator", Rule::Token(Class::Annotator)),
+        ("on_no_answer", Rule::Table(&ON_NO_ANSWER)),
     ],
 };
 
@@ -98,6 +110,7 @@ static PERMITS: Table = Table {
         ("trust_below", TRUST),
         ("audience_missing", Rule::Each(&READER)),
         ("effects_containing", Rule::Elements(Class::Effect)),
+        ("prior_effects_containing", Rule::Elements(Class::Effect)),
         ("attention", Rule::Elements(Class::Mark)),
     ],
 };
@@ -137,6 +150,8 @@ static SANITIZER: Table = Table {
         // Which surfaces this sanitizer binds to.
         ("on", Rule::Elements(Class::Surface)),
         ("hint", Rule::Never),
+        // A model transport's name, as an Annotator's `builtin` is: engine vocabulary.
+        ("builtin", Rule::Keep),
         ("tags", Rule::Elements(Class::Tag)),
         ("permits", Rule::Table(&SANITIZER_PERMITS)),
     ],
@@ -213,6 +228,7 @@ static DEPLOYMENT: Table = Table {
         ("provider_run_tools", Rule::Elements(Class::Tool)),
         ("confined_results", Rule::Elements(Class::Tool)),
         ("provider_surfaces", Rule::MapKeys(Class::Surface, &Rule::Keep)),
+        ("hint", Rule::Never),
     ],
 };
 
@@ -352,6 +368,15 @@ mod tests {
         [tool.requires.audience]
         contains = ["public"]
 
+        [[annotator]]
+        name = "classify"
+        ranks = ["suspicious", "trusted"]
+
+        [[tool]]
+        name = "Fetch"
+        annotator = "classify"
+        on_no_answer = { delta = { trust = "suspicious" }, forwards = {}, requires = { attention = ["annotator-unavailable"] } }
+
         [[authority]]
         name = "hitl"
         hint = "ask alice@corp.example first"
@@ -452,8 +477,8 @@ mod tests {
         );
     }
 
-    /// Baseline is the deployment reading its own rules back, so its own names and its own
-    /// prose are the point of the mode.
+    /// Baseline is the deployment reading its own rules back, so its own names are the point
+    /// of the mode.
     #[test]
     fn baseline_reads_back_the_deployment_s_own_policy() {
         let stripped = stripped(FIXTURE, Mode::Baseline);
@@ -472,6 +497,9 @@ mod tests {
         let rendered = serde_json::to_string(&stripped.value).expect("serializes");
         for spelled in [
             "Bash",
+            "Fetch",
+            "classify",
+            "annotator-unavailable",
             "hitl",
             "redact",
             "finance",
@@ -480,8 +508,8 @@ mod tests {
         ] {
             assert!(!rendered.contains(spelled), "{spelled} survived pseudonymization");
         }
-        // The shape survives: two tools, one authority, one sanitizer.
-        assert_eq!(stripped.value["tool"].as_array().expect("an array").len(), 2);
+        // The shape survives: three tools, one authority, one sanitizer.
+        assert_eq!(stripped.value["tool"].as_array().expect("an array").len(), 3);
         assert_eq!(stripped.value["version"], 2);
     }
 

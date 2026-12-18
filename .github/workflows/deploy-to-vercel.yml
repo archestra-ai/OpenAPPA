@@ -14,10 +14,13 @@ name: Deploy to Vercel
 # integration did. The CLI runs from the repository root; the project's Root
 # Directory setting (website) is applied server-side.
 #
-# Required repository secrets:
-#   VERCEL_TOKEN      - Vercel API token scoped to the team
-#   VERCEL_ORG_ID     - "orgId" from `vercel link` (.vercel/project.json)
-#   VERCEL_PROJECT_ID - "projectId" from `vercel link` (.vercel/project.json)
+# Required configuration:
+#   VERCEL_TOKEN      - secret in the `production` environment (main only):
+#                       Vercel API token scoped to the team
+#   VERCEL_ORG_ID     - repository variable: "orgId" from `vercel link`
+#                       (.vercel/project.json)
+#   VERCEL_PROJECT_ID - repository variable: "projectId" from `vercel link`
+#                       (.vercel/project.json)
 
 on:
   push:
@@ -30,21 +33,21 @@ jobs:
   deploy-production:
     name: Deploy Production
     runs-on: ubuntu-latest
+    environment: production # Holds the Vercel token; deploys from main only.
     timeout-minutes: 20
     concurrency:
       group: "vercel-production"
       cancel-in-progress: false
-    env:
-      VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
-      VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
     steps:
       - name: Checkout project
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 1
 
       - name: Deploy production
-        env:
-          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
-        run: npx vercel@latest deploy --prod --yes --token="$VERCEL_TOKEN"
+        uses: archestra-ai/.github/actions/vercel-deploy@v1.50.0
+        with:
+          token: ${{ secrets.VERCEL_TOKEN }}
+          org-id: ${{ vars.VERCEL_ORG_ID }}
+          project-id: ${{ vars.VERCEL_PROJECT_ID }}

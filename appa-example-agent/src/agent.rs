@@ -4,11 +4,11 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use appa_runtime::api::{RemedyOutcome, Runtime};
+use appa_runtime::api::{EmbeddedPresentationOptions, RemedyAttempt, RemedyOutcome, Runtime};
 use appa_runtime::hooks;
 use appa_runtime_api::{
-    ADVERTISED_CONTROL_TOOL, Actor, HookDecision, HookEvent, OutcomeBody, ProposedCall, SpawnBinding, SpawnKind,
-    SpawnRef, ToolOutcome, TrajectoryId, canonical_tool_name, is_reserved_tool_name,
+    Actor, HookDecision, HookEvent, OpenCalls, OutcomeBody, Outcomes, ProposedCall, SpawnBinding, SpawnKind,
+    SpawnNaming, SpawnRef, ToolOutcome, TrajectoryId, canonical_tool_name, is_reserved_tool_name,
 };
 use serde_json::value::RawValue;
 use thiserror::Error;
@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use crate::budget::{Exhausted, ForkUnavailable, Limits, RunBudget};
 use crate::provider::{OpenAiCompatible, ProviderError};
 use crate::record::{CallId, Record, Recorded};
-use crate::tools::{CatalogueError, ToolCatalogue, ToolShim};
+use crate::tools::{CatalogueError, ToolCatalogue, ToolShim, take_inline_return};
 use crate::wire::{ChatCompletionRequest, WireMessage, WireToolCall};
 
 /// A void child return is a control result, not an information-bearing value.
@@ -72,6 +72,10 @@ impl ArgumentKey {
 /// It is an ordinary registered contract — the runtime
 /// checks it like any call — and this names which one the agent acts
 /// on, and which argument carries the errand.
+///
+/// On a closed tool with no conflicting fields the harness accepts `return_label`,
+/// `return_schema` and `no_return` alongside the errand. Omitting them leaves the
+/// return to a declaration made ahead or to the spawn's own remedy plans.
 ///
 /// The name is validated at construction, exactly as [`ToolCatalogue::new`] validates the
 /// advertised inventory: a spawn tool under either control tool name would be canonicalized
@@ -205,6 +209,7 @@ impl Agent {
                 title: None,
                 launch: None,
                 start: None,
+                settings: Default::default(),
             })
             .await
         {
@@ -315,7 +320,8 @@ impl Run<'_> {
                             break Outcome::Answer(answer);
                         }
                         Some(mut parent) => {
-                            let crossed = self.return_to_parent(&mut parent, &frame, message.content).await;
+                            let said = message.content.filter(|said| !said.is_empty());
+                            let crossed = self.return_to_parent(&mut parent, &frame, said).await;
                             frame = parent.frame;
                             if let Err(stop) = crossed {
                                 break Outcome::Stopped(stop);
@@ -430,7 +436,7 @@ impl Run<'_> {
                     .to_string(),
             ));
         };
-        let proposed = ProposedCall {
+        let mut proposed = ProposedCall {
             tool: canonical_tool_name(&call.function.name).to_string(),
             arguments,
             cwd: None,
@@ -446,22 +452,37 @@ impl Run<'_> {
             },
         )
         .await;
-        if self.marks_spawn(&proposed).is_some() {
+        let spawn = self.marks_spawn(&proposed);
+        let mut declares = None;
+        if spawn.is_some() {
             // A spawn this harness cannot open is refused here: the runtime's return
             // menu would only cost the model a round for a child that never starts.
             if let Err(unavailable) = self.budget.fork_availability(frame.depth) {
                 return Ok(Answered::Reply(unopened_child(unavailable).to_string()));
+            }
+            if self.agent.catalogue.supports_inline_returns(&proposed.tool) {
+                declares = match take_inline_return(&mut proposed) {
+                    Ok(declaration) => declaration,
+                    Err(detail) => return Ok(Answered::Reply(detail)),
+                };
             }
         }
         let event = HookEvent::ToolCall {
             actor: self.actor(frame),
             call: proposed.clone(),
             call_id: Some(id.0.clone()),
-            spawn: self.marks_spawn(&proposed),
+            spawn,
             prompt: None,
             ruling: None,
+            declares,
         };
-        match hooks::handle(&self.agent.runtime, event).await {
+        // A block advises delegating only when this frame can open a child.
+        let presentation = EmbeddedPresentationOptions {
+            supports_delegation: self.agent.spawn.is_some() && self.budget.fork_availability(frame.depth).is_ok(),
+            ..EmbeddedPresentationOptions::default()
+        };
+        let handled = hooks::handle_embedded_with_options(&self.agent.runtime, event, presentation).await;
+        match handled.decision {
             HookDecision::AllowCall { spawn } => self.run_released(frame, &id, proposed, spawn).await,
             HookDecision::DenyCall { feedback, .. } => {
                 let feedback = self.with_spawn_context(frame, feedback);
@@ -471,13 +492,16 @@ impl Run<'_> {
                         call: id,
                         tool: proposed.tool.clone(),
                         feedback: feedback.clone(),
+                        display: handled
+                            .presentation
+                            .and_then(|presentation| presentation.display.into_iter().next()),
                     },
                 )
                 .await;
                 Ok(Answered::Reply(feedback))
             }
-            HookDecision::PassControl => self.execute_remedy(frame, &proposed).await,
-            HookDecision::Refuse { detail } => Ok(self.refuse_call(frame, id, &proposed.tool, detail).await),
+            HookDecision::PassControl => self.execute_remedy(frame, id, &proposed).await,
+            HookDecision::Refuse { detail, .. } => Ok(self.refuse_call(frame, id, &proposed.tool, detail).await),
             other => Err(unexpected("a proposed call", &other)),
         }
     }
@@ -487,7 +511,7 @@ impl Run<'_> {
             .spawn
             .as_ref()
             .filter(|spawn| spawn.name.0 == call.tool)
-            .map(|_| SpawnKind::Single)
+            .map(|_| SpawnKind::Single(SpawnNaming::Unnamed))
     }
 
     async fn refuse_call(&self, frame: &Frame, call: CallId, tool: &str, detail: String) -> Answered {
@@ -550,7 +574,7 @@ impl Run<'_> {
         let context = match hooks::handle(&self.agent.runtime, event).await {
             HookDecision::Ack => None,
             HookDecision::Context { text } => Some(text),
-            HookDecision::Refuse { detail } => return Err(StopReason::Refused(detail)),
+            HookDecision::Refuse { detail, .. } => return Err(StopReason::Refused(detail)),
             other => return Err(unexpected("a child start", &other)),
         };
         Ok(Answered::Spawned {
@@ -571,9 +595,10 @@ impl Run<'_> {
             root: self.root.clone(),
             child: child.id.clone(),
             value: said.clone(),
+            open_calls: OpenCalls::Abandon,
         };
-        let (outcome, crossed) = match hooks::handle(&self.agent.runtime, event).await {
-            HookDecision::Ack | HookDecision::Context { .. } => (spawn_closed(), said),
+        let (outcome, reply) = match hooks::handle(&self.agent.runtime, event).await {
+            HookDecision::Ack | HookDecision::Context { .. } => (spawn_closed(), self.returned(parent, said).await),
             // The runtime names what crosses; this harness speaks for the child
             // and returns it on the child's behalf, which crosses it.
             HookDecision::ChildReturn { value } => {
@@ -581,23 +606,37 @@ impl Run<'_> {
                     root: self.root.clone(),
                     child: child.id.clone(),
                     value: Some(value.clone()),
+                    open_calls: OpenCalls::Abandon,
                 };
                 match hooks::handle(&self.agent.runtime, echoed).await {
-                    HookDecision::Ack => (spawn_closed(), Some(value)),
-                    HookDecision::Refuse { detail } => return Err(StopReason::Refused(detail)),
+                    HookDecision::Ack => (spawn_closed(), self.returned(parent, Some(value)).await),
+                    HookDecision::Refuse { detail, .. } => return Err(StopReason::Refused(detail)),
                     other => return Err(unexpected("an echoed child return", &other)),
                 }
             }
-            HookDecision::Block { reason } => self.unadmitted_return(parent, reason).await,
+            HookDecision::Block { reason, .. } => self.unadmitted_return(parent, reason).await,
             // The return could not be judged; it is withheld like a blocked one and the
             // parent goes on. Only a refused lifecycle event ends the run.
-            HookDecision::Refuse { detail } => self.unadmitted_return(parent, withheld(&detail)).await,
+            HookDecision::Refuse { detail, .. } => self.unadmitted_return(parent, withheld(&detail)).await,
             other => return Err(unexpected("a child return", &other)),
         };
+        // The spawn call closes with no body of its own: what the parent reads is the
+        // return above, so the runtime's answer to the close is not the parent's output.
         let id = CallId(parent.reply_to.clone());
-        let call = parent.call.clone();
-        self.report(&mut parent.frame, &id, call, outcome).await?;
-        let reply = crossed.unwrap_or_else(|| VOID_CHILD_COMPLETION.to_string());
+        let event = HookEvent::ToolResult {
+            actor: self.actor(&parent.frame),
+            call: parent.call.clone(),
+            call_id: Some(id.0),
+            outcome,
+        };
+        match hooks::handle(&self.agent.runtime, event).await {
+            HookDecision::Ack
+            | HookDecision::ReplaceOutput { .. }
+            | HookDecision::DeliverValue { .. }
+            | HookDecision::Block { .. }
+            | HookDecision::Refuse { .. } => {}
+            other => return Err(unexpected("a closed spawn", &other)),
+        }
         parent
             .frame
             .transcript
@@ -605,16 +644,28 @@ impl Run<'_> {
         Ok(())
     }
 
-    async fn unadmitted_return(&self, parent: &Suspended, reason: String) -> (ToolOutcome, Option<String>) {
+    /// The parent's spawn result for a return the runtime admitted, or for a void one.
+    async fn returned(&self, parent: &Suspended, crossed: Option<String>) -> String {
+        let body = crossed.unwrap_or_else(|| VOID_CHILD_COMPLETION.to_string());
+        self.record(
+            &parent.frame,
+            Record::Returned {
+                call: CallId(parent.reply_to.clone()),
+                body: body.clone(),
+            },
+        )
+        .await;
+        body
+    }
+
+    async fn unadmitted_return(&self, parent: &Suspended, reason: String) -> (ToolOutcome, String) {
         self.record(&parent.frame, Record::ReturnBlocked { reason: reason.clone() })
             .await;
         (
             ToolOutcome::Failure {
                 message: reason.clone(),
             },
-            Some(format!(
-                "{reason}\n\nHarness context:\n  - {BLOCKED_CHILD_COMPLETION_CONTEXT}"
-            )),
+            format!("{reason}\n\nHarness context:\n  - {BLOCKED_CHILD_COMPLETION_CONTEXT}"),
         )
     }
 
@@ -630,18 +681,44 @@ impl Run<'_> {
                 body: OutcomeBody::Available(body),
             } => body.clone(),
             ToolOutcome::Success {
-                body: OutcomeBody::Unavailable,
+                body: OutcomeBody::Unavailable | OutcomeBody::TooLarge { .. },
             } => String::new(),
             ToolOutcome::Failure { message } => message.clone(),
             ToolOutcome::Indeterminate => "The tool's outcome is unknown; it may have run.".to_string(),
         };
         let event = HookEvent::ToolResult {
             actor: self.actor(frame),
-            call,
+            call: call.clone(),
             call_id: Some(id.0.clone()),
             outcome,
         };
         match hooks::handle(&self.agent.runtime, event).await {
+            // A report a fact went unobtained for settles nothing; this loop does not wait for
+            // the fact, so it abandons the call and the dispatch closes withheld.
+            HookDecision::ReplaceOutput {
+                output,
+                outcomes: Some(Outcomes::MissingFact(_)),
+            } => {
+                let abandoned = HookEvent::ToolResult {
+                    actor: self.actor(frame),
+                    call,
+                    call_id: Some(id.0.clone()),
+                    outcome: ToolOutcome::Indeterminate,
+                };
+                match hooks::handle(&self.agent.runtime, abandoned).await {
+                    HookDecision::Ack => {}
+                    other => return Err(unexpected("an abandoned tool outcome", &other)),
+                }
+                self.record(
+                    frame,
+                    Record::OutputBlocked {
+                        call: id.clone(),
+                        reason: output.clone(),
+                    },
+                )
+                .await;
+                Ok(output)
+            }
             // The output crosses as produced.
             HookDecision::Ack => {
                 self.record(
@@ -654,7 +731,7 @@ impl Run<'_> {
                 .await;
                 Ok(raw)
             }
-            HookDecision::ReplaceOutput { output } | HookDecision::DeliverValue { value: output } => {
+            HookDecision::ReplaceOutput { output, .. } | HookDecision::DeliverValue { value: output } => {
                 self.record(
                     frame,
                     Record::Substituted {
@@ -665,7 +742,7 @@ impl Run<'_> {
                 .await;
                 Ok(output)
             }
-            HookDecision::Block { reason } => {
+            HookDecision::Block { reason, .. } => {
                 self.record(
                     frame,
                     Record::OutputBlocked {
@@ -676,7 +753,7 @@ impl Run<'_> {
                 .await;
                 Ok(reason)
             }
-            HookDecision::Refuse { detail } => {
+            HookDecision::Refuse { detail, .. } => {
                 let reason = withheld(&detail);
                 self.record(
                     frame,
@@ -692,73 +769,97 @@ impl Run<'_> {
         }
     }
 
-    async fn execute_remedy(&mut self, frame: &mut Frame, call: &ProposedCall) -> Result<Answered, StopReason> {
+    async fn execute_remedy(
+        &mut self,
+        frame: &mut Frame,
+        id: CallId,
+        call: &ProposedCall,
+    ) -> Result<Answered, StopReason> {
         let (offer, arguments) = match appa_runtime::api::parse_control_arguments(call.arguments.get()) {
             Ok(parsed) => parsed,
-            Err(_) => {
-                return Ok(Answered::Reply(format!(
-                    "{ADVERTISED_CONTROL_TOOL} needs an offer_id, quoted exactly as the feedback surfaced it."
-                )));
-            }
-        };
-        let acting = self.actor(frame);
-        let reply = match self.agent.runtime.execute_remedy_with(&acting, offer, arguments).await {
-            RemedyOutcome::Authorized { call } => {
-                self.record(
-                    frame,
-                    Record::OfferTaken {
-                        detail: format!("{} may now run", call.tool),
-                    },
-                )
-                .await;
-                format!(
-                    "Authorized. Call the {} tool with exactly these arguments to run it: {}",
-                    call.tool,
-                    call.arguments.get(),
-                )
-            }
-            RemedyOutcome::Returned { value } => {
-                self.record(
-                    frame,
-                    Record::OfferTaken {
-                        detail: "a value crossed".to_string(),
-                    },
-                )
-                .await;
-                value
-            }
-            RemedyOutcome::Declined { presentation } => {
+            Err(feedback) => {
                 self.record(
                     frame,
                     Record::OfferRefused {
-                        feedback: presentation.feedback.clone(),
-                    },
-                )
-                .await;
-                presentation.feedback
-            }
-            RemedyOutcome::NoAnswer { feedback } => {
-                self.record(
-                    frame,
-                    Record::OfferRefused {
+                        call: id,
                         feedback: feedback.clone(),
                     },
                 )
                 .await;
-                feedback
-            }
-            RemedyOutcome::Refused { reason } => {
-                let detail = reason.detail().to_string();
-                self.record(
-                    frame,
-                    Record::OfferRefused {
-                        feedback: detail.clone(),
-                    },
-                )
-                .await;
-                detail
+                return Ok(Answered::Reply(feedback));
             }
         };
+        let acting = self.actor(frame);
+        // A call that quotes no offer declares the next subagent call's return.
+        let declares = offer.is_none();
+        let outcome = match offer {
+            Some(offer) => self.agent.runtime.execute_remedy_with(&acting, offer, arguments).await,
+            None => {
+                self.agent
+                    .runtime
+                    .declare_return_ahead(&acting, arguments, RemedyAttempt::fresh())
+                    .await
+            }
+        };
+        let (record, reply) = match outcome {
+            RemedyOutcome::Returned { value } if declares => (
+                Record::OfferTaken {
+                    call: id,
+                    detail: "the next subagent call's return is declared".to_string(),
+                    value: None,
+                },
+                value,
+            ),
+            RemedyOutcome::Authorized { call, rewritten } => (
+                Record::OfferTaken {
+                    call: id,
+                    detail: format!("{} may now run", call.tool),
+                    value: None,
+                },
+                if rewritten {
+                    format!(
+                        "Authorized. Call the {} tool with exactly these arguments to run it: {}",
+                        call.tool,
+                        call.arguments.get(),
+                    )
+                } else {
+                    format!("Authorized. Retry the same {} call now.", call.tool)
+                },
+            ),
+            RemedyOutcome::Returned { value } => (
+                Record::OfferTaken {
+                    call: id,
+                    detail: "a value crossed".to_string(),
+                    value: Some(value.clone()),
+                },
+                value,
+            ),
+            RemedyOutcome::Declined { presentation } => (
+                Record::OfferRefused {
+                    call: id,
+                    feedback: presentation.feedback.clone(),
+                },
+                presentation.feedback,
+            ),
+            RemedyOutcome::NoAnswer { feedback, .. } => (
+                Record::OfferRefused {
+                    call: id,
+                    feedback: feedback.clone(),
+                },
+                feedback,
+            ),
+            RemedyOutcome::Refused { reason } => {
+                let detail = reason.detail().to_string();
+                (
+                    Record::OfferRefused {
+                        call: id,
+                        feedback: detail.clone(),
+                    },
+                    detail,
+                )
+            }
+        };
+        self.record(frame, record).await;
         Ok(Answered::Reply(reply))
     }
 
@@ -768,16 +869,15 @@ impl Run<'_> {
         }
         let mut messages = self.agent.head.0.clone();
         messages.extend(frame.transcript.iter().cloned());
-        let unavailable_spawn = self
-            .agent
-            .spawn
-            .as_ref()
-            .filter(|_| self.budget.fork_availability(frame.depth).is_err())
-            .map(|spawn| spawn.name.0.as_str());
+        let spawn = self.agent.spawn.as_ref().map(|spawn| spawn.name.0.as_str());
         let request = ChatCompletionRequest {
             model: String::new(),
             messages,
-            tools: Some(self.agent.catalogue.advertised_without(unavailable_spawn)),
+            tools: Some(
+                self.agent
+                    .catalogue
+                    .advertised(spawn, self.budget.fork_availability(frame.depth).is_ok()),
+            ),
         };
         tokio::select! {
             biased;
@@ -830,22 +930,23 @@ impl Run<'_> {
     async fn expect_ack(&self, event: HookEvent) -> Result<(), StopReason> {
         match hooks::handle(&self.agent.runtime, event).await {
             HookDecision::Ack => Ok(()),
-            HookDecision::Refuse { detail } => Err(StopReason::Refused(detail)),
+            HookDecision::Refuse { detail, .. } => Err(StopReason::Refused(detail)),
             other => Err(unexpected("a lifecycle event", &other)),
         }
     }
 
     fn with_spawn_context(&self, frame: &Frame, feedback: String) -> String {
-        let context = match &self.agent.spawn {
-            None => "No child-trajectory tool is available in this harness.".to_string(),
-            Some(spawn) => match self.budget.fork_availability(frame.depth) {
+        // Without a spawn tool the block names no child, so there is nothing to qualify.
+        let Some(spawn) = &self.agent.spawn else {
+            return feedback;
+        };
+        let context = match self.budget.fork_availability(frame.depth) {
                 Ok(()) => format!(
                     "A child trajectory is available through the {} tool.",
                     spawn.name.0
                 ),
                 Err(ForkUnavailable::DepthLimit) => "This trajectory is at its child-depth limit; do not delegate again. Use a listed remedy, finish permitted work here, or return control to the parent.".to_string(),
                 Err(ForkUnavailable::RunLimit) => "No child capacity remains in this run; use a listed remedy or finish permitted work here.".to_string(),
-            },
         };
         format!("{feedback}\n\nHarness context:\n  - {context}")
     }
@@ -917,7 +1018,10 @@ mod tests {
     /// is its own canonical name.
     #[test]
     fn a_spawn_tool_is_named_what_the_runtime_will_call_it() {
-        for reserved in [ADVERTISED_CONTROL_TOOL, appa_runtime_api::CONTROL_TOOL] {
+        for reserved in [
+            appa_runtime_api::ADVERTISED_CONTROL_TOOL,
+            appa_runtime_api::CONTROL_TOOL,
+        ] {
             assert_eq!(
                 SpawnTool::new(ToolName::new(reserved), ArgumentKey::new("errand")).err(),
                 Some(CatalogueError::ReservedToolName(reserved.to_string())),

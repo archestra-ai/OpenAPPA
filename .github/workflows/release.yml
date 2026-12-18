@@ -19,6 +19,10 @@ on:
         description: Existing version without the v prefix (for example, 0.2.0)
         required: false
         type: string
+      publisher_smoke_version:
+        description: Dry-run the release publisher with this published version's images (scratch names only)
+        required: false
+        type: string
 
 permissions: {}
 
@@ -27,14 +31,31 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Create releases before calculating the next release PR. A draft release
+  # needs its forced tag to exist before Release Please can anchor that calculation.
+  create-releases:
+    name: Create releases for merged release PRs
+    if: ${{ !inputs.publish_existing_release && !inputs.publish_registry_only && !inputs.publisher_smoke_version }}
+    permissions: {} # The shared workflow writes with the archestra-releaser App token only.
+    uses: archestra-ai/.github/.github/workflows/release-please.yml@4bdcab608c379908ba10ad970a9b4c4ad73be342 # v1.50.0
+    with:
+      skip-github-pull-request: true
+      # The archestra-releaser App's key lives only in this environment, which
+      # only main can deploy to.
+      environment: releaser
+    secrets:
+      APP_ID: ${{ secrets.APP_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+
   release-please:
     name: Create or resolve release
+    needs: create-releases
+    # Also runs for the existing-release modes, which skip create-releases.
+    if: ${{ !cancelled() && (needs.create-releases.result == 'success' || needs.create-releases.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      contents: write # Required to create release tags and draft release metadata.
-      issues: write # Required to apply Release Please labels.
-      pull-requests: write # Required to create and update the release approval PR.
+      contents: write # Required to read draft releases.
     outputs:
       should_publish: ${{ steps.resolve.outputs.should_publish }}
       tag_name: ${{ steps.resolve.outputs.tag_name }}
@@ -42,25 +63,24 @@ jobs:
       source_commit: ${{ steps.resolve.outputs.source_commit }}
       registry_only: ${{ steps.resolve.outputs.registry_only }}
     steps:
-      # Create releases before calculating the next release PR. A draft release
-      # needs its forced tag to exist before Release Please can anchor that calculation.
-      - name: Create releases for merged release PRs
-        if: ${{ !inputs.publish_existing_release && !inputs.publish_registry_only }}
-        id: release
-        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+      # The existing-release modes publish a commit named by a tag, not the
+      # commit this run was started on. Fetch main's history so the resolve
+      # step can refuse a tag whose commit never reached main.
+      - name: Checkout main history
+        if: ${{ inputs.publish_existing_release || inputs.publish_registry_only }}
+        uses: actions/checkout@v7.0.1
         with:
-          token: ${{ github.token }}
-          config-file: .github/release-please/release-please-config.json
-          manifest-file: .github/release-please/.release-please-manifest.json
-          target-branch: main
-          skip-github-pull-request: true
+          ref: main
+          persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
 
       - name: Resolve release to publish
         id: resolve
         env:
-          ACTION_RELEASE_CREATED: ${{ steps.release.outputs.release_created }}
-          ACTION_TAG_NAME: ${{ steps.release.outputs.tag_name }}
-          ACTION_VERSION: ${{ steps.release.outputs.version }}
+          ACTION_RELEASE_CREATED: ${{ needs.create-releases.outputs.release_created }}
+          ACTION_TAG_NAME: ${{ needs.create-releases.outputs.tag_name }}
+          ACTION_VERSION: ${{ needs.create-releases.outputs.version }}
           GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
           INPUT_PUBLISH_EXISTING_RELEASE: ${{ inputs.publish_existing_release }}
@@ -91,6 +111,17 @@ jobs:
               echo "::error::${tag_name} did not resolve to a commit"
               exit 1
             fi
+            # Publishing credentials trust this workflow on main only.
+            if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+              echo "::error::dispatch existing-release modes on main, not ${GITHUB_REF}"
+              exit 1
+            fi
+            # Fail closed: an unknown commit, a fetch error and a commit that
+            # is not an ancestor of main all stop the release here.
+            if ! git merge-base --is-ancestor "$source_commit" origin/main; then
+              echo "::error::${tag_name} (${source_commit}) is not an ancestor of origin/main"
+              exit 1
+            fi
             {
               echo "should_publish=true"
               echo "version=${INPUT_VERSION}"
@@ -109,67 +140,70 @@ jobs:
             echo "registry_only=false"
           } >> "$GITHUB_OUTPUT"
 
+  # App-authenticated PR creation and pushes start CI without the approval
+  # required for pull_request events generated with GITHUB_TOKEN.
   release-pr:
     name: Create or update next release PR
-    if: ${{ !inputs.publish_existing_release && !inputs.publish_registry_only }}
+    if: ${{ !inputs.publish_existing_release && !inputs.publish_registry_only && !inputs.publisher_smoke_version }}
     needs: release-please
+    permissions: {} # The shared workflow writes with the archestra-releaser App token only.
+    uses: archestra-ai/.github/.github/workflows/release-please.yml@4bdcab608c379908ba10ad970a9b4c4ad73be342 # v1.50.0
+    with:
+      skip-github-release: true
+      # The archestra-releaser App's key lives only in this environment, which
+      # only main can deploy to.
+      environment: releaser
+    secrets:
+      APP_ID: ${{ secrets.APP_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+
+  sync-release-pr:
+    name: Synchronize release PR versions
+    if: ${{ needs.release-pr.outputs.prs_created == 'true' }}
+    needs: release-pr
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # Holds the archestra-releaser App's key; main only.
+    environment:
+      name: releaser
+      deployment: false # A secrets and branch gate; nothing is deployed.
     permissions:
       contents: read # Required to check out the release PR; the App handles writes.
     steps:
-      # App-authenticated PR creation and pushes start CI without the approval
-      # required for pull_request events generated with GITHUB_TOKEN.
-      - name: Generate release PR token
+      - name: Generate release PR push token
         id: release-pr-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        uses: archestra-ai/.github/actions/github-app-token@v1.50.0
         with:
-          app-id: ${{ secrets.ARCHESTRA_RELEASER_GITHUB_APP_ID }}
-          private-key: ${{ secrets.ARCHESTRA_RELEASER_GITHUB_APP_PRIVATE_KEY }}
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
           owner: archestra-ai
           repositories: OpenAPPA
           permission-contents: write
-          permission-issues: write
-          permission-pull-requests: write
-
-      - name: Create or update next release PR
-        id: release-pr
-        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
-        with:
-          token: ${{ steps.release-pr-token.outputs.token }}
-          config-file: .github/release-please/release-please-config.json
-          manifest-file: .github/release-please/.release-please-manifest.json
-          target-branch: main
-          skip-github-release: true
 
       - name: Checkout release PR
-        if: ${{ steps.release-pr.outputs.prs_created == 'true' }}
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
-          ref: ${{ fromJSON(steps.release-pr.outputs.pr).headBranchName }}
+          ref: ${{ fromJSON(needs.release-pr.outputs.pr).headBranchName }}
           fetch-depth: 1
           persist-credentials: false
 
       - name: Synchronize release version
-        if: ${{ steps.release-pr.outputs.prs_created == 'true' }}
-        uses: ./.github/actions/check-release-versions
+        uses: $/.github/actions/check-release-versions
         with:
           relock: "true"
 
       - name: Update release PR
-        if: ${{ steps.release-pr.outputs.prs_created == 'true' }}
         env:
-          RELEASE_PR: ${{ steps.release-pr.outputs.pr }}
+          RELEASE_PR: ${{ needs.release-pr.outputs.pr }}
           RELEASE_PUSH_TOKEN: ${{ steps.release-pr-token.outputs.token }}
         run: |
           release_branch=$(jq -er '.headBranchName' <<<"$RELEASE_PR")
-          bash scripts/appa-marketplace.sh
           if git diff --quiet; then
             exit 0
           fi
           git config user.name github-actions[bot]
           git config user.email 41898282+github-actions[bot]@users.noreply.github.com
-          git add Cargo.lock marketplace/marketplace.toml
+          git add Cargo.lock scripts/mixed-version/Cargo.lock
           git commit -m "chore: synchronize release version"
           git -c credential.helper= \
             -c 'credential.helper=!f() { test "$1" = get && printf "%s\n" "username=x-access-token" "password=$RELEASE_PUSH_TOKEN"; }; f' \
@@ -177,9 +211,7 @@ jobs:
 
   batteries-artifact:
     name: Build the batteries artifact
-    if: >-
-      needs.release-please.outputs.should_publish == 'true' &&
-      needs.release-please.outputs.registry_only != 'true'
+    if: ${{ !cancelled() && !failure() && needs.release-please.outputs.should_publish == 'true' && needs.release-please.outputs.registry_only != 'true' }}
     needs: release-please
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -189,14 +221,14 @@ jobs:
       sha256: ${{ steps.package.outputs.sha256 }}
     steps:
       - name: Checkout project
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
           fetch-depth: 1
 
       - name: Verify and checkout release source
-        uses: ./.github/actions/verify-release-source
+        uses: $/.github/actions/verify-release-source
         with:
           release_ref: ${{ needs.release-please.outputs.tag_name }}
           source_commit: ${{ needs.release-please.outputs.source_commit }}
@@ -213,13 +245,17 @@ jobs:
           find staged -type d -name __pycache__ -prune -exec rm -rf -- {} +
           find staged -type f \( -name '*.pyc' -o -name '*.pyo' -o -name appa-package.toml \) -delete
           tar -C staged -czf "dist/appa-batteries-${VERSION}.tar.gz" .
-          bash scripts/appa-marketplace.sh --check
+          # The catalog is derived from this commit's packages, not committed
+          # beside them. prepare-release reads it back out of this archive, so
+          # the descriptor's catalog digest is the digest of what ships.
+          cargo run --locked --quiet -p appa-package --example marketplace -- marketplace > catalog.toml
+          mv catalog.toml marketplace/marketplace.toml
           tar -C marketplace -czf "dist/appa-marketplace-${VERSION}.tar.gz" .
           digest=$(sha256sum "dist/appa-batteries-${VERSION}.tar.gz" | cut -d' ' -f1)
           echo "sha256=${digest}" >> "$GITHUB_OUTPUT"
 
       - name: Upload the batteries artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: appa-batteries
           path: dist/appa-batteries-${{ needs.release-please.outputs.version }}.tar.gz
@@ -229,7 +265,7 @@ jobs:
           retention-days: 7
 
       - name: Upload the marketplace artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: appa-marketplace
           path: dist/appa-marketplace-${{ needs.release-please.outputs.version }}.tar.gz
@@ -240,15 +276,13 @@ jobs:
 
   build-binaries:
     name: Build release binaries
-    if: >-
-      needs.release-please.outputs.should_publish == 'true' &&
-      needs.release-please.outputs.registry_only != 'true'
+    if: ${{ !cancelled() && !failure() && needs.release-please.outputs.should_publish == 'true' && needs.release-please.outputs.registry_only != 'true' && needs.batteries-artifact.result == 'success' }}
     needs:
       - release-please
       - batteries-artifact
     permissions:
       contents: read # Required to verify and check out the release tag.
-    uses: ./.github/workflows/build-appa-runtime-binaries.yml
+    uses: $/.github/workflows/build-appa-runtime-binaries.yml
     with:
       release_ref: ${{ needs.release-please.outputs.tag_name }}
       source_commit: ${{ needs.release-please.outputs.source_commit }}
@@ -257,7 +291,7 @@ jobs:
 
   oci-tags:
     name: Resolve release image tags
-    if: ${{ needs.release-please.outputs.should_publish == 'true' }}
+    if: ${{ !cancelled() && !failure() && needs.release-please.outputs.should_publish == 'true' }}
     needs: release-please
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -267,7 +301,7 @@ jobs:
       tags: ${{ steps.tags.outputs.tags }}
     steps:
       - name: Checkout project
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -290,15 +324,17 @@ jobs:
 
   publish-oci-images:
     name: Publish OCI images
-    if: ${{ needs.release-please.outputs.should_publish == 'true' }}
+    if: ${{ !cancelled() && !failure() && needs.release-please.outputs.should_publish == 'true' && needs.oci-tags.result == 'success' }}
     needs:
       - release-please
       - oci-tags
     permissions:
       actions: read # Required to download image digest artifacts.
+      attestations: write # Required to record build provenance for the published images.
       contents: read # Required to check out the release source.
-      id-token: write # Required for Workload Identity Federation when pushing images.
-    uses: ./.github/workflows/publish-oci-images.yml
+      id-token: write # Required to sign the build provenance.
+      packages: write # Required to push to the ghcr.io/archestra-ai/ci staging packages.
+    uses: $/.github/workflows/publish-oci-images.yml
     with:
       tags: ${{ needs.oci-tags.outputs.tags }}
       source_commit: ${{ needs.release-please.outputs.source_commit }}
@@ -308,39 +344,45 @@ jobs:
       release_ref: ${{ needs.release-please.outputs.tag_name }}
       immutable: ${{ needs.release-please.outputs.registry_only != 'true' }}
     secrets:
-      APPA_GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ secrets.APPA_GCP_WORKLOAD_IDENTITY_PROVIDER }}
+      DOCKERHUB_DHI_TOKEN: ${{ secrets.DOCKERHUB_DHI_TOKEN }}
 
-  publish-chart:
-    name: Publish Helm charts
-    if: ${{ needs.release-please.outputs.should_publish == 'true' }}
-    needs: release-please
+  # archestra-ai/release-publisher pushes the charts after verifying them; this
+  # job only packages them, pinned to the staged image digests.
+  package-charts:
+    name: Package Helm charts
+    if: ${{ !cancelled() && !failure() && needs.release-please.outputs.should_publish == 'true' && needs.publish-oci-images.result == 'success' }}
+    needs:
+      - release-please
+      - publish-oci-images
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read # Required to verify and check out the release tag.
-      id-token: write # Required for Workload Identity Federation when pushing charts.
     steps:
       - name: Checkout project
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
           fetch-depth: 1
 
-      - name: Authenticate to Artifact Registry
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
-        with:
-          service_account: appa-release-publish@friendly-path-465518-r6.iam.gserviceaccount.com
-          workload_identity_provider: ${{ secrets.APPA_GCP_WORKLOAD_IDENTITY_PROVIDER }}
-
-      - name: Set up Google Cloud
-        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
-
       - name: Verify and checkout release source
-        uses: ./.github/actions/verify-release-source
+        uses: $/.github/actions/verify-release-source
         with:
           release_ref: ${{ needs.release-please.outputs.tag_name }}
           source_commit: ${{ needs.release-please.outputs.source_commit }}
+
+      # The charts pull exactly the digests release-publisher publishes for this
+      # release, not whatever a tag names later.
+      - name: Pin the charts to the release images
+        env:
+          RUNTIME_DIGEST: ${{ needs.publish-oci-images.outputs.appa_runtime_digest }}
+          TOOLS_DIGEST: ${{ needs.publish-oci-images.outputs.appa_demo_tools_digest }}
+          MOCKS_DIGEST: ${{ needs.publish-oci-images.outputs.appa_demo_mocks_digest }}
+        run: |
+          python3 scripts/appa-chart-digests.py charts/appa-runtime/values.yaml "appa-runtime=$RUNTIME_DIGEST"
+          python3 scripts/appa-chart-digests.py integrations/kagent/demo/chart/values.yaml \
+            "appa-demo-tools=$TOOLS_DIGEST" "appa-demo-mocks=$MOCKS_DIGEST"
 
       - name: Package and verify the chart
         env:
@@ -359,19 +401,18 @@ jobs:
             test "$(helm show chart "$chart" | sed -n 's/^appVersion: *//p')" = "$VERSION"
           done
 
-      - name: Log in to the chart registry
-        run: gcloud auth print-access-token | helm registry login europe-west1-docker.pkg.dev --username oauth2accesstoken --password-stdin
-
-      - name: Publish the chart
-        env:
-          CHARTS_OCI: oci://europe-west1-docker.pkg.dev/friendly-path-465518-r6/appa-public/charts
-          VERSION: ${{ needs.release-please.outputs.version }}
-        run: |
-          helm push "dist/appa-runtime-${VERSION}.tgz" "$CHARTS_OCI"
-          helm push "dist/appa-kagent-demo-${VERSION}.tgz" "$CHARTS_OCI"
+      # release-publisher downloads this artifact from this run by name.
+      - name: Upload the charts for release-publisher
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: release-charts
+          path: dist/*.tgz
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Upload the runtime chart artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: appa-runtime-chart
           path: dist/appa-runtime-${{ needs.release-please.outputs.version }}.tgz
@@ -381,7 +422,7 @@ jobs:
           retention-days: 7
 
       - name: Upload the demo chart artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: appa-kagent-demo-chart
           path: dist/appa-kagent-demo-${{ needs.release-please.outputs.version }}.tgz
@@ -390,38 +431,187 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  publish-release:
-    name: Publish GitHub release
-    if: >-
-      needs.release-please.outputs.should_publish == 'true' &&
-      needs.release-please.outputs.registry_only != 'true'
+  # OpenAPPA cannot write its public GHCR names. Attest the staged digests
+  # under their public names and the charts by file name, in this run, then ask
+  # archestra-ai/release-publisher to publish exactly those; it verifies the
+  # attestations (signer release.yml, main, this run) first.
+  release-subjects:
+    name: Collect release subjects
+    if: ${{ !cancelled() && !failure() && needs.release-please.outputs.should_publish == 'true' && needs.package-charts.result == 'success' }}
+    needs:
+      - release-please
+      - publish-oci-images
+      - package-charts
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read # Required to download the chart artifact.
+      contents: read # Required to check out the subjects script and list releases.
+    outputs:
+      images: ${{ steps.subjects.outputs.images }}
+      subjects: ${{ steps.subjects.outputs.subjects }}
+      latest: ${{ steps.latest.outputs.channels }}
+    steps:
+      - name: Checkout project
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Download the charts
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: release-charts
+          path: release-charts
+
+      - name: Collect release subjects
+        id: subjects
+        env:
+          VERSION: ${{ needs.release-please.outputs.version }}
+          RUNTIME: ${{ needs.publish-oci-images.outputs.appa_runtime_digest }}
+          ADK: ${{ needs.publish-oci-images.outputs.appa_kagent_adk_digest }}
+          ADK_GO: ${{ needs.publish-oci-images.outputs.appa_kagent_adk_go_digest }}
+          TOOLS: ${{ needs.publish-oci-images.outputs.appa_demo_tools_digest }}
+          MOCKS: ${{ needs.publish-oci-images.outputs.appa_demo_mocks_digest }}
+        run: |
+          digests=$(jq -n --arg runtime "$RUNTIME" --arg adk "$ADK" --arg go "$ADK_GO" \
+            --arg tools "$TOOLS" --arg mocks "$MOCKS" \
+            '{"appa-runtime": $runtime, "appa-kagent-adk": $adk, "appa-kagent-adk-go": $go,
+              "golang-adk": $go, "appa-demo-tools": $tools, "appa-demo-mocks": $mocks}')
+          python3 scripts/appa-release-subjects.py "$VERSION" "$digests" release-charts
+          echo "images=$(jq -c . release-images.json)" >> "$GITHUB_OUTPUT"
+          {
+            echo "subjects<<SUBJECTS"
+            cat release-subjects.txt
+            echo "SUBJECTS"
+          } >> "$GITHUB_OUTPUT"
+
+      # :latest follows the newest stable release. A draft is
+      # not yet listed, so this release is newer unless a later one exists.
+      - name: Decide whether latest moves
+        id: latest
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.release-please.outputs.version }}
+        run: |
+          if [[ "$VERSION" == *-* ]]; then
+            echo "channels=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # No published release yet is the only error that moves latest.
+          if ! current=$(gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name' 2> latest.err); then
+            grep -q 'HTTP 404' latest.err || { cat latest.err; exit 1; }
+            current=
+          fi
+          current=${current#v}
+          newest=$(printf '%s\n' "$VERSION" ${current:+"$current"} | sort -V | tail -1)
+          if [ "$newest" = "$VERSION" ]; then
+            echo "channels=stable" >> "$GITHUB_OUTPUT"
+          else
+            echo "v${current} is newer; latest stays."
+            echo "channels=" >> "$GITHUB_OUTPUT"
+          fi
+
+  # Waits for the publisher, a stable release's approval included, up to 360
+  # minutes. An expired approval: Re-run failed jobs (a new request and
+  # approval; the attestation of the earlier attempt still counts).
+  # Signs in a job of its own that runs no build step (SLSA Build L3): none of
+  # the jobs that build or assemble the release can sign its provenance.
+  attest-release:
+    name: Attest release
+    needs: [release-subjects, prepare-release]
+    if: ${{ !cancelled() && !failure() && needs.release-subjects.result == 'success' && (needs.prepare-release.result == 'success' || needs.prepare-release.result == 'skipped') }}
+    permissions:
+      attestations: write # Store the build provenance attestation.
+      id-token: write # Sign the build provenance attestation.
+    uses: archestra-ai/.github/.github/workflows/attest-provenance.yml@4bdcab608c379908ba10ad970a9b4c4ad73be342 # v1.50.0
+    with:
+      # Images and charts, then the GitHub release files (none for
+      # publish_registry_only).
+      subjects: |
+        ${{ needs.release-subjects.outputs.subjects }}
+        ${{ needs.prepare-release.outputs.checksums }}
+
+  publish-release-images:
+    name: Publish images and charts through release-publisher
+    # The release files are kept before the request leaves, so the finalize
+    # workflow finds them however soon the release is approved.
+    needs: [release-please, release-subjects, prepare-release, attest-release]
+    if: ${{ !cancelled() && !failure() && needs.attest-release.result == 'success' }}
+    permissions:
+      actions: read # Required to download the chart artifact.
+      contents: read # read vex/openvex.json and the benchmark waivers at the release commit (release-publish.yml)
+      id-token: write # sign the image contents attestations (release-publish.yml)
+      attestations: write # store them
+      packages: read # pull the staged images to scan them
+    uses: archestra-ai/.github/.github/workflows/release-publish.yml@e8b60bbd2019f5c249e3abd668d5a3937e54a4d8 # v1.47.2
+    with:
+      # Holds the archestra-releaser App's key; main only.
+      environment: releaser
+      project: openappa
+      version: ${{ needs.release-please.outputs.version }}
+      images: ${{ needs.release-subjects.outputs.images }}
+      latest: ${{ needs.release-subjects.outputs.latest }}
+      chart-artifact: release-charts
+      # Each image's statements, read from the release commit, are attested
+      # next to its SBOMs (vex/README.md).
+      vex-document: vex/openvex.json
+      # The waivers the Image Benchmark required workflow applies before
+      # merge; each image's benchmark is attested with the waivers it used.
+      benchmark-waivers: .github/image-benchmark-waivers.json
+      # Hand the request off: the release waits for its approval in the
+      # publisher, and release-finalize.yml publishes the GitHub release once
+      # the publisher run succeeds (Release Gate dispatches it).
+      wait: false
+      # Docker signs VEX for each Docker Hardened Images base (dhi.io) these
+      # Dockerfiles pin, read at the release commit; its statements about
+      # package builds an image holds are attested with the image's own.
+      base-images-from: |
+        Dockerfile
+        appa-runtime/Dockerfile
+        integrations/kagent/appa-kagent-adk-go/Dockerfile
+        integrations/kagent/appa-kagent-adk/Dockerfile
+        integrations/kagent/demo/Dockerfile
+        integrations/kagent/demo/mocks/Dockerfile
+    secrets:
+      APP_ID: ${{ secrets.APP_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+      DHI_TOKEN: ${{ secrets.DOCKERHUB_DHI_TOKEN }}
+
+  prepare-release:
+    name: Prepare GitHub release files
+    if: ${{ !cancelled() && !failure() && needs.release-please.outputs.should_publish == 'true' && needs.release-please.outputs.registry_only != 'true' && needs.build-binaries.result == 'success' }}
     needs:
       - release-please
       - batteries-artifact
       - build-binaries
       - publish-oci-images
-      - publish-chart
+      - package-charts
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       actions: read # Required to download archives from the reusable build jobs.
-      contents: write # Required to upload assets and publish the draft release.
+      contents: read # Required to check out the release source.
+    outputs:
+      checksums: ${{ steps.checksums.outputs.checksums }}
     steps:
       - name: Checkout release source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
           fetch-depth: 1
 
       - name: Verify and checkout release source
-        uses: ./.github/actions/verify-release-source
+        uses: $/.github/actions/verify-release-source
         with:
           release_ref: ${{ needs.release-please.outputs.tag_name }}
           source_commit: ${{ needs.release-please.outputs.source_commit }}
 
       - name: Download release archives
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@v8.0.2
         with:
           path: dist
           pattern: appa-*
@@ -434,7 +624,7 @@ jobs:
         run: cp scripts/appa-install.sh dist/appa-install.sh
 
       - name: Download image identities
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@v8.0.2
         with:
           pattern: generation-images-*
           path: /tmp/appa-generation-images
@@ -444,9 +634,14 @@ jobs:
         env:
           SOURCE_COMMIT: ${{ needs.release-please.outputs.source_commit }}
           TAG_NAME: ${{ needs.release-please.outputs.tag_name }}
+          VERSION: ${{ needs.release-please.outputs.version }}
+        # The descriptor names the catalog inside the marketplace archive that
+        # ships, and the example rechecks every package against it there.
         run: |
+          mkdir /tmp/appa-marketplace
+          tar -C /tmp/appa-marketplace -xzf "dist/appa-marketplace-${VERSION}.tar.gz"
           cargo run --locked --quiet -p appa-package --example generation -- \
-            dist marketplace /tmp/appa-generation-images "$SOURCE_COMMIT" "$TAG_NAME" \
+            dist /tmp/appa-marketplace /tmp/appa-generation-images "$SOURCE_COMMIT" "$TAG_NAME" \
             > dist/appa-generation.json
 
       - name: Verify release assets and write checksums
@@ -495,48 +690,141 @@ jobs:
           # was the only one they could not verify.
           sha256sum "${expected_archives[@]}" appa-install.sh appa-generation.json > SHA256SUMS
 
-      - name: Refuse an already-published release
-        env:
-          GH_REPO: ${{ github.repository }}
-          GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ needs.release-please.outputs.tag_name }}
+      # attest-release signs these: this job assembles the release files and
+      # holds no signing identity. The charts are release-subjects' subjects
+      # already (the same names and bytes), and a subject named twice fails.
+      - name: Record the release file checksums
+        id: checksums
         run: |
-          is_draft=$(gh release view "$TAG_NAME" --json isDraft --jq '.isDraft')
-          # Publishing is the whole point of this job. A release that is already
-          # public cannot be published again, and skipping both remaining steps
-          # would report success for a run that shipped nothing -- the worst
-          # possible answer for a workflow whose recovery story is "dispatch it
-          # again".
-          if [ "$is_draft" != "true" ]; then
-            echo "::error::${TAG_NAME} is already published; nothing was uploaded"
-            exit 1
-          fi
+          set -euo pipefail
+          {
+            echo "checksums<<CHECKSUMS"
+            (cd dist && find . -maxdepth 1 -type f ! -name '*.tgz' -printf '%P\0' | sort -z | xargs -0 sha256sum --)
+            echo "CHECKSUMS"
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Upload release assets
-        env:
-          GH_REPO: ${{ github.repository }}
-          GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ needs.release-please.outputs.tag_name }}
-        run: gh release upload "$TAG_NAME" dist/* --clobber
+      - name: Keep the release files
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: release-files
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 35
 
-      - name: Publish release
-        env:
-          GH_REPO: ${{ github.repository }}
-          GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ needs.release-please.outputs.tag_name }}
-        run: |
-          gh release edit "$TAG_NAME" --draft=false
-          echo "Published release $TAG_NAME."
-
-  update-archestra:
-    name: Propose Archestra runtime update
-    needs: [release-please, publish-release]
+  # A dry run of the release-publisher path that writes no release name: stage a
+  # published version's images in ghcr.io/archestra-ai/ci, package both charts as
+  # 0.0.0-smoke.<run>, attest them as a release would, and send a smoke
+  # request. The publisher verifies and copies everything, but only to
+  # publisher-smoke-<request> tags and ghcr.io/archestra-ai/publisher-smoke.
+  publisher-smoke:
+    name: Publisher dry run
+    if: ${{ inputs.publisher_smoke_version != '' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
-      contents: read
-      actions: read # Allow the updater to download its prepared Cargo bundle.
-    uses: ./.github/workflows/update-archestra.yml
+      attestations: write # Required to store the build provenance attestation.
+      contents: read # Required to check out the charts and scripts.
+      id-token: write # Required to sign the build provenance.
+      packages: write # Required to stage the images in ghcr.io/archestra-ai/ci.
+    env:
+      SOURCE_VERSION: ${{ inputs.publisher_smoke_version }}
+    outputs:
+      images: ${{ steps.charts.outputs.images }}
+    steps:
+      - name: Checkout project
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Check the source version
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$SOURCE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+            || { echo "::error::publisher_smoke_version must be a release version without v"; exit 1; }
+          test "$(gh release view "v$SOURCE_VERSION" --json isDraft --jq .isDraft)" = false \
+            || { echo "::error::v$SOURCE_VERSION is not a published release"; exit 1; }
+
+      # The runner's skopeo cannot copy an index whose images have zstd layers
+      # (Docker Hardened Images bases) with its digests preserved.
+      - name: Set up skopeo
+        uses: archestra-ai/.github/actions/setup-skopeo@v1.50.0
+
+      # A version released before OpenAPPA published to GHCR is read from
+      # Artifact Registry appa-public, anonymously.
+      - name: Stage the published images
+        id: stage
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+          GHCR_USER: ${{ github.actor }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | skopeo login ghcr.io --username "$GHCR_USER" --password-stdin
+          public=$(python3 scripts/appa-oci-tags.py registry)
+          staging=$(python3 scripts/appa-oci-tags.py staging)
+          if ! skopeo inspect --raw "docker://$public/appa-runtime:v$SOURCE_VERSION" > /dev/null 2>&1; then
+            public=europe-west1-docker.pkg.dev/friendly-path-465518-r6/appa-public
+          fi
+          digests='{}'
+          for image in appa-runtime appa-kagent-adk appa-kagent-adk-go golang-adk appa-demo-tools appa-demo-mocks; do
+            skopeo copy --all --preserve-digests --retry-times 3 --digestfile digest \
+              "docker://$public/$image:v$SOURCE_VERSION" "docker://$staging/$image:publisher-smoke-$GITHUB_RUN_ID"
+            digests=$(jq --arg image "$image" --arg digest "$(cat digest)" '.[$image] = $digest' <<< "$digests")
+          done
+          skopeo logout --all
+          echo "digests=$(jq -c . <<< "$digests")" >> "$GITHUB_OUTPUT"
+
+      - name: Package the smoke charts
+        id: charts
+        env:
+          DIGESTS: ${{ steps.stage.outputs.digests }}
+        run: |
+          version="0.0.0-smoke.${GITHUB_RUN_ID}"
+          python3 scripts/appa-chart-digests.py charts/appa-runtime/values.yaml \
+            "appa-runtime=$(jq -r '."appa-runtime"' <<< "$DIGESTS")"
+          python3 scripts/appa-chart-digests.py integrations/kagent/demo/chart/values.yaml \
+            "appa-demo-tools=$(jq -r '."appa-demo-tools"' <<< "$DIGESTS")" \
+            "appa-demo-mocks=$(jq -r '."appa-demo-mocks"' <<< "$DIGESTS")"
+          mkdir -p release-charts
+          helm package charts/appa-runtime --version "$version" --app-version "$SOURCE_VERSION" --destination release-charts
+          helm package integrations/kagent/demo/chart --version "$version" --app-version "$SOURCE_VERSION" --destination release-charts
+          python3 scripts/appa-release-subjects.py "$version" "$DIGESTS" release-charts
+          echo "images=$(jq -c . release-images.json)" >> "$GITHUB_OUTPUT"
+
+      # release-publisher downloads this artifact from this run by name.
+      - name: Upload the smoke charts
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: release-charts
+          path: release-charts/*.tgz
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Attest smoke images and charts
+        uses: actions/attest-build-provenance@v4.2.2
+        with:
+          subject-checksums: release-subjects.txt
+
+  publisher-smoke-publish:
+    name: Publisher dry run (publish)
+    needs: publisher-smoke
+    permissions:
+      contents: read # release-publish.yml's attest-contents job requests it
+      actions: read # Required to download the chart artifact.
+      id-token: write # sign the image contents attestations (release-publish.yml)
+      attestations: write # store them
+      packages: read # pull the staged images to scan them
+    uses: archestra-ai/.github/.github/workflows/release-publish.yml@e8b60bbd2019f5c249e3abd668d5a3937e54a4d8 # v1.47.2
     with:
-      release_tag: ${{ needs.release-please.outputs.tag_name }}
-      source_commit: ${{ needs.release-please.outputs.source_commit }}
+      # Holds the archestra-releaser App's key; main only.
+      environment: releaser
+      project: openappa
+      version: 0.0.0-smoke.${{ github.run_id }}
+      images: ${{ needs.publisher-smoke.outputs.images }}
+      chart-artifact: release-charts
+      smoke: true
     secrets:
-      APPA_ARCHESTRA_UPDATER_PRIVATE_KEY: ${{ secrets.APPA_ARCHESTRA_UPDATER_PRIVATE_KEY }}
+      APP_ID: ${{ secrets.APP_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}

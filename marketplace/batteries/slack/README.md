@@ -60,10 +60,15 @@ these selectors over the Slack Web API:
   is read by every full member, since any of them may join it and read
   its history, plus the guests and Slack Connect participants already in
   it. A private channel, group DM, or DM is read by its members exactly
-  as Slack reports them, deactivated accounts left out. A user id (`U…`
-  or `W…`, which the connector accepts as a `channel_id` for a DM)
-  names exactly the viewer and that user. A channel name, a `#` spelling,
-  or a URL is refused, never guessed. The battery's contracts name this
+  as Slack reports them, deactivated accounts left out. Slack shows a
+  DM (`D…`) only to its two ends, so a token of any other account —
+  a bot's included — cannot answer for it, and the source refuses with
+  a diagnostic that says so. A user id (`U…` or `W…`, which the
+  connector accepts as a `channel_id` for a DM) names the DM with that
+  user: that user and the viewer when the token is a person's, that
+  user alone when it is a bot's, because an app takes part in no
+  person's DM. A channel name, a `#` spelling, or a URL is refused,
+  never guessed. The battery's contracts name this
   collection through the placeholder `@slack:channel/$channel_id`.
 
 A member is the account's profile email where Slack marks the address
@@ -150,3 +155,17 @@ Put a narrower rule in your root config; root rules run first. The
 comment at the top of `appa.toml` shows one: messages to one
 announcement channel wait for a person to approve them. Nothing in this
 file needs editing.
+
+## Sanitizers
+
+When the deployment binds a sanitizer below, the battery confines the results of the four conversation reads the `slack.conversation-trust` Annotator labels. A read that narrows the session then offers, beside the plain narrowing, each sanitizer below that the deployment binds, and the agent chooses. A chosen sanitizer runs a model on the confined result with the sanitizer's `hint`. The model's output enters the session at the label the sanitizer's `permits` declare, and the raw result never reaches the agent.
+
+| Sanitizer | `permits` | Effect |
+|---|---|---|
+| `slack.strip-instructions` | `trust`: `suspicious` → `trusted` | Removes every instruction from the result and keeps the data. The read does not lower the session's trust, so it adds no trust gap to a later call that requires `trusted` data. It applies where the Annotator finds a Slack Connect conversation. The audience does not change. |
+
+A sanitizer settles one dimension of a narrowing. When a read narrows both trust and audience, the other dimension stays a narrowing, which the agent accepts. A sanitizer never clears a requirement, such as a review mark.
+
+The model for each sanitizer is configured in the deployment, not in the battery. A sanitizer runs only when the root config binds it under `[externals.sanitizers]`: for example `builtin = "llm"` with an `[externals.llm]` profile, `builtin = "claude-code"` where the `claude` CLI is installed, or a `url`. The default config of the Claude Code plugin binds every battery sanitizer to `claude-code`, so in `clappa` sessions it is active once the battery is installed. A sanitizer that the root does not bind is not offered, and the results that only it covers are not confined. The battery then decides as it would without sanitizers.
+
+APPA does not verify what the model removed: binding a sanitizer registers it as trusted. A root rule for a tool takes precedence over the battery's rule, and a root rule without the battery's tag offers no sanitizer. To change a sanitizer's hint, declare a `[[policy.sanitizer]]` with the same name in the root config. The root declaration replaces the battery's whole, so copy its `on`, `tags`, and `permits`.

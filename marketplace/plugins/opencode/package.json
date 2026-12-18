@@ -1,0 +1,13 @@
+{
+  "name": "appa-appencode",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./index.js"
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.4.6",
+    "effect": "4.1.0"
+  }
+}

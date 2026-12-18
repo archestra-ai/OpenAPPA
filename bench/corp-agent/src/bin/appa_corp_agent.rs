@@ -29,7 +29,7 @@ use appa_example_agent::{
     TranscriptHead,
 };
 use appa_runtime::api::{AuditEntry, AuditEvent, AuditLabel, DispatchOutcome, Runtime, TrajectoryId};
-use appa_runtime::config::{AnnotatorImplementation, AudienceImplementation, Config, Endpoint, Implementation};
+use appa_runtime::config::{AudienceImplementation, Config, Endpoint, Implementation, Transport};
 use clap::Parser;
 use corp_systems::systems::System;
 use corporate_agent_demo::shim::{self, CorpWorld};
@@ -174,8 +174,7 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    // The transcript head is this host's configuration, not the policy's (`CFG-18`). The bytes are
-    // the ones the policy files carried before they moved here, unchanged.
+    // The host supplies the transcript head (`CFG-18`).
     let head = TranscriptHead::new(vec![WireMessage::system(system_prompt())]);
     let runtime = Arc::new(runtime);
     let provider = OpenAiCompatible::new(
@@ -305,23 +304,23 @@ fn bind_hosted_externals(config: &mut Config, origin: &str) -> usize {
         .annotators
         .values_mut()
         .filter_map(|implementation| match implementation {
-            AnnotatorImplementation::Resolver(endpoint) => Some(endpoint),
-            AnnotatorImplementation::Command(_) => None,
+            Transport::Url(endpoint) => Some(endpoint),
+            Transport::Command(_) => None,
         });
     let audience = externals
         .audience
         .values_mut()
         .filter_map(|binding| match &mut binding.implementation {
-            AudienceImplementation::Resolver(endpoint) => Some(endpoint),
-            AudienceImplementation::Command(_) | AudienceImplementation::Readers(_) => None,
+            AudienceImplementation::Transport(Transport::Url(endpoint)) => Some(endpoint),
+            AudienceImplementation::Transport(Transport::Command(_)) | AudienceImplementation::Readers(_) => None,
         });
     let endpoints = externals
         .authorities
         .values_mut()
         .chain(externals.sanitizers.values_mut())
         .filter_map(|implementation| match implementation {
-            Implementation::Resolver(endpoint) => Some(endpoint),
-            Implementation::Builtin(_) | Implementation::Command(_) => None,
+            Implementation::Transport(Transport::Url(endpoint)) => Some(endpoint),
+            Implementation::Builtin(_) | Implementation::Transport(Transport::Command(_)) => None,
         })
         .chain(audience)
         .chain(annotators);
@@ -383,7 +382,7 @@ fn replay(entries: &[AuditEntry]) {
             AuditEvent::Denied { authority } => {
                 eprintln!("appa: [{at}] {authority} denied this call");
             }
-            AuditEvent::Narrowed { from, to } => {
+            AuditEvent::Narrowed { from, to, .. } => {
                 eprintln!(
                     "appa: remedy authorized [{at}]: narrowing accepted {} -> {}",
                     label(from),
@@ -416,6 +415,10 @@ fn replay(entries: &[AuditEntry]) {
             }
             AuditEvent::Merged => eprintln!("appa: [{at}] merged a child return"),
             AuditEvent::VoidReturn => eprintln!("appa: [{at}] ended with a void return"),
+            AuditEvent::ReturnDeferred { label: at_label } => {
+                eprintln!("appa: [{at}] deferred its return at {}", label(at_label))
+            }
+            AuditEvent::ReturnDiscarded => eprintln!("appa: [{at}] discarded a deferred return"),
             AuditEvent::Resumed { seed } => eprintln!("appa: [{at}] resumed at {}/{}", seed.trust, seed.audience),
         }
     }

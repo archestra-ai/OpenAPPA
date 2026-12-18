@@ -55,7 +55,7 @@ const ELISION: &str = "…";
 /// Every variant is a closed shape. Nothing here holds a free-form message: a report built
 /// from these events is sent off the machine, and prose is how names, paths and addresses
 /// escape a projection that has otherwise classified every field.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum RuntimeEvent {
     /// A hook arrived and was answered.
@@ -86,15 +86,88 @@ pub(crate) enum RuntimeEvent {
         outcome: ControlOutcome,
         duration_ms: u64,
     },
-    /// The deployment was reloaded. `changed` is false when the new policy composed to the
-    /// same key, which is the common case and worth distinguishing.
-    Reload { policy_key: String, changed: bool },
+    /// A policy was published as the head of a deployment line, the revision every family of
+    /// the line decides at from then on.
+    PolicyPublished {
+        deployment: String,
+        revision: u64,
+        policy_key: String,
+    },
     /// A store operation failed. The class is closed and carries nothing of the failure; see
     /// [`appa_eventlog::StoreErrorClass`].
     StoreError {
         operation: StoreOperation,
         class: appa_eventlog::StoreErrorClass,
     },
+    /// A call was blocked with no remedy, and why.
+    NoRemedy(NoRemedy),
+    /// A call was refused unchecked: a fact its check needs was not obtained.
+    Unobtained {
+        #[serde(flatten)]
+        fact: Unobtained,
+        retry: appa_runtime_api::RetryHint,
+    },
+}
+
+/// The cause of a block no remedy lifts, as the check and the planner found it. The agent's
+/// feedback never names it: a host or a policy author reads it. An `Includes` gap and a
+/// narrowing's labels can name literal readers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NoRemedy {
+    pub tool: String,
+    pub gaps: Vec<appa_engine::check::Gap>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub narrowing: Option<appa_engine::check::Narrowing>,
+    /// The built-in audience levels no membership source answers.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unanswerable: Vec<appa_engine::label::ChainAudience>,
+}
+
+/// The fact a check could not obtain, by the source that owed it. Names are the policy's own;
+/// nothing here comes from the call, the external's answer, or the directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "role", rename_all = "snake_case")]
+pub(crate) enum Unobtained {
+    Annotator {
+        name: String,
+        class: NoAnswerClass,
+    },
+    AudienceSource {
+        name: String,
+        class: NoAnswerClass,
+    },
+    /// The audience sources answered, but their answers cannot be used as evidence.
+    AudienceEvidence,
+    /// `class` is `None` where the sanitizer read a confined value: how it failed would carry
+    /// a bit of that value.
+    Sanitizer {
+        name: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        class: Option<NoAnswerClass>,
+    },
+    /// Other writers kept the session's record busy through every replay.
+    SessionBusy,
+}
+
+impl Unobtained {
+    /// What asking again can do.
+    pub(crate) fn retry(&self) -> appa_runtime_api::RetryHint {
+        use appa_runtime_api::RetryHint;
+        match self {
+            Unobtained::Annotator { class, .. }
+            | Unobtained::AudienceSource { class, .. }
+            | Unobtained::Sanitizer { class: Some(class), .. } => crate::engine::retry_hint(*class),
+            Unobtained::Sanitizer { class: None, .. } | Unobtained::AudienceEvidence => RetryHint::AfterRepair,
+            Unobtained::SessionBusy => RetryHint::Later,
+        }
+    }
+
+    pub(crate) fn event(self) -> RuntimeEvent {
+        RuntimeEvent::Unobtained {
+            retry: self.retry(),
+            fact: self,
+        }
+    }
 }
 
 /// Which hook arrived. One variant per `HookEvent`, plus the two answers that never become
@@ -132,6 +205,8 @@ pub(crate) enum HookOutcome {
     Ignored,
     Malformed,
     Unreadable,
+    Held,
+    Deferred,
 }
 
 /// One per [`crate::consult::ConsultKind`].
@@ -168,13 +243,73 @@ pub enum NoAnswerClass {
     NonSuccess {
         status: u16,
     },
+    Refused {
+        retry: appa_runtime_api::RetryHint,
+    },
     Timeout,
+    /// The budget ran out while the consult waited for a concurrency slot: the external was
+    /// never asked.
+    Saturated,
     Transport,
     Malformed,
     Oversized,
     UnsupportedVersion,
     ModuleError,
     ModulePanicked,
+}
+
+/// The class as `NoAnswerReason::diagnostic` spells it, without the external's own words.
+impl std::fmt::Display for NoAnswerClass {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NoAnswerClass::NonSuccess { status } => write!(f, "non_success status={status}"),
+            NoAnswerClass::Refused { retry } => {
+                let retry = match retry {
+                    appa_runtime_api::RetryHint::Revise => "revise",
+                    appa_runtime_api::RetryHint::Later => "later",
+                    appa_runtime_api::RetryHint::AfterRepair => "after_repair",
+                };
+                write!(f, "refused retry={retry}")
+            }
+            NoAnswerClass::Unregistered => f.write_str("unregistered"),
+            NoAnswerClass::Unreachable => f.write_str("unreachable"),
+            #[cfg(feature = "daemon")]
+            NoAnswerClass::Dismissed => f.write_str("dismissed"),
+            NoAnswerClass::Timeout => f.write_str("timeout"),
+            NoAnswerClass::Saturated => f.write_str("saturated"),
+            NoAnswerClass::Transport => f.write_str("transport"),
+            NoAnswerClass::Malformed => f.write_str("malformed"),
+            NoAnswerClass::Oversized => f.write_str("oversized"),
+            NoAnswerClass::UnsupportedVersion => f.write_str("unsupported_version"),
+            NoAnswerClass::ModuleError => f.write_str("module_error"),
+            NoAnswerClass::ModulePanicked => f.write_str("module_panicked"),
+        }
+    }
+}
+
+impl NoAnswerClass {
+    /// Whether asking again later may get an answer: the external was unreachable, timed
+    /// out, or failed in transport, or its HTTP status was 429 or 5xx, or it returned a typed
+    /// `later` refusal. A command's exit code also arrives as `NonSuccess`; on Unix it is at
+    /// most 255, so it never reads as transient.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            NoAnswerClass::Unreachable
+            | NoAnswerClass::Timeout
+            | NoAnswerClass::Saturated
+            | NoAnswerClass::Transport => true,
+            NoAnswerClass::NonSuccess { status } => matches!(status, 429 | 500..=599),
+            NoAnswerClass::Refused { retry } => *retry == appa_runtime_api::RetryHint::Later,
+            NoAnswerClass::Unregistered
+            | NoAnswerClass::Malformed
+            | NoAnswerClass::Oversized
+            | NoAnswerClass::UnsupportedVersion
+            | NoAnswerClass::ModuleError
+            | NoAnswerClass::ModulePanicked => false,
+            #[cfg(feature = "daemon")]
+            NoAnswerClass::Dismissed => false,
+        }
+    }
 }
 
 impl From<&crate::external::NoAnswerReason> for NoAnswerClass {
@@ -187,7 +322,10 @@ impl From<&crate::external::NoAnswerReason> for NoAnswerClass {
             Reason::Dismissed => NoAnswerClass::Dismissed,
             // The detail is what the command said on stderr, and it is not carried.
             Reason::NonSuccess { status, .. } => NoAnswerClass::NonSuccess { status: *status },
+            // Validated argument names stay out of stored/exported event classes.
+            Reason::Refused(refusal) => NoAnswerClass::Refused { retry: refusal.retry() },
             Reason::Timeout => NoAnswerClass::Timeout,
+            Reason::Saturated => NoAnswerClass::Saturated,
             Reason::Transport => NoAnswerClass::Transport,
             // The detail is what the external said, and it is not carried.
             Reason::Malformed | Reason::MalformedAnswer(_) => NoAnswerClass::Malformed,
@@ -297,8 +435,18 @@ impl RecordedEvent {
                 RuntimeEvent::Control { call, .. } => match call {
                     ControlCall::Remedy { offer, .. } => offer.len(),
                 },
-                RuntimeEvent::Reload { policy_key, .. } => policy_key.len(),
+                RuntimeEvent::PolicyPublished {
+                    deployment, policy_key, ..
+                } => deployment.len() + policy_key.len(),
                 RuntimeEvent::StoreError { .. } => 0,
+                // Its readers come from the call's arguments: measured, not counted.
+                RuntimeEvent::NoRemedy(cause) => serde_json::to_vec(cause).map_or(0, |bytes| bytes.len()),
+                RuntimeEvent::Unobtained { fact, .. } => match fact {
+                    Unobtained::Annotator { name, .. }
+                    | Unobtained::AudienceSource { name, .. }
+                    | Unobtained::Sanitizer { name, .. } => name.len(),
+                    Unobtained::AudienceEvidence | Unobtained::SessionBusy => 0,
+                },
             }
     }
 }
@@ -375,6 +523,21 @@ impl EventLog {
         self.enforce_byte_budget();
     }
 
+    /// The causes of `root`'s blocks with no remedy that the bounded account still holds,
+    /// oldest first.
+    pub(crate) fn no_remedy_causes(&self, root: &TrajectoryId) -> Vec<NoRemedy> {
+        self.roots.get(&root.0).map_or_else(Vec::new, |events| {
+            events
+                .entries
+                .iter()
+                .filter_map(|entry| match &entry.event {
+                    RuntimeEvent::NoRemedy(cause) => Some(cause.clone()),
+                    _ => None,
+                })
+                .collect()
+        })
+    }
+
     fn evict_coldest_roots(&mut self) {
         while self.roots.len() > MAX_ROOTS {
             let coldest = self
@@ -395,9 +558,9 @@ impl EventLog {
         self.deployment.bytes + self.roots.values().map(|events| events.bytes).sum::<usize>()
     }
 
-    /// Drop the oldest entry anywhere until the whole account is under budget. A list that
-    /// empties is removed, so this terminates: every pass either drops an entry or runs out
-    /// of lists holding one.
+    /// Drop the oldest entry anywhere until the whole account is under budget. A pass that
+    /// finds no entry to drop stops, so this terminates. A list that empties stays, carrying
+    /// its drop count, until it is the coldest root.
     fn enforce_byte_budget(&mut self) {
         while self.bytes() > MAX_TOTAL_BYTES {
             let oldest_root = self
@@ -417,8 +580,6 @@ impl EventLog {
             if !dropped {
                 break;
             }
-            self.roots
-                .retain(|_, events| !events.entries.is_empty() || events.dropped > 0);
         }
     }
 }
@@ -489,7 +650,7 @@ impl EventLog {
         let now = SystemTime::now();
         let mut inside = self.roots.iter().filter_map(|(root, events)| {
             let last = events.entries.back()?;
-            let age = now.duration_since(last.at).ok()?;
+            let age = now.duration_since(last.at).unwrap_or(std::time::Duration::ZERO);
             (age <= window && selected.is_none_or(|selected| selected.as_str() == root)).then(|| (root.clone(), age))
         });
         match (inside.next(), inside.next()) {
@@ -647,6 +808,29 @@ mod tests {
         );
     }
 
+    /// A clock stepped back since the entry was stamped leaves it in the window, as recent
+    /// as an entry can be.
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn an_entry_stamped_after_now_is_recent() {
+        let mut log = EventLog::default();
+        log.record(Some(&root("session")), hook("Read"));
+        log.roots
+            .get_mut(&key("session"))
+            .expect("the root exists")
+            .entries
+            .back_mut()
+            .expect("the root has an event")
+            .at = SystemTime::now() + std::time::Duration::from_secs(3600);
+        assert_eq!(
+            log.recent_root(std::time::Duration::from_secs(1), None),
+            Recent::One {
+                root: "session".to_string(),
+                age: std::time::Duration::ZERO,
+            }
+        );
+    }
+
     #[cfg(feature = "daemon")]
     #[test]
     fn repeated_activity_in_one_family_is_not_ambiguous() {
@@ -735,6 +919,55 @@ mod tests {
         assert_eq!(rendered["kind"], "external");
         assert_eq!(rendered["role"], "audience_source");
         assert_eq!(rendered["outcome"]["no_answer"], "unreachable");
+    }
+
+    #[test]
+    fn only_reachability_rate_limits_and_server_errors_are_transient() {
+        let cases = [
+            (NoAnswerClass::Unreachable, true),
+            (NoAnswerClass::Timeout, true),
+            (NoAnswerClass::Transport, true),
+            (NoAnswerClass::NonSuccess { status: 429 }, true),
+            (NoAnswerClass::NonSuccess { status: 500 }, true),
+            (NoAnswerClass::NonSuccess { status: 503 }, true),
+            (NoAnswerClass::NonSuccess { status: 599 }, true),
+            (
+                NoAnswerClass::Refused {
+                    retry: appa_runtime_api::RetryHint::Later,
+                },
+                true,
+            ),
+            (
+                NoAnswerClass::Refused {
+                    retry: appa_runtime_api::RetryHint::Revise,
+                },
+                false,
+            ),
+            (
+                NoAnswerClass::Refused {
+                    retry: appa_runtime_api::RetryHint::AfterRepair,
+                },
+                false,
+            ),
+            (NoAnswerClass::NonSuccess { status: 1 }, false),
+            (NoAnswerClass::NonSuccess { status: 255 }, false),
+            (NoAnswerClass::NonSuccess { status: 400 }, false),
+            (NoAnswerClass::NonSuccess { status: 428 }, false),
+            (NoAnswerClass::NonSuccess { status: 430 }, false),
+            (NoAnswerClass::NonSuccess { status: 499 }, false),
+            (NoAnswerClass::NonSuccess { status: 600 }, false),
+            (NoAnswerClass::Unregistered, false),
+            (NoAnswerClass::Malformed, false),
+            (NoAnswerClass::Oversized, false),
+            (NoAnswerClass::UnsupportedVersion, false),
+            (NoAnswerClass::ModuleError, false),
+            (NoAnswerClass::ModulePanicked, false),
+            #[cfg(feature = "daemon")]
+            (NoAnswerClass::Dismissed, false),
+        ];
+        for (class, transient) in cases {
+            assert_eq!(class.is_transient(), transient, "{class:?}");
+        }
     }
 
     /// The byte budget, not the entry caps: filling with tiny events hits the per-list count

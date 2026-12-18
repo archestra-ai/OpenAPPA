@@ -22,6 +22,7 @@ pub(crate) mod includes;
 mod kagent;
 mod kagent_images;
 pub mod native;
+pub mod opencode;
 pub use acquisition::{Acquired, Requirements};
 
 #[derive(Debug, Error)]
@@ -231,10 +232,10 @@ impl Selection {
             }
             // The include spelling names `appa.toml`; a battery kept elsewhere
             // could not be included by name.
-            if battery.policy.as_str() != "appa.toml" {
+            if battery.base.as_str() != "appa.toml" {
                 return Err(InstallError::Invalid(format!(
                     "battery {name} keeps its policy in {}, not appa.toml",
-                    battery.policy
+                    battery.base
                 )));
             }
         }
@@ -547,7 +548,7 @@ impl Installation {
     fn require_version_batteries(&self, selection: &Selection, text: &str) -> Result<(), InstallError> {
         let tree = self.version_batteries(selection);
         for name in includes::included(text)? {
-            if !tree.join(&name).join("appa.toml").is_file() {
+            if crate::batteries::battery_in(&tree, &name).is_none() {
                 return Err(InstallError::Invalid(format!(
                     "the config includes batteries/{name}/appa.toml, and version {} has no battery {name}",
                     selection.commit().as_str()
@@ -562,7 +563,13 @@ impl Installation {
         let store = crate::batteries::store_dir(&self.config);
         crate::batteries::stock(&self.version_batteries(selection), &store)
             .map(|_| ())
-            .map_err(|error| io("fill the battery store", &store, error))
+            .map_err(|error| {
+                let source = match error {
+                    crate::batteries::StockError::Io(source) => source,
+                    not_restored => std::io::Error::other(not_restored),
+                };
+                io("fill the battery store", &store, source)
+            })
     }
 
     /// Activate host support before publishing the selected generation. The
@@ -642,12 +649,16 @@ impl Installation {
         let previous = self.selection()?;
         if activation == Activation::Claude {
             // Missing or mismatched executables fail before the config changes.
-            native::ClaudeArtifacts::prepare(self, selection.generation(), selection.platform)?;
+            native::NativeArtifacts::prepare(self, selection.generation(), selection.platform)?;
         } else if activation == Activation::RemoveClaude {
             let previous = previous
                 .as_ref()
                 .ok_or_else(|| InstallError::Invalid("native removal has no prior selection".into()))?;
-            native::ClaudeArtifacts::prepare(self, previous.generation(), previous.platform)?;
+            native::NativeArtifacts::prepare(self, previous.generation(), previous.platform)?;
+        }
+        if selection.plugins.contains("opencode") {
+            native::NativeArtifacts::prepare(self, selection.generation(), selection.platform)?;
+            opencode::verify(self, selection)?;
         }
         let journal_path = self.state.join("transaction.json");
         let journal = ConfigTransaction {
@@ -734,10 +745,25 @@ impl Installation {
                 path: path.clone(),
                 reason: format!("{error}."),
             })?;
+            let opencode_activation = if transaction.selection.plugins.contains("opencode") {
+                opencode::activate(self, &transaction.selection)
+            } else if transaction
+                .previous
+                .as_ref()
+                .is_some_and(|previous| previous.plugins.contains("opencode"))
+            {
+                opencode::remove(&self.config)
+            } else {
+                Ok(())
+            };
+            opencode_activation.map_err(|error| InstallError::Recovery {
+                path: path.clone(),
+                reason: format!("{error}."),
+            })?;
             if transaction.activation != Activation::None {
                 let activate = || {
                     match transaction.activation {
-                        Activation::Claude => native::ClaudeArtifacts::prepare(
+                        Activation::Claude => native::NativeArtifacts::prepare(
                             self,
                             transaction.selection.generation(),
                             transaction.selection.platform,
@@ -751,7 +777,7 @@ impl Installation {
                                 .ok_or_else(|| {
                                     InstallError::Invalid("removal requires its prior native artifact".into())
                                 })?;
-                            native::ClaudeArtifacts::prepare(self, previous.generation(), previous.platform)?
+                            native::NativeArtifacts::prepare(self, previous.generation(), previous.platform)?
                                 .remove(&self.config)?
                         }
                         Activation::None => unreachable!("native activation branch excludes None"),
@@ -911,6 +937,28 @@ fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), InstallError> {
 }
 
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), InstallError> {
+    atomic_write_as(path, bytes, StagedMode::Private)
+}
+
+/// The mode a replacement carries from the moment it appears at its path.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum StagedMode {
+    /// Owner read and write only, as the staging file is created.
+    Private,
+    /// A launcher: executable by everyone, writable by its owner.
+    Executable,
+}
+
+pub(crate) fn atomic_write_as(path: &Path, bytes: &[u8], mode: StagedMode) -> Result<(), InstallError> {
+    let parent = path.parent().expect("installation paths have parents");
+    stage(path, bytes, mode)?
+        .persist(path)
+        .map_err(|error| io("replace file", path, error.error))?;
+    sync_directory(parent)
+}
+
+/// The synced replacement for `path`, beside it and not yet in its place.
+fn stage(path: &Path, bytes: &[u8], mode: StagedMode) -> Result<tempfile::NamedTempFile, InstallError> {
     if bytes.len() as u64 > MAX_STATE_BYTES {
         return Err(InstallError::Invalid(format!(
             "{} exceeds the state byte limit",
@@ -920,6 +968,19 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), InstallError
     require_file_or_absent(path)?;
     let parent = path.parent().expect("installation paths have parents");
     let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(|error| io("stage file", path, error))?;
+    match mode {
+        StagedMode::Private => {}
+        StagedMode::Executable => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                temporary
+                    .as_file()
+                    .set_permissions(fs::Permissions::from_mode(0o755))
+                    .map_err(|error| io("mark staged file executable", path, error))?;
+            }
+        }
+    }
     temporary
         .write_all(bytes)
         .map_err(|error| io("write staged file", path, error))?;
@@ -927,10 +988,7 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), InstallError
         .as_file()
         .sync_all()
         .map_err(|error| io("sync staged file", path, error))?;
-    temporary
-        .persist(path)
-        .map_err(|error| io("replace file", path, error.error))?;
-    sync_directory(parent)
+    Ok(temporary)
 }
 
 fn sync_directory(path: &Path) -> Result<(), InstallError> {
@@ -1089,6 +1147,30 @@ mod tests {
 
     use super::*;
 
+    /// The replacement is renamed into place, so the mode it is staged with is
+    /// the mode the path holds from the moment it changes.
+    #[cfg(unix)]
+    #[test]
+    fn an_executable_replacement_is_executable_before_it_takes_the_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let launcher = directory.path().join("clappa");
+        fs::write(&launcher, b"armed").unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        let staged = stage(&launcher, b"stub", StagedMode::Executable).unwrap();
+        assert_eq!(mode(staged.path()), 0o755);
+        assert_eq!(fs::read(&launcher).unwrap(), b"armed");
+        drop(staged);
+
+        atomic_write_as(&launcher, b"stub", StagedMode::Executable).unwrap();
+        assert_eq!(mode(&launcher), 0o755);
+        assert_eq!(fs::read(&launcher).unwrap(), b"stub");
+        atomic_write(&launcher, b"state").unwrap();
+        assert_eq!(mode(&launcher), 0o600);
+    }
+
     #[test]
     fn export_refuses_a_compressible_bundle_above_the_import_payload_limit() {
         let root = tempfile::tempdir().unwrap();
@@ -1164,9 +1246,9 @@ mod tests {
         );
     }
 
-    /// The repository's marketplace as `scripts/appa-marketplace.sh` digests it:
-    /// the files Git lists, so what a test run leaves behind (a battery helper's
-    /// `__pycache__`) is not taken for package content.
+    /// The repository's marketplace as a release ships it: the files Git lists,
+    /// so what a test run leaves behind (a battery helper's `__pycache__`) is
+    /// not taken for package content, with the catalog derived from them.
     pub(super) fn shipped_marketplace() -> tempfile::TempDir {
         let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let output = std::process::Command::new("git")
@@ -1195,6 +1277,12 @@ mod tests {
             fs::create_dir_all(target.parent().unwrap()).unwrap();
             fs::copy(&source, &target).unwrap();
         }
+        let marketplace = copy.path().join("marketplace");
+        fs::write(
+            marketplace.join(appa_package::CATALOG_FILE),
+            Marketplace::render(&marketplace).unwrap(),
+        )
+        .unwrap();
         copy
     }
 
@@ -1224,8 +1312,9 @@ mod tests {
     #[test]
     fn each_shipped_plugin_requires_batteries_its_version_ships_for_its_host() {
         use std::collections::BTreeMap;
-        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../marketplace");
-        let catalog = Marketplace::read(&source.join("marketplace.toml")).unwrap();
+        let shipped = shipped_marketplace();
+        let source = shipped.path().join("marketplace");
+        let catalog = read_catalog(&source).unwrap();
         let mut required = BTreeMap::new();
         for entry in catalog
             .packages
@@ -1252,8 +1341,15 @@ mod tests {
         assert_eq!(
             required,
             BTreeMap::from([
-                ("claude-code".to_owned(), vec!["claude-code".to_owned()]),
+                (
+                    "claude-code".to_owned(),
+                    vec!["file-tracker".to_owned(), "coding".to_owned(), "claude-code".to_owned()]
+                ),
                 ("kagent".to_owned(), vec![]),
+                (
+                    "opencode".to_owned(),
+                    vec!["file-tracker".to_owned(), "opencode".to_owned()]
+                ),
             ])
         );
     }
@@ -1322,7 +1418,7 @@ mod tests {
             .unwrap();
         assert!(store.join("github/appa.toml").is_file(), "the commit fills the store");
         let effective = crate::config::Config::load(install.config_path()).unwrap();
-        assert_eq!(effective.server_aliases["github"], vec!["work-github"]);
+        assert_eq!(effective.aliases.mcp["github"], vec!["work-github"]);
         assert_eq!(
             effective.policy_file().value()["tool"][0]["name"].as_str(),
             Some("mcp/github/read")

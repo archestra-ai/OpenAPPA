@@ -1,9 +1,9 @@
 //! LaunchDarkly battery: coarse internal reads; every write needs review, deletes are sensitive.
-mod common;
+use crate::common;
 
 use appa_runtime::api::{AuditEvent, AuditLabel, RemedyOutcome, Runtime};
 use appa_runtime_api::{HookDecision, ProposedCall};
-use common::{actor, battery_runtime, members_source, offer_of, propose, ran, raw, root};
+use common::{actor, battery_runtime, members_source, propose, ran, raw, root, unsanitized_offer_of};
 use std::sync::Arc;
 
 fn call(tool: &str, request: serde_json::Value) -> ProposedCall {
@@ -28,7 +28,7 @@ internal = ["people:members"]
 
 [[policy.authority]]
 name = "launchdarkly-operator"
-permits = {{ trust_below = "trusted", attention = ["launchdarkly-review"] }}
+permits = {{ attention = ["launchdarkly-review"] }}
 
 [externals]
 timeout_ms = 30000
@@ -36,7 +36,8 @@ review_timeout_ms = 600000
 max_body_bytes = 1048576
 
 [externals.authorities.launchdarkly-operator]
-builtin = "approve"
+# Approves when asked. The stock "approve" is applied at the block, which this test reads.
+command = ["/bin/sh", "-c", 'cat > /dev/null; printf "%s" "{{\"version\":1,\"answer\":{{\"ruling\":\"approve\"}}}}"']
 
 [externals.audience.people]
 url = "{source}"
@@ -58,7 +59,7 @@ async fn a_read_is_internal_and_suspicious() {
         "get-feature-flag",
         serde_json::json!({ "projectKey": "acme", "featureFlagKey": "checkout-v2" }),
     );
-    let offer = offer_of(&propose(&runtime, read.clone()).await);
+    let offer = unsanitized_offer_of(&propose(&runtime, read.clone()).await);
     assert!(matches!(
         runtime.execute_remedy(&actor(), offer).await,
         RemedyOutcome::Authorized { .. }
@@ -126,7 +127,8 @@ async fn a_read_is_internal_and_suspicious() {
     }
 }
 
-/// A trusted write still waits for the reviewer, and records its effect: the sensitive
+/// A write's own result label never gates it: a trusted write waits only for the reviewer,
+/// whose mandate attends the mark and nothing else, and records its effect: the sensitive
 /// kind for a delete, the ordinary kind for a change.
 #[tokio::test]
 async fn a_write_needs_review_and_records_its_effect() {
@@ -151,7 +153,7 @@ async fn a_write_needs_review_and_records_its_effect() {
         let decision = propose(&runtime, write.clone()).await;
         assert!(!matches!(decision, HookDecision::AllowCall { .. }), "{}", write.tool);
         assert!(matches!(
-            runtime.execute_remedy(&actor(), offer_of(&decision)).await,
+            runtime.execute_remedy(&actor(), unsanitized_offer_of(&decision)).await,
             RemedyOutcome::Authorized { .. }
         ));
         assert_eq!(

@@ -1,6 +1,6 @@
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::{env, ffi::OsString, iter};
 
 use appa_runtime_api::AdapterName;
@@ -17,11 +17,6 @@ struct Args {
 enum Command {
     /// Ask for one battery's token on a local page; exit when the battery is ready.
     Ui(appa_runtime::ui::Args),
-    /// Run headless Claude with runtime-owned file tools and native tools removed.
-    ClaudeFiles(appa_runtime::claude_files::Args),
-    /// Internal trajectory-bound MCP server launched by claude-files.
-    #[command(hide = true)]
-    FileMcp(appa_runtime::claude_files::ServeArgs),
     /// Internal release identity used when activating a selected binary.
     #[command(hide = true)]
     BuildInfo,
@@ -37,6 +32,11 @@ enum Command {
         #[arg(long)]
         config: PathBuf,
     },
+    /// Configure an installed OpenCode integration in a private operator session.
+    Opencode {
+        #[command(subcommand)]
+        command: OpencodeCommand,
+    },
     /// Inspect host plugin packages for a deployment.
     Plugin {
         #[command(subcommand)]
@@ -48,13 +48,18 @@ enum Command {
         #[command(subcommand)]
         command: PackageCommand,
     },
-    /// Manage tracked files and workspace state.
-    Files {
-        #[command(subcommand)]
-        command: FilesCommand,
-    },
     /// Export a locked deployment and its artifacts for offline installation.
     Bundle(appa_runtime::installation::cli::Bundle),
+    /// Internal: rewrite a candidate root in place with an empty readers roster for
+    /// each lookup target its composition is missing, then exit once it loads.
+    #[command(hide = true)]
+    AddLookupRosters {
+        #[arg(long)]
+        config: PathBuf,
+
+        #[arg(long = "batteries-dir", action = clap::ArgAction::Append)]
+        batteries_dir: Vec<PathBuf>,
+    },
     /// Describe the configuration facts available to a human or configuring agent.
     Describe {
         #[arg(long, env = "APPA_CONFIG")]
@@ -81,7 +86,15 @@ enum Command {
         session_tools: Vec<String>,
     },
 
-    /// Replay trace files against a policy and check every expectation.
+    /// Replay trace files against a policy: check every expectation, report every observed step.
+    #[command(long_about = "Replay trace files against a policy: check every expectation, report \
+                            every observed step.\n\n\
+                            No tool runs. Annotators, audience sources, and lookups answer as \
+                            configured. By default a stand-in answers every authority and \
+                            sanitizer a taken offer consults: it approves and returns the value \
+                            unchanged, and the report says so. A replay then checks which remedies \
+                            the policy offers, not what the bound parties decide. Pass \
+                            --live-remedies to consult the bound parties.")]
     Replay {
         #[arg(long, env = "APPA_CONFIG")]
         config: Option<PathBuf>,
@@ -89,9 +102,20 @@ enum Command {
         #[arg(long, env = "APPA_MODULES_DIR")]
         modules_dir: Option<PathBuf>,
 
+        /// Consult the authorities and sanitizers the configuration binds instead of the
+        /// stand-in. Models, URLs, and commands run and may cost money; a `hitl` authority
+        /// has nobody to ask, so its step cannot run. With -v, a sanitizer's rewritten
+        /// arguments are printed.
+        #[arg(long)]
+        live_remedies: bool,
+
         /// Print every step, not only the ones that failed.
         #[arg(short, long)]
         verbose: bool,
+
+        /// Print one JSON object per step, then a summary object, instead of text.
+        #[arg(long, conflicts_with = "verbose")]
+        json: bool,
 
         /// Trace files, or directories holding `.appa` files.
         #[arg(required = true)]
@@ -110,7 +134,7 @@ enum Command {
                             either way.")]
     Yell {
         /// The runtime that builds the report. Loopback only.
-        #[arg(long, env = "APPA_RUNTIME_URL", default_value = appa_runtime::runtime_url::DEFAULT_RUNTIME_URL)]
+        #[arg(long, env = "APPA_RUNTIME_URL", default_value_t = appa_runtime::runtime_url::deployment_url())]
         url: String,
 
         /// Answer both questions with yes: pseudonymize the report, and send it.
@@ -161,6 +185,28 @@ enum Command {
         event: appa_runtime::protected_launch::Event,
     },
 
+    /// List (`labels`) and reset (`reset <path>...`) the labels the file-tracker recorded on files.
+    #[command(disable_help_flag = true)]
+    FileTracker {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        arguments: Vec<String>,
+    },
+
+    /// Run an Amp orb's network proxy: check each outbound connection as a flow of the thread.
+    AmpProxy {
+        /// Where the proxy listens; point HTTP_PROXY and HTTPS_PROXY here. Loopback only.
+        #[arg(long, default_value = "127.0.0.1:8791")]
+        listen: std::net::SocketAddr,
+
+        /// The runtime serving `--adapter amp`.
+        #[arg(long, env = "APPA_AMP_RUNTIME_URL", default_value = "http://127.0.0.1:8788")]
+        runtime: String,
+
+        /// The Amp thread whose trajectory every connection belongs to.
+        #[arg(long, env = "AMP_THREAD_ID")]
+        thread: String,
+    },
+
     /// Post one harness hook event to the running runtime.
     #[command(hide = true)]
     Hook {
@@ -208,94 +254,35 @@ enum PluginCommand {
 }
 
 #[derive(Subcommand)]
-enum FilesCommand {
-    /// Repair a pending file operation from its recorded request and disk state.
-    #[command(
-        after_help = "Caution: Stop all processes writing to the workspace before running this command.\n\nCompares the disk state with the pending operation. If the disk reflects an expected result, the command records the file version under the request's bound Label without marking the operation successful. If the disk is incompatible with the recorded operation, the command fails and keeps the workspace reservation."
-    )]
-    Repair {
-        /// Path to the tracked workspace.
-        #[arg(long)]
-        workspace: PathBuf,
-
-        /// Installed deployment data directory; uses the platform default when absent.
-        #[arg(long, env = "APPA_DATA_DIR")]
-        data_dir: Option<PathBuf>,
-    },
-
-    /// Assign the configured initial Label to selected tracked files.
-    #[command(
-        after_help = "Caution: Relabelling overrides security state. This command records the current contents of each selected file under the configured initial Label.\n\nPrecondition: All pending file operations must be resolved before running this command."
-    )]
-    Relabel {
-        /// Path to the tracked workspace.
-        #[arg(long)]
-        workspace: PathBuf,
-
-        /// Installed deployment data directory; uses the platform default when absent.
-        #[arg(long, env = "APPA_DATA_DIR")]
-        data_dir: Option<PathBuf>,
-
-        /// Paths to tracked files to record under the initial Label.
-        #[arg(required = true)]
-        paths: Vec<PathBuf>,
-    },
+enum OpencodeCommand {
+    /// Inspect and tune the policy with the project's live OpenCode tool inventory.
+    Setup(appa_runtime::installation::opencode::Setup),
 }
 
-fn file_store(data_dir: Option<PathBuf>) -> Result<Arc<appa_eventlog::LogStore>, String> {
-    appa_runtime::runtime_start::Deployment::installed(None, data_dir)
-        .map_err(|error| error.to_string())
-        .and_then(|deployment| {
-            appa_eventlog::LogStore::open(appa_eventlog::Backend::Sqlite {
-                path: deployment.data_dir.join("appa.db"),
-            })
-            .map(Arc::new)
-            .map_err(|error| error.to_string())
-        })
-}
-
-fn repair_files(workspace: PathBuf, data_dir: Option<PathBuf>) -> ExitCode {
-    let result = file_store(data_dir).and_then(|store| {
-        appa_eventlog::files::FileStore::repair_workspace(store, &workspace).map_err(|error| error.to_string())
-    });
-    match result {
-        Ok(appa_eventlog::files::RepairOutcome::Released) => {
-            println!(
-                "Released unchanged file reservation for workspace: {}",
-                workspace.display()
-            );
-            ExitCode::SUCCESS
-        }
-        Ok(appa_eventlog::files::RepairOutcome::Repaired) => {
-            println!("Repaired pending file operation in workspace: {}", workspace.display());
-            ExitCode::SUCCESS
-        }
-        Ok(appa_eventlog::files::RepairOutcome::Quarantined) => {
-            eprintln!("appa files repair: disk state matches neither the pre-execution state nor an expected result");
-            ExitCode::FAILURE
-        }
-        Ok(appa_eventlog::files::RepairOutcome::Absent) => unreachable!("workspace repair requires a reservation"),
-        Err(error) => {
-            eprintln!("appa files repair: {error}");
-            ExitCode::FAILURE
-        }
+fn amp_proxy(listen: std::net::SocketAddr, runtime: &str, thread: &str) -> ExitCode {
+    if !listen.ip().is_loopback() {
+        eprintln!("appa amp-proxy: {listen} is not loopback; the proxy serves this orb only");
+        return ExitCode::FAILURE;
     }
-}
-
-fn relabel_files(workspace: PathBuf, data_dir: Option<PathBuf>, paths: Vec<PathBuf>) -> ExitCode {
-    let result = file_store(data_dir).and_then(|store| {
-        appa_eventlog::files::FileStore::relabel_workspace(store, &workspace, &paths).map_err(|error| error.to_string())
-    });
-    match result {
-        Ok(()) => {
-            println!(
-                "Relabelled selected files with the initial Label in workspace: {}",
-                workspace.display()
-            );
-            ExitCode::SUCCESS
-        }
+    let runtime = match appa_adapter_amp::proxy::Runtime::new(runtime, thread) {
+        Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("appa files relabel: {error}");
+            eprintln!("appa amp-proxy: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    tracing_subscriber::fmt().with_writer(std::io::stderr).init();
+    let served = tokio::runtime::Runtime::new().and_then(|tokio| {
+        tokio.block_on(async {
+            let listener = tokio::net::TcpListener::bind(listen).await?;
+            eprintln!("appa amp-proxy: listening on {listen} for thread {thread}");
+            appa_adapter_amp::proxy::serve(listener, runtime).await
+        })
+    });
+    match served {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("appa amp-proxy: {error}");
             ExitCode::FAILURE
         }
     }
@@ -347,6 +334,9 @@ fn main() -> ExitCode {
         } => appa_runtime::ui::status(args),
         Command::BuildInfo => appa_runtime::installation::native::build_info(),
         Command::ActivateClaude { config } => claude_exit(appa_runtime::init::activate_claude_code(&config)),
+        Command::Opencode {
+            command: OpencodeCommand::Setup(args),
+        } => appa_runtime::installation::opencode::setup(args),
         Command::Plugin {
             command: PluginCommand::List(args),
         } => appa_runtime::installation::cli::list(appa_package::PackageKind::Plugin, args),
@@ -366,20 +356,7 @@ fn main() -> ExitCode {
         Command::Battery {
             command: PackageCommand::Remove(args),
         } => appa_runtime::installation::cli::remove_battery(args),
-        Command::Files {
-            command: FilesCommand::Repair { workspace, data_dir },
-        } => repair_files(workspace, data_dir),
-        Command::Files {
-            command:
-                FilesCommand::Relabel {
-                    workspace,
-                    data_dir,
-                    paths,
-                },
-        } => relabel_files(workspace, data_dir, paths),
         Command::Bundle(args) => appa_runtime::installation::cli::bundle(args),
-        Command::ClaudeFiles(args) => appa_runtime::claude_files::run(args),
-        Command::FileMcp(args) => appa_runtime::claude_files::serve(args),
         Command::Hook {
             target,
             turn_end,
@@ -391,7 +368,8 @@ fn main() -> ExitCode {
                 true => match appa_runtime::runtime_start::Deployment::installed(config, data_dir) {
                     Ok(deployment) => Some(deployment),
                     Err(error) => {
-                        eprintln!("OpenAPPA hook blocked: {error}");
+                        // Best effort: a panic on a gone stderr exits 101, which is no block.
+                        let _ = writeln!(std::io::stderr(), "OpenAPPA hook blocked: {error}");
                         return ExitCode::from(2);
                     }
                 },
@@ -399,6 +377,12 @@ fn main() -> ExitCode {
             };
             appa_runtime::hook_client::run(&target.resolve(), turn_end, deployment.as_ref())
         }
+        Command::FileTracker { arguments } => appa_file_tracker::run(arguments),
+        Command::AmpProxy {
+            listen,
+            runtime,
+            thread,
+        } => amp_proxy(listen, &runtime, &thread),
         Command::Statusline { target } => appa_runtime::statusline::run(&target.resolve()),
         Command::SessionContext { subagent } => appa_runtime::session_context::run(if subagent {
             appa_runtime::session_context::Delivery::SubagentContext
@@ -420,11 +404,30 @@ fn main() -> ExitCode {
         Command::Replay {
             config,
             modules_dir,
+            live_remedies,
             verbose,
+            json,
             paths,
         } => {
             let config = config.unwrap_or_else(appa_runtime::init::installed_config_path);
-            appa_runtime::replay::main(&config, modules_dir, verbose, &paths)
+            let remedies = match live_remedies {
+                true => appa_runtime::api::Remedies::Live,
+                false => appa_runtime::api::Remedies::StandIn,
+            };
+            let format = match json {
+                true => appa_runtime::replay::Format::Json,
+                false => appa_runtime::replay::Format::Text { verbose },
+            };
+            appa_runtime::replay::main(&config, modules_dir, remedies, format, &paths)
+        }
+        Command::AddLookupRosters { config, batteries_dir } => {
+            match appa_runtime::config::edit::add_missing_rosters(&config, &batteries_dir) {
+                Ok(_) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("appa add-lookup-rosters: {error}");
+                    ExitCode::FAILURE
+                }
+            }
         }
         Command::Describe {
             config,

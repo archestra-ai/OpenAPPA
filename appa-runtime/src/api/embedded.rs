@@ -14,9 +14,9 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use appa_engine::fact::Fact;
-use appa_engine::value::{FileBasis, FileSource, Provenance};
-use appa_eventlog::Log;
+use appa_engine::value::{HeldMessage, Provenance};
 use appa_eventlog::embedded::{DirectTake, EmbeddedClaim, EmbeddedError, EmbeddedRow, EmbeddedStatus, ReadTake};
+use appa_eventlog::{Log, StoredLabel};
 use appa_runtime_api::{
     Actor, HookDecision, OutcomeBody, PeerDigest, PeerValueError, ProposedCall, SpawnBinding, ToolOutcome, TrajectoryId,
 };
@@ -36,6 +36,8 @@ pub(crate) struct EmbeddedReadHold {
 
 tokio::task_local! {
     pub(crate) static EMBEDDED_READ_HOLD: EmbeddedReadHold;
+    static DISPATCH_LABEL: (TrajectoryId, std::cell::Cell<Option<(u64, super::AuditLabel)>>);
+
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -70,6 +72,16 @@ pub enum EmbeddedPeerArrival {
     Held(EmbeddedPeerNotice),
 }
 
+/// Whether an arrival may move an unread message to direct delivery. `Replay` never
+/// consumes: an unread message answers `Held`, and a message already delivered
+/// directly is replayed. A host uses it where it cannot tell its client's delivery
+/// apart from text a tool wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerReceive {
+    Take,
+    Replay,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum EmbeddedPeerError {
     #[error("storage failure: {0}")]
@@ -78,7 +90,28 @@ pub enum EmbeddedPeerError {
     Refused(String),
 }
 
+pub(super) fn observe_commit(root: &TrajectoryId, basis: u64, label: impl FnOnce() -> Option<super::AuditLabel>) {
+    let _ = DISPATCH_LABEL.try_with(|(observed, slot)| {
+        if root == observed {
+            slot.set(label().map(|label| (basis, label)));
+        }
+    });
+}
+
 impl Runtime {
+    /// Run a host dispatch and return the root label at its last observed committed position.
+    pub async fn with_dispatch_label<T>(
+        root: TrajectoryId,
+        dispatch: impl std::future::Future<Output = T>,
+    ) -> (T, Option<(u64, super::AuditLabel)>) {
+        DISPATCH_LABEL
+            .scope((root, std::cell::Cell::new(None)), async {
+                let result = dispatch.await;
+                (result, DISPATCH_LABEL.with(|(_, label)| label.take()))
+            })
+            .await
+    }
+
     pub fn send_embedded_peer(
         &self,
         family: &TrajectoryId,
@@ -117,7 +150,13 @@ impl Runtime {
             .find(|binding| binding.trajectory == sender && binding.call_id == call_id)
             .map(|binding| binding.dispatch.clone())
             .ok_or_else(|| refused("the send call is not a released dispatch of this sender"))?;
-        let label = self.current_label(&log, sender).map_err(peer_error)?;
+        let label = StoredLabel::named(
+            &self.current_label(&log, sender).map_err(peer_error)?,
+            &self
+                .inner
+                .trust_chain(&self.inner.deployment(), &log)
+                .map_err(peer_error)?,
+        );
         let dispatch =
             serde_json::to_string(&dispatch).map_err(|error| EmbeddedPeerError::Storage(error.to_string()))?;
         let claimed = self.inner.store.claim_embedded_peer(
@@ -138,13 +177,15 @@ impl Runtime {
         }
     }
 
+    /// Admits a peer message by its id for the acting `recipient`. The host's copy of the
+    /// sender and of the delivered bytes proves nothing: the stored body is what is returned,
+    /// and the recipient's live label decides whether it may arrive directly.
     pub fn receive_embedded_peer(
         &self,
         family: &TrajectoryId,
         recipient: &TrajectoryId,
         id: &EmbeddedPeerId,
-        sender: &TrajectoryId,
-        digest: &PeerDigest,
+        receive: PeerReceive,
     ) -> Result<EmbeddedPeerArrival, EmbeddedPeerError> {
         self.inner
             .store
@@ -156,48 +197,62 @@ impl Runtime {
             .load_embedded_peer(family, id.as_str())
             .map_err(store_error)?
             .ok_or_else(|| refused("no peer message with this id is held for this family"))?;
-        if row.sender != sender.as_str() || row.recipient != recipient.as_str() || row.digest != digest.to_string() {
-            return Err(refused(
-                "the peer message proof does not match this sender, recipient, and digest",
-            ));
+        if row.recipient != recipient.as_str() {
+            return Err(refused("no peer message with this id is held for this recipient"));
         }
-        if row.status == EmbeddedStatus::Read {
-            return Err(refused("this peer message was already read"));
-        }
-        if row.status == EmbeddedStatus::Direct {
-            self.live(family, recipient).map_err(peer_error)?;
-            let log = self.inner.log(family).map_err(peer_error)?;
-            let current = self.current_label(&log, recipient).map_err(peer_error)?;
-            if current.combine(&row.label) != current {
-                return Err(refused("the recipient no longer covers this message"));
+        match row.status {
+            EmbeddedStatus::Read => return Err(refused("this peer message was already read")),
+            EmbeddedStatus::Direct => {
+                self.live(family, recipient).map_err(peer_error)?;
+                if !self.covers(family, recipient, &row)? {
+                    return Err(refused("the recipient no longer covers this message"));
+                }
+                return direct_body(&row);
             }
-            return direct_body(&row);
+            EmbeddedStatus::Held => {}
         }
         if !fresh(&row) {
             return Err(refused("this peer message has expired"));
+        }
+        if receive == PeerReceive::Replay {
+            return Ok(EmbeddedPeerArrival::Held(notice(&row)?));
         }
         match self.live(family, recipient) {
             Err(EventError::UnknownTrajectory) => return Ok(EmbeddedPeerArrival::Held(notice(&row)?)),
             Err(error) => return Err(peer_error(error)),
             Ok(()) => {}
         }
-        let log = self.inner.log(family).map_err(peer_error)?;
-        let current = self.current_label(&log, recipient).map_err(peer_error)?;
-        if current.combine(&row.label) != current {
+        if !self.covers(family, recipient, &row)? {
             return Ok(EmbeddedPeerArrival::Held(notice(&row)?));
         }
         match self
             .inner
             .store
-            .take_embedded_direct(family, id.as_str(), sender, recipient, digest)
+            .take_embedded_direct(family, id.as_str(), recipient)
             .map_err(store_error)?
         {
             DirectTake::Taken(row) | DirectTake::Already(row) => direct_body(&row),
             DirectTake::Busy => Err(refused("this peer message was already read")),
-            DirectTake::Missing => Err(refused(
-                "the peer message proof does not match this sender, recipient, and digest",
-            )),
+            DirectTake::Missing => Err(refused("no peer message with this id is held for this recipient")),
         }
+    }
+
+    /// Whether the recipient's live label already covers the message's stored label.
+    fn covers(
+        &self,
+        family: &TrajectoryId,
+        recipient: &TrajectoryId,
+        row: &EmbeddedRow,
+    ) -> Result<bool, EmbeddedPeerError> {
+        let log = self.inner.log(family).map_err(peer_error)?;
+        let current = self.current_label(&log, recipient).map_err(peer_error)?;
+        let label = row.label.under(
+            &self
+                .inner
+                .trust_chain(&self.inner.deployment(), &log)
+                .map_err(peer_error)?,
+        );
+        Ok(current.combine(&label) == current)
     }
 
     pub fn list_embedded_peer(
@@ -222,10 +277,16 @@ impl Runtime {
         call: ProposedCall,
     ) -> Result<EmbeddedHookOutcome, EmbeddedPeerError> {
         let call_id = bounded(call_id, "call id")?;
-        let recipient = actor.child.as_ref().unwrap_or(&actor.root);
+        let recipient = super::acting_trajectory(actor);
         named_id(&call, id)?;
-        self.read_tool_preserves_source_label(&actor.root, &call)?;
         let arguments = call_fingerprint(&call);
+        // An exact retry of a completed read gets its receipt without a claim, even when its
+        // tool is no longer fit for a new read or its held label no longer matches its dispatch's.
+        if let Err(unfit) = self.read_tool_preserves_source_label(&actor.root, &call)? {
+            return self
+                .completed_receipt(&actor.root, id, recipient, &call_id, &arguments)?
+                .ok_or(unfit);
+        }
         let loaded = self
             .inner
             .store
@@ -235,31 +296,45 @@ impl Runtime {
         if loaded.recipient != recipient.as_str() {
             return Err(refused("no peer message with this id is held for this recipient"));
         }
-        let basis = message_basis(&loaded);
+        if loaded.status == EmbeddedStatus::Read
+            && loaded.read_call_id.as_deref() == Some(call_id.as_str())
+            && let Some(outcome) = self.completed_receipt(&actor.root, id, recipient, &call_id, &arguments)?
+        {
+            return Ok(outcome);
+        }
         let log = self.inner.log(&actor.root).map_err(peer_error)?;
-        if matches!(prior_call(&log, recipient, &call_id, &basis), PriorCall::Foreign) {
+        let chain = self
+            .inner
+            .trust_chain(&self.inner.deployment(), &log)
+            .map_err(peer_error)?;
+        let message = held_message(&loaded, &chain);
+        if matches!(prior_call(&log, recipient, &call_id, &message), PriorCall::Foreign) {
             return Err(refused("this call id is already a different dispatch"));
         }
+        drop(log);
         let claim = self
             .inner
             .store
             .claim_embedded_read(&actor.root, id.as_str(), recipient, &call_id, &arguments)
             .map_err(store_error)?;
         let claim = match claim {
-            ReadTake::Done(row) => return stored_outcome(&row),
+            ReadTake::Done(row) => return self.replay_receipt(&actor.root, &row),
             ReadTake::Ready(claim) => claim,
             ReadTake::Busy => return Err(refused("this call id is not waiting to read this message")),
             ReadTake::Missing => return Err(refused("no peer message with this id is held for this recipient")),
         };
         let generation = claim.generation;
         if !fresh(&claim.row) || claim.row.body.is_none() {
-            self.release_if_unopened(&actor.root, recipient, &call_id, id, &basis, generation)?;
+            self.release_if_unopened(&actor.root, recipient, &call_id, id, &message, generation)?;
             return Err(refused("this peer message has expired"));
         }
-        let outcome = match self.admit_read(actor, recipient, &call_id, &call, &claim, &basis).await {
+        let outcome = match self
+            .admit_read(actor, recipient, &call_id, &call, &claim, &message)
+            .await
+        {
             Ok(outcome) => outcome,
             Err(error) => {
-                self.release_if_unopened(&actor.root, recipient, &call_id, id, &basis, generation)
+                self.release_if_unopened(&actor.root, recipient, &call_id, id, &message, generation)
                     .ok();
                 return Err(error);
             }
@@ -268,11 +343,37 @@ impl Runtime {
             outcome.decision,
             HookDecision::DenyCall { .. } | HookDecision::Block { .. }
         ) {
-            self.release_if_unopened(&actor.root, recipient, &call_id, id, &basis, generation)?;
+            self.release_if_unopened(&actor.root, recipient, &call_id, id, &message, generation)?;
             return Ok(outcome);
         }
         self.store_decision(&actor.root, id, &call_id, generation, &outcome, &claim.row)?;
         Ok(outcome)
+    }
+
+    fn completed_receipt(
+        &self,
+        root: &TrajectoryId,
+        id: &EmbeddedPeerId,
+        recipient: &TrajectoryId,
+        call_id: &str,
+        arguments: &str,
+    ) -> Result<Option<EmbeddedHookOutcome>, EmbeddedPeerError> {
+        self.inner
+            .store
+            .embedded_read_receipt(root, id.as_str(), recipient, call_id, arguments)
+            .map_err(store_error)?
+            .map(|row| self.replay_receipt(root, &row))
+            .transpose()
+    }
+
+    /// A stored receipt, served only while this view still serves the family's policy: the
+    /// read may have completed under a revision this view has not reached.
+    fn replay_receipt(&self, root: &TrajectoryId, row: &EmbeddedRow) -> Result<EmbeddedHookOutcome, EmbeddedPeerError> {
+        let log = self.inner.log(root).map_err(peer_error)?;
+        self.inner
+            .resolve_policy(&self.inner.deployment(), &log)
+            .map_err(peer_error)?;
+        stored_outcome(row)
     }
 
     fn release_if_unopened(
@@ -281,11 +382,11 @@ impl Runtime {
         recipient: &TrajectoryId,
         call_id: &str,
         id: &EmbeddedPeerId,
-        basis: &FileBasis,
+        message: &HeldMessage,
         generation: i64,
     ) -> Result<(), EmbeddedPeerError> {
         let log = self.inner.log(root).map_err(peer_error)?;
-        if matches!(prior_call(&log, recipient, call_id, basis), PriorCall::Absent) {
+        if matches!(prior_call(&log, recipient, call_id, message), PriorCall::Absent) {
             self.inner
                 .store
                 .release_embedded_read(root, id.as_str(), call_id, generation)
@@ -341,7 +442,7 @@ impl Runtime {
         call_id: &str,
         call: &ProposedCall,
         claim: &appa_eventlog::embedded::ReadClaim,
-        basis: &FileBasis,
+        message: &HeldMessage,
     ) -> Result<EmbeddedHookOutcome, EmbeddedPeerError> {
         let hold = EmbeddedReadHold {
             root: actor.root.as_str().to_string(),
@@ -352,7 +453,7 @@ impl Runtime {
         EMBEDDED_READ_HOLD
             .scope(
                 hold,
-                self.admit_read_held(actor, recipient, call_id, call, &claim.row, basis),
+                self.admit_read_held(actor, recipient, call_id, call, &claim.row, message),
             )
             .await
     }
@@ -364,32 +465,33 @@ impl Runtime {
         call_id: &str,
         call: &ProposedCall,
         row: &EmbeddedRow,
-        basis: &FileBasis,
+        message: &HeldMessage,
     ) -> Result<EmbeddedHookOutcome, EmbeddedPeerError> {
         let log = self.inner.log(&actor.root).map_err(peer_error)?;
-        match prior_call(&log, recipient, call_id, basis) {
+        match prior_call(&log, recipient, call_id, message) {
             PriorCall::Foreign => return Err(refused("this call id is already a different dispatch")),
-            PriorCall::Admitted(body) => return governed_delivery(row, &body),
+            PriorCall::Admitted { digest, len } => return governed_delivery(row, digest, len),
             PriorCall::Open | PriorCall::Absent => {}
         }
+        drop(log);
         let session = self.session(&actor.root, recipient).map_err(peer_error)?;
         let open = matches!(
             prior_call(
                 &self.inner.log(&actor.root).map_err(peer_error)?,
                 recipient,
                 call_id,
-                basis
+                message
             ),
             PriorCall::Open
         );
         if !open {
-            match session
-                .propose_with_basis(call.clone(), Some(call_id.to_string()), basis.clone())
-                .await
-                .map_err(peer_error)?
-            {
+            let proposed = session
+                .propose_with_held(call.clone(), Some(call_id.to_string()), message.clone())
+                .await;
+            match proposed.or_else(|error| ToolCallDecision::missing_fact(&error).ok_or_else(|| peer_error(error)))? {
                 ToolCallDecision::Deny {
                     feedback,
+                    outcomes,
                     offers,
                     review,
                     ..
@@ -399,9 +501,11 @@ impl Runtime {
                             feedback: feedback.clone(),
                             offers: offers.clone(),
                             review: review.clone(),
+                            outcomes: Some(outcomes),
                         },
                         presentation: Some(RemedyPresentation {
                             feedback,
+                            outcomes: Some(outcomes),
                             offers,
                             review,
                             display: Vec::new(),
@@ -429,9 +533,9 @@ impl Runtime {
             &self.inner.log(&actor.root).map_err(peer_error)?,
             recipient,
             call_id,
-            basis,
+            message,
         );
-        let outcome = outcome_of(decided, proved)?;
+        let outcome = outcome_of(decided, proved, &body)?;
         if let HookDecision::DeliverValue { value } = &outcome.decision
             && value != &body
         {
@@ -449,9 +553,9 @@ impl Runtime {
         call: ProposedCall,
     ) -> Result<(), EmbeddedPeerError> {
         let call_id = bounded(call_id, "call id")?;
-        let recipient = actor.child.as_ref().unwrap_or(&actor.root);
+        let recipient = super::acting_trajectory(actor);
         named_id(&call, id)?;
-        self.read_tool_preserves_source_label(&actor.root, &call)?;
+        self.read_tool_preserves_source_label(&actor.root, &call)??;
         let arguments = call_fingerprint(&call);
         let loaded = self
             .inner
@@ -459,7 +563,12 @@ impl Runtime {
             .load_embedded_peer(&actor.root, id.as_str())
             .map_err(store_error)?
             .ok_or_else(|| refused("no peer message with this id is held for this family"))?;
-        let basis = message_basis(&loaded);
+        let log = self.inner.log(&actor.root).map_err(peer_error)?;
+        let chain = self
+            .inner
+            .trust_chain(&self.inner.deployment(), &log)
+            .map_err(peer_error)?;
+        let message = held_message(&loaded, &chain);
         let claim = self
             .inner
             .store
@@ -478,7 +587,7 @@ impl Runtime {
             .scope(hold, async {
                 let session = self.session(&actor.root, recipient).map_err(peer_error)?;
                 session
-                    .propose_with_basis(call, Some(call_id), basis)
+                    .propose_with_held(call, Some(call_id), message)
                     .await
                     .map_err(peer_error)?;
                 Ok(())
@@ -486,52 +595,80 @@ impl Runtime {
             .await
     }
 
+    /// Whether `call`'s tool is fit for a new peer read under the family's policy. The outer
+    /// error is this view refusing the family's policy; the inner one is an unfit tool.
     fn read_tool_preserves_source_label(
         &self,
         family: &TrajectoryId,
         call: &ProposedCall,
-    ) -> Result<(), EmbeddedPeerError> {
+    ) -> Result<Result<(), EmbeddedPeerError>, EmbeddedPeerError> {
         let log = self.inner.log(family).map_err(peer_error)?;
         let deployment = self.inner.deployment();
         let policy = self.inner.resolve_policy(&deployment, &log).map_err(peer_error)?;
-        let registry = policy.engine().registry();
-        let name = appa_engine::value::ToolName::new(&call.tool);
-        if registry.classify(&name) != Some(appa_engine::registry::ToolKind::Declared) {
-            return Err(refused("a peer read needs an exact declared tool with an empty delta"));
-        }
-        let variants: Vec<_> = registry.variants(&name).collect();
-        if variants.is_empty() || variants.iter().any(|declaration| declaration.declared().is_none()) {
-            return Err(refused("a peer read cannot use an annotator"));
-        }
-        if variants.iter().any(|declaration| {
-            declaration
-                .declared()
-                .is_none_or(|annotation| !annotation.delta.is_none())
-        }) {
-            return Err(refused("a peer read tool must declare an empty delta"));
-        }
-        if registry.sanitizers().any(|sanitizer| {
-            sanitizer.on.output
-                && variants
-                    .iter()
-                    .any(|declaration| sanitizer.scope.covers(declaration.tags()))
-        }) {
-            return Err(refused("a peer read tool must not be in an output sanitizer's scope"));
-        }
-        Ok(())
+        Ok(read_tool_fit(policy.engine().registry(), call))
     }
 }
 
-fn governed_delivery(row: &EmbeddedRow, admitted: &str) -> Result<EmbeddedHookOutcome, EmbeddedPeerError> {
-    if row.body.as_deref() != Some(admitted) {
+fn read_tool_fit(registry: &appa_engine::registry::Registry, call: &ProposedCall) -> Result<(), EmbeddedPeerError> {
+    let name = appa_engine::value::ToolName::new(&call.tool);
+    if registry.classify(&name) != Some(appa_engine::registry::ToolKind::Declared) {
+        return Err(refused("a peer read needs an exact declared tool with an empty delta"));
+    }
+    let variants: Vec<_> = registry.variants(&name).collect();
+    if variants.is_empty() || variants.iter().any(|declaration| declaration.declared().is_none()) {
+        return Err(refused("a peer read cannot use an annotator"));
+    }
+    if variants.iter().any(|declaration| {
+        declaration
+            .declared()
+            .is_none_or(|annotation| !annotation.delta.is_none())
+    }) {
+        return Err(refused("a peer read tool must declare an empty delta"));
+    }
+    // The engine offers an output sanitizer only on a confined result, judged on the
+    // concrete call name, so an unconfined read delivers the stored body under its source
+    // label whatever sanitizers are scoped.
+    let profile = registry.profile();
+    if profile.confines_result(&name)
+        || variants
+            .iter()
+            .any(|declaration| profile.confines_result(declaration.name()))
+    {
+        return Err(refused("a peer read tool's result must not be confined"));
+    }
+    Ok(())
+}
+
+fn body_matches(body: &str, digest: appa_engine::value::RawResultDigest, len: u64) -> bool {
+    body.len() as u64 == len && appa_engine::value::RawResultDigest::of(body.as_bytes()) == digest
+}
+
+fn governed_delivery(
+    row: &EmbeddedRow,
+    digest: appa_engine::value::RawResultDigest,
+    len: u64,
+) -> Result<EmbeddedHookOutcome, EmbeddedPeerError> {
+    let Some(body) = row.body.as_deref() else {
+        return Err(refused("the admitted read is not this stored message"));
+    };
+    if !body_matches(body, digest, len) {
         return Err(refused("the admitted read is not this stored message"));
     }
-    Ok(deliver(admitted.to_string()))
+    Ok(deliver(body.to_string()))
 }
 
-fn outcome_of(decision: ToolResultDecision, proved: PriorCall) -> Result<EmbeddedHookOutcome, EmbeddedPeerError> {
+fn outcome_of(
+    decision: ToolResultDecision,
+    proved: PriorCall,
+    stored: &str,
+) -> Result<EmbeddedHookOutcome, EmbeddedPeerError> {
     let proved = match proved {
-        PriorCall::Admitted(body) => Some(body),
+        PriorCall::Admitted { digest, len } => {
+            if !body_matches(stored, digest, len) {
+                return Err(refused("the admitted read is not this stored message"));
+            }
+            Some(stored.to_string())
+        }
         PriorCall::Open | PriorCall::Absent | PriorCall::Foreign => None,
     };
     match decision {
@@ -540,7 +677,10 @@ fn outcome_of(decision: ToolResultDecision, proved: PriorCall) -> Result<Embedde
             placeholder,
             presentation,
         } => Ok(EmbeddedHookOutcome {
-            decision: HookDecision::ReplaceOutput { output: placeholder },
+            decision: HookDecision::ReplaceOutput {
+                output: placeholder,
+                outcomes: presentation.as_ref().and_then(|presentation| presentation.outcomes),
+            },
             presentation,
         }),
         ToolResultDecision::Keep => {
@@ -557,47 +697,27 @@ fn deliver(body: String) -> EmbeddedHookOutcome {
     }
 }
 
-pub(crate) fn message_basis(row: &EmbeddedRow) -> FileBasis {
-    FileBasis::Read(FileSource {
-        version: row.id.clone(),
+/// The held message a read of `row` reads: the message's id and digest, and its label under
+/// `chain`, the trust chain the reading family is judged under.
+pub(crate) fn held_message(row: &EmbeddedRow, chain: &appa_engine::registry::TrustChain) -> HeldMessage {
+    HeldMessage {
+        id: row.id.clone(),
         digest: row.digest.clone(),
-        label: row.label.clone(),
-    })
+        label: row.label.under(chain),
+    }
 }
 
 enum PriorCall {
     Absent,
     Foreign,
     Open,
-    Admitted(String),
+    Admitted {
+        digest: appa_engine::value::RawResultDigest,
+        len: u64,
+    },
 }
 
-pub(crate) fn basis_of(
-    log: &Log,
-    trajectory: &TrajectoryId,
-    dispatch: &appa_engine::value::DispatchId,
-) -> Option<FileBasis> {
-    let mut basis = None;
-    let mut closed = false;
-    for fact in log.facts() {
-        match fact {
-            Fact::DispatchOpened {
-                trajectory: opened,
-                dispatch: id,
-                file_basis,
-                ..
-            } if opened == trajectory && id == dispatch => {
-                basis = file_basis.clone();
-                closed = false;
-            }
-            Fact::DispatchClosed { dispatch: id, .. } if id == dispatch => closed = true,
-            _ => {}
-        }
-    }
-    (!closed).then_some(basis).flatten()
-}
-
-fn prior_call(log: &Log, recipient: &TrajectoryId, call_id: &str, basis: &FileBasis) -> PriorCall {
+fn prior_call(log: &Log, recipient: &TrajectoryId, call_id: &str, message: &HeldMessage) -> PriorCall {
     let Some(dispatch) = log
         .call_bindings()
         .find(|binding| binding.trajectory == recipient && binding.call_id == call_id)
@@ -612,10 +732,15 @@ fn prior_call(log: &Log, recipient: &TrajectoryId, call_id: &str, basis: &FileBa
             Fact::DispatchOpened {
                 trajectory,
                 dispatch: id,
-                file_basis,
+                held,
                 ..
             } if trajectory == recipient && id == &dispatch => {
-                if file_basis.as_ref() != Some(basis) {
+                // The same message by id and digest. Its label is not compared: a label names
+                // a rank in the chain of one revision.
+                if !held
+                    .as_ref()
+                    .is_some_and(|held| held.id == message.id && held.digest == message.digest)
+                {
                     return PriorCall::Foreign;
                 }
                 opened = true;
@@ -625,7 +750,7 @@ fn prior_call(log: &Log, recipient: &TrajectoryId, call_id: &str, basis: &FileBa
                 value,
                 provenance: Provenance::ToolResult { dispatch: id },
             } if trajectory == recipient && id == &dispatch => {
-                admitted = Some(value.body.as_str().to_string());
+                admitted = Some((value.body.digest(), value.body.len()));
             }
             _ => {}
         }
@@ -634,7 +759,7 @@ fn prior_call(log: &Log, recipient: &TrajectoryId, call_id: &str, basis: &FileBa
         return PriorCall::Foreign;
     }
     match admitted {
-        Some(body) => PriorCall::Admitted(body),
+        Some((digest, len)) => PriorCall::Admitted { digest, len },
         None => PriorCall::Open,
     }
 }
@@ -719,15 +844,17 @@ impl TryFrom<&HookDecision> for StoredOutcome {
     fn try_from(decision: &HookDecision) -> Result<Self, Self::Error> {
         match decision {
             HookDecision::DeliverValue { value } => Ok(Self::Deliver { value: value.clone() }),
-            HookDecision::ReplaceOutput { output } => Ok(Self::Replace { output: output.clone() }),
+            HookDecision::ReplaceOutput { output, .. } => Ok(Self::Replace { output: output.clone() }),
             HookDecision::Ack => Err(refused("the read was acknowledged without an admitted body")),
             HookDecision::AllowCall { .. }
             | HookDecision::PassControl
             | HookDecision::Context { .. }
             | HookDecision::ChildReturn { .. }
+            | HookDecision::DeferReturn
             | HookDecision::DenyCall { .. }
             | HookDecision::Block { .. }
-            | HookDecision::Refuse { .. } => Err(refused("this read did not admit the stored message")),
+            | HookDecision::Refuse { .. }
+            | HookDecision::Held { .. } => Err(refused("this read did not admit the stored message")),
         }
     }
 }
@@ -736,7 +863,7 @@ impl From<StoredOutcome> for HookDecision {
     fn from(stored: StoredOutcome) -> Self {
         match stored {
             StoredOutcome::Deliver { value } => HookDecision::DeliverValue { value },
-            StoredOutcome::Replace { output } => HookDecision::ReplaceOutput { output },
+            StoredOutcome::Replace { output } => HookDecision::ReplaceOutput { output, outcomes: None },
         }
     }
 }
@@ -785,7 +912,7 @@ fn store_error(error: EmbeddedError) -> EmbeddedPeerError {
     }
 }
 
-fn peer_error(error: EventError) -> EmbeddedPeerError {
+pub(super) fn peer_error(error: EventError) -> EmbeddedPeerError {
     if error.is_operational() {
         EmbeddedPeerError::Storage(error.to_string())
     } else {
@@ -861,6 +988,7 @@ max_body_bytes = 65536
                     title: None,
                     launch: None,
                     start: None,
+                    settings: Default::default(),
                 },
             )
             .await,
@@ -882,6 +1010,7 @@ max_body_bytes = 65536
                 spawn: None,
                 prompt: None,
                 ruling: None,
+                declares: None,
             },
         )
         .await;
@@ -959,6 +1088,7 @@ max_body_bytes = 65536
                     title: None,
                     launch: None,
                     start: None,
+                    settings: Default::default(),
                 },
             )
             .await,
@@ -980,6 +1110,7 @@ max_body_bytes = 65536
                 spawn: None,
                 prompt: None,
                 ruling: None,
+                declares: None,
             },
         )
         .await;
@@ -1007,7 +1138,10 @@ max_body_bytes = 65536
                 },
             )
             .await;
-        assert!(forged.is_err(), "a forged result is not admitted, got {forged:?}");
+        assert!(
+            matches!(forged, Err(EventError::OutcomeMismatch)),
+            "a forged result is not admitted, got {forged:?}"
+        );
         let read = runtime
             .read_embedded_peer(&actor, "read-1", &notice.id, call(arguments))
             .await
@@ -1018,11 +1152,16 @@ max_body_bytes = 65536
                 value: "plain".to_string()
             }
         );
-        let audit = runtime.audit(&family()).expect("the family audits");
-        assert!(
-            !format!("{audit:?}").contains("forged"),
-            "the forged bytes never enter the log, audit={audit:?}"
-        );
+        let log = runtime.inner.log(&family()).expect("the family log");
+        let admitted: Vec<&str> = log
+            .facts()
+            .iter()
+            .filter_map(|fact| match fact {
+                Fact::ValueAdmitted { value, .. } => Some(value.body.text().expect("inline")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(admitted, ["plain"], "the stored body is the only admitted value");
     }
 
     #[tokio::test]
@@ -1038,6 +1177,7 @@ max_body_bytes = 65536
                     title: None,
                     launch: None,
                     start: None,
+                    settings: Default::default(),
                 },
             )
             .await,
@@ -1059,6 +1199,7 @@ max_body_bytes = 65536
                 spawn: None,
                 prompt: None,
                 ruling: None,
+                declares: None,
             },
         )
         .await;
@@ -1114,6 +1255,7 @@ max_body_bytes = 65536
                     title: None,
                     launch: None,
                     start: None,
+                    settings: Default::default(),
                 },
             )
             .await,
@@ -1135,6 +1277,7 @@ max_body_bytes = 65536
                 spawn: None,
                 prompt: None,
                 ruling: None,
+                declares: None,
             },
         )
         .await;
@@ -1142,12 +1285,42 @@ max_body_bytes = 65536
         let direct = runtime
             .send_embedded_peer(&family(), &family(), &family(), None, "send-1", "direct-secret")
             .expect("the direct send records");
+        let received = runtime
+            .receive_embedded_peer(&family(), &family(), &direct.id, PeerReceive::Take)
+            .expect("the fresh message is received");
+        assert_eq!(
+            received,
+            EmbeddedPeerArrival::Direct {
+                id: direct.id.clone(),
+                body: "direct-secret".to_string(),
+            }
+        );
+        let stored = runtime
+            .inner
+            .store
+            .load_embedded_peer(&family(), direct.id.as_str())
+            .expect("the row loads")
+            .expect("the row is stored");
+        assert_eq!(
+            (stored.status, stored.body.as_deref()),
+            (EmbeddedStatus::Direct, Some("direct-secret"))
+        );
         runtime
             .inner
             .store
             .testing_expire_embedded(&family(), direct.id.as_str())
             .expect("the direct row expires");
-        let expired = runtime.receive_embedded_peer(&family(), &family(), &direct.id, &family(), &direct.digest);
+        let unpurged = runtime
+            .inner
+            .store
+            .load_embedded_peer(&family(), direct.id.as_str())
+            .expect("the row loads")
+            .expect("the row is stored");
+        assert!(
+            matches!(direct_body(&unpurged), Err(EmbeddedPeerError::Refused(_))),
+            "an expired body the purge has not reached is not returned"
+        );
+        let expired = runtime.receive_embedded_peer(&family(), &family(), &direct.id, PeerReceive::Take);
         assert!(
             expired.is_err(),
             "an expired direct body is not returned, got {expired:?}"
@@ -1159,7 +1332,61 @@ max_body_bytes = 65536
             .expect("the row loads")
             .expect("the proof row stays");
         assert!(purged.body.is_none(), "the expired direct body is nulled");
+        assert_eq!(purged.status, EmbeddedStatus::Direct);
         assert_eq!(purged.digest, direct.digest.to_string());
+
+        let released = crate::hooks::handle(
+            &runtime,
+            HookEvent::ToolCall {
+                actor: Actor {
+                    root: family(),
+                    child: None,
+                },
+                call: ProposedCall {
+                    tool: "send".to_string(),
+                    arguments: RawValue::from_string("{}".to_string()).expect("json"),
+                    cwd: None,
+                },
+                call_id: Some("send-3".to_string()),
+                spawn: None,
+                prompt: None,
+                ruling: None,
+                declares: None,
+            },
+        )
+        .await;
+        assert!(matches!(released, HookDecision::AllowCall { .. }), "{released:?}");
+        let held = runtime
+            .send_embedded_peer(&family(), &family(), &family(), None, "send-3", "held-secret")
+            .expect("the held send records");
+        let stored = runtime
+            .inner
+            .store
+            .load_embedded_peer(&family(), held.id.as_str())
+            .expect("the row loads")
+            .expect("the row is stored");
+        assert_eq!(
+            (stored.status, stored.body.as_deref()),
+            (EmbeddedStatus::Held, Some("held-secret"))
+        );
+        runtime
+            .inner
+            .store
+            .testing_expire_embedded(&family(), held.id.as_str())
+            .expect("the held row expires");
+        let expired = runtime.receive_embedded_peer(&family(), &family(), &held.id, PeerReceive::Take);
+        assert!(
+            expired.is_err(),
+            "an expired held body is not returned, got {expired:?}"
+        );
+        let purged = runtime
+            .inner
+            .store
+            .load_embedded_peer(&family(), held.id.as_str())
+            .expect("the row loads")
+            .expect("the proof row stays");
+        assert!(purged.body.is_none(), "the expired held body is nulled");
+        assert_eq!(purged.status, EmbeddedStatus::Held, "an expired message is not taken");
 
         let released = crate::hooks::handle(
             &runtime,
@@ -1177,6 +1404,7 @@ max_body_bytes = 65536
                 spawn: None,
                 prompt: None,
                 ruling: None,
+                declares: None,
             },
         )
         .await;
@@ -1223,6 +1451,7 @@ max_body_bytes = 65536
                     title: None,
                     launch: None,
                     start: None,
+                    settings: Default::default(),
                 },
             )
             .await,
@@ -1244,6 +1473,7 @@ max_body_bytes = 65536
                 spawn: None,
                 prompt: None,
                 ruling: None,
+                declares: None,
             },
         )
         .await;

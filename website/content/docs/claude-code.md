@@ -16,16 +16,16 @@ curl -fsSL https://openappa.com/install.sh | sh &&
   ~/.local/bin/appa plugin install claude-code
 ```
 
-The installer places `appa` in `~/.local/bin`.
+The installer places `appa` in `~/.local/bin`. It verifies the download against the release's `SHA256SUMS`. When the GitHub CLI (`gh`) is installed and signed in, it also verifies the build provenance: OpenAPPA's release workflow on `main` attested exactly those bytes. `APPA_VERIFY_PROVENANCE=require` refuses to install without that check. `APPA_VERIFY_PROVENANCE=skip` installs on the checksum alone.
 
 `appa plugin install claude-code` configures Claude Code's user environment:
 1. Deploys the runtime binary under APPA's data directory.
 2. Registers lifecycle hooks in your user-level Claude Code settings.
 3. Adds the runtime's `appa` MCP server to Claude Code.
 4. Installs the `/appa-guide` onboarding skill.
-5. Installs `clappa` (the protected session launcher) and includes the default `claude-code` battery for built-in tools.
+5. Installs `clappa` (the protected session launcher) and includes the default `coding` and `claude-code` batteries for built-in tools.
 
-Existing custom hooks, MCP servers, and global status lines remain untouched.
+Existing custom hooks, MCP servers, and global status lines remain untouched. The hooks act only in sessions that `clappa` starts. A plain `claude` session, and every other agent that reads the same settings, runs as before.
 
 ## 1. Teach OpenAPPA about your tools
 
@@ -65,7 +65,9 @@ Create a public GitHub issue from the action items in my private meeting recordi
 
 Claude can read the meeting, but that read narrows who may receive the resulting data. When Claude attempts the public GitHub write, OpenAPPA checks the accumulated label against the destination boundary and blocks the flow before the tool executes.
 
-The refusal names the policy conflict and provides available remedies (such as routing through a configured sanitizer or requesting authorized human review).
+The refusal names the policy conflict and provides available remedies (such as routing through a configured sanitizer or requesting authorized human review). A call that no remedy can permit gets a plain refusal that names no policy internals. The runtime log records its cause.
+
+In a `clappa` session, the sanitizers of every installed battery are active by default. The default config binds each one to the local `claude` CLI. A read that would lower the session's trust, or narrow its audience, then also offers the sanitizer's rewrite of the result, so the session can keep its label. To turn off a sanitizer, delete its `[externals.sanitizers."<name>"]` binding from the config that `appa plugin install claude-code` wrote.
 
 ![A protected Claude Code session refuses to post content from a private meeting recording to a public GitHub repo, and explains why](/images/claude-code-blocked-flow.png)
 
@@ -76,7 +78,8 @@ The refusal names the policy conflict and provides available remedies (such as r
 OpenAPPA intercepts Claude Code events through native lifecycle hooks:
 
 - **Lifecycle interception:** The integration hooks into Claude Code's native lifecycle events (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, and subagent events).
-- **Unified tool coverage:** Intercepts both built-in commands (`Bash`, `Read`, `Edit`, `Write`) and all external MCP tools transparently.
+- **Unified tool coverage:** Intercepts both built-in tools (`Read`, `Edit`, `Write`, `WebFetch`) and all external MCP tools transparently.
+- **Files keep their labels:** `Read`, `Write`, and `Edit` go through the [file-tracker](/coding-agents#files-that-keep-their-labels), so a file carries the label of the session that wrote it into later sessions until you [reset it](/coding-agents#resetting-labels). On a Claude Code release `clappa` has tested, it confines Claude Code's own `Bash` in Claude Code's built-in sandbox, one call at a time. On any other release, or when its startup self-test fails, `clappa` replaces `Bash` with [SafeBash](/coding-agents#safebash), which needs `srt`. Both confine each command to the files and hosts it declares ([per harness](/coding-agents#per-harness)). To turn this off, run `appa battery remove file-tracker`; `appa battery install file-tracker` turns it on again ([details](/battery-claude-code)).
 - **Pre-execution evaluation:** Before any tool runs, `PreToolUse` passes the call to the local APPA runtime, evaluating the flow against the session's accumulated labels (`audience × trust`).
 - **Fail-closed with remedies:** Allowed actions execute immediately. Disallowed flows are blocked before execution; OpenAPPA returns the policy conflict along with actionable remedies (such as sanitizer filters or operator approval). Unanswered hooks fail closed.
 - **Auto mode on top:** In [auto mode](/openappa-vs-auto-mode#running-both), OpenAPPA does not approve a call it allows. Claude Code's classifier still reviews that call and can deny it. A call OpenAPPA blocks stays blocked.
@@ -132,7 +135,7 @@ Protected sessions can coordinate with `SendMessage`. A peer message carries the
 | --- | --- |
 | The address of exactly one other live protected session under the same policy and principal | Allowed at any label |
 | Any other socket address | Denied |
-| A session name | Requires audience `public`: a name can belong to any session, including an unprotected one |
+| A session name | Requires audience `internal`: a name belongs to a session of the same organization or user, which may be unprotected |
 
 When a send by name is denied and one protected peer has that name, the denial gives the peer's address. The model can then send again to that address. `recipient`, when set, MUST equal `to`.
 

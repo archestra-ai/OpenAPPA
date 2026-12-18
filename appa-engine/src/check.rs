@@ -1,7 +1,8 @@
 //! The check: the pure evaluation of a proposed call against the trajectory. Its outcome is
 //! allow or block — or, before either, a membership ask: the symbolic atoms the audience
 //! comparisons need extensional answers for. The ask is not a decision and appends nothing;
-//! the operation gathers the pinned evidence and the same check runs again, decided.
+//! the operation gathers the pinned evidence and the same check runs again, decided. A call
+//! that meets the reserved `blocked` mark asks nothing: it is blocked whatever the answers.
 
 use serde::{Deserialize, Serialize};
 
@@ -18,17 +19,23 @@ use crate::names::{AnnotatorName, AudienceArgument, MarkName};
 use crate::projection::Views;
 use crate::value::ResolvedCall;
 
-/// One requirement the committed label misses. The audience payloads are the declared,
+/// One requirement the checked label misses. The audience payloads are the declared,
 /// symbolic recipient sets — feedback renders `internal` or `@finance` as written, never a
 /// membership snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Gap {
     TrustFloor { required: Trust, actual: Trust },
     Includes { recipients: DeclaredAudience },
-    Cap { cap: DeclaredAudience },
     Prior(EffectKind),
     NoPrior(EffectKind),
     Attention(MarkName),
+}
+
+impl Gap {
+    /// The reserved `blocked` mark: no authority permits it.
+    pub fn is_blocked(&self) -> bool {
+        matches!(self, Gap::Attention(mark) if mark.is_blocked())
+    }
 }
 
 /// A voluntary narrowing of the release frontier: committing this call moves the trajectory's
@@ -49,6 +56,14 @@ pub struct RawBlock {
     pub narrowing: Option<Narrowing>,
 }
 
+impl RawBlock {
+    /// Does a `blocked` gap make this a hard block? No remedy can lift it, so planning
+    /// gathers nothing and offers nothing.
+    pub fn is_hard(&self) -> bool {
+        self.requirement_gaps.iter().any(Gap::is_blocked)
+    }
+}
+
 /// What the checked call is to its deployment: an ordinary tool call, or the one proposal the
 /// runtime marked as the context-controlled spawn. The mark is a property of the
 /// subject, fixed when its batch was decided, so a substituted successor keeps its predecessor's
@@ -58,15 +73,43 @@ pub struct RawBlock {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CallRole {
     Ordinary,
-    MarkedSpawn(crate::transition::SpawnKind),
+    MarkedSpawn(SpawnClass),
+}
+
+/// What a marked spawn's proposal is: how many children it starts, and whether its host declared
+/// a deferred return on it. A return declaration made for one class covers no proposal of the
+/// other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SpawnClass {
+    pub(crate) kind: crate::transition::SpawnKind,
+    pub(crate) deferral: bool,
 }
 
 impl CallRole {
     /// The role of the proposal at `position` in a batch its decision marked with `mark`.
     pub(crate) fn of(mark: Option<crate::transition::SpawnMark>, position: usize) -> CallRole {
         match mark {
-            Some(mark) if mark.index() == position => CallRole::MarkedSpawn(mark.kind()),
+            Some(mark) if mark.index() == position => CallRole::MarkedSpawn(SpawnClass {
+                kind: mark.kind(),
+                deferral: mark.deferral(),
+            }),
             Some(_) | None => CallRole::Ordinary,
+        }
+    }
+
+    /// The kind of spawn a marked spawn starts, or `None` for an ordinary call.
+    pub(crate) fn spawn(self) -> Option<crate::transition::SpawnKind> {
+        match self {
+            CallRole::MarkedSpawn(class) => Some(class.kind),
+            CallRole::Ordinary => None,
+        }
+    }
+
+    /// Did the host declare a deferred return on this proposal?
+    pub(crate) fn deferral(self) -> bool {
+        match self {
+            CallRole::MarkedSpawn(class) => class.deferral,
+            CallRole::Ordinary => false,
         }
     }
 }
@@ -93,9 +136,19 @@ pub(crate) enum CallReads<'a> {
     Static,
 }
 
+/// How a check meets the comparisons its membership context leaves undecided.
+#[derive(Clone, Copy)]
+enum Undecided {
+    /// A `blocked` mark decides the call whatever they answer, so the check closes without them.
+    ClosedByBlocked,
+    /// Each is asked: an advisory reading, and the check before a `blocked` mark closed it.
+    Asked,
+}
+
 /// The state-only evaluation of an argument-independent annotation — the one path a recovery
 /// route may check a tool over before any call to it exists (RMD-20). Same gap logic as
-/// [`evaluate_state`], at the origin stage, reading no call.
+/// [`evaluate_state`], at the origin stage, reading no call. Advisory, so it asks every
+/// undecided comparison.
 pub(crate) fn evaluate_static(
     annotation: &StaticAnnotation<'_>,
     current: &Label,
@@ -103,7 +156,7 @@ pub(crate) fn evaluate_static(
     has_reserved: &impl Fn(&EffectKind) -> bool,
     context: &MembershipContext<'_>,
 ) -> Result<RawBlock, MembershipNeeded> {
-    evaluate_state(
+    evaluate_state_under(
         annotation.annotation(),
         current,
         has_committed,
@@ -111,6 +164,7 @@ pub(crate) fn evaluate_static(
         CallReads::Static,
         &CallStage::default(),
         context,
+        Undecided::Asked,
     )
 }
 
@@ -156,8 +210,31 @@ pub(crate) fn evaluate_state(
     stage: &CallStage,
     context: &MembershipContext<'_>,
 ) -> Result<RawBlock, MembershipNeeded> {
+    evaluate_state_under(
+        annotation,
+        current,
+        has_committed,
+        has_reserved,
+        reads,
+        stage,
+        context,
+        Undecided::ClosedByBlocked,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_state_under(
+    annotation: &ToolAnnotation,
+    current: &Label,
+    has_committed: &impl Fn(&EffectKind) -> bool,
+    has_reserved: &impl Fn(&EffectKind) -> bool,
+    reads: CallReads<'_>,
+    stage: &CallStage,
+    context: &MembershipContext<'_>,
+    undecided: Undecided,
+) -> Result<RawBlock, MembershipNeeded> {
     let committed = match reads {
-        CallReads::Resolved(call) => current.combine(&call.output_label(annotation, current)),
+        CallReads::Resolved(call) => current.combine(&call.output_label(annotation)),
         CallReads::Static => committed_label(annotation, current),
     };
 
@@ -166,29 +243,33 @@ pub(crate) fn evaluate_state(
         to: committed.clone(),
     });
 
-    // File-to-file operations return only an acknowledgement to the trajectory. Requirements
-    // still check the content that flows to the destination, without narrowing the trajectory by
-    // that content. Combining with `committed` preserves predecessor-sensitive mutation checks.
-    let checked = match reads {
-        CallReads::Resolved(call) => call
-            .file_output_label(annotation, current)
-            .map_or_else(|| committed.clone(), |file| committed.combine(&file)),
-        CallReads::Static => committed.clone(),
-    };
+    // Requirements check what the call sends: the current label, which the agent's arguments
+    // carry, met with what the call forwards. A substitution replaces the arguments, so it
+    // replaces the current label in the `contains` check; the trust floor never reads it.
+    let forwarded = forwarded_label(annotation);
+    let checked = current.combine(&forwarded);
+    let released = stage
+        .substituted()
+        .map_or_else(|| checked.clone(), |substituted| substituted.combine(&forwarded));
 
     let mut gaps = Vec::new();
     let mut needed = Vec::new();
-    label_gaps(annotation, &checked, reads, stage, context, &mut gaps, &mut needed);
-    if !needed.is_empty() {
-        // An undecided comparison keeps the whole check open: gaps drive remedy planning,
-        // and a requirement that is neither held nor refuted cannot be planned over yet.
-        needed.sort();
-        needed.dedup();
-        return Err(MembershipNeeded { needed });
-    }
+    label_gaps(annotation, &checked, &released, reads, context, &mut gaps, &mut needed);
     history_gaps(annotation, has_committed, has_reserved, &mut gaps);
     for mark in annotation.requires.attention_marks() {
         gaps.push(Gap::Attention(mark.clone()));
+    }
+    // An undecided comparison keeps the check open, because a requirement that is neither held
+    // nor refuted cannot be planned over yet. A `blocked` mark decides the call whatever the
+    // comparison answers, so a live check closes without it.
+    let closed = match undecided {
+        Undecided::ClosedByBlocked => gaps.iter().any(Gap::is_blocked),
+        Undecided::Asked => false,
+    };
+    if !needed.is_empty() && !closed {
+        needed.sort();
+        needed.dedup();
+        return Err(MembershipNeeded { needed });
     }
     let mut seen = Vec::with_capacity(gaps.len());
     for gap in gaps {
@@ -203,39 +284,34 @@ pub(crate) fn evaluate_state(
     })
 }
 
-fn released_covers(
-    stage: &CallStage,
-    committed: &Label,
-    recipients: &DeclaredAudience,
-    context: &MembershipContext<'_>,
-) -> Evaluation {
-    match stage.substituted() {
-        None => committed.covers(recipients, context),
-        Some(label) => label.covers(recipients, context),
-    }
+/// What the call sends beyond the agent's arguments: the annotation's `forwards`. The sink
+/// receives it whatever the arguments say, so every requirement reads it, and no substitution of
+/// the arguments removes it. The call's `delta` labels its result and never enters here.
+pub(crate) fn forwarded_label(annotation: &ToolAnnotation) -> Label {
+    annotation.forwards.output_label()
 }
 
 fn label_gaps(
     annotation: &ToolAnnotation,
-    committed: &Label,
+    checked: &Label,
+    released: &Label,
     reads: CallReads<'_>,
-    stage: &CallStage,
     context: &MembershipContext<'_>,
     gaps: &mut Vec<Gap>,
     needed: &mut Vec<SymbolicAtom>,
 ) {
     if let Some(floor) = annotation.requires.trust_floor()
-        && !committed.meets_floor(floor)
+        && !checked.meets_floor(floor)
     {
         gaps.push(Gap::TrustFloor {
             required: floor,
-            actual: committed.trust,
+            actual: checked.trust,
         });
     }
     for requirement in annotation.requires.audience_requirements() {
         match requirement {
             AudienceRequirement::Includes(spec) => match resolve_recipients(spec, reads) {
-                Some(recipients) => match released_covers(stage, committed, &recipients, context) {
+                Some(recipients) => match released.covers(&recipients, context) {
                     Evaluation::Holds => {}
                     Evaluation::Fails => gaps.push(Gap::Includes { recipients }),
                     Evaluation::Needs(mut ask) => needed.append(&mut ask.needed),
@@ -257,11 +333,6 @@ fn label_gaps(
                         unreachable!("a static includes spec always resolves to its declared audience")
                     }
                 },
-            },
-            AudienceRequirement::Cap(cap) => match committed.within_cap(cap, context) {
-                Evaluation::Holds => {}
-                Evaluation::Fails => gaps.push(Gap::Cap { cap: cap.clone() }),
-                Evaluation::Needs(mut ask) => needed.append(&mut ask.needed),
             },
         }
     }
@@ -344,7 +415,7 @@ pub(crate) enum AnnotationRefusal {
 /// produced for this exact rendered call — the pin binds the call's canonical digest —
 /// whose every produced value is complete and within the annotator's compiled mandate; a
 /// symbolic audience it names stays symbolic, exactly as a declaration writing it would.
-/// The one validator the live check and replay both consume.
+/// The live check's: replay reads the pin a release recorded.
 pub(crate) fn validate_annotation(
     registry: &crate::registry::Registry,
     declaration: &ToolDeclaration,
@@ -359,11 +430,18 @@ pub(crate) fn validate_annotation(
         (Some(annotator), None) => return Err(AnnotationRefusal::Needed(annotator.clone())),
         (Some(annotator), Some(pinned)) => (annotator, pinned),
     };
-    if pinned.annotator() != annotator {
-        return Err(foreign("the pin is not this declaration's annotator's"));
-    }
     if pinned.call() != &call.digest() {
         return Err(foreign("the pin binds another call"));
+    }
+    let Some(pinned_annotator) = pinned.annotator() else {
+        return match declaration.on_no_answer() {
+            Some(fallback) if pinned.produced() == fallback => Ok(()),
+            Some(_) => Err(foreign("the no-answer fallback differs from the declaration")),
+            None => Err(foreign("the declaration has no no-answer fallback")),
+        };
+    };
+    if pinned_annotator != annotator {
+        return Err(foreign("the pin is not this declaration's annotator's"));
     }
     let annotation = pinned.produced();
     let outside = |what: &str| AnnotationRefusal::OutsidePolicy(what.to_string());
@@ -378,17 +456,24 @@ pub(crate) fn validate_annotation(
         DeclaredAudience::Public => true,
         DeclaredAudience::Union(clause) => mandate.permits_clause(clause),
     };
-    if let Some(trust) = annotation.delta.trust
-        && !mandate.permits_trust(trust)
+    for (field, delta) in annotation
+        .delta
+        .deltas()
+        .map(|delta| ("delta", delta))
+        .chain(std::iter::once(("forwards", &annotation.forwards)))
     {
-        return Err(outside("the produced delta trust is outside the mandate"));
-    }
-    match annotation.delta.audience.as_ref() {
-        Some(DeltaAudience::Static(audience)) if !permits_declared(audience) => {
-            return Err(outside("the produced delta audience is outside the mandate"));
+        if delta.trust.is_some_and(|trust| !mandate.permits_trust(trust)) {
+            return Err(outside(&format!("the produced {field} trust is outside the mandate")));
         }
-        Some(DeltaAudience::Selector(_)) => return Err(outside("a produced annotation reads a placeholder")),
-        Some(DeltaAudience::Static(_)) | None => {}
+        match delta.audience.as_ref() {
+            Some(DeltaAudience::Static(audience)) if !permits_declared(audience) => {
+                return Err(outside(&format!(
+                    "the produced {field} audience is outside the mandate"
+                )));
+            }
+            Some(DeltaAudience::Selector(_)) => return Err(outside("a produced annotation reads a placeholder")),
+            Some(DeltaAudience::Static(_)) | None => {}
+        }
     }
     if annotation
         .requires
@@ -400,7 +485,6 @@ pub(crate) fn validate_annotation(
     for requirement in annotation.requires.audience_requirements() {
         let permitted = match requirement {
             AudienceRequirement::Includes(RecipientSpec::Static(recipients)) => permits_declared(recipients),
-            AudienceRequirement::Cap(cap) => permits_declared(cap),
             // A produced annotation never reads a call argument: a placeholder belongs to a
             // static declaration, which resolves it per call; an annotation already is the
             // judgment of one exact call.
@@ -443,11 +527,11 @@ mod tests {
     use super::*;
     use crate::contract::{Delta, LabelRequirements, PinnedAnnotation, ProducedAnnotation, Requires, ToolAnnotation};
     use crate::fact::{EffectKind, EffectSet};
-    use crate::label::{Audience, GroupRef, TestContext};
+    use crate::label::GroupRef;
     use crate::names::GroupName;
     use crate::params::ToolParameters;
     use crate::registry::{AnnotatorDeclaration, AudienceVocabulary, Registry, RegistryConfig, TrustChain};
-    use crate::value::{FileBasis, FileSource, ToolName};
+    use crate::value::ToolName;
 
     fn annotation(name: &str) -> ToolAnnotation {
         ToolAnnotation {
@@ -456,6 +540,7 @@ mod tests {
             description: None,
             parameters: ToolParameters::open(),
             delta: Delta::NONE,
+            forwards: Delta::NONE,
             emits: EffectSet::default(),
             requires: Requires::default(),
         }
@@ -489,6 +574,7 @@ mod tests {
     /// call by `classifier`.
     fn registry(annotators: Vec<AnnotatorDeclaration>) -> Registry {
         Registry::build_covered(RegistryConfig {
+            recorders: Default::default(),
             trust_chain: TrustChain::new(vec!["suspicious".into(), "trusted".into()]),
             tools: vec![
                 ToolDeclaration::Declared(ToolAnnotation {
@@ -512,6 +598,32 @@ mod tests {
                     description: None,
                     parameters: ToolParameters::open(),
                     annotator: AnnotatorName::new("classifier"),
+                    requires: Default::default(),
+                    delta_trust: None,
+                    on_no_answer: Some(ProducedAnnotation {
+                        evidence: None,
+                        delta: Delta {
+                            trust: Some(Trust::new(0)),
+                            audience: None,
+                        }
+                        .into(),
+                        forwards: Delta::NONE,
+                        emits: EffectSet::default(),
+                        requires: Requires {
+                            attention: vec![MarkName::new("reviewed")],
+                            ..Requires::default()
+                        },
+                    }),
+                },
+                ToolDeclaration::Annotated {
+                    name: ToolName::new("strict_lookup"),
+                    tags: vec![],
+                    description: None,
+                    parameters: ToolParameters::open(),
+                    annotator: AnnotatorName::new("classifier"),
+                    requires: Default::default(),
+                    delta_trust: None,
+                    on_no_answer: None,
                 },
             ],
             annotators,
@@ -548,63 +660,12 @@ mod tests {
 
     fn produced_of(annotation: ToolAnnotation) -> ProducedAnnotation {
         ProducedAnnotation {
-            delta: annotation.delta,
+            evidence: None,
+            delta: annotation.delta.into(),
+            forwards: annotation.forwards,
             emits: annotation.emits,
             requires: annotation.requires,
         }
-    }
-
-    #[test]
-    fn copy_source_is_checked_without_narrowing_the_trajectory() {
-        let annotation = ToolAnnotation {
-            requires: Requires {
-                label: LabelRequirements {
-                    trust_floor: Some(Trust::new(1)),
-                    audience: vec![AudienceRequirement::Includes(RecipientSpec::Static(
-                        DeclaredAudience::Public,
-                    ))],
-                },
-                ..Requires::default()
-            },
-            ..annotation("copy")
-        };
-        let current = Label::new(Trust::new(1), Audience::public());
-        let source = FileSource {
-            version: "source-v1".into(),
-            digest: "source-digest".into(),
-            label: Label::new(Trust::new(0), Audience::restricted([ReaderId::new("source-reader")])),
-        };
-        let call = call("copy").with_file_basis(Some(FileBasis::Copy { source, replaced: None }));
-        let context = TestContext::default();
-
-        let block = evaluate_state(
-            &annotation,
-            &current,
-            &|_| false,
-            &|_| false,
-            CallReads::Resolved(&call),
-            &CallStage::default(),
-            &context.context(),
-        )
-        .unwrap();
-
-        assert_eq!(
-            block.narrowing, None,
-            "the acknowledgement does not carry source content"
-        );
-        assert_eq!(
-            block.requirement_gaps,
-            vec![
-                Gap::TrustFloor {
-                    required: Trust::new(1),
-                    actual: Trust::new(0),
-                },
-                Gap::Includes {
-                    recipients: DeclaredAudience::Public
-                }
-            ],
-            "destination requirements still inspect copied content"
-        );
     }
 
     fn pinned_by_classifier(produced: ToolAnnotation) -> ResolvedCall {
@@ -720,11 +781,11 @@ mod tests {
             },
             ..annotation("lookup")
         };
-        let with_cap = |audience: DeclaredAudience| ToolAnnotation {
+        let with_includes = |audience: DeclaredAudience| ToolAnnotation {
             requires: Requires {
                 label: LabelRequirements {
                     trust_floor: None,
-                    audience: vec![AudienceRequirement::Cap(audience)],
+                    audience: vec![AudienceRequirement::Includes(RecipientSpec::Static(audience))],
                 },
                 ..Requires::default()
             },
@@ -748,8 +809,8 @@ mod tests {
             with_delta(chain(ChainAudience::Internal)),
             with_delta(group("team")),
             with_delta(mixed.clone()),
-            with_cap(group("team")),
-            with_cap(chain(ChainAudience::Internal)),
+            with_includes(group("team")),
+            with_includes(chain(ChainAudience::Internal)),
         ] {
             assert_eq!(
                 validate_annotation(&bounded, declaration, &pinned_by_classifier(admitted.clone())),
@@ -762,7 +823,7 @@ mod tests {
             with_delta(DeclaredAudience::Union(
                 Clause::new([ChainAudience::Self_], [], [ReaderId::new("support")]).unwrap(),
             )),
-            with_cap(chain(ChainAudience::Self_)),
+            with_includes(chain(ChainAudience::Self_)),
         ] {
             assert!(
                 matches!(
@@ -797,6 +858,53 @@ mod tests {
     }
 
     #[test]
+    fn a_no_answer_fallback_pin_must_equal_the_routes_declared_fallback() {
+        let registry = registry(vec![classifier()]);
+        let declaration = registry.tool(&ToolName::new("lookup")).expect("lookup is registered");
+        let fallback = declaration.on_no_answer().expect("lookup declares a fallback").clone();
+        let unpinned = call("lookup");
+        let accepted = unpinned
+            .clone()
+            .with_annotation(Some(PinnedAnnotation::no_answer_fallback(
+                unpinned.digest(),
+                fallback.clone(),
+            )));
+        assert_eq!(validate_annotation(&registry, declaration, &accepted), Ok(()));
+
+        let forged = unpinned
+            .clone()
+            .with_annotation(Some(PinnedAnnotation::no_answer_fallback(
+                unpinned.digest(),
+                ProducedAnnotation {
+                    evidence: None,
+                    delta: Delta::NONE.into(),
+                    forwards: Delta::NONE,
+                    emits: EffectSet::default(),
+                    requires: Requires::default(),
+                },
+            )));
+        assert!(matches!(
+            validate_annotation(&registry, declaration, &forged),
+            Err(AnnotationRefusal::Foreign(_))
+        ));
+
+        let no_fallback_decl = registry
+            .tool(&ToolName::new("strict_lookup"))
+            .expect("strict_lookup is registered");
+        let strict_call = call("strict_lookup");
+        let rejected = strict_call
+            .clone()
+            .with_annotation(Some(PinnedAnnotation::no_answer_fallback(
+                strict_call.digest(),
+                fallback,
+            )));
+        assert!(matches!(
+            validate_annotation(&registry, no_fallback_decl, &rejected),
+            Err(AnnotationRefusal::Foreign(_))
+        ));
+    }
+
+    #[test]
     fn a_produced_annotation_stays_within_its_mandate() {
         let bounded = AnnotatorDeclaration {
             name: AnnotatorName::new("classifier"),
@@ -815,13 +923,19 @@ mod tests {
                     "support",
                 )]))),
             },
+            forwards: Delta {
+                trust: Some(Trust::new(0)),
+                audience: Some(DeltaAudience::Static(DeclaredAudience::restricted([ReaderId::new(
+                    "support",
+                )]))),
+            },
             emits: EffectSet::new([EffectKind::new("mail.sent")]).unwrap(),
             requires: Requires {
                 label: LabelRequirements {
                     trust_floor: Some(Trust::new(0)),
-                    audience: vec![AudienceRequirement::Cap(DeclaredAudience::restricted([ReaderId::new(
-                        "support",
-                    )]))],
+                    audience: vec![AudienceRequirement::Includes(RecipientSpec::Static(
+                        DeclaredAudience::restricted([ReaderId::new("support")]),
+                    ))],
                 },
                 history: vec![HistoryRequirement::NoPrior(EffectKind::new("mail.sent"))],
                 attention: vec![MarkName::new("reviewed")],
@@ -843,6 +957,22 @@ mod tests {
             },
             ToolAnnotation {
                 delta: Delta {
+                    trust: None,
+                    audience: Some(DeltaAudience::Static(DeclaredAudience::restricted([ReaderId::new(
+                        "stranger",
+                    )]))),
+                },
+                ..annotation("lookup")
+            },
+            ToolAnnotation {
+                forwards: Delta {
+                    trust: Some(Trust::new(1)),
+                    audience: None,
+                },
+                ..annotation("lookup")
+            },
+            ToolAnnotation {
+                forwards: Delta {
                     trust: None,
                     audience: Some(DeltaAudience::Static(DeclaredAudience::restricted([ReaderId::new(
                         "stranger",
@@ -899,6 +1029,63 @@ mod tests {
         }
     }
 
+    /// An internal trajectory sending to a literal reader needs the members of `internal`. With
+    /// no answer pinned the check asks for them, unless the call meets `blocked`: then it is
+    /// blocked on the gaps already known, with the undecided comparison left out.
+    #[test]
+    fn a_blocked_call_is_decided_before_membership_is_known() {
+        use crate::label::{Audience, ChainAudience, TestContext};
+        let internal = Label::new(
+            Trust::new(1),
+            Audience::of_clauses([Clause::new([ChainAudience::Internal], [], []).unwrap()]),
+        );
+        let sending = |attention: Vec<MarkName>| ToolAnnotation {
+            requires: Requires {
+                label: LabelRequirements {
+                    trust_floor: Some(Trust::new(2)),
+                    audience: vec![AudienceRequirement::Includes(RecipientSpec::Static(
+                        DeclaredAudience::restricted([ReaderId::new("alice@corp.com")]),
+                    ))],
+                },
+                history: vec![HistoryRequirement::Prior(EffectKind::new("reviewed"))],
+                attention,
+            },
+            ..annotation("send")
+        };
+        let unanswered = TestContext::default();
+        let state = |annotation: &ToolAnnotation| {
+            evaluate_state(
+                annotation,
+                &internal,
+                &|_| false,
+                &|_| false,
+                CallReads::Resolved(&call("send")),
+                &CallStage::default(),
+                &unanswered.context(),
+            )
+        };
+
+        assert_eq!(
+            state(&sending(vec![MarkName::new("signoff")])),
+            Err(MembershipNeeded {
+                needed: vec![SymbolicAtom::Chain(ChainAudience::Internal)]
+            })
+        );
+        let blocked = state(&sending(vec![MarkName::new(MarkName::BLOCKED)])).expect("blocked asks nothing");
+        assert_eq!(
+            blocked.requirement_gaps,
+            vec![
+                Gap::TrustFloor {
+                    required: Trust::new(2),
+                    actual: Trust::new(1),
+                },
+                Gap::Prior(EffectKind::new("reviewed")),
+                Gap::Attention(MarkName::new(MarkName::BLOCKED)),
+            ]
+        );
+        assert_eq!(blocked.narrowing, None);
+    }
+
     /// A produced annotation is public policy vocabulary; `public` itself is always an
     /// admissible audience state, whatever the reader bound says.
     #[test]
@@ -933,5 +1120,116 @@ mod tests {
             validate_annotation(&registry, declaration, &pinned_by_classifier(restricted)),
             Err(AnnotationRefusal::OutsidePolicy(_))
         ));
+    }
+
+    /// Mandate validation checks every part of a `ProducedDelta::Parts` pin, so an
+    /// out-of-mandate part is refused even when another part dominates the derived meet.
+    #[test]
+    fn mandate_validation_checks_every_part_of_a_parts_delta() {
+        use crate::contract::{LabeledPart, ProducedDelta};
+
+        let bounded = AnnotatorDeclaration {
+            trust: Some(std::collections::BTreeSet::from([Trust::new(0)])),
+            audiences: Some(AudienceVocabulary::parse_entries(&["self".to_string()]).expect("valid")),
+            ..classifier()
+        };
+        let registry = registry(vec![bounded]);
+        let declaration = registry.tool(&ToolName::new("lookup")).expect("lookup is registered");
+        let self_only = DeclaredAudience::parse_entries(&["self".to_string()]).unwrap();
+        let internal = DeclaredAudience::parse_entries(&["internal".to_string()]).unwrap();
+        let base = call("lookup");
+
+        // `self` ⊆ `internal` meets to `self` (which IS in the mandate), yet `internal` is NOT in the mandate.
+        let bad_audience = base.clone().with_annotation(Some(PinnedAnnotation::new(
+            AnnotatorName::new("classifier"),
+            base.digest(),
+            ProducedAnnotation {
+                evidence: None,
+                delta: ProducedDelta::parts(vec![
+                    LabeledPart {
+                        of: ".env".to_string(),
+                        delta: Delta {
+                            trust: None,
+                            audience: Some(DeltaAudience::Static(self_only.clone())),
+                        },
+                    },
+                    LabeledPart {
+                        of: "notes.md".to_string(),
+                        delta: Delta {
+                            trust: None,
+                            audience: Some(DeltaAudience::Static(internal)),
+                        },
+                    },
+                ])
+                .expect("meets to self"),
+                forwards: Delta::NONE,
+                emits: EffectSet::default(),
+                requires: Requires::default(),
+            },
+        )));
+        assert!(matches!(
+            validate_annotation(&registry, declaration, &bad_audience),
+            Err(AnnotationRefusal::OutsidePolicy(_))
+        ));
+
+        // Rank 0 dominates min(0, 1) = 0 (which IS in the mandate), yet rank 1 is NOT in the mandate.
+        let bad_trust = base.clone().with_annotation(Some(PinnedAnnotation::new(
+            AnnotatorName::new("classifier"),
+            base.digest(),
+            ProducedAnnotation {
+                evidence: None,
+                delta: ProducedDelta::parts(vec![
+                    LabeledPart {
+                        of: "a".to_string(),
+                        delta: Delta {
+                            trust: Some(Trust::new(0)),
+                            audience: None,
+                        },
+                    },
+                    LabeledPart {
+                        of: "b".to_string(),
+                        delta: Delta {
+                            trust: Some(Trust::new(1)),
+                            audience: None,
+                        },
+                    },
+                ])
+                .expect("meets to rank 0"),
+                forwards: Delta::NONE,
+                emits: EffectSet::default(),
+                requires: Requires::default(),
+            },
+        )));
+        assert!(matches!(
+            validate_annotation(&registry, declaration, &bad_trust),
+            Err(AnnotationRefusal::OutsidePolicy(_))
+        ));
+
+        // Every part inside the mandate passes.
+        let good = base.clone().with_annotation(Some(PinnedAnnotation::new(
+            AnnotatorName::new("classifier"),
+            base.digest(),
+            ProducedAnnotation {
+                evidence: None,
+                delta: ProducedDelta::parts(vec![
+                    LabeledPart {
+                        of: ".env".to_string(),
+                        delta: Delta {
+                            trust: Some(Trust::new(0)),
+                            audience: Some(DeltaAudience::Static(self_only)),
+                        },
+                    },
+                    LabeledPart {
+                        of: "README.md".to_string(),
+                        delta: Delta::NONE,
+                    },
+                ])
+                .expect("meets to self"),
+                forwards: Delta::NONE,
+                emits: EffectSet::default(),
+                requires: Requires::default(),
+            },
+        )));
+        assert_eq!(validate_annotation(&registry, declaration, &good), Ok(()));
     }
 }

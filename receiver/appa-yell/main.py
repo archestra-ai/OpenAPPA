@@ -50,6 +50,8 @@ MAX_ENTRIES = 200_000
 REQUIRED_FIELDS = frozenset(
     {"schema", "report_id", "created_at", "origin", "message", "build", "runtime", "trajectory", "unclassified"}
 )
+# The session a report is about when it is not the author's own, opaque below like `trajectory`.
+OPTIONAL_FIELDS = frozenset({"subject"})
 
 SALT = (Path(__file__).parent / "salt.txt").read_text().strip().encode()
 
@@ -151,7 +153,7 @@ def validated(plain: bytes) -> dict[str, Any]:
         raise Refusal(400, f"the document does not declare {SCHEMA}")
 
     present = set(document)
-    match sorted(REQUIRED_FIELDS - present), sorted(present - REQUIRED_FIELDS):
+    match sorted(REQUIRED_FIELDS - present), sorted(present - REQUIRED_FIELDS - OPTIONAL_FIELDS):
         case [], []:
             pass
         case missing, []:
@@ -193,10 +195,13 @@ def build_kind(document: dict[str, Any]) -> str:
 
 def entries(document: dict[str, Any]) -> int:
     """How many facts and runtime events the document carries, if it carries any."""
-    trajectory = document.get("trajectory")
-    if not isinstance(trajectory, dict):
-        return 0
-    return sum(len(trajectory[key]) for key in ("facts", "runtime_events") if isinstance(trajectory.get(key), list))
+    return sum(
+        len(section[key])
+        for section in (document.get("trajectory"), document.get("subject"))
+        if isinstance(section, dict)
+        for key in ("facts", "runtime_events")
+        if isinstance(section.get(key), list)
+    )
 
 
 def store(plain: bytes, compressed: bytes, kind: str) -> tuple[str, bool]:
@@ -257,9 +262,9 @@ def _allow_slack_dispatch() -> bool:
 
 
 def sanitize_message_for_slack(message: str) -> str:
-    """Break mentions and truncate long messages to avoid Block Kit overflows."""
-    # Inserting a zero-width space after '@' neuters @channel, @here, @everyone, and user mentions.
-    neutered = message.replace("@", "@\u200b").strip()
+    """Neutralize Slack control sequences and truncate long messages to avoid Block Kit overflows."""
+    # Slack mrkdwn requires & < > escaped (ampersand first); the zero-width space after '@' breaks plain-text mentions.
+    neutered = message.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("@", "@\u200b").strip()
     if not neutered:
         return "(empty message)"
     if len(neutered) > MAX_SLACK_MESSAGE_CHARS:

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use appa_package::generation::{Generation, IMAGE_REGISTRY, Image};
+use appa_package::generation::{Generation, Image};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -36,7 +36,8 @@ pub(super) fn artifacts(
         )
     })?;
     let mut files = BTreeMap::new();
-    let (registry, prefix) = IMAGE_REGISTRY
+    let (registry, prefix) = published
+        .image_registry()
         .split_once('/')
         .ok_or_else(|| InstallError::Invalid("published image registry lacks its repository prefix".into()))?;
     let mut documents = BTreeMap::new();
@@ -55,7 +56,7 @@ pub(super) fn artifacts(
             .ok_or_else(|| InstallError::Invalid(format!("this version has no {name} image")))?;
         images.insert(
             name,
-            json!({"repository": image.repository(),
+            json!({"repository": published.image_repository(image),
             "tag": published.release(), "digest": digests.digest(),
             "platforms": digests.platforms()}),
         );
@@ -63,7 +64,7 @@ pub(super) fn artifacts(
     documents.insert(
         "images.json".to_owned(),
         json!({"schema": 1,
-        "commit": generation.commit(), "registry": IMAGE_REGISTRY,
+        "commit": generation.commit(), "registry": published.image_registry(),
         "runtime_url": "http://appa-runtime.appa.svc.cluster.local:18787",
         "images": images}),
     );
@@ -286,11 +287,14 @@ def main():
         agents = get('pods', args.namespace, 'appa.dev/managed=kagent')
         runtime = get('pods', 'appa', 'app.kubernetes.io/instance=appa-runtime,app.kubernetes.io/name=appa-runtime')
         seen = set()
-        for pod, kind in [(p, p['metadata'].get('labels', {}).get('appa.dev/runtime')) for p in agents] + [(p, 'runtime') for p in runtime]:
+        # Only the release query evidences the runtime; an agent pod names a language.
+        languages = set(images) - {'runtime'}
+        for pod, kind, allowed in ([(p, p['metadata'].get('labels', {}).get('appa.dev/runtime'), languages) for p in agents]
+                                   + [(p, 'runtime', {'runtime'}) for p in runtime]):
             if pod['metadata'].get('deletionTimestamp'):
                 continue
             name = pod['metadata']['name']
-            require(kind in images, 'unselected or unknown runtime on pod ' + name)
+            require(kind in allowed, 'unselected or unknown runtime on pod ' + name)
             require(pod['status'].get('phase') == 'Running' and any(
                 c.get('type') == 'Ready' and c.get('status') == 'True'
                 for c in pod['status'].get('conditions', [])), 'pod is not ready: ' + name)
@@ -367,13 +371,10 @@ mod tests {
                 }
             }
             let values: serde_json::Value = serde_json::from_slice(&files["kagent-values.json"]).unwrap();
-            assert_eq!(
-                values["controller"]["agentImage"]["registry"],
-                "europe-west1-docker.pkg.dev"
-            );
+            assert_eq!(values["controller"]["agentImage"]["registry"], "ghcr.io");
             assert_eq!(
                 values["controller"]["agentImage"]["repository"],
-                "friendly-path-465518-r6/appa-public/appa-kagent-adk"
+                "archestra-ai/appa-kagent-adk"
             );
             assert_eq!(
                 values["controller"]["agentImage"]["tag"],
@@ -688,6 +689,16 @@ else:
             let mut fixture = Fixture::new();
             fixture.evidence["runtime"]["items"] = json!([]);
             fixture.fails(PODS, "no verified ready pods for: runtime");
+            // A pod in the agent namespace labelled `runtime` is no evidence
+            // of the release runtime.
+            let mut fixture = Fixture::new();
+            let runtime = fixture.evidence["runtime"]["items"][0].take();
+            fixture.evidence["runtime"]["items"] = json!([]);
+            fixture.evidence["agents"]["items"]
+                .as_array_mut()
+                .unwrap()
+                .push(runtime);
+            assert_eq!(fixture.run(PODS).status.code(), Some(1));
             let mut fixture = Fixture::new();
             fixture.evidence["agents"]["items"][0]["status"]["conditions"][0]["status"] = json!("False");
             fixture.fails(PODS, "pod is not ready");

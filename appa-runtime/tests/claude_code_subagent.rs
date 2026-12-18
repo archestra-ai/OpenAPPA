@@ -1,12 +1,14 @@
-mod common;
-use common::{claude_event, claude_hook, offers, repo_root};
+use crate::common;
+use common::{claude_event, claude_hook, including_session_tool_rules, offers, repo_root};
 
 use std::path::Path;
 
 use appa_runtime::api::{AuditEvent, LabelSpelling, OfferId, RemedyArguments, RemedyOutcome, Runtime, TrajectoryId};
 use appa_runtime::config::Config;
 use appa_runtime::hooks;
-use appa_runtime_api::{Actor, AdapterName, HookDecision, HookEvent, LaunchStart, LaunchToken, WireEvent};
+use appa_runtime_api::{
+    Actor, AdapterName, HookDecision, HookEvent, LaunchStart, LaunchToken, OfferedReturn, WireEvent,
+};
 
 /// One recorded Claude Code session: the hook bodies it delivered, in
 /// order, scrubbed of local paths.
@@ -122,33 +124,48 @@ fn re_fired(mut stop: serde_json::Value) -> serde_json::Value {
     stop
 }
 
-/// The shipped root with `policy_extra` spliced in after the deployment
-/// table, plus deterministic `Bash` and `Read` tools under the canonical
+/// The shipped root with `policy_extra` and `externals_extra` merged in as TOML,
+/// plus deterministic `Bash` and `Read` tools under the canonical
 /// names the served adapter maps, in place of the battery's model-backed
 /// rules. These tests exercise trajectory binding; `bash_delta` is what the
 /// recorded Bash output carries.
 fn deployment(policy_extra: &str, externals_extra: &str, bash_delta: &str) -> Runtime {
     let example = std::fs::read_to_string(repo_root().join("marketplace/plugins/claude-code/default.appa.toml"))
         .expect("the shipped example is readable");
-    let (policy, externals) = example
-        .split_once("[externals]")
-        .expect("the example carries an [externals] table");
-    let deployment = "[policy.deployment]\ncontext_control = true\n";
-    let (before_deployment, after_deployment) = policy
-        .split_once(deployment)
-        .expect("the example carries the context-controlling deployment");
+    let mut root: toml::Table = toml::from_str(&example).expect("the shipped example parses");
+    assert_eq!(
+        root["policy"]["deployment"]["context_control"],
+        toml::Value::Boolean(true),
+        "the example carries the context-controlling deployment"
+    );
     let tools = format!(
         "[[policy.tool]]\nname = \"host/claude-code/Read\"\ndelta = {{}}\n\
          [[policy.tool]]\nname = \"host/claude-code/Bash\"\n{bash_delta}\n"
     );
-    let text = format!(
-        "{before_deployment}{deployment}{policy_extra}\n{tools}{after_deployment}[externals]{externals}\n{externals_extra}"
-    );
+    for extra in [tools.as_str(), policy_extra, externals_extra] {
+        merge(&mut root, toml::from_str(extra).expect("the test's TOML parses"));
+    }
+    let text = toml::to_string(&root).expect("the deployment serializes");
     let dir = tempfile::tempdir().expect("a temp dir is creatable");
     let path = dir.path().join("appa.toml");
-    std::fs::write(&path, text).expect("the deployment writes");
+    std::fs::write(&path, including_session_tool_rules(dir.path(), &text)).expect("the deployment writes");
     let config = Config::load(&path).expect("the deployment loads");
     Runtime::open(config, dir.path().join("appa.db"), None).expect("the deployment opens")
+}
+
+/// Merges `extra` into `into`: tables merge key by key and arrays of tables append, so the
+/// shipped rules keep their order and precede the test's. Nothing shipped is overwritten.
+fn merge(into: &mut toml::Table, extra: toml::Table) {
+    for (key, value) in extra {
+        match (into.get_mut(&key), value) {
+            (Some(toml::Value::Table(into)), toml::Value::Table(extra)) => merge(into, extra),
+            (Some(toml::Value::Array(into)), toml::Value::Array(extra)) => into.extend(extra),
+            (Some(shipped), value) => panic!("the test would overwrite {key} = {shipped} with {value}"),
+            (None, value) => {
+                into.insert(key, value);
+            }
+        }
+    }
 }
 
 /// One recorded hook through the served dispatcher, as `appa hook` carries it.
@@ -185,7 +202,9 @@ async fn replay(runtime: &Runtime, events: &[serde_json::Value]) {
         let name = event["hook_event_name"].as_str().expect("each event names its hook");
         if is_parent_spawn(event) {
             match hooks::handle(runtime, parsed(event)).await {
-                HookDecision::DenyCall { .. } => declare_spawn(runtime, event, None, as_spoken()).await,
+                HookDecision::DenyCall { .. } => {
+                    declare_spawn(runtime, event, OfferedReturn::AsSpoken, as_spoken()).await
+                }
                 HookDecision::AllowCall { spawn: Some(_) } => continue,
                 other => panic!("the recorded spawn answered {other:?}"),
             }
@@ -229,10 +248,17 @@ fn is_parent_spawn(event: &serde_json::Value) -> bool {
 }
 
 /// The bare declaration: the return crosses as spoken, floored at the parent's current label.
+fn sanitized(sanitizer: &str) -> OfferedReturn {
+    OfferedReturn::Sanitized {
+        sanitizer: sanitizer.to_string(),
+    }
+}
+
 fn as_spoken() -> RemedyArguments {
     RemedyArguments {
         label: Some(LabelSpelling::default()),
         return_schema: None,
+        no_return: false,
     }
 }
 
@@ -243,6 +269,7 @@ fn floored_at(trust: &str) -> RemedyArguments {
             audience: None,
         }),
         return_schema: None,
+        no_return: false,
     }
 }
 
@@ -257,13 +284,14 @@ fn attested_at(audience: Option<&str>) -> RemedyArguments {
             "properties": { "status": { "type": "string", "enum": ["posted", "failed"] } },
             "required": ["status"],
         })),
+        no_return: false,
     }
 }
 
 /// Propose the recorded spawn: blocked on the return menu, the parent declares the
 /// return through `route` (none: as spoken) with `arguments`. The re-proposed spawn
 /// then releases, as `replay` asserts.
-async fn declare_spawn(runtime: &Runtime, spawn: &serde_json::Value, route: Option<&str>, arguments: RemedyArguments) {
+async fn declare_spawn(runtime: &Runtime, spawn: &serde_json::Value, route: OfferedReturn, arguments: RemedyArguments) {
     let HookEvent::ToolCall { actor, .. } = parsed(spawn) else {
         panic!("the spawn is a tool call");
     };
@@ -273,12 +301,7 @@ async fn declare_spawn(runtime: &Runtime, spawn: &serde_json::Value, route: Opti
     };
     let offer = offers
         .iter()
-        .find(|offer| {
-            offer.returns.as_ref().map(|offered| match offered {
-                appa_runtime_api::OfferedReturn::AsSpoken => None,
-                appa_runtime_api::OfferedReturn::Sanitized { sanitizer } => Some(sanitizer.as_str()),
-            }) == Some(route)
-        })
+        .find(|offer| offer.returns.as_ref() == Some(&route))
         .expect("the menu offers the requested return route");
     let declared = runtime
         .execute_remedy_with(&actor, OfferId(offer.id.clone()), arguments)
@@ -473,33 +496,25 @@ async fn delegation_guidance_leads_to_a_floor_that_admits_the_private_read_befor
     replay(&incompatible, &events[..1]).await;
     let (status, answer) = call(&incompatible, &as_root(read.clone())).await;
     assert_eq!(status, 200);
-    let guidance = answer["hookSpecificOutput"]["permissionDecisionReason"]
-        .as_str()
-        .expect("the root's narrowing block carries delegation guidance");
-    assert!(
-        guidance.contains("choose a floor and sanitizer whose combined route permits every narrowing"),
-        "{guidance}"
-    );
-    assert!(
-        guidance.contains("Returning nothing controls what crosses back; it does not relax what the child may"),
-        "{guidance}"
+    assert_eq!(
+        answer["hookSpecificOutput"]["permissionDecision"], "deny",
+        "the root's read is held for its narrowing: {answer}"
     );
 
-    let HookDecision::DenyCall { feedback, .. } = hooks::handle(&incompatible, parsed(&spawn)).await else {
+    let HookDecision::DenyCall {
+        offers: declarations, ..
+    } = hooks::handle(&incompatible, parsed(&spawn)).await
+    else {
         panic!("the spawn asks for its return declaration");
     };
     assert!(
-        feedback.contains(
-            "`attest-schema` unbinds trust by raising the return's trust; it does not widen or unbind audience"
-        ),
-        "{feedback}"
-    );
-    assert!(
-        feedback.contains("label: {audience: [\"<audience-entry>\"]}"),
-        "the attestation route asks for its bound audience dimension: {feedback}"
+        declarations
+            .iter()
+            .any(|offer| offer.returns == Some(sanitized("attest-schema"))),
+        "the spawn offers the attestation route: {declarations:?}"
     );
 
-    declare_spawn(&incompatible, &spawn, Some("attest-schema"), attested_at(None)).await;
+    declare_spawn(&incompatible, &spawn, sanitized("attest-schema"), attested_at(None)).await;
     replay(&incompatible, &events[1..start]).await;
     let (status, answer) = call(&incompatible, &events[start]).await;
     assert_eq!(status, 200);
@@ -521,7 +536,13 @@ async fn delegation_guidance_leads_to_a_floor_that_admits_the_private_read_befor
 
     let compatible = make_runtime();
     replay(&compatible, &events[..1]).await;
-    declare_spawn(&compatible, &spawn, Some("attest-schema"), attested_at(Some("self"))).await;
+    declare_spawn(
+        &compatible,
+        &spawn,
+        sanitized("attest-schema"),
+        attested_at(Some("self")),
+    )
+    .await;
     replay(&compatible, &events[1..start]).await;
     let (status, answer) = call(&compatible, &events[start]).await;
     assert_eq!(status, 200);
@@ -576,32 +597,32 @@ async fn a_parent_that_declared_a_suspicious_floor_takes_the_narrowing_return_at
     declare_spawn(
         &runtime,
         &hook(&events, "PreToolUse", Some("Agent"), false),
-        None,
+        OfferedReturn::AsSpoken,
         floored_at("suspicious"),
     )
     .await;
     replay(&runtime, &events[..=ack]).await;
 
-    let read = hook(&events, "PreToolUse", Some("Bash"), true);
-    let (status, answer) = call(&runtime, &read).await;
-    assert_eq!(status, 200);
-    assert_eq!(answer["hookSpecificOutput"]["permissionDecision"], "deny", "{answer}");
-    let reason = answer["hookSpecificOutput"]["permissionDecisionReason"]
-        .as_str()
-        .expect("the block names its offers");
-    let offer = offers(reason)
-        .pop()
-        .expect("the suspicious read is offered for acceptance");
-    let acting_child = Actor {
-        root: root.clone(),
-        child: Some(child.clone()),
-    };
-    let accepted = runtime.execute_remedy(&acting_child, offer).await;
-    assert!(
-        matches!(accepted, RemedyOutcome::Authorized { .. }),
-        "the subagent accepts the narrowing: {accepted:?} (offered by: {reason})"
-    );
-    replay(&runtime, &[read, hook(&events, "PostToolUse", Some("Bash"), true)]).await;
+    // The declared floor holds the suspicious read, so the runtime accepts it at the block.
+    replay(
+        &runtime,
+        &[
+            hook(&events, "PreToolUse", Some("Bash"), true),
+            hook(&events, "PostToolUse", Some("Bash"), true),
+        ],
+    )
+    .await;
+    let narrowed = runtime
+        .audit(&root)
+        .expect("the root audits")
+        .into_iter()
+        .filter(|entry| entry.trajectory == child.0)
+        .filter_map(|entry| match entry.event {
+            AuditEvent::Narrowed { initiator, .. } => Some(initiator),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(narrowed, [Some(appa_runtime_api::Initiator::AutoApply)]);
 
     let stop = child_stop(&events);
     let (status, answer) = call(&runtime, &stop).await;
@@ -640,7 +661,7 @@ permits = { audience = { from = ["internal"], to = ["public"] } }
     declare_spawn(
         &runtime,
         &hook(&events, "PreToolUse", Some("Agent"), false),
-        Some("redactor"),
+        sanitized("redactor"),
         as_spoken(),
     )
     .await;
@@ -827,7 +848,7 @@ permits = { audience = { from = ["internal"], to = ["public"] } }
     declare_spawn(
         &runtime,
         &hook(&events, "PreToolUse", Some("Workflow"), false),
-        Some("redactor"),
+        sanitized("redactor"),
         as_spoken(),
     )
     .await;
@@ -859,6 +880,74 @@ permits = { audience = { from = ["internal"], to = ["public"] } }
     assert_eq!(returns(&runtime, &root), vec![Some("redactor".to_string())]);
 }
 
+fn void() -> RemedyArguments {
+    RemedyArguments {
+        label: None,
+        return_schema: None,
+        no_return: false,
+    }
+}
+
+#[tokio::test]
+async fn a_void_subagent_stops_only_empty_and_nothing_crosses() {
+    let runtime = deployment("", "", "delta = {}");
+    let root = SYNC.root();
+    let events = SYNC.events();
+    let start = index_of(&events, &hook(&events, "SubagentStart", None, true));
+    let stop = index_of(&events, &child_stop(&events));
+    declare_spawn(
+        &runtime,
+        &hook(&events, "PreToolUse", Some("Agent"), false),
+        OfferedReturn::Void,
+        void(),
+    )
+    .await;
+    replay(&runtime, &events[..start]).await;
+    let (_, answer) = call(&runtime, &events[start]).await;
+    assert!(
+        answer["hookSpecificOutput"]["additionalContext"].is_string(),
+        "the start tells the subagent it returns nothing: {answer}"
+    );
+    replay(&runtime, &events[start + 1..stop]).await;
+
+    let mut stop = events[stop].clone();
+    stop["last_assistant_message"] = serde_json::json!("Done.");
+    assert!(matches!(
+        hooks::handle(&runtime, parsed(&stop)).await,
+        HookDecision::Block { .. }
+    ));
+    stop["last_assistant_message"] = serde_json::json!("");
+    let (status, answer) = call(&runtime, &stop).await;
+    assert_eq!(
+        (status, answer),
+        (200, serde_json::json!({})),
+        "the empty stop ends the subagent"
+    );
+    assert!(returns(&runtime, &root).is_empty(), "nothing crossed");
+}
+
+#[tokio::test]
+async fn a_void_workflow_agents_structured_output_is_denied() {
+    let runtime = deployment("", "", "delta = {}");
+    let root = STRUCTURED.root();
+    let events = STRUCTURED.events();
+    let output = structured_output(&events);
+    declare_spawn(
+        &runtime,
+        &hook(&events, "PreToolUse", Some("Workflow"), false),
+        OfferedReturn::Void,
+        void(),
+    )
+    .await;
+    let start = index_of(&events, &hook(&events, "SubagentStart", None, true));
+    replay(&runtime, &events[..start]).await;
+    call(&runtime, &events[start]).await;
+    replay(&runtime, &events[start + 1..output]).await;
+    let (_, answer) = call(&runtime, &events[output]).await;
+    assert_eq!(answer["hookSpecificOutput"]["permissionDecision"], "deny", "{answer}");
+    assert!(returns(&runtime, &root).is_empty(), "nothing crossed");
+}
+
 const LAUNCH: &str = "0b6c1f5e-8f0a-4a57-9d6e-2f7c3e1a9b10";
 const OTHER_LAUNCH: &str = "5d0f7b2a-4c1e-4f3b-8a9d-6e2c1b0a7f34";
 const CLEARED: &str = "9ca30274-2b1e-4c4f-9d0a-1f2e3d4c5b6a";
@@ -881,6 +970,7 @@ async fn launched_start(
         title,
         start,
         launch: None,
+        settings,
     } = parsed(&host)
     else {
         panic!("a session start parses as one");
@@ -895,10 +985,17 @@ async fn launched_start(
             launch: LaunchToken::parse(launch).expect("the token parses"),
             forked_from: forked_from.map(|session| TrajectoryId(format!("cc:{session}"))),
         }),
+        settings,
     };
     let wire = WireEvent::from_event(AdapterName::ClaudeCode, &event).expect("the start translates");
     let wire = serde_json::to_vec(&wire).expect("the start serializes");
-    hooks::answer(runtime, &appa_adapter_claude_code::adapter(), &wire).await
+    hooks::answer(
+        runtime,
+        &appa_adapter_claude_code::adapter(),
+        appa_runtime_api::PrincipalSource::None,
+        &wire,
+    )
+    .await
 }
 
 fn decision(answer: &serde_json::Value) -> &str {
@@ -1050,6 +1147,40 @@ async fn a_launched_fork_starts_from_its_parents_label() {
 }
 
 const THIRD_LAUNCH: &str = "c4e9a1b7-2d3f-4a5b-9c8d-7e6f5a4b3c2d";
+
+/// A launch that resumes another held conversation and then comes back runs its first
+/// family again: a later compact under a new id continues that family, label and all.
+#[tokio::test]
+async fn a_launch_that_resumes_back_runs_its_first_family_again() {
+    let runtime = deployment("", "", "delta = { trust = \"suspicious\" }");
+    let family = ASYNC.root();
+    let events = ASYNC.events();
+    let other = "6e1d2c3b-4a59-4876-9f0e-1d2c3b4a5968";
+    let (status, _) = launched_start(&runtime, other, "startup", OTHER_LAUNCH, None).await;
+    assert_eq!(status, 200);
+    let (status, _) = launched_start(&runtime, ASYNC.session, "startup", LAUNCH, None).await;
+    assert_eq!(status, 200);
+    root_bash(&runtime, &events).await;
+    let narrowed = trust(&runtime, &family);
+
+    let (status, _) = launched_start(&runtime, other, "resume", LAUNCH, None).await;
+    assert_eq!(status, 200);
+    let (status, _) = launched_start(&runtime, ASYNC.session, "resume", LAUNCH, None).await;
+    assert_eq!(status, 200);
+
+    let compacted = cc(CLEARED);
+    let (status, _) = launched_start(&runtime, CLEARED, "compact", LAUNCH, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(family_of(&runtime, &compacted), Some(family.0.clone()));
+    assert_eq!(trust(&runtime, &compacted), narrowed);
+
+    let (status, _) = launched_start(&runtime, other, "resume", LAUNCH, None).await;
+    assert_eq!(status, 200);
+    let recompacted = cc("8f7e6d5c-4b3a-4291-8e7f-6d5c4b3a2918");
+    let (status, _) = launched_start(&runtime, &recompacted.0[3..], "compact", LAUNCH, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(family_of(&runtime, &recompacted), Some(cc(other).0));
+}
 
 /// A subagent's stop whose return APPA cannot check is held, and the stop that carries the
 /// withheld return ends it.

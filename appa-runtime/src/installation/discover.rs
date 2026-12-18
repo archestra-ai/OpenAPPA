@@ -28,9 +28,9 @@ pub(crate) fn servers(host: Host, cwd: &Path) -> BTreeSet<Namespace> {
             });
             claude_code_servers(config.as_deref(), &project_root(cwd))
         }
-        // kagent and embedding hosts keep their own inventories. amppa does not
+        // kagent and embedding hosts keep their own inventories. Source plugins do not
         // participate in marketplace installation or automatic battery discovery.
-        Host::Kagent | Host::Amp | Host::Embedded => BTreeSet::new(),
+        Host::Kagent | Host::Amp | Host::OpenCode | Host::Embedded => BTreeSet::new(),
     }
 }
 
@@ -151,7 +151,7 @@ pub(crate) fn detected(host: Host, available: &[(PackageName, Battery)], search:
                 .map(|(name, _)| name.clone())
                 .collect()
         }
-        Host::Kagent | Host::Amp | Host::Embedded => Vec::new(),
+        Host::Kagent | Host::Amp | Host::OpenCode | Host::Embedded => Vec::new(),
     }
 }
 
@@ -211,7 +211,7 @@ pub(crate) fn coverage(
     servers: &BTreeSet<Namespace>,
     batteries: &[(PackageName, Battery)],
     included: &BTreeSet<String>,
-    bindings: &crate::config::ServerBindings,
+    bindings: &crate::config::aliases::NamespaceBindings,
 ) -> Coverage {
     let bound_to = |namespace: &Namespace| bindings.get(namespace.as_str()).map(Vec::as_slice);
     let bound_to_server = |namespace: &Namespace, server: &Namespace| {
@@ -333,7 +333,8 @@ mod tests {
         (
             PackageName::parse(name).unwrap(),
             Battery {
-                policy: RelativePath::parse("appa.toml").unwrap(),
+                base: RelativePath::parse("appa.toml").unwrap(),
+                targets: appa_package::Targets::Base(appa_package::BatteryTarget::ALL.to_vec()),
                 hosts: vec![Host::ClaudeCode],
                 namespaces: namespaces.iter().map(|text| namespace(text)).collect(),
                 helpers: vec![],
@@ -362,8 +363,8 @@ mod tests {
         names.iter().map(|name| (*name).to_owned()).collect()
     }
 
-    fn bindings(pairs: &[(&str, &str)]) -> crate::config::ServerBindings {
-        let mut bindings = crate::config::ServerBindings::new();
+    fn bindings(pairs: &[(&str, &str)]) -> crate::config::aliases::NamespaceBindings {
+        let mut bindings = crate::config::aliases::NamespaceBindings::new();
         for (namespace, server) in pairs {
             bindings
                 .entry((*namespace).to_owned())
@@ -666,7 +667,13 @@ mod tests {
         );
         assert!(detected(Host::Kagent, &available, &search).is_empty());
         assert!(detected(Host::ClaudeCode, &available, &std::env::join_paths([&other]).unwrap()).is_empty());
-        let relative = bin.strip_prefix(root.path()).unwrap().to_path_buf();
+        // A relative entry that really reaches `bin` from the working directory:
+        // only the refusal of relative entries keeps `gh` from being detected.
+        let cwd = std::env::current_dir().unwrap();
+        let relative: PathBuf = std::iter::repeat_n(Path::new(".."), cwd.components().count() - 1)
+            .collect::<PathBuf>()
+            .join(bin.strip_prefix("/").unwrap());
+        assert!(relative.is_relative() && relative.join("gh").is_file(), "{relative:?}");
         assert!(
             detected(Host::ClaudeCode, &available, relative.as_os_str()).is_empty(),
             "a relative entry names the working directory, not the machine"
@@ -678,8 +685,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_shipped_github_battery_is_detected_by_gh() {
-        let marketplace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../marketplace");
-        let catalog = Marketplace::read(&marketplace.join("marketplace.toml")).unwrap();
+        let shipped = super::super::tests::shipped_marketplace();
+        let marketplace = shipped.path().join("marketplace");
+        let catalog = super::super::read_catalog(&marketplace).unwrap();
         let available = batteries(&marketplace, &catalog, Host::ClaudeCode).unwrap();
         let root = tempfile::tempdir().unwrap();
         let with_gh = root.path().join("with-gh");

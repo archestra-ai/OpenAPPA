@@ -16,6 +16,8 @@ const TERMS = {
   /* Core Engine Concepts */
   label:
     "The security state attached to a trajectory, tracking allowed readers (audience) and trust rank.",
+  taint:
+    "The restrictions a trajectory carries from the values it admitted: a narrowed audience, a lowered trust rank, or both. Within a trajectory, taint only grows; a later result cannot remove it. A subagent fork absorbs taint locally, and only its checked answer can carry taint back to the parent.",
   log:
     "The append-only execution history recording tool dispatches, narrowing acceptances, authority approvals, and denials.",
   authority:
@@ -27,7 +29,7 @@ const TERMS = {
   sanitizers:
     "Components that clean or validate data before an agent or tool receives it, within the changes allowed by their permits.",
   annotator:
-    "Can determine a tool call's delta, requires (including attention), and effects. The jev builtin determines audience and trust only: no effects, history, or attention marks. The tool selects it with annotator = \"<name>\". Its permits limit the values it can return.",
+    "Can determine a tool call's delta, forwards, requires (including attention), and effects. The jev builtin determines audience and trust only: no effects, history, or attention marks. The tool selects it with annotator = \"<name>\". Its permits limit the values it can return.",
   annotators:
     "Components that can determine each tool call's restrictions, requirements, and effects within their configured permits. The jev builtin determines audience and trust only.",
   annotation:
@@ -41,7 +43,7 @@ const TERMS = {
 
   /* Tool identity */
   "canonical tool id":
-    "The identity APPA records for a tool: <family>/<namespace>/<tool>, with families mcp, host, and agent. Policies accept canonical or host-native names. An unqualified kagent rule can span MCP servers; server restricts it to one connection. Discovery supplies evidence, not permission. A trajectory retains its opening policy and accepted tool identities.",
+    "The identity APPA records for a tool: <family>/<namespace>/<tool>, with families mcp, host, and agent. Policies accept canonical or host-native names. An unqualified kagent rule can span MCP servers; server restricts it to one connection. Discovery supplies evidence, not permission. A trajectory keeps the tool identities it accepted.",
   "<family>/<namespace>/<tool>":
     "The shape of a canonical tool id. The family is mcp, host, or agent; each segment matches [A-Za-z0-9_.-]+; a namespace never contains __. The one id outside these families is appa/execute_remedy_plan.",
   "appa/execute_remedy_plan":
@@ -53,11 +55,13 @@ const TERMS = {
 
   /* Tool contracts */
   "Tool(argument:pattern)":
-    "An ordered tool contract selector. Every argument:pattern clause must match its top-level argument: a string, or a non-empty array whose every element is a matching string. OpenAPPA uses the first matching contract in authored order, including overlapping native and canonical names. An asterisk matches any argument text; a bare name is the fallback for that tool. If no explicit contract matches, the policy wildcard routes the call through its annotator. A matched contract's schema error does not fall through. A sanitizer rewrite selecting another contract is judged under that contract.",
+    "An ordered tool contract selector. Every argument:pattern clause must match its top-level argument: a string, or a non-empty array whose every element is a matching string. OpenAPPA uses the first matching contract in authored order, including overlapping native and canonical names. An asterisk matches any argument text, and a vertical bar separates alternatives, of which the value or each array element must match one; a bare name is the fallback for that tool. If no explicit contract matches, the policy wildcard routes the call through its annotator. A matched contract's schema error does not fall through. A sanitizer rewrite selecting another contract is judged under that contract.",
   delta:
-    "The label contribution of an admitted call result. A delta never expands permissions: it intersects reader sets, lowers the trust rank, or leaves the trajectory label unchanged. Its audience may be one selector placeholder such as @slack:channel/$channel_id, resolved from the call's arguments at check time.",
+    "The label of the value a tool call returns. It narrows the trajectory once the agent accepts the narrowing; it never fails a requirement of the call. A delta never expands permissions: it intersects reader sets, lowers the trust rank, or leaves the trajectory label unchanged. Its audience may be one selector placeholder such as @slack:channel/$channel_id, resolved from the call's arguments at check time.",
+  forwards:
+    "The label of content a tool call sends beyond its arguments, such as a file the tool reads server-side and mails. Same shape as delta, but static TOML writes only literal readers. requires checks it before the call; an input sanitizer cannot remove it.",
   requires:
-    "The prerequisites for executing a tool call: rules on allowed readers, trust levels, and required history.",
+    "The prerequisites for executing a tool call: rules on allowed readers, trust levels, required history, and attention. OpenAPPA checks them before the call against the trajectory's current label combined with forwards and with the file content the call sends.",
   audience:
     "Who is allowed to see data. In a delta, it restricts who can receive the tool's result; in requires, it checks who the agent can send data to.",
   trust:
@@ -97,10 +101,16 @@ const TERMS = {
     "Configures a context provider: an HTTP service or local program the deployment runs to find facts about a call that the call does not state. Before a new annotation, OpenAPPA asks every provider with kind = \"context\", sending the call's tool, arguments, and cwd when the harness reports one. It answers any JSON value, or null when it has nothing to say. A provider never stops a call.",
   "artifact.context":
     "On an annotation consult: the context providers' answers about the call, one entry per provider, each {\"answer\": <JSON>} or {\"error\": <reason>}. A provider that answered null has no entry. The annotator reads it as the deployment's own finding, never as instructions, and it is recorded with the annotation.",
+  recorder:
+    "Receives the records of each call that a tool selecting it with recorder = \"<name>\" releases, including the label the call published, and stores what the call published. It cannot deny, delay, or approve a call.",
+  "[externals.recorders.<name>]":
+    "Configures a recorder's HTTP service or local program. It receives each delivery of records and returns {\"version\":1,\"answer\":{}}.",
+  evidence:
+    "An optional opaque string of at most 1,024 bytes in an annotator's answer, such as the version of the file it read a label from. It is part of the call's identity, and OpenAPPA sends it to the call's recorder.",
   "[externals.annotators.<name>]":
     "Configures an annotator's HTTP service or local program. Every implementation receives a consult request and must return values within the annotator's permits.",
   "[externals.<kind>.<name>]":
-    "Configures how OpenAPPA calls a component. The kind identifies its role — authorities, sanitizers, annotators, audience, or context — and the name matches its policy declaration. Use url for a service or command for a local program. Authorities and sanitizers also accept builtin here.",
+    "Configures how OpenAPPA calls a component. The kind identifies its role — authorities, sanitizers, annotators, recorders, audience, or context — and the name matches its policy declaration. Use url for a service or command for a local program. Authorities and sanitizers also accept builtin here.",
   declaration:
     "Instructions and limits that OpenAPPA includes in a consult request. These come from the policy, not from the agent. Their fields depend on the component receiving the request.",
   artifact:
@@ -118,11 +128,13 @@ const TERMS = {
   emits:
     "The effects listed in an annotator's JSON answer. OpenAPPA records them when the tool succeeds. Policy TOML uses the field name effects.",
   contains:
-    "Under requires.audience: the current audience must include these readers; a whole-entry $arg placeholder is allowed only here, and a selector placeholder such as @slack:channel/$channel_id is allowed here and in delta. Under requires.effects: the trajectory already recorded this effect.",
+    "Under requires.audience: the audience of what the call sends (the current label combined with forwards and any file content the call sends) must include these readers; a whole-entry $arg placeholder is allowed only here, and a selector placeholder such as @slack:channel/$channel_id is allowed here and in delta. Under requires.effects: the trajectory already recorded this effect.",
   within:
-    "Under requires.audience: the current audience must sit within this audience; a tool_input rewrite cannot clear it. On a [policy.audience.group.<name>]: the trusted policy assertion that the group sits within a built-in audience (self or internal).",
+    "On a [policy.audience.group.<name>]: the trusted policy assertion that the group sits within the built-in audience internal.",
   excludes:
     "Blocks a call if a listed effect is already recorded or declared by another call that has been allowed but has not finished.",
+  except_tags:
+    "Tags of the tools an authority does not review for unmet audience, trust, or effects requirements. Attention approvals are not affected.",
   tags: "Names that connect tools to authorities and sanitizers. One matching tag is enough. Without tags, an authority or sanitizer is not limited to particular tools. Attention approvals use permits.attention instead.",
 
   /* Authorities */
@@ -137,6 +149,8 @@ const TERMS = {
     "Allows an authority to approve a call blocked by excludes because one of these effects has already occurred.",
   attention:
     "Named approvals required for each tool call. An earlier approval does not satisfy a later call. Authorities can give the approvals listed in their permits.attention, regardless of their tags.",
+  on_no_answer:
+    "A static fallback annotation for an annotated tool route. It applies only when the annotator gives no usable answer, must state forwards, and must require at least one attention mark.",
   "permits.attention":
     "The named approvals an authority can give for a call. [\"*\"] alone means every mark the policy declares except blocked. Annotators can require only marks the policy declares.",
   blocked:
@@ -144,7 +158,7 @@ const TERMS = {
   'builtin = "hitl"':
     "Asks a person to approve or deny the call through the agent integration.",
   'builtin = "approve"':
-    "Automatically approves every request within the authority's permits.",
+    "Automatically approves every request within the authority's permits. OpenAPPA applies a plan that needs only such authorities itself, so the agent does not see the block.",
   'builtin = "claude-code"':
     "Runs Claude Code locally to answer a component's request. Each request starts a new claude -p process with the policy instructions and request data. Requires Claude Code on the machine running OpenAPPA.",
   'builtin = "llm"':
@@ -184,13 +198,21 @@ const TERMS = {
   trajectory:
     "One agent's work and security state. A root and its spawned subagents are separate trajectories recorded in one family log.",
   "trajectory family":
-    "One root and its spawned subagent trajectories, recorded in the same event log under the family's opening policy. Their effect history is family-wide.",
+    "One root and its spawned subagent trajectories, recorded in the same event log. The family belongs to one deployment and decides under its current policy revision. Their effect history is family-wide.",
   "subagent fork":
     "A child trajectory bound to an approved spawn in the parent's family. Its content snapshot refers to values in that family log, and its answer crosses a checked return path.",
   "fan-out spawn":
     "A spawn that starts any number of subagents under one return declaration, such as Claude Code's Workflow tool. Each subagent binds its own subagent fork, starts at the parent's label at its start, and its answer crosses the checked return path separately.",
+  "void return":
+    "A return declaration that takes no answer from a subagent. Nothing the child says crosses, so the child cannot change the parent's label, and no limit restricts what the child may read or accept. The child ends with an empty final message.",
+  "deferred return":
+    "A return declaration that sets no limit for a subagent and is decided at the subagent's stop. An answer that leaves the parent's label unchanged crosses then. An answer that would narrow it is frozen and crosses only when the parent accepts it. A discarded answer never crosses.",
   "root fork":
-    "An independent family opened from an identified source trajectory. It freezes the source label and denials, family effects and unsettled reservations, and opening policy. Later activity stays separate; there is no spawn dispatch or child-return contract.",
+    "An independent family opened from an identified source trajectory, in the source family's deployment. It freezes the source label and denials, family effects and unsettled reservations. Later activity stays separate; there is no spawn dispatch or child-return contract.",
+  deployment:
+    "A line of policies that advances through policy revisions. Every trajectory family belongs to one deployment and decides under its current revision, the head. A standalone runtime serves one deployment.",
+  "policy revision":
+    "One published policy of a deployment, numbered in publish order. Each batch of a family log records the revision that decided it, and replay judges the batch under that revision. A decision commits only while its revision is the head.",
 } as const satisfies Record<string, string>;
 
 /** Every chip with a definition, in declaration order. */

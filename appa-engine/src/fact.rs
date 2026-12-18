@@ -7,26 +7,47 @@ use crate::candidate::{DerivedCandidate, SanitizerLineage};
 use crate::check::{Gap, Narrowing};
 use crate::execute::AuthorityReview;
 use crate::label::{Label, ReaderId};
-use crate::names::{AuthorityName, SanitizerName};
+use crate::names::{AuthorityName, SanitizerName, TagName};
 use crate::plan::PlanId;
-use crate::profile::{DeploymentProfile, OpenVector, PolicyDialectVersion, PolicyFileKey, PolicyIdentityV1};
+use crate::profile::{DeploymentName, DeploymentProfile, PolicyFileKey, PolicyRevision};
 use crate::value::{
-    CanonicalDigest, ChildReturnId, DispatchId, LabeledValue, Provenance, RawResultDigest, ToolName, TrajectoryId,
-    ValueId,
+    BodyAt, CanonicalDigest, ChildReturnId, DispatchId, LabeledValue, Provenance, RawResultDigest, ToolName,
+    TrajectoryId, ValueId,
 };
 
 /// How a child bound at fork may return: the policy the parent declared when it approved the
-/// spawn, recorded immutably on the fork. `floor` is the lowest label the parent accepts from
-/// the child — inside the child, no remedy accepts a narrowing below it, and a return that
-/// stands below it is refused at the child's stop. `sanitizer` names the derivation every return
-/// crosses through; the dimension it raises is the one the floor does not bind, so the child may
-/// descend freely there. The submission path is **derived from this binding**, never selected by
-/// the child, so no engine client can route a return through a sanitizer the fork did not
-/// declare — that would be a trust-laundering selector.
+/// spawn, recorded immutably on the fork. `Void` takes no return: nothing the child says crosses,
+/// so the parent's label never changes through this child, and no floor bounds the child. A
+/// `Crossing` return admits one value under its floor and sanitizer. The submission path is
+/// **derived from this binding**, never selected by the child, so no engine client can route a
+/// return through a sanitizer the fork did not declare — that would be a trust-laundering
+/// selector. A `Deferred` return declares no floor: the parent decides when the child stops, and a
+/// value that would narrow it is frozen until the parent accepts or discards it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReturnPolicy {
+pub enum ReturnPolicy {
+    Void,
+    Crossing(CrossingReturn),
+    Deferred,
+}
+
+/// A return that crosses. `floor` is the lowest label the parent accepts from the child — inside
+/// the child, no remedy accepts a narrowing below it, and a return that stands below it is
+/// refused at the child's stop. `sanitizer` names the derivation every return crosses through;
+/// the dimension it raises is the one the floor does not bind, so the child may descend freely
+/// there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CrossingReturn {
     pub floor: Label,
     pub sanitizer: Option<ReturnSanitizer>,
+}
+
+/// The return a marked spawn's plan declares, compared step against record: the bare floor, a
+/// floor behind the named sanitizer, or no return.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReturnRoute {
+    Raw,
+    Sanitized(SanitizerName),
+    Void,
 }
 
 /// The derivation a fork's returns cross through: the reserved `attest-schema` sanitizer over
@@ -54,9 +75,32 @@ impl ReturnSanitizer {
 }
 
 impl ReturnPolicy {
-    /// The sanitizer name a plan step declares for this policy, compared step against record.
-    pub fn sanitizer_name(&self) -> Option<SanitizerName> {
-        self.sanitizer.as_ref().map(ReturnSanitizer::name)
+    /// The route a plan step declares for this policy, compared step against record.
+    pub fn route(&self) -> ReturnRoute {
+        match self {
+            ReturnPolicy::Void => ReturnRoute::Void,
+            ReturnPolicy::Crossing(crossing) => match &crossing.sanitizer {
+                None => ReturnRoute::Raw,
+                Some(sanitizer) => ReturnRoute::Sanitized(sanitizer.name()),
+            },
+            ReturnPolicy::Deferred => ReturnRoute::Raw,
+        }
+    }
+
+    pub fn crossing(&self) -> Option<&CrossingReturn> {
+        match self {
+            ReturnPolicy::Void | ReturnPolicy::Deferred => None,
+            ReturnPolicy::Crossing(crossing) => Some(crossing),
+        }
+    }
+
+    /// The policy under the trust chain a policy crossing arrives at. A crossing return's floor
+    /// is a requirement, so a rank the arriving chain lacks rises rather than drops.
+    pub(crate) fn cross(&mut self, crossing: &crate::label::TrustCrossing) {
+        match self {
+            ReturnPolicy::Crossing(CrossingReturn { floor, sanitizer: _ }) => floor.cross_floor(crossing),
+            ReturnPolicy::Void | ReturnPolicy::Deferred => {}
+        }
     }
 }
 
@@ -91,7 +135,7 @@ impl EffectKind {
 /// carries: unique and sorted, serialized as exactly that sorted sequence — so
 /// permutation-equivalent declarations converge to one value, engine-produced facts are
 /// byte-identical, and replayed histories agree.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(transparent)]
 pub struct EffectSet(Vec<EffectKind>);
 
@@ -157,6 +201,17 @@ pub struct ForkSnapshot {
 }
 
 impl ForkSnapshot {
+    /// The snapshot under the trust chain a policy crossing arrives at.
+    pub(crate) fn cross(&mut self, crossing: &crate::label::TrustCrossing) {
+        let ForkSnapshot {
+            base,
+            inherited: _,
+            seed,
+        } = self;
+        base.cross_value(crossing);
+        seed.cross_value(crossing);
+    }
+
     /// Freeze a basis: the base plus every contributing source with its label at this
     /// moment. Nested preparations pass their own flattened basis, so a snapshot never has to
     /// walk ancestry to be understood.
@@ -198,9 +253,10 @@ impl ForkSnapshot {
 /// family of its own after that point: nothing either side admits, emits, settles or denies later
 /// reaches the other, so a reservation carried over never settles in the root fork.
 ///
-/// [`crate::transition::EngineView::root_fork_origin`] freezes one from the parent family's
-/// validated view, and the runtime records it on the new root's opening record. A root fork has
-/// no prepared spawn, child start, or return contract; those belong to the same-family
+/// [`crate::engine::Engine::root_fork_origin`] freezes one from the parent family's
+/// validated view, its label expressed in the freezing engine's trust chain, and the runtime
+/// records it on the new root's opening record. A root fork has no prepared spawn, child start,
+/// or return contract; those belong to the same-family
 /// [`ForkSnapshot`] flow. A replay of the root fork's log never reads the parent family's log, so
 /// it takes the recorded origin as trusted log content and refuses only an origin that forks the
 /// root from itself.
@@ -261,21 +317,97 @@ pub enum ObservedResult {
 /// no" from "no one knows whether the tool ran".
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CloseOutcome {
-    Success { effects: EffectSet },
+    Success {
+        effects: EffectSet,
+    },
     Failure,
-    FailureWithBody { observed: RawResultDigest },
+    FailureWithBody {
+        observed: RawResultDigest,
+    },
     Indeterminate,
+    /// A checkpointed success the host gave up on while its bound sanitizer's derivation was
+    /// never obtained: its effects committed with the checkpoint, and nothing of it crossed.
+    SuccessAbandoned,
 }
 
-/// The fields that open a root trajectory family.
+impl CloseOutcome {
+    /// Does this close release the dispatch's effect reservation? Only an indeterminate close
+    /// keeps it: the call may have executed.
+    pub(crate) fn settles_reservation(&self) -> bool {
+        match self {
+            CloseOutcome::Success { .. }
+            | CloseOutcome::SuccessAbandoned
+            | CloseOutcome::Failure
+            | CloseOutcome::FailureWithBody { .. } => true,
+            CloseOutcome::Indeterminate => false,
+        }
+    }
+}
+
+/// What released a call, pinned on its `DispatchOpened`: the call's resolved delta, forwards and
+/// tags under the policy revision that released it. The outcome reads them with the record's
+/// `proposed_effects`, so a result arriving after a later revision was published is labelled by
+/// the terms that released the call met with what the judging revision declares for it, and
+/// commits the effects the release reserved.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseTerms {
+    /// The call's delta, its placeholders bound to the call's arguments.
+    pub delta: crate::contract::Delta,
+    /// What the call sends beyond its arguments, as the releasing revision declared it: the
+    /// label it publishes keeps it after a reload changes the declaration.
+    #[serde(default, skip_serializing_if = "crate::contract::Delta::is_none")]
+    pub forwards: crate::contract::Delta,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<TagName>,
+}
+
+impl ReleaseTerms {
+    /// The terms of `contract`, bound to the call it releases.
+    pub(crate) fn of(contract: &crate::contract::ToolAnnotation) -> ReleaseTerms {
+        ReleaseTerms {
+            delta: contract.delta.clone(),
+            forwards: contract.forwards.clone(),
+            tags: contract.tags.clone(),
+        }
+    }
+
+    /// These terms under the chain `crossing` arrives at. Both deltas label values, so a rank
+    /// the arriving chain lacks drops to its lowest; audience atoms and tags name no rank.
+    pub(crate) fn cross(&mut self, crossing: &crate::label::TrustCrossing) {
+        let ReleaseTerms {
+            delta,
+            forwards,
+            tags: _,
+        } = self;
+        delta.cross(crossing);
+        forwards.cross(crossing);
+    }
+}
+
+#[cfg(test)]
+impl ReleaseTerms {
+    /// No delta and no tags: the terms a fixture dispatch of a plain tool pins.
+    pub(crate) fn none() -> ReleaseTerms {
+        ReleaseTerms {
+            delta: crate::contract::Delta::NONE,
+            forwards: crate::contract::Delta::NONE,
+            tags: Vec::new(),
+        }
+    }
+}
+
+/// The fields that open a root trajectory family. The family follows the deployment its opening
+/// names and decides at that deployment's head.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrajectoryOpening {
     pub trajectory: TrajectoryId,
-    pub dialect: PolicyDialectVersion,
     pub profile: DeploymentProfile,
-    pub policy_digest: PolicyIdentityV1,
+    /// The file of the revision that opened the family.
     pub policy_file_key: PolicyFileKey,
-    pub open_vectors: Vec<OpenVector>,
+    /// The deployment this family follows.
+    pub deployment: DeploymentName,
+    /// The policy revision that opened the family.
+    pub revision: PolicyRevision,
     /// Set when the root opened as a fork of another family's trajectory. Its label starts
     /// from the deployment's starting label folded with the origin's, and its effects,
     /// unsettled reservations and denials start as the origin's.
@@ -285,6 +417,10 @@ pub struct TrajectoryOpening {
     /// in the family; a root fork carries its parent's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub principal: Option<ReaderId>,
+    /// What the host pinned for the family at this opening. The engine decides nothing on
+    /// them; every trajectory in the family reads them from here.
+    #[serde(default, skip_serializing_if = "appa_runtime_api::SessionSettings::is_default")]
+    pub settings: appa_runtime_api::SessionSettings,
 }
 
 /// One record in the log. New variants are added by the slice that both emits and consumes them
@@ -301,7 +437,6 @@ pub enum Fact {
         trajectory: TrajectoryId,
         dispatch: DispatchId,
         tool: ToolName,
-        declaration: crate::value::ToolDeclarationId,
         arguments: crate::params::CanonicalArguments,
         proposed_label: Label,
         /// The established bound this dispatch's result is received against, snapshotted here
@@ -316,11 +451,19 @@ pub enum Fact {
         /// the registry at replay, which the opening's policy identity already fixes
         /// byte-for-byte.
         annotation: Option<crate::contract::PinnedAnnotation>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        file_basis: Option<crate::value::FileBasis>,
+        /// The held peer message the call reads, where the runtime pinned one.
+        #[serde(
+            default,
+            alias = "file_basis",
+            deserialize_with = "crate::value::recorded_held",
+            skip_serializing_if = "Option::is_none"
+        )]
+        held: Option<crate::value::HeldMessage>,
         #[serde(default, skip_serializing_if = "crate::audience::AudienceEvidence::is_empty")]
         evidence: crate::audience::AudienceEvidence,
         subject: crate::basis::SubjectKey,
+        /// The terms that released the call.
+        terms: ReleaseTerms,
     },
     DispatchSucceeded {
         trajectory: TrajectoryId,
@@ -368,8 +511,9 @@ pub enum Fact {
         dispatch: DispatchId,
         plan: PlanId,
     },
-    /// One sanitizer's derivation of a subject's value; the transition it applied is the
-    /// registry's, recomputed at replay.
+    /// One sanitizer's derivation of a subject's value, with the label the deriving act gave it.
+    /// Replay checks the sanitizer is registered and the derivation continues its predecessor;
+    /// the label is the record's.
     CandidateDerived {
         trajectory: TrajectoryId,
         subject: SubjectKey,
@@ -400,9 +544,8 @@ pub enum Fact {
     /// content is an identity conflict and is refused.
     ///
     /// The proposals are the payload, so the digest the identity binds is derived from them and
-    /// never stored. A refused proposal persists nowhere else — without it the decision would be
-    /// the one record replay cannot check, and a rewritten log could turn a refusal into a
-    /// release with the payload still agreeing.
+    /// never stored. A refused proposal persists nowhere else: a repeat compares against it, and
+    /// each opening names the proposal it released.
     ProposalBatchDecided {
         trajectory: TrajectoryId,
         batch: crate::transition::ProposalBatchId,
@@ -411,6 +554,10 @@ pub enum Fact {
         released: Vec<DispatchId>,
         #[serde(default, skip_serializing_if = "crate::audience::AudienceEvidence::is_empty")]
         evidence: crate::audience::AudienceEvidence,
+        /// The host's call occurrence the batch proposed, where the host named one: which
+        /// occurrence-bound approvals its proposals could spend.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        occurrence: Option<crate::value::CallOccurrence>,
     },
     /// One executable plan of one surfaced block, bound to the identity the model will name to
     /// execute it.
@@ -444,6 +591,9 @@ pub enum Fact {
     OfferAccepted {
         trajectory: TrajectoryId,
         offer: crate::value::OfferId,
+        /// Absent on an acceptance recorded before initiators were.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initiator: Option<appa_runtime_api::Initiator>,
     },
     OfferDenied {
         trajectory: TrajectoryId,
@@ -468,6 +618,17 @@ pub enum Fact {
         basis: crate::basis::PolicyBasis,
         #[serde(default, skip_serializing_if = "crate::audience::AudienceEvidence::is_empty")]
         evidence: crate::audience::AudienceEvidence,
+        /// The call occurrence this approval was made for, where the host applied the
+        /// occurrence's own declaration: only a proposal of that occurrence spends it. `None`
+        /// for every approval the agent made by executing an offer, which any proposal of the
+        /// exact call spends.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        occurrence: Option<crate::value::CallOccurrence>,
+        /// The declaration whose return this approval of a spawn's other gaps carries: spending
+        /// it retires that declaration. `None` for a declaration itself, for an approval that
+        /// carries no return, and for every approval recorded before it was named.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        carries: Option<crate::value::OfferId>,
     },
     CallApprovalConsumed {
         trajectory: TrajectoryId,
@@ -488,6 +649,10 @@ pub enum Fact {
         trajectory: TrajectoryId,
         act: crate::basis::DecidedAct,
         advance: crate::basis::BasisAdvance,
+        /// The policy revision that decided this batch. Every engine writes it; a replay refuses a
+        /// decided batch that carries none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<PolicyRevision>,
     },
     ForkPrepared {
         trajectory: TrajectoryId,
@@ -499,6 +664,26 @@ pub enum Fact {
     ForkOpened {
         trajectory: TrajectoryId,
         fork: crate::value::ForkId,
+    },
+    /// A child under a deferred return stopped with a value that would narrow its parent. The
+    /// value is frozen here and crosses nowhere; the stop ends the child's errand. `trajectory`
+    /// is the child.
+    ReturnDeferred {
+        trajectory: TrajectoryId,
+        id: ChildReturnId,
+        value: LabeledValue,
+    },
+    /// The parent accepted a deferred return: the narrowing it consented to, in the batch that
+    /// crosses the frozen value. `trajectory` is the parent.
+    ReturnAccepted {
+        trajectory: TrajectoryId,
+        id: ChildReturnId,
+        narrowing: crate::check::Narrowing,
+    },
+    /// The parent discarded a deferred return: nothing of it crosses. `trajectory` is the parent.
+    ReturnDiscarded {
+        trajectory: TrajectoryId,
+        id: ChildReturnId,
     },
     Boundary {
         trajectory: TrajectoryId,
@@ -524,6 +709,36 @@ impl Fact {
         }
     }
 
+    /// Every audience evidence this record pins, its provenance's included.
+    pub fn pinned_evidence(&self) -> Option<&crate::audience::AudienceEvidence> {
+        match self {
+            Fact::ValueAdmitted {
+                provenance: Provenance::ProviderRun { evidence, .. },
+                ..
+            } => Some(evidence),
+            other => other.audience_evidence(),
+        }
+    }
+
+    /// Every audience evidence this record pins, its provenance's included.
+    pub fn audience_evidence_mut(&mut self) -> Option<&mut crate::audience::AudienceEvidence> {
+        match self {
+            Fact::DispatchOpened { evidence, .. }
+            | Fact::Ruling { evidence, .. }
+            | Fact::OutputSanitizerBound { evidence, .. }
+            | Fact::CandidateDerived { evidence, .. }
+            | Fact::ChildReturn { evidence, .. }
+            | Fact::ProposalBatchDecided { evidence, .. }
+            | Fact::OfferOpened { evidence, .. }
+            | Fact::CallApproved { evidence, .. }
+            | Fact::ValueAdmitted {
+                provenance: Provenance::ProviderRun { evidence, .. },
+                ..
+            } => Some(evidence),
+            _ => None,
+        }
+    }
+
     /// The label this record folds into a trajectory's own: an admitted value's, or the
     /// parent's as a resume hands it to the child. No other record moves a label.
     pub(crate) fn inflow(&self) -> Option<(&TrajectoryId, &Label)> {
@@ -533,6 +748,64 @@ impl Fact {
                 trajectory,
                 kind: BoundaryKind::Resume { seed },
             } => Some((trajectory, seed)),
+            _ => None,
+        }
+    }
+
+    /// Detach eligible bodies in this fact whose byte length is at least `threshold`.
+    ///
+    /// Only tool-result and provider-run admissions and confined-result candidates detach.
+    /// Child-return crossings, deferred returns, and return candidates stay inline: replay
+    /// compares the crossing, the admission and the deferred value by their text.
+    pub fn detach_bodies(&mut self, seq: u64, fact_index: u32, threshold: usize) {
+        let at = BodyAt { seq, fact: fact_index };
+        let threshold = threshold as u64;
+        match self {
+            Fact::ValueAdmitted {
+                value,
+                provenance: Provenance::ToolResult { .. } | Provenance::ProviderRun { .. },
+                ..
+            } if value.body.len() >= threshold => {
+                value.body.detach(at);
+            }
+            Fact::CandidateDerived {
+                derived: DerivedCandidate::Result { value, .. },
+                ..
+            } if value.body.len() >= threshold => {
+                value.body.detach(at);
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether any [`crate::value::ValueBody`] inside this fact is detached.
+    pub fn has_detached(&self) -> bool {
+        match self {
+            Fact::ValueAdmitted { value, .. }
+            | Fact::ChildReturn { value, .. }
+            | Fact::ReturnDeferred { value, .. } => value.body.is_detached(),
+            Fact::CandidateDerived { derived, .. } => match derived {
+                DerivedCandidate::Result { value, .. } | DerivedCandidate::Return { value, .. } => {
+                    value.body.is_detached()
+                }
+                DerivedCandidate::Call { .. } => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// The detachable [`crate::value::ValueBody`] carried by this fact, if any.
+    pub fn detachable_body(&self) -> Option<&crate::value::ValueBody> {
+        match self {
+            Fact::ValueAdmitted {
+                value,
+                provenance: Provenance::ToolResult { .. } | Provenance::ProviderRun { .. },
+                ..
+            } => Some(&value.body),
+            Fact::CandidateDerived {
+                derived: DerivedCandidate::Result { value, .. },
+                ..
+            } => Some(&value.body),
             _ => None,
         }
     }
@@ -563,8 +836,22 @@ impl Fact {
             | Fact::BasisAdvanced { trajectory, .. }
             | Fact::ForkPrepared { trajectory, .. }
             | Fact::ForkOpened { trajectory, .. }
+            | Fact::ReturnDeferred { trajectory, .. }
+            | Fact::ReturnAccepted { trajectory, .. }
+            | Fact::ReturnDiscarded { trajectory, .. }
             | Fact::Boundary { trajectory, .. } => trajectory,
         }
+    }
+}
+
+/// Detach eligible bodies across one batch's facts at `seq` when their byte length is at least
+/// `threshold`.
+pub fn detach_batch_bodies(facts: &mut [Fact], seq: u64, threshold: usize) {
+    for (index, fact) in facts.iter_mut().enumerate() {
+        let Ok(fact_index) = u32::try_from(index) else {
+            break;
+        };
+        fact.detach_bodies(seq, fact_index, threshold);
     }
 }
 
@@ -603,5 +890,140 @@ mod tests {
         };
         let wire = serde_json::to_string(&fact).expect("a fact serializes");
         assert_eq!(serde_json::from_str::<Fact>(&wire).expect("a fact deserializes"), fact);
+    }
+
+    /// A decision recorded before proposals carried their host's call occurrence decodes as
+    /// naming none and encodes back to the same bytes; one that names it says so.
+    #[test]
+    fn a_batch_decision_names_its_call_occurrence_only_when_it_has_one() {
+        let call = ResolvedCall::new(ToolName::new("wire"), crate::params::test_arguments(&json!({})));
+        let decided = |occurrence: Option<crate::value::CallOccurrence>| Fact::ProposalBatchDecided {
+            trajectory: TrajectoryId::new("t"),
+            batch: crate::transition::ProposalBatchId::new("b1"),
+            proposals: vec![call.clone()],
+            spawn: None,
+            released: Vec::new(),
+            evidence: crate::audience::AudienceEvidence::default(),
+            occurrence,
+        };
+        let legacy = r#"{"ProposalBatchDecided":{"trajectory":"t","batch":"b1","proposals":[{"tool":"wire","arguments":"{}","annotation":null}],"spawn":null,"released":[]}}"#;
+        let decoded = serde_json::from_str::<Fact>(legacy).expect("a legacy decision decodes");
+        assert_eq!(decoded, decided(None));
+        assert_eq!(serde_json::to_string(&decoded).expect("a fact serializes"), legacy);
+
+        let named = decided(Some(crate::value::CallOccurrence::new("toolu-1")));
+        let wire = serde_json::to_value(&named).expect("a fact serializes");
+        assert_eq!(
+            wire.as_object()
+                .and_then(|fact| fact.values().next())
+                .and_then(|fields| fields.get("occurrence")),
+            Some(&json!("toolu-1"))
+        );
+        assert_eq!(
+            serde_json::from_value::<Fact>(wire).expect("a fact deserializes"),
+            named
+        );
+    }
+
+    #[test]
+    fn detach_batch_bodies_detaches_only_large_eligible_bodies() {
+        use crate::candidate::{ConfinedFrom, DerivedCandidate, SanitizerLineage};
+        use crate::label::{Audience, Label, Trust};
+        use crate::value::{BodyAt, ChildReturnId, DispatchId, LabeledValue, Provenance, ValueBody};
+
+        let label = Label::new(Trust::new(1), Audience::public());
+        let call = ResolvedCall::new(ToolName::new("read"), crate::params::test_arguments(&json!({})));
+        let dispatch = DispatchId::new(TrajectoryId::new("t"), call.digest(), 0);
+        let big = "x".repeat(128);
+        let small = "tiny";
+
+        let mut batch = vec![
+            // 0: large tool result -> detaches
+            Fact::ValueAdmitted {
+                trajectory: TrajectoryId::new("t"),
+                value: LabeledValue::new(ValueBody::new(big.clone()), label.clone()),
+                provenance: Provenance::ToolResult {
+                    dispatch: dispatch.clone(),
+                },
+            },
+            // 1: small tool result -> stays inline
+            Fact::ValueAdmitted {
+                trajectory: TrajectoryId::new("t"),
+                value: LabeledValue::new(ValueBody::new(small), label.clone()),
+                provenance: Provenance::ToolResult {
+                    dispatch: dispatch.clone(),
+                },
+            },
+            // 2: large child-return ValueAdmitted -> stays inline (R8)
+            Fact::ValueAdmitted {
+                trajectory: TrajectoryId::new("t"),
+                value: LabeledValue::new(ValueBody::new(big.clone()), label.clone()),
+                provenance: Provenance::ChildReturn {
+                    child: TrajectoryId::new("c"),
+                    id: ChildReturnId::new(TrajectoryId::new("c"), 0),
+                },
+            },
+            // 3: large DerivedCandidate::Result -> detaches
+            Fact::CandidateDerived {
+                trajectory: TrajectoryId::new("t"),
+                subject: SubjectKey::ConfinedResult(dispatch.clone()),
+                sanitizer: SanitizerName::new("redactor"),
+                derived: DerivedCandidate::Result {
+                    dispatch: dispatch.clone(),
+                    source: RawResultDigest::of(big.as_bytes()),
+                    from: ConfinedFrom::Bound,
+                    value: LabeledValue::new(ValueBody::new(big.clone()), label.clone()),
+                    residual: None,
+                },
+                lineage: SanitizerLineage::default(),
+                evidence: Default::default(),
+            },
+            // 4: large DerivedCandidate::Return -> stays inline
+            Fact::CandidateDerived {
+                trajectory: TrajectoryId::new("t"),
+                subject: SubjectKey::Return(ChildReturnId::new(TrajectoryId::new("c"), 0)),
+                sanitizer: SanitizerName::new("redactor"),
+                derived: DerivedCandidate::Return {
+                    source: RawResultDigest::of(big.as_bytes()),
+                    value: LabeledValue::new(ValueBody::new(big.clone()), label.clone()),
+                },
+                lineage: SanitizerLineage::default(),
+                evidence: Default::default(),
+            },
+            // 5: large ChildReturn -> stays inline
+            Fact::ChildReturn {
+                trajectory: TrajectoryId::new("t"),
+                id: ChildReturnId::new(TrajectoryId::new("c"), 0),
+                value: LabeledValue::new(ValueBody::new(big.clone()), label.clone()),
+                derivation: ReturnDerivation::Raw,
+                evidence: Default::default(),
+            },
+            // 6: large ReturnDeferred -> stays inline
+            Fact::ReturnDeferred {
+                trajectory: TrajectoryId::new("c"),
+                id: ChildReturnId::new(TrajectoryId::new("c"), 1),
+                value: LabeledValue::new(ValueBody::new(big), label),
+            },
+        ];
+
+        detach_batch_bodies(&mut batch, 7, 64);
+
+        assert!(batch[0].has_detached());
+        if let Fact::ValueAdmitted { value, .. } = &batch[0] {
+            assert_eq!(value.body.at(), Some(BodyAt { seq: 7, fact: 0 }));
+        }
+        assert!(!batch[1].has_detached(), "below-threshold tool result stays inline");
+        assert!(!batch[2].has_detached(), "child-return admission stays inline");
+        assert!(batch[3].has_detached(), "large DerivedCandidate::Result detaches");
+        if let Fact::CandidateDerived {
+            derived: DerivedCandidate::Result { value, .. },
+            ..
+        } = &batch[3]
+        {
+            assert_eq!(value.body.at(), Some(BodyAt { seq: 7, fact: 3 }));
+        }
+        assert!(!batch[4].has_detached(), "DerivedCandidate::Return stays inline");
+        assert!(!batch[5].has_detached(), "ChildReturn stays inline");
+        assert!(!batch[6].has_detached(), "ReturnDeferred stays inline");
     }
 }

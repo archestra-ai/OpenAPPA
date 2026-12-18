@@ -5,14 +5,17 @@
 pub mod inventory;
 mod launch;
 mod peer;
+mod settings;
 mod wire;
 
 pub use launch::{LaunchStart, LaunchToken, LaunchTokenError, StartKind};
 pub use peer::{PeerAddress, PeerDigest, PeerFrame, PeerValueError, SessionTitle};
+pub use settings::{AutoApply, Initiator, LineVariant, LineVariantError, SessionSettings};
 
 pub use wire::{
-    Accepted, Adapter, AsSpoken, DecisionName, EventName, IdentifiedTool, IdentifyToolFn, NamesChildrenFn,
-    OutcomeStatus, PROTOCOL, SpellFn, WireDecision, WireEvent, WireOffer, WireOutcome, WireReturn, WireReview,
+    Accepted, Adapter, DecisionName, EventName, IdentifiedTool, IdentifyToolFn, NamesChildrenFn, OutcomeStatus,
+    PROTOCOL, PrincipalSource, SpellFn, UnsanitizedReturn, WireDecision, WireEvent, WireOffer, WireOutcome, WireReturn,
+    WireReview,
 };
 
 /// The hosts this runtime serves over the wire, plus the one that is
@@ -28,6 +31,8 @@ pub enum AdapterName {
     ClaudeCode,
     Kagent,
     Amp,
+    #[serde(rename = "opencode")]
+    OpenCode,
     /// A host that embeds the runtime in its own process. There is no
     /// served process and no wire: the host builds every event itself,
     /// identifies each call through the [`Adapter`] it opened the runtime
@@ -38,7 +43,12 @@ pub enum AdapterName {
 
 impl AdapterName {
     /// The adapters a served runtime can be started with.
-    pub const ALL: [AdapterName; 3] = [AdapterName::ClaudeCode, AdapterName::Kagent, AdapterName::Amp];
+    pub const ALL: [AdapterName; 4] = [
+        AdapterName::ClaudeCode,
+        AdapterName::Kagent,
+        AdapterName::Amp,
+        AdapterName::OpenCode,
+    ];
 
     pub fn parse(text: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|host| host.as_str() == text)
@@ -49,6 +59,7 @@ impl AdapterName {
             AdapterName::ClaudeCode => "claude-code",
             AdapterName::Kagent => "kagent",
             AdapterName::Amp => "amp",
+            AdapterName::OpenCode => "opencode",
             AdapterName::Embedded => "embedded",
         }
     }
@@ -60,6 +71,7 @@ impl AdapterName {
             AdapterName::ClaudeCode => "cc",
             AdapterName::Kagent => "kagent",
             AdapterName::Amp => "amp",
+            AdapterName::OpenCode => "opencode",
             AdapterName::Embedded => "embedded",
         }
     }
@@ -73,7 +85,7 @@ impl AdapterName {
     /// host has its own surface to show a review on.
     pub fn review_channel(self) -> ReviewChannel {
         match self {
-            AdapterName::ClaudeCode | AdapterName::Amp => ReviewChannel::Runtime,
+            AdapterName::ClaudeCode | AdapterName::Amp | AdapterName::OpenCode => ReviewChannel::Runtime,
             AdapterName::Kagent | AdapterName::Embedded => ReviewChannel::Host,
         }
     }
@@ -106,7 +118,7 @@ impl std::str::FromStr for AdapterName {
         AdapterName::ALL
             .into_iter()
             .find(|name| name.as_str() == text)
-            .ok_or_else(|| format!("{text} is not an adapter; one of: claude-code, kagent, amp"))
+            .ok_or_else(|| format!("{text} is not an adapter; one of: claude-code, kagent, amp, opencode"))
     }
 }
 
@@ -386,13 +398,15 @@ pub enum ToolOutcome {
     Indeterminate,
 }
 
-/// The tool output body, where available. `Unavailable` records a
-/// success whose body the runtime refused to carry (for example, over
-/// the byte cap — the cap is the runtime's to apply, so the adapter
-/// carries the body it saw).
+/// The tool output body, where available. `TooLarge` records a success
+/// whose body was over a byte cap, with the cap when the side that applied
+/// it knows it (the cap is the runtime's to apply, so an adapter carries the
+/// body it saw). `Unavailable` records a success the harness reported
+/// without a body.
 #[derive(Debug, Clone, PartialEq)]
 pub enum OutcomeBody {
     Available(String),
+    TooLarge { limit_bytes: Option<usize> },
     Unavailable,
 }
 
@@ -421,8 +435,29 @@ pub enum SpawnRef {
 /// member fork of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SpawnKind {
-    Single,
+    Single(SpawnNaming),
     FanOut,
+}
+
+/// How a single spawn's child names the spawn when it starts.
+///
+/// `Unnamed`: the child may name no spawn ([`SpawnRef::InFlight`]), so it binds as the
+/// family's one single spawn in flight, and the spawn is released only while no other waits
+/// for its child. `Named`: the host has the child present the [`SpawnBinding`] the spawn's
+/// release handed out, so several such spawns wait for their children at once. A named
+/// spawn carries a host call id.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpawnNaming {
+    #[default]
+    Unnamed,
+    Named,
+}
+
+impl SpawnNaming {
+    pub fn is_unnamed(&self) -> bool {
+        *self == SpawnNaming::Unnamed
+    }
 }
 
 /// The host's opaque identity for one user prompt. A fan-out spawn's
@@ -453,6 +488,66 @@ pub enum Ruling {
 pub struct Review {
     pub offer: String,
     pub text: String,
+    /// The authority this review asks. `None` when unknown: a decision stored before this
+    /// field, or a `text` that joins the reviews of several authorities.
+    pub authority: Option<String>,
+    /// The policy author's hint for that authority.
+    pub hint: Option<String>,
+    /// What approving accepts, one item per coverage bullet in `text`. `None` when unknown,
+    /// under the same two conditions as `authority`: show `text` instead. `Some(vec![])`
+    /// means approving accepts nothing else.
+    pub scope: Option<Vec<ReviewScopeItem>>,
+}
+
+/// One thing approving a review accepts. Identifiers are exact and unescaped; `text` is the
+/// bullet the review prints for this item, safe to display as it stands.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReviewScopeItem {
+    Attention {
+        mark: String,
+        text: String,
+    },
+    Requirement {
+        requirement: ReviewRequirement,
+        text: String,
+    },
+}
+
+impl ReviewScopeItem {
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Attention { text, .. } | Self::Requirement { text, .. } => text,
+        }
+    }
+}
+
+/// A gap other than attention that the ruling would cover.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ReviewRequirement {
+    Trust { required: String },
+    PublicAudience,
+    Audience { readers: Vec<String> },
+    Effect { excludes: String },
+    Prior { contains: String },
+}
+
+/// What a stop (a turn end or a child's end) does with a call still open
+/// at it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenCalls {
+    /// The harness reports no outcome after its stop, as a hook harness
+    /// does: each call still open closes as unreported.
+    Abandon,
+    /// The harness reports every outcome under its call id on the actor's
+    /// next step, as an inference proxy does. `answered` names the calls
+    /// whose results the stopping step carried. An open call with a call id
+    /// outside `answered` is still running, so the stop is held; any other
+    /// open call closes as unreported.
+    Hold {
+        answered: std::collections::BTreeSet<String>,
+    },
 }
 
 /// One hook event in the runtime's vocabulary. The adapter maps each
@@ -474,6 +569,9 @@ pub enum HookEvent {
         start: Option<StartKind>,
         /// The protected launch this start belongs to, when a launcher started the host.
         launch: Option<LaunchStart>,
+        /// What the family pins if this start opens it. A family already open keeps its own,
+        /// and refuses a start naming a line variant other than the one it pinned.
+        settings: SessionSettings,
     },
     Prompt {
         actor: Actor,
@@ -486,15 +584,25 @@ pub enum HookEvent {
         /// The title the host shows for this session.
         title: Option<SessionTitle>,
     },
-    /// The actor finished a turn. Nothing it released is still running,
-    /// so a dispatch still open names a call the harness never ran.
-    TurnEnd { actor: Actor },
+    /// The actor finished a turn. Under [`OpenCalls::Abandon`] a dispatch
+    /// still open names a call the harness never ran, except an identified
+    /// spawn whose subagent is still running: a background subagent works
+    /// past its parent's turn.
+    TurnEnd { actor: Actor, open_calls: OpenCalls },
+    /// A child finished without output. Close a no-return child permanently;
+    /// retain a child with a crossing return contract for subsequent turns.
+    ChildTurnEnd {
+        root: TrajectoryId,
+        child: TrajectoryId,
+        open_calls: OpenCalls,
+    },
     ToolCall {
         actor: Actor,
         call: ProposedCall,
         /// The host's opaque identity for this call occurrence. A host
         /// that supplies one can have several ordinary calls open at once.
         call_id: Option<String>,
+        /// The children this call starts; for a single spawn, also how its child names it.
         spawn: Option<SpawnKind>,
         /// The host prompt this call serves. On a child's call it is set
         /// only for a fan-out spawn's child, and names that spawn's prompt.
@@ -502,6 +610,10 @@ pub enum HookEvent {
         /// A ruling the harness already obtained for the offer this
         /// control call quotes; `None` on every ordinary call.
         ruling: Option<Ruling>,
+        /// The return this single spawn declares for its subagent. A blocked spawn applies it
+        /// through its block's declaration plan and is proposed again in the same hook. Any
+        /// other call that carries one is refused.
+        declares: Option<DeclaredReturn>,
     },
     /// Continue an already released spawn after native approval, without a new proposal.
     SpawnResume {
@@ -527,6 +639,7 @@ pub enum HookEvent {
         root: TrajectoryId,
         child: TrajectoryId,
         value: Option<String>,
+        open_calls: OpenCalls,
     },
     /// A child's return that does not end it: the value crosses exactly as
     /// a stop's would, and the child keeps running.
@@ -543,6 +656,211 @@ pub enum HookEvent {
         child: Option<TrajectoryId>,
         value: Option<String>,
     },
+}
+
+/// Which operational fault a [`HookDecision::Refuse`] names: a closed
+/// class a host can route on without reading `detail`. The serde name is
+/// its one spelling, on the wire and in telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefusalClass {
+    Storage,
+    UntrustedLog,
+    PolicyUnavailable,
+    /// The deployment published a later revision while this event was being decided.
+    /// Nothing was committed; the same event decides at the head when the host retries it.
+    PolicyMoved,
+    /// The trajectory family was opened before live policy revisions, and no policy of this
+    /// runtime decides it. A retry is refused again: the host opens a new family.
+    LegacyFamily,
+    InventoryRefused,
+    EngineInvariant,
+    Contended,
+    /// Another start of the same launch was deciding its family; this start read and wrote
+    /// nothing. The same start succeeds once posted again after that start is done.
+    LaunchDeciding,
+    ResolutionDiverged,
+    AnnotationRefused,
+    UndeclaredTool,
+    UndeclaredSpawn,
+    PeerMessage,
+    Principal,
+    OutstandingCall,
+    CallIdReused,
+    TrajectoryEnded,
+    Trajectory,
+    Dispatch,
+    Remedy,
+    /// No prepared fork opens this child: the spawn never took.
+    SpawnNotTaken,
+    Spawn,
+}
+
+/// Why a call was refused, as a host branches on it: one kind of [`Outcomes`], as the wire
+/// spells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    /// The event, the log or the deployment is at fault, or the call breaks its contract.
+    Integrity,
+    /// No remedy lifts the block: the reserved `blocked` mark, or a gap no plan clears.
+    HardBlock,
+    /// A fact the check reads was not obtained: an Annotator or an audience
+    /// source gave no answer. No plan is offered.
+    MissingFact,
+    /// A remedy the agent acts on itself: declaring a spawn's return, withholding or
+    /// sanitizing a result, or calling another tool first. Never applied on its own.
+    AgentChoice,
+    /// A gap an authority's ruling may clear.
+    WaivableGap,
+    /// The call narrows the trajectory, and the agent may accept the narrowing.
+    Consent,
+}
+
+impl Outcome {
+    pub(crate) fn remedy(self) -> Option<Remedy> {
+        match self {
+            Outcome::AgentChoice => Some(Remedy::AgentChoice),
+            Outcome::WaivableGap => Some(Remedy::WaivableGap),
+            Outcome::Consent => Some(Remedy::Consent),
+            Outcome::Integrity | Outcome::HardBlock | Outcome::MissingFact => None,
+        }
+    }
+}
+
+/// What a step of an offered remedy asks, ordered from the most to the least the agent
+/// must do itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Remedy {
+    AgentChoice,
+    WaivableGap,
+    Consent,
+}
+
+impl From<Remedy> for Outcome {
+    fn from(remedy: Remedy) -> Outcome {
+        match remedy {
+            Remedy::AgentChoice => Outcome::AgentChoice,
+            Remedy::WaivableGap => Outcome::WaivableGap,
+            Remedy::Consent => Outcome::Consent,
+        }
+    }
+}
+
+/// What asking again for a fact a refusal misses can do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetryHint {
+    /// The call's own arguments must change before the fact can be obtained.
+    Revise,
+    /// The fault may be transient: the same call proposed later may obtain it.
+    Later,
+    /// An operator must repair the deployment before the fact can be obtained.
+    AfterRepair,
+}
+
+/// Why one refusal stands. An integrity fault, a hard block and a missing fact are each
+/// the whole answer; a block its offers can lift is [`Remediable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcomes {
+    Integrity,
+    HardBlock,
+    MissingFact(RetryHint),
+    Remediable(Remediable),
+}
+
+impl Outcomes {
+    pub fn deciding(&self) -> Outcome {
+        match self {
+            Outcomes::Integrity => Outcome::Integrity,
+            Outcomes::HardBlock => Outcome::HardBlock,
+            Outcomes::MissingFact(_) => Outcome::MissingFact,
+            Outcomes::Remediable(remediable) => remediable.deciding.into(),
+        }
+    }
+
+    /// Every outcome held, the remedies from the most the agent must do itself.
+    pub fn held(&self) -> impl Iterator<Item = Outcome> + '_ {
+        let (alone, remedies) = match self {
+            Outcomes::Remediable(remediable) => (None, Some(remediable.held())),
+            alone => (Some(alone.deciding()), None),
+        };
+        alone
+            .into_iter()
+            .chain(remedies.into_iter().flatten().map(Outcome::from))
+    }
+
+    /// Set exactly when the refusal is a missing fact.
+    pub fn retry(&self) -> Option<RetryHint> {
+        match self {
+            Outcomes::MissingFact(retry) => Some(*retry),
+            Outcomes::Integrity | Outcomes::HardBlock | Outcomes::Remediable(_) => None,
+        }
+    }
+}
+
+/// A block its offers can lift: every remedy kind the offers ask for, and the one the
+/// cheapest offer asks for at most, which decides it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Remediable {
+    deciding: Remedy,
+    agent_choice: bool,
+    waivable_gap: bool,
+    consent: bool,
+}
+
+impl Remediable {
+    /// `deciding` is held whatever `others` names.
+    pub fn new(deciding: Remedy, others: impl IntoIterator<Item = Remedy>) -> Remediable {
+        let mut remediable = Remediable {
+            deciding,
+            agent_choice: false,
+            waivable_gap: false,
+            consent: false,
+        };
+        for remedy in std::iter::once(deciding).chain(others) {
+            *match remedy {
+                Remedy::AgentChoice => &mut remediable.agent_choice,
+                Remedy::WaivableGap => &mut remediable.waivable_gap,
+                Remedy::Consent => &mut remediable.consent,
+            } = true;
+        }
+        remediable
+    }
+
+    /// Every remedy kind held, from the most the agent must do itself.
+    pub fn held(&self) -> impl Iterator<Item = Remedy> {
+        [
+            (Remedy::AgentChoice, self.agent_choice),
+            (Remedy::WaivableGap, self.waivable_gap),
+            (Remedy::Consent, self.consent),
+        ]
+        .into_iter()
+        .filter_map(|(remedy, held)| held.then_some(remedy))
+    }
+}
+
+#[cfg(test)]
+mod outcome_tests {
+    use super::{Outcome, Outcomes, Remediable, Remedy, RetryHint};
+
+    #[test]
+    fn a_remediable_refusal_holds_its_deciding_remedy_and_lists_every_remedy_once() {
+        let remediable = Outcomes::Remediable(Remediable::new(
+            Remedy::Consent,
+            [Remedy::AgentChoice, Remedy::AgentChoice],
+        ));
+        assert_eq!(remediable.deciding(), Outcome::Consent);
+        assert_eq!(
+            remediable.held().collect::<Vec<_>>(),
+            vec![Outcome::AgentChoice, Outcome::Consent]
+        );
+        assert_eq!(remediable.retry(), None);
+
+        let missing = Outcomes::MissingFact(RetryHint::Later);
+        assert_eq!(missing.held().collect::<Vec<_>>(), vec![Outcome::MissingFact]);
+        assert_eq!(missing.retry(), Some(RetryHint::Later));
+    }
 }
 
 /// The runtime's answer to one hook event. The adapter renders each
@@ -566,9 +884,15 @@ pub enum HookDecision {
         /// The offers whose plans consult a human authority, for a
         /// harness that reviews through its own channel.
         review: Vec<Review>,
+        /// Why the call was refused, for a host that branches on it. The
+        /// runtime states it on every denial; `None` only for a decision
+        /// read from a wire that did not.
+        outcomes: Option<Outcomes>,
     },
     Block {
         reason: String,
+        /// Why the value was refused, as on [`HookDecision::DenyCall`].
+        outcomes: Option<Outcomes>,
     },
     /// The runtime's own words in place of the result: a notice that
     /// nothing was admitted, or the narrowing this result would cause
@@ -577,6 +901,8 @@ pub enum HookDecision {
     /// into names its model dispatches spells this text.
     ReplaceOutput {
         output: String,
+        /// Why the result was withheld, when a refusal withheld it.
+        outcomes: Option<Outcomes>,
     },
     /// The value the engine admitted in place of the raw result: a
     /// confined result the check let through, or a sanitizer's
@@ -597,6 +923,10 @@ pub enum HookDecision {
     ChildReturn {
         value: String,
     },
+    /// The child's return is deferred: nothing it said crosses until its parent accepts it,
+    /// and the child's errand is over. The harness ends the child's run and hands the parent
+    /// none of the child's words.
+    DeferReturn,
     /// The event is acknowledged, and `text` goes to the actor it names
     /// as context the harness hands that actor: at a child's start, the
     /// return contract the child works under; with a prompt or a tool's
@@ -605,15 +935,28 @@ pub enum HookDecision {
         text: String,
     },
     /// The runtime judged nothing for this event because of an
-    /// operational fault it names in `detail`: an annotator or store
-    /// that did not answer, a policy that would not load. Fail the one
+    /// operational fault it classes in `class` and names in `detail`: a
+    /// store that did not answer, a policy that would not load. Its
+    /// outcome is [`Outcome::Integrity`]. A call whose Annotator gave no
+    /// answer is a [`HookDecision::DenyCall`] instead, deciding on
+    /// [`Outcome::MissingFact`]. A host routes on `class`, never on `detail`. Fail the one
     /// event closed — the call does not run, the result is not admitted
     /// — and hand the model `detail` as the runtime's words, never as
     /// policy feedback: nothing was decided and no remedy is offered.
     /// The trajectory stays open; a harness ends it only when a
     /// lifecycle event is refused.
     Refuse {
+        class: RefusalClass,
         detail: String,
+        /// Set when the refusal is on a fact not obtained: what sending the hook again can do.
+        retry: Option<RetryHint>,
+    },
+    /// The stop is not taken: the calls `running` names are still running
+    /// under [`OpenCalls::Hold`]. Nothing was recorded and nothing crossed.
+    /// The harness delivers the step's response as it is; the actor's
+    /// next stop after those calls report is judged as usual.
+    Held {
+        running: Vec<String>,
     },
 }
 
@@ -637,12 +980,114 @@ pub struct OfferedInputSanitizer {
 }
 
 /// How a return-declaring plan crosses the child's return: as the child
-/// spoke it, or through the registered sanitizer named (`attest-schema`
-/// attests a schema the declaration supplies).
+/// spoke it, through the registered sanitizer named (`attest-schema`
+/// attests a schema the declaration supplies), or not at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OfferedReturn {
     AsSpoken,
     Sanitized { sanitizer: String },
+    Void,
+}
+
+/// A label as the policy dialect spells a `delta`: a trust rank name and an audience list. An
+/// omitted dimension keeps the declaring trajectory's current value.
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LabelSpelling {
+    pub trust: Option<String>,
+    pub audience: Option<Vec<String>>,
+}
+
+/// The arguments a subagent's return is declared with, as its caller spelled them: the lowest
+/// label the parent accepts from the return, and the schema an attested return matches.
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeclaredArguments {
+    pub label: Option<LabelSpelling>,
+    pub return_schema: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_return: bool,
+}
+
+/// The return a single spawn's proposal declares for its subagent: the arguments its block's
+/// declaration plan takes, or a deferred return. Only a host that itself delivers a
+/// subagent's answer to its parent declares the deferral, and only here, on the spawn's own
+/// call: no control call and no declaration made ahead spells it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "DeclaredReturnRecord", into = "DeclaredReturnRecord")]
+pub enum DeclaredReturn {
+    Arguments(DeclaredArguments),
+    Deferred,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeclaredReturnRecord {
+    label: Option<LabelSpelling>,
+    return_schema: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    no_return: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    deferred: bool,
+}
+
+impl TryFrom<DeclaredReturnRecord> for DeclaredReturn {
+    type Error = &'static str;
+
+    fn try_from(record: DeclaredReturnRecord) -> Result<DeclaredReturn, &'static str> {
+        match record {
+            DeclaredReturnRecord {
+                label: None,
+                return_schema: None,
+                no_return: false,
+                deferred: true,
+            } => Ok(DeclaredReturn::Deferred),
+            DeclaredReturnRecord { deferred: true, .. } => {
+                Err("a deferred return takes no `label`, `return_schema`, or `no_return`")
+            }
+            DeclaredReturnRecord {
+                label,
+                return_schema,
+                no_return: true,
+                deferred: false,
+            } if label.is_some() || return_schema.is_some() => {
+                Err("a no-return declaration takes no `label` and no `return_schema`")
+            }
+            DeclaredReturnRecord {
+                label,
+                return_schema,
+                no_return,
+                deferred: false,
+            } => Ok(DeclaredReturn::Arguments(DeclaredArguments {
+                label,
+                return_schema,
+                no_return,
+            })),
+        }
+    }
+}
+
+impl From<DeclaredReturn> for DeclaredReturnRecord {
+    fn from(declared: DeclaredReturn) -> DeclaredReturnRecord {
+        match declared {
+            DeclaredReturn::Arguments(DeclaredArguments {
+                label,
+                return_schema,
+                no_return,
+            }) => DeclaredReturnRecord {
+                label,
+                return_schema,
+                no_return,
+                deferred: false,
+            },
+            DeclaredReturn::Deferred => DeclaredReturnRecord {
+                label: None,
+                return_schema: None,
+                no_return: false,
+                deferred: true,
+            },
+        }
+    }
 }
 
 /// A refusal at the parse stage, before any event exists. `Unreadable`

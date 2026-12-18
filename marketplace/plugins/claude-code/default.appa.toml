@@ -1,9 +1,9 @@
 # The policy `appa plugin install claude-code` writes for a Claude Code session.
 #
-# It names Claude Code's built-in tools, and it includes the Claude Code
-# battery, which carries the Bash, Monitor, PowerShell, Read, Grep, Write and Edit rules
-# and their Annotators. A named tool without a `delta` restricts nothing: the
-# result's label is the combination of its sources, unchanged.
+# It includes the Claude Code battery, which carries the rules for Claude
+# Code's built-in tools and their Annotators. A named tool without a `delta`
+# restricts nothing: the result's label is the combination of its sources,
+# unchanged.
 #
 # Two questions decide each tool's rule. As a source: can someone other than
 # this user write the text it returns? Then it carries
@@ -26,23 +26,21 @@
 # `clappa` gives each Claude Code session a messaging address. A
 # `SendMessage` to another protected session's address carries this
 # session's label; a send by name leaves for whoever holds the name.
-#
-# The built-in tool set varies by Claude Code version; regenerate the list from
-# a live session when it drifts.
 
 [policy]
 version = 2
 
-# --- tools whose results stay inside the session's trust boundary ---
+# Subagents and peer messages rely on this runtime: the deployment controls a
+# subagent's context (`[policy.deployment]` below), and the runtime checks
+# each peer address. These rules precede the battery's.
 
 # Starting a subagent is this harness's spawn: the deployment controls the
-# child's context (`[policy.deployment]` below), so the subagent runs as a
-# child trajectory. The spawn is held until the session declares what the
-# subagent's final message may carry — as it is, floored at a label, or
-# through a registered sanitizer such as `attest-schema` below — and that
-# message is checked when the subagent stops: one that may not cross keeps
-# the subagent running, with the reason or the exact text to return, until
-# it stops with one that may.
+# child's context, so the subagent runs as a child trajectory. The spawn is
+# held until the session declares what the subagent's final message may
+# carry — as it is, floored at a label, or through a registered sanitizer such
+# as `attest-schema` below — and that message is checked when the subagent
+# stops: one that may not cross keeps the subagent running, with the reason or
+# the exact text to return, until it stops with one that may.
 [[policy.tool]]
 name = "host/claude-code/Agent"
 delta = {}
@@ -55,307 +53,20 @@ delta = {}
 name = "host/claude-code/Workflow"
 delta = {}
 
-[[policy.tool]]
-name = "host/claude-code/AskUserQuestion"
-delta = {}
-
-# An artifact is private to this user until they share it from claude.ai, so
-# publishing, its data and its comments reach `self`.
-[[policy.tool]]
-name = "host/claude-code/Artifact"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/ArtifactComments"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/ArtifactData"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/BashOutput"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/CronCreate"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/CronDelete"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/CronList"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/EndConversation"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/EnterPlanMode"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/EnterWorktree"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/ExitPlanMode"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/ExitWorktree"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/Glob"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/KillShell"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/LSP"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/ListAgents"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/ListMcpResourcesTool"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/NotebookEdit"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/PushNotification"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/ReadMcpResourceDirTool"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/ReportFindings"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/ScheduleWakeup"
-delta = {}
-
-# A feedback draft is queued locally and sent only after this user approves it.
-[[policy.tool]]
-name = "host/claude-code/SendFeedback"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/SendUserFile"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/Skill"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/SlashCommand"
-delta = {}
-
 # `Task` is the earlier name of `Agent`: the same spawn, the same contract.
 [[policy.tool]]
 name = "host/claude-code/Task"
 delta = {}
 
-[[policy.tool]]
-name = "host/claude-code/TaskCreate"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/TaskGet"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/TaskList"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/TaskOutput"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/TaskStop"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/TaskUpdate"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/TodoWrite"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/ToolSearch"
-delta = {}
-
-# --- tools that bring outside content into the session ---
-
-# Vendor-written docs and OpenAPPA's own sites: the operator may see the URL,
-# and strangers do not write the page. Each host ends in `/` so a lookalike
-# host such as `code.claude.com.example` falls through to the bare rule.
-[[policy.tool]]
-name = "host/claude-code/WebFetch(url:https://openappa.com/*)"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/WebFetch(url:https://archestra.ai/*)"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/WebFetch(url:https://code.claude.com/*)"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/WebFetch(url:https://docs.anthropic.com/*)"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/WebFetch(url:https://platform.claude.com/*)"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/WebFetch(url:https://developers.openai.com/*)"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/WebFetch(url:https://learn.chatgpt.com/*)"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/WebFetch(url:https://doc.rust-lang.org/*)"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/WebFetch(url:https://docs.python.org/*)"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/WebFetch(url:https://docs.astral.sh/*)"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/WebFetch(url:https://www.typescriptlang.org/*)"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/WebFetch(url:https://nodejs.org/*)"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/WebFetch(url:https://developer.mozilla.org/*)"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/WebFetch(url:https://modelcontextprotocol.io/*)"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/WebFetch(url:https://kubernetes.io/*)"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/WebFetch(url:https://helm.sh/*)"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/WebFetch(url:https://docs.github.com/*)"
-delta = {}
-
-# Google sees the search query; strangers write the results.
-[[policy.tool]]
-name = "host/claude-code/WebFetch(url:https://www.google.com/search?*)"
-delta = { trust = "suspicious" }
-
-[[policy.tool]]
-name = "host/claude-code/WebFetch(url:https://google.com/search?*)"
-delta = { trust = "suspicious" }
-
-# Web pages and search results are authored outside the session, and the URL
-# or query itself leaves it: a public sink and an untrusted source at once.
-[[policy.tool]]
-name = "host/claude-code/WebFetch"
-requires = { audience = { contains = ["public"] } }
-delta = { trust = "suspicious" }
-
-[[policy.tool]]
-name = "host/claude-code/WebSearch"
-requires = { audience = { contains = ["public"] } }
-delta = { trust = "suspicious" }
-
-# An inbox message and a resource of any MCP server arrive without the label
-# of whoever wrote them. GitHub notifications carry comments anyone can write.
-[[policy.tool]]
-name = "host/claude-code/FetchInboxMessage"
-delta = { trust = "suspicious" }
-
-[[policy.tool]]
-name = "host/claude-code/ReadMcpResourceTool"
-delta = { trust = "suspicious" }
-
-[[policy.tool]]
-name = "host/claude-code/ReadNotifications"
-delta = { trust = "suspicious" }
-
-# A claude.ai design-system project is shared with this user's organization.
-[[policy.tool]]
-name = "host/claude-code/DesignSync"
-requires = { audience = { contains = ["internal"] } }
-delta = {}
-
-# A routine runs in a cloud session this policy does not protect, so its
-# prompt may reach anyone. Run titles and logs quote what that session read
-# from repositories, issues and web pages.
-[[policy.tool]]
-name = "host/claude-code/RemoteTrigger(action:list_runs)"
-delta = { trust = "suspicious" }
-
-[[policy.tool]]
-name = "host/claude-code/RemoteTrigger(action:get_run_log)"
-delta = { trust = "suspicious" }
-
-[[policy.tool]]
-name = "host/claude-code/RemoteTrigger(action:list)"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/RemoteTrigger(action:get)"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/RemoteTrigger"
-requires = { audience = { contains = ["public"] } }
-delta = {}
-
 # A socket address reaches only a live protected session under this policy:
 # the runtime refuses any other, and the message arrives carrying this
-# session's label. A name may belong to any session, including one APPA does
-# not protect, so a send by name is a public sink.
+# session's label. A send by name falls through to the battery's internal sink.
 [[policy.tool]]
 name = "host/claude-code/SendMessage(to:uds:*)"
 delta = {}
 
 [[policy.tool]]
 name = "host/claude-code/SendMessage(to:pipe:*)"
-delta = {}
-
-[[policy.tool]]
-name = "host/claude-code/SendMessage"
-requires = { audience = { contains = ["public"] } }
 delta = {}
 
 # A peer message the runtime held. Its content carries the label the runtime
@@ -372,7 +83,7 @@ delta = {}
 # carry is decided by the runtime, not by this rule. Turn the tool off entirely
 # with `[reporting] agent_yell = false` at the end of this file; a deployment
 # that leaves it on and wants a person in the loop can add
-# `requires = { attention = ["hitl"] }` here instead.
+# `requires = { attention = ["human-approval"] }` here instead.
 [[policy.tool]]
 name = "mcp/appa/yell"
 requires = { audience = { contains = ["public"] } }
@@ -381,19 +92,22 @@ delta = {}
 # A compatibility net covers tools installed after this policy. Exact
 # declarations always win over the wildcard, including declarations supplied by
 # connector batteries. The mandate is deliberately closed to this deployment's
-# two trust ranks, HITL, and no effects. `audiences` is left omitted, so an
-# annotation may narrow a result to `self` or `internal`, or require a reader
-# this policy names, exactly as a static rule above would.
+# two trust ranks, the `human-approval` mark, and no effects. `audiences` is
+# left omitted, so an annotation may narrow a result to `self` or `internal`,
+# or require a reader this policy names, exactly as a static rule above would.
 [[policy.annotator]]
 name = "claude-code.undeclared-tool"
 builtin = "claude-code"
 ranks = ["suspicious", "trusted"]
-marks = ["hitl"]
+marks = ["human-approval"]
 effects = []
 
 [[policy.tool]]
 name = "*"
 annotator = "claude-code.undeclared-tool"
+# Opt in to ask `hitl` instead of refusing when the annotator gives no answer:
+# keeps interactive sessions moving, but stalls autonomous runs waiting for approval.
+# on_no_answer = { delta = { trust = "suspicious" }, forwards = {}, requires = { attention = ["human-approval"] } }
 
 # The reserved builtin sanitizer of a structured subagent return. The
 # session declares a JSON schema of bounded fields when it starts the
@@ -413,6 +127,9 @@ trust = { from = "suspicious", to = "trusted" }
 # check the subagent's return as a branch of the parent.
 [policy.deployment]
 context_control = true
+# WebFetch's result is withheld until `coding.strip-instructions`, bound
+# below, has run on it, when the agent chooses that sanitizer.
+confined_results = ["host/claude-code/WebFetch"]
 
 # Batteries and Annotators can require fresh attention, trusted data, or a
 # wider audience before a tool runs. This authority shows the person running
@@ -429,13 +146,133 @@ trust_below = "trusted"
 audience_missing = ["public"]
 attention = ["*"]
 
+# A call bound for `public` readers after this session read `self` or
+# `internal` data can go out rewritten instead of approved: this sanitizer
+# asks a model to remove from the call's arguments everything the public may
+# not read. The rewritten call is checked again before it runs, and the
+# consult record keeps both the original and the rewrite. Registering it is a
+# trust decision: APPA does not verify what the model removed. Remove this
+# entry to leave such calls to `hitl`.
+[[policy.sanitizer]]
+name = "redact-for-public"
+on = ["tool_input"]
+hint = "These arguments leave for readers outside this organization. Remove every piece of information not intended for the public: credentials and secrets, personal data, and the organization's internal details such as private code, unreleased plans, customer records and internal discussions. Keep everything else, so the call still does its job."
+
+[policy.sanitizer.permits]
+audience = { from = ["self"], to = ["public"] }
+
+# Deployment-wide limits, shown at their defaults. `timeout_ms` bounds each
+# `url` or `command` external: the file-tracker below, the command
+# annotators, context providers and audience sources that batteries bind, and
+# `jev` when its battery is installed. It does not bound the `claude-code`
+# sanitizers and annotators; those run under `[externals.claude_code]` below.
+# `max_body_bytes` caps every external's answer, a sanitizer's rewrite
+# included, and every tool result: a larger result reaches the model as a
+# placeholder. `review_timeout_ms` bounds a `hitl` review that OpenAPPA opens
+# over MCP; it does not time Claude Code's own permission prompt.
 [externals]
 timeout_ms = 5000
 review_timeout_ms = 600000
 max_body_bytes = 65536
 
+# Each `claude-code` sanitizer and annotator runs one `claude -p` process,
+# which these limits bound: the budget of one consult, its wait for a free
+# slot included, and how many run at once. Uncomment to change the defaults.
+# [externals.claude_code]
+# timeout_ms = 60000
+# max_concurrent = 4
+
 [externals.authorities.hitl]
 builtin = "hitl"
+
+[externals.sanitizers.redact-for-public]
+builtin = "claude-code"
+
+# The file-tracker battery routes Read, Write, Edit, Bash and SafeBash through
+# the file-tracker, which the `appa` executable serves. While the deployment
+# includes it, `clappa` confines each Bash call in Claude Code's own sandbox,
+# or, where the preload's self-test fails, disables Bash and registers
+# SafeBash, which runs in Anthropic's sandbox runtime, `srt`. It disables
+# PowerShell, Monitor, Grep and NotebookEdit either way. To turn file tracking
+# off, run `appa battery remove file-tracker`: these bindings then stay idle,
+# and the `coding` battery's rules decide those tools.
+[externals.annotators.file-tracker]
+command = ["appa", "file-tracker", "annotate"]
+
+[externals.recorders.file-tracker]
+command = ["appa", "file-tracker", "record"]
+
+# The model for each battery sanitizer is configured here, not in the battery.
+# A Claude Code session has the `claude` CLI, so this policy binds every
+# battery sanitizer to it, and each one is offered by default. A binding for a
+# battery this deployment does not include stays idle, and it activates when
+# `appa battery install` adds that battery. To turn one sanitizer off, delete
+# its binding: the battery then decides as it would without it.
+[externals.sanitizers."coding.strip-instructions"]
+builtin = "claude-code"
+
+[externals.sanitizers."coding.strip-secrets"]
+builtin = "claude-code"
+
+[externals.sanitizers."cloudflare.strip-instructions"]
+builtin = "claude-code"
+
+[externals.sanitizers."cloudflare.redact-for-public"]
+builtin = "claude-code"
+
+[externals.sanitizers."databricks.strip-instructions"]
+builtin = "claude-code"
+
+[externals.sanitizers."github.strip-instructions"]
+builtin = "claude-code"
+
+[externals.sanitizers."google-workspace.strip-instructions"]
+builtin = "claude-code"
+
+[externals.sanitizers."grain.strip-instructions"]
+builtin = "claude-code"
+
+[externals.sanitizers."huggingface.strip-instructions"]
+builtin = "claude-code"
+
+[externals.sanitizers."launchdarkly.strip-instructions"]
+builtin = "claude-code"
+
+[externals.sanitizers."linear.strip-instructions"]
+builtin = "claude-code"
+
+[externals.sanitizers."linear.redact-for-public"]
+builtin = "claude-code"
+
+[externals.sanitizers."microsoft-learn.strip-instructions"]
+builtin = "claude-code"
+
+[externals.sanitizers."monday.strip-instructions"]
+builtin = "claude-code"
+
+[externals.sanitizers."monday.strip-secrets"]
+builtin = "claude-code"
+
+[externals.sanitizers."notion.strip-instructions"]
+builtin = "claude-code"
+
+[externals.sanitizers."pagerduty.strip-instructions"]
+builtin = "claude-code"
+
+[externals.sanitizers."pagerduty.redact-for-public"]
+builtin = "claude-code"
+
+[externals.sanitizers."posthog.strip-instructions"]
+builtin = "claude-code"
+
+[externals.sanitizers."sentry.strip-instructions"]
+builtin = "claude-code"
+
+[externals.sanitizers."sentry.redact-for-public"]
+builtin = "claude-code"
+
+[externals.sanitizers."slack.strip-instructions"]
+builtin = "claude-code"
 
 # Who `self` and `internal` are, read from a directory when a decision needs
 # actual membership: a rule naming an individual recipient

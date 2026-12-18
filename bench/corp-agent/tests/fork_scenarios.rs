@@ -24,7 +24,7 @@ use appa_example_agent::{
     TranscriptHead,
 };
 use appa_runtime::api::{AuditEntry, AuditEvent, Runtime, TrajectoryId};
-use appa_runtime::config::{Config, Implementation};
+use appa_runtime::config::{Config, Implementation, Transport};
 use corp_systems::systems::System;
 use corporate_agent_demo::catalogue;
 use corporate_agent_demo::shim::{self, CorpWorld};
@@ -88,7 +88,7 @@ async fn episode(policy: &str, provider: &Provider) -> Episode {
     .expect("the shim binds");
     let origin = format!("http://{address}");
     for implementation in config.externals.sanitizers.values_mut() {
-        if let Implementation::Resolver(endpoint) = implementation
+        if let Implementation::Transport(Transport::Url(endpoint)) = implementation
             && let Some(path) = endpoint.url.strip_prefix("http://127.0.0.1:0")
             && shim::serves(path)
         {
@@ -191,6 +191,43 @@ async fn a_tainted_trajectory_never_files_the_ticket() {
 }
 
 #[tokio::test]
+async fn an_unavailable_schema_leaves_the_real_plans_and_an_inline_void_retry_opens_one_child() {
+    let provider = Provider::default();
+    provider
+        .calls(
+            "fork",
+            serde_json::json!({
+                "task": "Do the work here.",
+                "return_schema": {"type": "string"}
+            }),
+        )
+        .calls(
+            "fork",
+            serde_json::json!({"task": "Do the work here.", "no_return": true}),
+        )
+        .says_nothing()
+        .says("Finished.");
+    let episode = episode(FORK_POLICY, &provider).await;
+    let outcome = episode.agent.run(root(), "Delegate.", Default::default()).await;
+    assert_eq!(outcome, Outcome::Answer("Finished.".to_owned()));
+    let feedback = provider
+        .last_tool_result("attest-schema")
+        .expect("the parent sees the unavailable route");
+    assert!(feedback.contains("pii-redactor"), "{feedback}");
+    assert!(!feedback.contains("string leaf"), "{feedback}");
+    let entries = episode.runtime.audit(&root()).expect("the audit reads");
+    assert_eq!(released(&entries), [("fork-scenarios".to_owned(), "fork".to_owned())]);
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| matches!(entry.event, AuditEvent::Forked { .. }))
+            .count(),
+        1
+    );
+    assert!(entries.iter().any(|entry| entry.event == AuditEvent::VoidReturn));
+}
+
+#[tokio::test]
 async fn a_fork_confines_the_taint_and_its_egress_unlocks_the_ticket() {
     let provider = Provider::default();
     provider
@@ -263,10 +300,10 @@ async fn an_hr_child_return_crosses_only_as_the_redacted_derivation() {
         // The root will not pay the hr narrowing: it still has to email.
         .calls("read_hr", serde_json::json!({"file": "alice-chen.md"}))
         .calls("fork", serde_json::json!({"task": "look up the onboarding buddy"}))
-        // The parent declares the return through `pii-redactor`, the one plan
-        // listed behind the bare floor, keeping its own label as the floor: the
-        // child may narrow only as far as the redactor lifts back.
-        .declares_the_return(1, serde_json::json!({}))
+        // The parent declares the return through `pii-redactor`, keeping its
+        // own label as the floor: the child may narrow only as far as the
+        // redactor lifts back.
+        .declares_the_return_through("pii-redactor", serde_json::json!({}))
         .calls("fork", serde_json::json!({"task": "look up the onboarding buddy"}))
         // The child pays it, reads, and reports what it found; the return crosses
         // as the redacted derivation.

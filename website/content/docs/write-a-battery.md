@@ -87,17 +87,44 @@ the token under that variable. Thus a step does not tell the person to set
 the credential variable. A blank or multi-line `benefit` or step makes
 the manifest invalid.
 
-Run `bash scripts/appa-marketplace.sh` to generate the catalog entry and
-content digest, then commit `marketplace/marketplace.toml` with the
-package. CI checks that the generated catalog is current.
+Run `cargo test -p appa --locked --test integration -- marketplace::` to validate the
+package with the rest of the marketplace. A version derives its catalog
+entry and content digest from the committed package, so there is no
+catalog file to edit or commit.
 
-`appa.toml` contains the tool contracts. An annotator determines contracts that static rules cannot express. An audience source supplies the members of the provider's collections: the viewer, the full membership, groups, and per-resource readers such as one channel's members. The battery binds it under `[externals.audience.<provider>]` with `command`, `token_env`, and the `selectors` it serves. Contracts in the battery may then name those collections with selector placeholders, such as `@slack:channel/$channel_id`.
+`appa.toml` contains the tool contracts. An annotator determines contracts that static rules cannot express. An audience source supplies the members of the provider's collections: the viewer, the full membership, groups, and per-resource readers such as one channel's members. The battery binds it under `[externals.audience.<provider>]` with `command`, `token_env`, and the `selectors` it serves. A helper that needs several credentials, such as a host and a client secret, lists them: `token_env = ["APPA_PROVIDER_<NAME>_HOST", "APPA_PROVIDER_<NAME>_SECRET"]`. The runtime forwards every listed variable to the helper and no other. Contracts in the battery may then name those collections with selector placeholders, such as `@slack:channel/$channel_id`.
 
 The battery `README.md` must name the server version and list the covered tools. It must also explain each contract, script, test, and known limit.
 
 Declare in the battery's `README.md` what a root config adds around it: the authority its rules require, the `[policy.audience]` mapping onto its source, and the credential variable. [`examples/README.md`](https://github.com/archestra-ai/OpenAPPA/tree/main/examples/README.md) shows the install steps a root follows.
 
 The test suite composes every battery into each host it declares to make sure the shipped batteries work together.
+
+## Declare the deployment targets
+
+A deployment runs one target. `single-user` serves one person with that
+person's own token. `multi-user` serves many people with one shared token,
+such as a GitHub App installation token. List each target the battery
+supports under `[battery.targets]`:
+
+```toml
+[battery.targets.single-user]
+policy = "appa.toml"
+
+[battery.targets.multi-user]
+policy = "appa.toml"
+```
+
+`policy` names the battery's base to load the base alone for that target.
+Leave out a target that the battery does not support. A deployment of that
+target refuses the battery. Leave out
+`multi-user` when the helpers need each person's own token, for example
+because the provider shows each person only what that person can read.
+
+When a target needs other helpers, `policy` names that target's own file,
+such as `multi-user.toml`. That file loads before the base.
+
+A battery without `[battery.targets]` supports both targets.
 
 ## Declare local setup checks
 
@@ -120,7 +147,18 @@ packaged helper, and `required_executables` must then include `python3`. Omit
 `command` to declare executable prerequisites without a provider check. A CLI alternative is optional when its credential is supplied;
 a CLI needed even with a token belongs in `required_executables` too.
 `login_hint` is the one command that signs the person in with every scope
-the helpers need.
+the helpers need. A CLI login is one person's, so a multi-user deployment is
+offered none.
+
+A battery with target policies may give a target its own check, which a
+deployment of that target runs in place of `command`. It follows the same
+rules, and the base's `[battery.readiness]` still declares the requirements:
+
+```toml
+[battery.targets.multi-user]
+policy = "multi-user.toml"
+readiness = ["python3", "check-multi-user.py"]
+```
 
 The readiness helper receives only this battery's declared APPA credential
 variables. It must perform read-only checks, reuse the battery's authentication
@@ -134,7 +172,8 @@ logic, and write one JSON object to stdout:
 `authentication` is `token`, `cli`, or `none`. Reasons are `verified`,
 `missing_configuration`, `missing_credential`, `cli_not_authenticated`,
 `missing_executable`, `invalid_credential`, `insufficient_access`,
-`provider_unavailable`, `check_failed`, or `check_timed_out`.
+`not_an_installation`, `no_repositories`, `provider_unavailable`,
+`check_failed`, or `check_timed_out`.
 Only `ready` may use `verified`, and `ready` must use it.
 
 Do not print credentials, identity information, freeform messages, or provider
@@ -165,10 +204,14 @@ python3 -m unittest discover -s marketplace/batteries/your-server -p 'test_*.py'
 Then check that the battery composes with the shipped ones:
 
 ```sh
-cargo test -p appa --test marketplace
+cargo test -p appa --test integration -- marketplace::
 ```
 
 This test detects invalid battery config and conflicts with other batteries. CI also runs Python tests under `marketplace/batteries/*/test_*.py`.
+
+### Annotator answers
+
+Use [`appa runtime annotate`](/contracts#test-an-annotator) to check each annotator's answers against the real runtime. Write the calls to check as JSON lines. Run them against a root config that includes only your battery. The command asks the annotator through the same consult path as a session, prints one answer per call, and runs no tool. Point the program at a test copy of the provider's API to check answers that depend on provider state.
 
 ### Integration test
 
@@ -198,7 +241,7 @@ name = "mcp/github/get_file_contents"
 annotator = "github.repository-visibility"
 
 [externals.annotators."github.repository-visibility"]
-command = ["python3", "repository-visibility.py"]
+command = ["python3", "repository_visibility.py"]
 token_env = "APPA_PROVIDER_GITHUB_TOKEN"
 
 [externals.audience.github]

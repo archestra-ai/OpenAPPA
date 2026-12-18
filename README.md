@@ -121,8 +121,8 @@ GitHub Actions workflow and a worked example.
 ## Status & Paper
 
 OpenAPPA is a **preview and an RFC**. The model is settled enough to build
-against and deliberately open to argument — config and wire surfaces may break
-without shims.
+against and deliberately open to argument. Config and wire forms are removed
+only after a release that accepts them and warns.
 
 The formal algebra and recovery guarantees are published in:
 - **Paper:** [APPA: Recoverable Information-Flow Control for Real-World LLM Agents](https://arxiv.org/abs/2607.24625)

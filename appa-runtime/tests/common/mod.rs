@@ -4,18 +4,37 @@
 //! them.
 #![allow(dead_code)]
 
+pub mod init_fixture;
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use appa_runtime::api::{OfferId, Runtime};
+use appa_engine::check::Gap;
+use appa_engine::label::DeclaredAudience;
+use appa_runtime::api::{NoRemedy, OfferId, Runtime};
 use appa_runtime::config::Config;
 use appa_runtime::hooks;
 use appa_runtime_api::{
-    Actor, AdapterName, HookDecision, HookEvent, OutcomeBody, ParseRefusal, ProposedCall, ToolOutcome, TrajectoryId,
-    WireDecision, WireEvent,
+    Actor, AdapterName, HookDecision, HookEvent, Outcome, OutcomeBody, ParseRefusal, PrincipalSource, ProposedCall,
+    RetryHint, ToolOutcome, TrajectoryId, WireDecision, WireEvent,
 };
+
+/// The retry hint of a call refused only because a fact its check reads was not obtained,
+/// such as an Annotator's answer: a denial deciding on the missing fact, holding nothing
+/// else, and offering no plan. `None` for any other decision.
+pub fn missing_fact(decision: &HookDecision) -> Option<RetryHint> {
+    match decision {
+        HookDecision::DenyCall {
+            offers,
+            review,
+            outcomes: Some(outcomes),
+            ..
+        } if offers.is_empty() && review.is_empty() && outcomes.held().eq([Outcome::MissingFact]) => outcomes.retry(),
+        _ => None,
+    }
+}
 
 /// The Claude Code hook JSON a suite is written in, as the served runtime
 /// reads it: translated onto the wire by the client-side codec (as `appa
@@ -27,7 +46,7 @@ pub fn claude_event(hook_json: &serde_json::Value) -> Option<HookEvent> {
     let event = (appa_adapter_claude_code::codec().parse)(&body).expect("the Claude Code event parses")?;
     let wire = WireEvent::from_event(AdapterName::ClaudeCode, &event).expect("the event translates");
     let accepted = wire
-        .into_event(&appa_adapter_claude_code::adapter())
+        .into_event(&appa_adapter_claude_code::adapter(), PrincipalSource::None)
         .expect("the wire event maps")
         .expect("a translated event is no ping");
     Some(accepted.event)
@@ -48,7 +67,13 @@ pub async fn claude_hook(runtime: &Runtime, hook_json: &serde_json::Value) -> (u
     };
     let wire = WireEvent::from_event(AdapterName::ClaudeCode, &event).expect("the event translates");
     let wire = serde_json::to_vec(&wire).expect("the wire event serializes");
-    let (status, answer) = hooks::answer(runtime, &appa_adapter_claude_code::adapter(), &wire).await;
+    let (status, answer) = hooks::answer(
+        runtime,
+        &appa_adapter_claude_code::adapter(),
+        PrincipalSource::None,
+        &wire,
+    )
+    .await;
     match serde_json::from_value::<WireDecision>(answer.clone()).map(WireDecision::into_decision) {
         Ok(Ok(decision)) => (status, (codec.render)(&body, &event, &decision)),
         _ => (status, answer),
@@ -200,6 +225,69 @@ pub fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
+/// `root` including the shipped battery's rules for the harness's session tools
+/// only: these suites replace the battery's shell and file rules with
+/// deterministic ones of their own. The battery's Annotator declarations stay, so
+/// the root's bindings of them still load.
+pub fn including_session_tool_rules(dir: &Path, root: &str) -> String {
+    let shipped = std::fs::read_to_string(repo_root().join("marketplace/batteries/claude-code/appa.toml"))
+        .expect("the shipped battery is readable");
+    let shipped: toml::Value = toml::from_str(&shipped).expect("the shipped battery parses");
+    let selected = ["Bash", "Monitor", "PowerShell", "Read", "Grep", "Write", "Edit"];
+    let tools: Vec<toml::Value> = shipped["policy"]["tool"]
+        .as_array()
+        .expect("the battery declares tools")
+        .iter()
+        .filter(|rule| {
+            let name = rule["name"].as_str().expect("every rule is named");
+            let tool = name.split('(').next().expect("split yields a first part");
+            !selected.iter().any(|seven| tool == format!("host/claude-code/{seven}"))
+        })
+        .cloned()
+        .collect();
+    let mut policy = toml::Table::new();
+    policy.insert("version".into(), shipped["policy"]["version"].clone());
+    policy.insert("annotator".into(), shipped["policy"]["annotator"].clone());
+    policy.insert("tool".into(), toml::Value::Array(tools));
+    let battery = dir.join("batteries/claude-code");
+    std::fs::create_dir_all(&battery).expect("the battery directory is created");
+    std::fs::write(
+        battery.join("appa.toml"),
+        toml::to_string(&toml::Table::from_iter([(
+            "policy".to_string(),
+            toml::Value::Table(policy),
+        )]))
+        .unwrap(),
+    )
+    .expect("the battery writes");
+    format!("include = [\"batteries/claude-code/appa.toml\"]\n\n{root}")
+}
+
+/// `policy` with its `appa file-tracker` bindings pointed at the built `appa` and at a
+/// tracker configuration under `dir`, whose store is `dir/file-tracker.json`. The runtime
+/// runs `appa` as its own executable, and a suite's runtime runs inside the test binary.
+pub fn with_a_local_file_tracker(dir: &Path, policy: &str) -> String {
+    let config = dir.join("file-tracker.toml");
+    let store = dir.join("file-tracker.json");
+    std::fs::write(&config, format!("store = {:?}\n", store.display().to_string()))
+        .expect("the tracker configuration writes");
+    let shipped = |verb: &str| format!("[\"appa\", \"file-tracker\", {verb:?}]");
+    let local = |verb: &str| {
+        format!(
+            "[{:?}, \"file-tracker\", {verb:?}, \"--config\", {:?}]",
+            env!("CARGO_BIN_EXE_appa"),
+            config.display().to_string()
+        )
+    };
+    assert!(
+        policy.contains(&shipped("annotate")) && policy.contains(&shipped("record")),
+        "the policy binds the file-tracker"
+    );
+    policy
+        .replace(&shipped("annotate"), &local("annotate"))
+        .replace(&shipped("record"), &local("record"))
+}
+
 /// Every offer a feedback body names, in the order the feedback lists
 /// them. Which end a suite takes is its own assertion: a remedy plan
 /// that stages several offers surfaces one line each.
@@ -220,6 +308,27 @@ pub fn last_offer(feedback: &str) -> OfferId {
         .last()
         .cloned()
         .unwrap_or_else(|| panic!("no offer id in feedback: {feedback}"))
+}
+
+/// The last offer a denial's feedback names that delivers the raw result: the
+/// plain acceptance of a narrowing, or an authority's ruling beside it. A
+/// battery that confines a result also lists its output sanitizers and, for a
+/// tool with effects, withholding after these; a suite with no model to answer
+/// a sanitizer takes the route that needs none.
+pub fn unsanitized_offer_of(decision: &HookDecision) -> OfferId {
+    let HookDecision::DenyCall { feedback, .. } = decision else {
+        panic!("expected a deny carrying feedback, got {decision:?}")
+    };
+    let mut route = "";
+    let mut found = None;
+    for line in feedback.lines() {
+        if line.trim_start().starts_with("- ") {
+            route = line;
+        } else if line.contains("offer_id:") && !route.contains("sanitizer") && !route.contains("withhold") {
+            found = offers(line).pop();
+        }
+    }
+    found.unwrap_or_else(|| panic!("no offer without a sanitizer in feedback: {feedback}"))
 }
 
 /// The last offer a denial's feedback names.
@@ -254,6 +363,7 @@ pub async fn propose(runtime: &Arc<Runtime>, call: ProposedCall) -> HookDecision
             spawn: None,
             prompt: None,
             ruling: None,
+            declares: None,
         },
     )
     .await
@@ -282,7 +392,12 @@ pub async fn ran(runtime: &Arc<Runtime>, call: ProposedCall) {
 /// The runtime over the root config at `config`, its store in `dir`, with the suite's
 /// root session started.
 pub async fn session_runtime(dir: &Path, config: &Path) -> Arc<Runtime> {
-    let runtime = Arc::new(Runtime::open(Config::load(config).unwrap(), dir.join("runtime.db"), None).unwrap());
+    loaded_session_runtime(dir, Config::load(config).unwrap()).await
+}
+
+/// [`session_runtime`] over an already loaded `config`.
+pub async fn loaded_session_runtime(dir: &Path, config: Config) -> Arc<Runtime> {
+    let runtime = Arc::new(Runtime::open(config, dir.join("runtime.db"), None).unwrap());
     assert_eq!(
         hooks::handle(
             &runtime,
@@ -293,6 +408,7 @@ pub async fn session_runtime(dir: &Path, config: &Path) -> Arc<Runtime> {
                 title: None,
                 launch: None,
                 start: None,
+                settings: Default::default(),
             }
         )
         .await,
@@ -323,6 +439,22 @@ pub async fn members_source() -> String {
         }),
     );
     format!("{}/audience", serve(router).await)
+}
+
+/// The cause the runtime recorded for `root`'s latest block with no remedy.
+pub fn no_remedy_cause(runtime: &Runtime, root: &TrajectoryId) -> NoRemedy {
+    runtime
+        .no_remedy_causes(root)
+        .pop()
+        .expect("a block with no remedy records its cause")
+}
+
+/// The gap of a call whose readers do not include `audience`, spelled as a policy lists it.
+pub fn includes(audience: &[&str]) -> Gap {
+    let entries: Vec<String> = audience.iter().map(|entry| entry.to_string()).collect();
+    Gap::Includes {
+        recipients: DeclaredAudience::parse_entries(&entries).expect("the audience parses"),
+    }
 }
 
 pub fn audit_len(runtime: &Runtime) -> usize {
@@ -395,4 +527,24 @@ impl Classifier {
     pub fn prompt(&self) -> String {
         std::fs::read_to_string(&self.prompt).unwrap_or_default()
     }
+}
+
+/// The include line of a deployment without file tracking: the `coding` battery and the
+/// shipped Claude Code battery, whose map binds the `coding` rules to Claude Code's native
+/// shell and file tools, written into `dir`. With the `file-tracker` battery left out, its map
+/// onto those tools binds nothing, so a call to one matches a coding rule first.
+pub fn including_coding_on_native_claude_code_tools(dir: &Path) -> &'static str {
+    for battery in ["coding", "claude-code"] {
+        let target = dir.join("batteries").join(battery);
+        std::fs::create_dir_all(&target).expect("the battery directory is created");
+        std::fs::copy(
+            repo_root()
+                .join("marketplace/batteries")
+                .join(battery)
+                .join("appa.toml"),
+            target.join("appa.toml"),
+        )
+        .expect("the battery file is copied");
+    }
+    "include = [\"batteries/coding/appa.toml\", \"batteries/claude-code/appa.toml\"]\n"
 }

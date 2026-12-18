@@ -16,10 +16,24 @@ The GitHub battery covers the MCP server's default profile, repository, issue, p
 - The viewer's own profile can be read without extra restrictions; team rosters and user search return untrusted profiles that stay with the viewer (`self`).
 - Content read from a public repository is `public`. Content read from a private or Enterprise-internal repository is read by the collection `@github:repo/<owner>/<repo>/collaborators`, which the battery's audience source resolves.
 - A pull request or issue keeps the session's trust only when the context provider shows that every author, commenter, reviewer, editor, and commit author is the repository's owner, member, or collaborator, or an installed GitHub App. An outsider, a list cut short, or a missing answer makes it untrusted, on public and private repositories alike. A listing of issues or pull requests keeps the session's trust only when the context provider repeats it in full and shows that every listed item's author and last editor is the repository's owner, member, or collaborator, or an installed GitHub App; otherwise it is untrusted. Other content of a public repository or a fork is untrusted; other content of a private or internal repository keeps the session's trust.
-- Writes into a public repository accept only trusted public data; writes into a private repository accept trusted data its collaborators may see. An Enterprise-internal repository is read by every enterprise member, which the source cannot list, so writes into it accept only public data unless a root rule maps those members.
+- Writes into a public repository accept only trusted public data; writes into a private repository accept trusted data its collaborators may see. An Enterprise-internal repository is read by every enterprise member, which the source cannot list, so writes into it accept only public data unless a root rule maps those members. A write's result enters the session unchanged, except where it returns stored text: the parent issue that `sub_issue_write` returns gets the label an issue read of it gets, and is untrusted when the context provider has no complete answer for it.
 - Searches, secret scanning, and org-level listings name no single repository and reach public repositories as well as every private one the token sees, so their results are untrusted and stay with the viewer (`self`). A root rule can treat a search of public repositories as public by its query.
 
 The battery does not include optional GitHub tools. Add rules to the root config before enabling Actions, Discussions, Gists, Projects, or security alerts.
+
+## Sanitizers
+
+When the deployment binds a sanitizer below, the battery confines the results of 26 reads that return text other people wrote and of `sub_issue_write`, which returns the parent issue; the target policies tag the same reads. A read that narrows the session then offers, beside the plain narrowing, each sanitizer below that the deployment binds, and the agent chooses. A chosen sanitizer runs a model on the confined result with the sanitizer's `hint`. The model's output enters the session at the label the sanitizer's `permits` declare, and the raw result never reaches the agent.
+
+| Sanitizer | `permits` | Effect |
+|---|---|---|
+| `github.strip-instructions` | `trust`: `suspicious` → `trusted` | Removes every instruction from the result and keeps the data. The read does not lower the session's trust, so it adds no trust gap to a later call that requires `trusted` data. The audience does not change. |
+
+A sanitizer settles one dimension of a narrowing. When a read narrows both trust and audience, the other dimension stays a narrowing, which the agent accepts. A sanitizer never clears a requirement, such as a review mark.
+
+The model for each sanitizer is configured in the deployment, not in the battery. A sanitizer runs only when the root config binds it under `[externals.sanitizers]`: for example `builtin = "llm"` with an `[externals.llm]` profile, `builtin = "claude-code"` where the `claude` CLI is installed, or a `url`. The default config of the Claude Code plugin binds every battery sanitizer to `claude-code`, so in `clappa` sessions it is active once the battery is installed. A sanitizer that the root does not bind is not offered, and the results that only it covers are not confined. The battery then decides as it would without sanitizers.
+
+APPA does not verify what the model removed: binding a sanitizer registers it as trusted. A root rule for a tool takes precedence over the battery's rule, and a root rule without the battery's tag offers no sanitizer. To change a sanitizer's hint, declare a `[[policy.sanitizer]]` with the same name in the root config. The root declaration replaces the battery's whole, so copy its `on`, `tags`, and `permits`.
 
 ## Audience source
 

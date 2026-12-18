@@ -5,14 +5,15 @@
 # name from the python one — the last path segment becomes
 # `golang-adk` — so tag that alias beside appa-kagent-adk.
 # Each FROM and COPY --from pins its base image by digest. The tag beside the digest names the version.
-FROM golang:1.26-bookworm@sha256:9fdc884aacc3bec89b20ffc69f4bb369c78210e3e4f600387b5128b12c199f81 AS build
+FROM golang:1.26-bookworm@sha256:dc40a13b61304647ed7e5d581d246b86413dfc29d63c6d018310feb93cd98fc0 AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/appa-kagent-adk-go ./cmd/appa-kagent-adk-go
 
-FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
+FROM dhi.io/static:20261020-alpine3.23@sha256:c262b6bf548a9adeb9fdc24fc7b845cd52010b8a47d3515abb5dddb4d172184b
+WORKDIR /home/nonroot
 COPY --from=build /out/appa-kagent-adk-go /usr/local/bin/appa-kagent-adk-go
 # The controller sends --host, --port and --filepath; /config is its mount.
 ENTRYPOINT ["/usr/local/bin/appa-kagent-adk-go"]

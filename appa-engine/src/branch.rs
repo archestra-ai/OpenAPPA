@@ -130,15 +130,15 @@ mod tests {
             trajectory: trajectory.clone(),
             dispatch: dispatch.clone(),
             tool: call.tool().clone(),
-            declaration: call.declaration_id(),
             arguments: call.canonical_arguments().clone(),
             proposed_label: Label::top(),
             receiving: Label::top(),
             proposed_effects: EffectSet::default(),
             annotation: None,
-            file_basis: None,
+            held: None,
             subject: crate::basis::fixture_subject(&trajectory),
             evidence: crate::audience::AudienceEvidence::default(),
+            terms: crate::fact::ReleaseTerms::none(),
         });
         log.push(Fact::DispatchClosed {
             trajectory: trajectory.clone(),
@@ -171,10 +171,10 @@ mod tests {
                 trajectory: parent.clone(),
                 fork: fork.clone(),
                 snapshot: projection.view(parent).freeze_basis(),
-                return_policy: ReturnPolicy {
+                return_policy: ReturnPolicy::Crossing(crate::fact::CrossingReturn {
                     floor: Label::bottom(),
                     sanitizer: None,
-                },
+                }),
                 kind: crate::transition::SpawnKind::Single,
             },
             Fact::ForkOpened {
@@ -245,7 +245,9 @@ mod tests {
         assert!(!views.has_ended(&child()));
         assert_eq!(views.returns_by(&child()), 1);
         assert_eq!(
-            views.latest_return(&child()).map(|value| value.body.as_str()),
+            views
+                .latest_return(&child())
+                .map(|value| value.body.text().expect("inline")),
             Some("secret")
         );
     }
@@ -312,15 +314,15 @@ mod tests {
             trajectory: child(),
             dispatch: dispatch.clone(),
             tool: call.tool().clone(),
-            declaration: call.declaration_id(),
             arguments: call.canonical_arguments().clone(),
             proposed_label: Label::top(),
             receiving: Label::top(),
             proposed_effects: EffectSet::new([egress.clone()]).unwrap(),
             annotation: None,
-            file_basis: None,
+            held: None,
             subject: crate::basis::fixture_subject(&child()),
             evidence: crate::audience::AudienceEvidence::default(),
+            terms: crate::fact::ReleaseTerms::none(),
         });
         log.push(Fact::DispatchClosed {
             trajectory: child(),
@@ -435,15 +437,15 @@ mod tests {
             trajectory: child(),
             dispatch: dispatch.clone(),
             tool: call.tool().clone(),
-            declaration: call.declaration_id(),
             arguments: call.canonical_arguments().clone(),
             proposed_label: Label::top(),
             receiving: Label::top(),
             proposed_effects: EffectSet::new([egress.clone()]).unwrap(),
             annotation: None,
-            file_basis: None,
+            held: None,
             subject: crate::basis::fixture_subject(&child()),
             evidence: crate::audience::AudienceEvidence::default(),
+            terms: crate::fact::ReleaseTerms::none(),
         });
         let projection = build(&log);
         let parent_id = parent();

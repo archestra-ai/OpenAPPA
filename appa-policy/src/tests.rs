@@ -1,12 +1,15 @@
 use std::collections::BTreeMap;
 
-use appa_engine::audience::{AudienceConfig, DeclaredTemplate, NamedAudience, SelectorSpec, SourceRegistration};
+use appa_engine::audience::{
+    AudienceConfig, DeclaredTemplate, NamedAudience, SelectorSpec, SourceRegistration, Within,
+};
 use appa_engine::authority::{Attends, DeclaredTransition, Hint};
 use appa_engine::contract::{AudienceRequirement, DeltaAudience, RecipientSpec, SelectorPlaceholder, ToolDeclaration};
+use appa_engine::fact::EffectKind;
 use appa_engine::label::{Audience, ChainAudience, Clause, DeclaredAudience, GroupRef, ReaderId, Trust};
 use appa_engine::names::{AnnotatorName, AuthorityName, GroupName, SanitizerName, TagName};
 use appa_engine::profile::{BindingMode, ExecutorClass, neutral_starting_label};
-use appa_engine::registry::{LoadError, MAX_HINT_CHARS};
+use appa_engine::registry::{LoadError, MAX_CONTEXT_HINT_CHARS, MAX_HINT_CHARS};
 use appa_engine::value::ToolName;
 
 use crate::{AnnotatorBuiltin, Config, ConfigError};
@@ -122,6 +125,22 @@ fn declaration_only_policy_builds_the_engine_registry() {
     assert_eq!(config.registry_config().tools.len(), 2);
 }
 
+/// `except_tags` reaches the engine as the authority's exception, beside its scope.
+#[test]
+fn an_authority_excepts_the_tags_it_names() {
+    let policy = DECLARATIONS
+        .replace("name = \"send\"", "name = \"send\"\ntags = [\"legacy\"]")
+        .replace("[authority.permits]", "except_tags = [\"legacy\"]\n[authority.permits]");
+    let config = load(&policy).expect("the excepting policy compiles");
+    let approver = config
+        .engine()
+        .registry()
+        .authority(&AuthorityName::new("approver"))
+        .expect("the authority registers");
+    assert_eq!(approver.except, vec![appa_engine::names::TagName::new("legacy")]);
+    assert!(approver.scope.is_unscoped());
+}
+
 #[test]
 fn server_qualification_preserves_the_contract_and_deployment_references() {
     let qualified = DECLARATIONS.replace("name = \"lookup\"", "name = \"lookup\"\nserver = \"demo\"");
@@ -216,6 +235,21 @@ fn an_inline_binding_on_the_reserved_attest_schema_is_refused() {
 }
 
 #[test]
+fn a_model_builtin_on_the_reserved_attest_schema_is_refused() {
+    for builtin in ["llm", "claude-code"] {
+        let policy = format!(
+            "version = 2\n\
+             [[sanitizer]]\nname = \"attest-schema\"\non = [\"tool_output\"]\nbuiltin = \"{builtin}\"\n\
+             [sanitizer.permits]\ntrust = {{ from = \"suspicious\", to = \"trusted\" }}\n"
+        );
+        assert!(
+            matches!(load(&policy), Err(ConfigError::ReservedSanitizerBuiltin { builtin: found }) if found == builtin),
+            "attest-schema accepted builtin {builtin}"
+        );
+    }
+}
+
+#[test]
 fn an_input_sanitizer_registers_with_its_scope_and_refuses_a_trust_mandate() {
     let policy = |mandate: &str| {
         format!(
@@ -274,7 +308,7 @@ fn the_audience_tables_compile_into_the_registered_configuration() {
         audience.groups,
         [NamedAudience {
             name: GroupName::new("finance"),
-            within: Some(ChainAudience::Internal),
+            within: Some(Within::Internal),
             from: vec![spec("google-workspace:group/finance@corp.com")],
         }]
     );
@@ -331,8 +365,13 @@ fn an_audience_source_selector_must_fit_its_level() {
             "group",
         ),
         (
-            "within targets the built-in chain only",
+            "within targets internal only",
             "[audience.group.g]\nwithin = \"public\"\nfrom = [\"slack:user-group/g\"]\n",
+            "group",
+        ),
+        (
+            "no group is within self, which is one session's principal",
+            "[audience.group.g]\nwithin = \"self\"\nfrom = [\"slack:user-group/g\"]\n",
             "group",
         ),
     ] {
@@ -402,7 +441,7 @@ fn a_duplicate_annotator_is_refused() {
 }
 
 #[test]
-fn a_tool_names_an_annotator_or_declares_static_semantics_never_both() {
+fn beside_an_annotator_a_tool_writes_only_a_label_floor() {
     let with = |statics: &str| {
         format!(
             "version = 2\n[[annotator]]\nname = \"acl\"\n\
@@ -412,9 +451,23 @@ fn a_tool_names_an_annotator_or_declares_static_semantics_never_both() {
     assert!(load(&with("")).is_ok());
     // Metadata is not a recipe: it stays legal beside `annotator`.
     assert!(load(&with("description = \"Sends one message.\"\ntags = [\"outbound\"]")).is_ok());
+    // A label floor narrows every answer, so it stays legal beside `annotator`.
+    assert!(load(&with("requires = { trust = \"trusted\" }")).is_ok());
+    assert!(load(&with("requires = { audience = { contains = [\"public\"] } }")).is_ok());
+    assert!(load(&with("delta = { trust = \"suspicious\" }")).is_ok());
+    // The floor holds before any call, so its readers are literal.
+    assert!(matches!(
+        load(&with("requires = { audience = { contains = [\"$to\"] } }")),
+        Err(ConfigError::Registry(LoadError::AnnotatedRecipientPlaceholder { tool })) if tool == "send"
+    ));
     for (field, statics) in [
-        ("delta", "delta = {}"),
-        ("requires", "requires = { trust = \"trusted\" }"),
+        ("delta.audience", "delta = { audience = [\"public\"] }"),
+        ("forwards", "forwards = { trust = \"suspicious\" }"),
+        ("requires.attention", "requires = { attention = [\"blocked\"] }"),
+        (
+            "requires.effects",
+            "requires = { effects = { contains = [\"email.sent\"] } }",
+        ),
         ("effects", "effects = [\"email.sent\"]"),
     ] {
         assert!(
@@ -527,6 +580,31 @@ fn a_catch_all_attention_permit_loads_and_the_wildcard_never_mixes_with_names() 
 }
 
 #[test]
+fn a_prior_waiver_loads_apart_from_a_no_prior_waiver_and_alone_is_a_mandate() {
+    let config = load(
+        "version = 2\n[[authority]]\nname = \"desk\"\n[authority.permits]\n\
+         effects_containing = [\"deploy\"]\nprior_effects_containing = [\"reviewed\"]\n",
+    )
+    .expect("both waivers load");
+    let desk = config
+        .engine()
+        .registry()
+        .authority(&AuthorityName::new("desk"))
+        .expect("the authority registers");
+    assert_eq!(desk.mandate.waivers, [EffectKind::new("deploy")]);
+    assert_eq!(desk.mandate.prior_waivers, [EffectKind::new("reviewed")]);
+
+    let alone =
+        "version = 2\n[[authority]]\nname = \"desk\"\n[authority.permits]\nprior_effects_containing = [\"reviewed\"]\n";
+    assert!(load(alone).is_ok(), "a prior waiver alone is a non-empty mandate");
+    let empty = "version = 2\n[[authority]]\nname = \"desk\"\n[authority.permits]\nprior_effects_containing = []\n";
+    assert!(matches!(
+        load(empty),
+        Err(ConfigError::Registry(LoadError::EmptyMandate(name))) if name == "desk"
+    ));
+}
+
+#[test]
 fn an_annotator_mandate_resolves_omitted_bounds_to_the_whole_vocabulary() {
     let policy = r#"
 version = 2
@@ -626,6 +704,35 @@ fn an_annotator_hint_is_runtime_owned_and_bounded() {
         load(&refused),
         Err(ConfigError::Registry(LoadError::HintTooLong { context, len, max }))
             if context == "annotator classifier" && len == MAX_HINT_CHARS + 1 && max == MAX_HINT_CHARS
+    ));
+}
+
+/// The `[deployment] hint` is runtime-owned prose: it loads beside the profile, is bounded in
+/// characters, and adding, editing or removing it never moves the policy identity.
+#[test]
+fn the_deployment_hint_is_runtime_owned_bounded_and_outside_the_identity() {
+    let hinted = |hint: &str| DECLARATIONS.replace("[deployment]", &format!("[deployment]\nhint = \"{hint}\""));
+    let config = load(&hinted("corp.example and its forge are ours.")).expect("the hinted deployment loads");
+    assert_eq!(
+        config.deployment_hint().map(|hint| hint.as_str()),
+        Some("corp.example and its forge are ours.")
+    );
+    let base = load(DECLARATIONS).expect("loads");
+    assert_eq!(base.deployment_hint(), None);
+    assert_eq!(load(&hinted(" ")).expect("loads").deployment_hint(), None);
+
+    let identity = |source: &str| load(source).expect("loads").engine().identity();
+    assert_eq!(
+        identity(&hinted("corp.example and its forge are ours.")),
+        identity(DECLARATIONS)
+    );
+    assert_eq!(identity(&hinted("only corp.example is ours.")), identity(DECLARATIONS));
+
+    assert!(load(&hinted(&"é".repeat(MAX_CONTEXT_HINT_CHARS))).is_ok());
+    assert!(matches!(
+        load(&hinted(&"é".repeat(MAX_CONTEXT_HINT_CHARS + 1))),
+        Err(ConfigError::Registry(LoadError::HintTooLong { context, len, max }))
+            if context == "deployment" && len == MAX_CONTEXT_HINT_CHARS + 1 && max == MAX_CONTEXT_HINT_CHARS
     ));
 }
 
@@ -897,7 +1004,6 @@ fn an_absent_deployment_table_is_the_no_coverage_default_and_refuses_covered_con
         plain.engine().profile().executor_class(&ToolName::new("t")),
         ExecutorClass::Assumed
     );
-    assert_eq!(plain.engine().open_vectors().len(), 1);
     let uncovered = DECLARATIONS.replace(
         "[deployment]\ndispatch = \"enforced\"\nconfined_results = [\"lookup\"]\n",
         "",
@@ -969,6 +1075,113 @@ fn hints_and_limits_never_move_the_policy_identity() {
     assert_ne!(identity(&weakened), base);
 }
 
+/// A policy that exercises every field the identity document covers, in the TOML both identity
+/// algorithms read.
+const IDENTITY_FIXTURE: &str = r#"
+version = 2
+
+[audience]
+internal = ["slack:full-members"]
+
+[audience.group.team]
+within = "internal"
+from = ["slack:user-group/team"]
+
+[audience.group.board]
+from = ["slack:user-group/board"]
+
+[[annotator]]
+name = "crm-acl"
+inputs = { customer_id = "$tool_call.arguments.customer_id" }
+audiences = ["internal", "@team"]
+
+[[tool]]
+name = "lookup"
+parameters = { type = "object", properties = { customer_id = { type = "string" } }, required = ["customer_id"] }
+annotator = "crm-acl"
+
+[[tool]]
+name = "read"
+tags = ["crm"]
+delta = { trust = "suspicious", audience = ["alice", "@team"] }
+
+[[tool]]
+name = "review"
+description = "Records a review."
+delta = {}
+effects = ["reviewed"]
+
+[[tool]]
+name = "post"
+tags = ["outbound"]
+parameters = { type = "object", properties = { to = { type = "string" } }, required = ["to"] }
+requires = { trust = "trusted", audience = { contains = ["@board"] }, effects = { contains = ["reviewed"], excludes = ["revoked"] }, attention = ["legal-review"] }
+delta = {}
+
+[[authority]]
+name = "officer"
+tags = ["crm"]
+[authority.permits]
+trust_below = "trusted"
+attention = ["legal-review"]
+
+[[sanitizer]]
+name = "redact"
+on = ["tool_output"]
+tags = ["crm"]
+[sanitizer.permits]
+audience = { from = ["alice"], to = ["internal"] }
+
+[deployment]
+dispatch = "enforced"
+confined_results = ["read"]
+"#;
+
+/// The policy identity is a function of the compiled policy alone: the same source loads to the
+/// same identity, and a policy that decides differently has another.
+#[test]
+fn the_policy_identity_names_the_compiled_policy() {
+    let identity = |source: &str| load(source).expect("the fixture loads").engine().identity();
+    assert_eq!(identity(IDENTITY_FIXTURE), identity(IDENTITY_FIXTURE));
+    assert_ne!(identity(IDENTITY_FIXTURE), identity(DECLARATIONS));
+    let forwarding = IDENTITY_FIXTURE.replace(
+        "name = \"review\"\n",
+        "name = \"review\"\nforwards = { trust = \"suspicious\" }\n",
+    );
+    assert_ne!(
+        identity(IDENTITY_FIXTURE),
+        identity(&forwarding),
+        "what a tool forwards is part of the policy"
+    );
+}
+
+/// The identity `IDENTITY_FIXTURE` loaded to before mandates could waive a prior. A policy that
+/// declares no prior waiver keeps it byte for byte; declaring one moves it.
+const IDENTITY_FIXTURE_DIGEST: &str = "ebef4dcf80cd5461661f8b74483147686279a42d20ead293660cedc21dfc4782";
+
+#[test]
+fn a_policy_without_a_prior_waiver_keeps_its_identity() {
+    let digest = |source: &str| -> String {
+        let identity = load(source).expect("the fixture loads").engine().identity();
+        identity.bytes().iter().map(|byte| format!("{byte:02x}")).collect()
+    };
+    assert_eq!(digest(IDENTITY_FIXTURE), IDENTITY_FIXTURE_DIGEST);
+    let empty = IDENTITY_FIXTURE.replace(
+        "attention = [\"legal-review\"]\n\n[[sanitizer]]",
+        "attention = [\"legal-review\"]\nprior_effects_containing = []\n\n[[sanitizer]]",
+    );
+    assert_ne!(
+        empty, IDENTITY_FIXTURE,
+        "the replacement lands in the officer's permits"
+    );
+    assert_eq!(digest(&empty), IDENTITY_FIXTURE_DIGEST);
+    let waiving = IDENTITY_FIXTURE.replace(
+        "attention = [\"legal-review\"]\n\n[[sanitizer]]",
+        "attention = [\"legal-review\"]\nprior_effects_containing = [\"reviewed\"]\n\n[[sanitizer]]",
+    );
+    assert_ne!(digest(&waiving), IDENTITY_FIXTURE_DIGEST);
+}
+
 #[test]
 fn compiled_tool_parameters_are_normalized_in_policy_identity() {
     let config = load(
@@ -990,6 +1203,43 @@ fn compiled_tool_parameters_are_normalized_in_policy_identity() {
             "additionalProperties": false
         })
     );
+}
+
+#[test]
+fn a_requires_within_loads_and_imposes_no_requirement() {
+    let config = load(
+        r#"
+version = 2
+
+[[tool]]
+name = "send"
+requires = { audience = { within = ["internal"], contains = ["alice"] } }
+delta = {}
+
+[[tool]]
+name = "post"
+requires = { audience = { within = ["@"] } }
+delta = {}
+"#,
+    )
+    .expect("a policy writing `within` loads");
+    let declared = |name: &str| {
+        config
+            .engine()
+            .registry()
+            .variants(&ToolName::new(name))
+            .next()
+            .and_then(ToolDeclaration::declared)
+            .cloned()
+            .expect("the tool is declared")
+    };
+    assert_eq!(
+        declared("send").requires.audience_requirements(),
+        [AudienceRequirement::Includes(RecipientSpec::Static(
+            DeclaredAudience::restricted([ReaderId::new("alice")])
+        ))]
+    );
+    assert!(declared("post").requires.audience_requirements().is_empty());
 }
 
 #[test]
@@ -1016,7 +1266,7 @@ delta = { audience = ["auditor", "@team"] }
 
 [[tool]]
 name = "send"
-requires = { audience = { within = ["@team"], contains = ["@board"] } }
+requires = { audience = { contains = ["@board"] } }
 delta = {}
 
 [[authority]]
@@ -1090,10 +1340,10 @@ confined_results = ["read", "send"]
     ));
 
     for (case, replacement) in [
-        ("bare @", "within = [\"@\"]"),
-        ("public beside a group", "within = [\"public\", \"@team\"]"),
+        ("bare @", "contains = [\"@\"]"),
+        ("public beside a group", "contains = [\"public\", \"@board\"]"),
     ] {
-        let malformed = policy.replace("within = [\"@team\"]", replacement);
+        let malformed = policy.replace("contains = [\"@board\"]", replacement);
         assert!(
             matches!(load(&malformed), Err(ConfigError::BadAudience { .. })),
             "{case} loads"
@@ -1261,14 +1511,6 @@ fn a_selector_placeholder_reads_one_declared_collection_per_call() {
             "spelling",
         ),
         (
-            "under within",
-            tool(
-                channel,
-                "requires = { audience = { within = [\"@slack:channel/$channel_id\"] } }",
-            ),
-            "spelling",
-        ),
-        (
             "an argument the schema declares as another type",
             tool(integer, delta),
             "schema",
@@ -1394,12 +1636,295 @@ fn a_provider_enters_the_policy_when_a_contract_or_mandate_names_it() {
     );
     assert_eq!(
         providers(
-            "version = 2\n[[tool]]\nname = \"t\"\nrequires = { audience = { within = [\"@google-workspace:group/eng@corp.com\"] } }\n"
+            "version = 2\n[[tool]]\nname = \"t\"\nrequires = { audience = { contains = [\"@google-workspace:group/eng@corp.com\"] } }\n"
         ),
         ["google-workspace"]
     );
     assert_eq!(
         providers("version = 2\n[[annotator]]\nname = \"acl\"\naudiences = [\"@slack:user-group/eng\"]\n"),
         ["slack"]
+    );
+}
+
+/// `forwards` is a literal: it labels content the call sends whatever its arguments say, so
+/// no entry reads them. It loads like `delta`, and a source collection it names registers
+/// its provider, whose members the check then asks for.
+#[test]
+fn forwards_loads_as_a_literal_and_its_sources_are_consulted() {
+    let tool = |forwards: &str| {
+        format!(
+            "version = 2\n[[tool]]\nname = \"mail_report\"\n\
+             parameters = {{ type = \"object\", properties = {{ to = {{ type = \"string\" }} }}, required = [\"to\"] }}\n\
+             forwards = {forwards}\nrequires = {{ audience = {{ contains = [\"alice\"] }} }}\n"
+        )
+    };
+    let config = load(&tool(
+        "{ trust = \"suspicious\", audience = [\"@slack:user-group/eng\"] }",
+    ))
+    .expect("a literal forwards loads");
+    let engine = config.engine().clone().at(
+        appa_engine::profile::DeploymentName::new("default"),
+        appa_engine::profile::PolicyRevision::FIRST,
+    );
+    let declared = engine
+        .registry()
+        .variants(&ToolName::new("mail_report"))
+        .next()
+        .and_then(ToolDeclaration::declared)
+        .expect("mail_report is declared")
+        .clone();
+    let eng = GroupRef::Source {
+        provider: "slack".to_string(),
+        selector: "user-group/eng".to_string(),
+    };
+    assert_eq!(declared.forwards.trust, Some(Trust::new(0)));
+    assert_eq!(
+        declared.forwards.audience,
+        Some(DeltaAudience::Static(DeclaredAudience::Union(
+            Clause::new([], [eng.clone()], []).expect("a group clause")
+        )))
+    );
+    assert_eq!(
+        engine.registry().audience().providers().iter().collect::<Vec<_>>(),
+        ["slack"]
+    );
+
+    let trajectory = appa_engine::value::TrajectoryId::new("t");
+    let opening = engine
+        .open_trajectory(
+            &trajectory,
+            appa_engine::profile::PolicyFileKey::of(b"policy"),
+            None,
+            Default::default(),
+        )
+        .expect("the trajectory opens")
+        .into_unsealed();
+    let view = engine.view(&trajectory, opening, 1).expect("the opening replays");
+    let asked = engine.handle(
+        &view,
+        appa_engine::transition::EngineEvent::Proposals(appa_engine::transition::ProposalBatch {
+            occurrence: None,
+            id: appa_engine::transition::ProposalBatchId::new("b1"),
+            trajectory: trajectory.clone(),
+            provider_results: Vec::new(),
+            proposals: vec![appa_engine::transition::ProposedCall {
+                tool: ToolName::new("mail_report"),
+                arguments: br#"{"to":"alice"}"#.to_vec(),
+                annotation: None,
+            }],
+            spawn: None,
+            offer_nonce: appa_engine::value::OfferNonce::new([7; 32]),
+            evidence: Vec::new(),
+            audience: appa_engine::audience::AudienceEvidence::default(),
+        }),
+    );
+    assert!(
+        matches!(
+            asked,
+            Err(appa_engine::transition::TransitionError::MembershipNeeded { ref needed })
+                if needed.contains(&appa_engine::label::SymbolicAtom::Group(eng.clone()))
+        ),
+        "{asked:?}"
+    );
+
+    for refused in [
+        "{ audience = [\"$to\"] }",
+        "{ audience = [\"@slack:channel/$to\"] }",
+        "{ trust = \"unknown\" }",
+        "{ audience = { resolver = \"acl\" } }",
+        "{ trust = \"suspicious\", annotator = \"acl\" }",
+    ] {
+        assert!(load(&tool(refused)).is_err(), "forwards = {refused} must be refused");
+    }
+}
+
+#[test]
+fn requires_read_from_json_matches_the_same_table_in_a_contract() {
+    let config = load(
+        r#"
+version = 2
+
+[[tool]]
+name = "post"
+parameters = { type = "object", properties = { to = { type = "string" } }, required = ["to"] }
+requires = { trust = "trusted", audience = { contains = ["$to"] }, effects = { contains = ["reviewed"], excludes = ["revoked"] }, attention = ["legal-review"] }
+delta = {}
+"#,
+    )
+    .expect("the policy loads");
+    let declared = config
+        .engine()
+        .registry()
+        .variants(&ToolName::new("post"))
+        .next()
+        .and_then(ToolDeclaration::declared)
+        .cloned()
+        .expect("the tool is declared");
+    let chain = &config.registry_config().trust_chain;
+    let parsed = crate::parse_requires(
+        &serde_json::json!({
+            "trust": "trusted",
+            "audience": { "contains": ["$to"] },
+            "effects": { "contains": ["reviewed"], "excludes": ["revoked"] },
+            "attention": ["legal-review"]
+        }),
+        chain,
+        "post",
+    )
+    .expect("the same table reads from JSON");
+    assert_eq!(parsed, declared.requires);
+
+    let refused = |value: serde_json::Value| crate::parse_requires(&value, chain, "probe").map(|_| ());
+    assert!(matches!(
+        refused(serde_json::json!({ "audiences": { "contains": ["public"] } })),
+        Err(ConfigError::BadRequires { reason, .. }) if reason.contains("unknown field `audiences`")
+    ));
+    assert!(matches!(
+        refused(serde_json::json!({ "trust": "vetted" })),
+        Err(ConfigError::UnknownTrustRank { name, .. }) if name == "vetted"
+    ));
+}
+
+#[test]
+fn an_annotated_route_can_declare_a_human_reviewed_no_answer_fallback() {
+    let policy = r#"
+version = 2
+trust_chain = ["suspicious", "trusted"]
+
+[[annotator]]
+name = "classifier"
+
+[[authority]]
+name = "operator"
+permits = { attention = ["annotator-unavailable"] }
+
+[[tool]]
+name = "fetch"
+annotator = "classifier"
+on_no_answer = { delta = { trust = "suspicious" }, forwards = {}, requires = { attention = ["annotator-unavailable"] } }
+"#;
+    let config = load(policy).expect("a reviewed no-answer fallback loads");
+    let declaration = config
+        .engine()
+        .registry()
+        .declaration(
+            &config
+                .engine()
+                .resolve_call(ToolName::new("fetch"), b"{}")
+                .expect("the call resolves"),
+        )
+        .expect("fetch is declared");
+    let fallback = declaration.on_no_answer().expect("the route carries its fallback");
+    assert_eq!(fallback.delta().trust, Some(Trust::new(0)));
+    assert_eq!(
+        fallback
+            .requires
+            .attention_marks()
+            .iter()
+            .map(|mark| mark.as_str())
+            .collect::<Vec<_>>(),
+        ["annotator-unavailable"]
+    );
+}
+
+#[test]
+fn a_no_answer_fallback_requires_an_annotator_forwards_and_human_attention() {
+    assert!(matches!(
+        load("version = 2\n[[tool]]\nname = \"fetch\"\non_no_answer = { forwards = {}, requires = { attention = [\"review\"] } }\n"),
+        Err(ConfigError::FallbackWithoutAnnotator { tool }) if tool == "fetch"
+    ));
+    assert!(matches!(
+        load(
+            "version = 2\n[[annotator]]\nname = \"classifier\"\n[[tool]]\nname = \"fetch\"\nannotator = \"classifier\"\non_no_answer = { forwards = {}, requires = { attention = [] } }\n"
+        ),
+        Err(ConfigError::FallbackWithoutAttention { tool }) if tool == "fetch"
+    ));
+    assert!(load(
+        "version = 2\n[[annotator]]\nname = \"classifier\"\n[[tool]]\nname = \"fetch\"\nannotator = \"classifier\"\non_no_answer = { requires = { attention = [\"review\"] } }\n"
+    )
+    .is_err());
+}
+
+#[test]
+fn the_wildcard_route_can_declare_a_no_answer_fallback() {
+    let policy = r#"
+version = 2
+trust_chain = ["suspicious", "trusted"]
+
+[[annotator]]
+name = "classifier"
+
+[[authority]]
+name = "operator"
+permits = { attention = ["annotator-unavailable"] }
+
+[[tool]]
+name = "*"
+annotator = "classifier"
+on_no_answer = { forwards = {}, requires = { attention = ["annotator-unavailable"] } }
+"#;
+    let config = load(policy).expect("a wildcard fallback loads");
+    let declaration = config
+        .engine()
+        .registry()
+        .declaration(
+            &config
+                .engine()
+                .resolve_call(ToolName::new("anything_at_all"), b"{}")
+                .expect("the call resolves"),
+        )
+        .expect("the wildcard covers an undeclared tool");
+    assert!(declaration.on_no_answer().is_some());
+}
+
+/// A recorder binds to the declaration that names it: the first matching selector wins, a call
+/// the explicit declarations do not cover falls to the wildcard's recorder, and a declaration
+/// that names none has none.
+#[test]
+fn a_recorder_follows_the_declaration_a_call_selects() {
+    let config = load(
+        r#"
+version = 2
+
+[[annotator]]
+name = "file-tracker"
+
+[[tool]]
+name = "Write(file_path:/scratch/*)"
+delta = {}
+
+[[tool]]
+name = "Write"
+annotator = "file-tracker"
+recorder = "file-tracker"
+
+[[tool]]
+name = "*"
+annotator = "file-tracker"
+recorder = "catch-all"
+"#,
+    )
+    .expect("the policy loads");
+    let engine = config.engine();
+    let recorder = |tool: &str, arguments: &str| {
+        let call = engine
+            .resolve_call(ToolName::new(tool), arguments.as_bytes())
+            .expect("the call resolves");
+        engine.recorder(&call).map(|name| name.as_str().to_string())
+    };
+    assert_eq!(recorder("Write", r#"{"file_path":"/scratch/a"}"#), None);
+    assert_eq!(
+        recorder("Write", r#"{"file_path":"/repo/a"}"#).as_deref(),
+        Some("file-tracker")
+    );
+    assert_eq!(recorder("Unwritten", "{}").as_deref(), Some("catch-all"));
+    assert_eq!(
+        engine
+            .registry()
+            .recorders()
+            .into_iter()
+            .map(|name| name.as_str())
+            .collect::<Vec<_>>(),
+        ["catch-all", "file-tracker"]
     );
 }

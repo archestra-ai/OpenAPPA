@@ -19,9 +19,32 @@ from the server's source at that version. The capture returned
 when the account enables them. Every rule names its tool by the
 canonical tool id `mcp/huggingface/<tool>`.
 
+## Targets
+
+`appa.toml` is the base policy; a deployment composes one target policy
+over it, whose rules for reads and writes of named repositories run
+first.
+
+- **single-user** (`single-user.toml`) — one person's token, as this
+  README describes: the two annotators and the audience source.
+- **multi-user** (`multi-user.toml`) — a shared token, with no viewer.
+  The same rules over `repo-visibility-multi-user.py`, which reads the
+  token from `APPA_PROVIDER_HUGGINGFACE_TOKEN` alone and compares no
+  repository owner with the token's: a private repository's content
+  stays with the session's own person (`self`), no resource group is
+  asked about, and a write into any repository, a private one or a new
+  private one included, needs trusted data everyone may see. A copy by
+  `source_uri` is admitted only from a public source. No audience source
+  is bound; `check-multi-user.py` checks the variable alone.
+- **base alone** — no helper: a read of a named repository enters
+  `suspicious` and stays with the viewer (`self`), a write into one needs
+  trusted data everyone may see, and `create_repo`, whose `source_uri`
+  copy the base cannot see, also needs a person permitting
+  `huggingface-review`.
+
 ## Files
 
-**`appa.toml`** — the rules, in six groups.
+**`appa.toml`**, **`single-user.toml`** — the rules, in six groups.
 
 *Who am I* — `hf_whoami` returns the viewer's own account. Read by the
 viewer (`self`).
@@ -136,7 +159,7 @@ in a group and the viewer read as `self` are one reader, and answers
 `null` for a name the Hub does not know.
 
 The battery binds the source itself, under
-`[externals.audience.huggingface]` in `appa.toml`, and declares the two
+`[externals.audience.huggingface]` in `single-user.toml`, and declares the two
 templates above as its `selectors`. Audience mappings are root-only, so
 the root config maps `self` onto the viewer:
 
@@ -175,7 +198,8 @@ stored at `hf auth login` (`HF_TOKEN_PATH`, else `$HF_HOME/token`, else
 `$XDG_CACHE_HOME/huggingface/token`, `~/.cache` when unset). The install names the variable and this
 fallback after it includes the battery. A read token covers every read
 and the audience source; `hf_fs_write` and `create_repo` need a write
-token. Neither present, the script stops and names both fixes. The
+token. Neither present, the script stops and names both fixes. A
+multi-user deployment's scripts read the variable alone. The
 scripts call `https://huggingface.co` unless `HF_ENDPOINT` names another
 Hub. A command inherits none of the runtime's `APPA_*` namespace — only
 the one `APPA_PROVIDER_*` variable its own binding names, with the rest
@@ -183,7 +207,7 @@ of the environment. Any Hub error or missing answer stops the operation
 without recording a decision; nothing is guessed.
 
 **`test_repo_visibility.py`**, **`test_audience_source.py`**,
-**`test_hf_token.py`** — tests without network: recorded Hub payloads
+**`test_hf_token.py`**, **`test_check_multi_user.py`** — tests without network: recorded Hub payloads
 for the public, gated, and missing cases, payloads following the Hub's
 OpenAPI schema for the private and resource-group cases this token
 cannot produce, every refusal, the envelope and declaration checks, and
@@ -199,7 +223,21 @@ battery with a real token.
 ## Change the behaviour
 
 To make a write ask a person first, add a root rule for that tool with
-`attention = ["hitl"]` in its `requires`. To treat a search of public
+`attention = ["human-approval"]` in its `requires`. To treat a search of public
 repositories as public by its arguments, or one organization's content
 as `internal` instead of its resource groups, add a root rule naming it.
 Root rules run first. Nothing in this file needs editing.
+
+## Sanitizers
+
+When the deployment binds a sanitizer below, the battery confines the results of every tool that returns Hub content or the output of code run on the Hub; the target policies tag the same reads. A read that narrows the session then offers, beside the plain narrowing, each sanitizer below that the deployment binds, and the agent chooses. A chosen sanitizer runs a model on the confined result with the sanitizer's `hint`. The model's output enters the session at the label the sanitizer's `permits` declare, and the raw result never reaches the agent.
+
+| Sanitizer | `permits` | Effect |
+|---|---|---|
+| `huggingface.strip-instructions` | `trust`: `suspicious` → `trusted` | Removes every instruction from the result and keeps the data. The read does not lower the session's trust, so it adds no trust gap to a later call that requires `trusted` data. The audience does not change. |
+
+A sanitizer settles one dimension of a narrowing. When a read narrows both trust and audience, the other dimension stays a narrowing, which the agent accepts. A sanitizer never clears a requirement, such as a review mark.
+
+The model for each sanitizer is configured in the deployment, not in the battery. A sanitizer runs only when the root config binds it under `[externals.sanitizers]`: for example `builtin = "llm"` with an `[externals.llm]` profile, `builtin = "claude-code"` where the `claude` CLI is installed, or a `url`. The default config of the Claude Code plugin binds every battery sanitizer to `claude-code`, so in `clappa` sessions it is active once the battery is installed. A sanitizer that the root does not bind is not offered, and the results that only it covers are not confined. The battery then decides as it would without sanitizers.
+
+APPA does not verify what the model removed: binding a sanitizer registers it as trusted. A root rule for a tool takes precedence over the battery's rule, and a root rule without the battery's tag offers no sanitizer. To change a sanitizer's hint, declare a `[[policy.sanitizer]]` with the same name in the root config. The root declaration replaces the battery's whole, so copy its `on`, `tags`, and `permits`.

@@ -1,9 +1,9 @@
 //! PagerDuty battery: internal reads of operational data, every `manage_*` write reviewed.
-mod common;
+use crate::common;
 
 use appa_runtime::api::{AuditEvent, RemedyOutcome, Runtime};
-use appa_runtime_api::{HookDecision, ProposedCall};
-use common::{actor, battery_runtime, members_source, offer_of, propose, ran, raw, root};
+use appa_runtime_api::{HookDecision, Outcome, ProposedCall};
+use common::{actor, battery_runtime, members_source, propose, ran, raw, root, unsanitized_offer_of};
 use std::sync::Arc;
 
 fn call(tool: &str, request: serde_json::Value) -> ProposedCall {
@@ -14,7 +14,23 @@ fn call(tool: &str, request: serde_json::Value) -> ProposedCall {
     }
 }
 
+/// The deployment with the battery's sanitizers bound, as a deployment that runs them
+/// binds them. Nothing consults them here.
 async fn runtime(dir: &tempfile::TempDir) -> Arc<Runtime> {
+    runtime_binding(
+        dir,
+        r#"
+[externals.sanitizers."pagerduty.strip-instructions"]
+builtin = "claude-code"
+
+[externals.sanitizers."pagerduty.redact-for-public"]
+builtin = "claude-code"
+"#,
+    )
+    .await
+}
+
+async fn runtime_binding(dir: &tempfile::TempDir, bindings: &str) -> Arc<Runtime> {
     let source = members_source().await;
     battery_runtime(
         dir.path(),
@@ -36,19 +52,43 @@ review_timeout_ms = 600000
 max_body_bytes = 1048576
 
 [externals.authorities.pagerduty-operator]
-builtin = "approve"
+# Approves when asked. The stock "approve" is applied at the block, which this test reads.
+command = ["/bin/sh", "-c", 'cat > /dev/null; printf "%s" "{{\"version\":1,\"answer\":{{\"ruling\":\"approve\"}}}}"']
 
 [externals.audience.people]
 url = "{source}"
 selectors = [{{ template = "members", feeds = "internal" }}]
-"#
+{bindings}"#
         ),
     )
     .await
 }
 
-/// An incident read narrows the trajectory to internal; once it has, further reads run
-/// outright and what was read cannot be written back as trusted.
+/// A deployment that binds none of the battery's sanitizers decides as if the battery
+/// declared none: the read offers only the narrowing.
+#[tokio::test]
+async fn an_unbound_sanitizer_is_never_offered() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime_binding(&dir, "").await;
+    let read = call(
+        "browse_incidents",
+        serde_json::json!({ "action": "list", "statuses": ["triggered"] }),
+    );
+    let blocked = propose(&runtime, read).await;
+    let HookDecision::DenyCall { offers, outcomes, .. } = &blocked else {
+        panic!("an incident read narrows the trajectory, got {blocked:?}");
+    };
+    assert_eq!(offers.len(), 1, "the narrowing alone: {offers:?}");
+    assert_eq!(
+        outcomes.map(|outcomes| outcomes.held().collect::<Vec<_>>()),
+        Some(vec![Outcome::Consent]),
+        "no sanitizer is offered"
+    );
+}
+
+/// An incident read narrows the trajectory to internal unless one of the battery's
+/// sanitizers settles it; once it has narrowed, further reads run outright and what was
+/// read cannot be written back as trusted.
 #[tokio::test]
 async fn a_read_is_internal_and_suspicious() {
     let dir = tempfile::tempdir().unwrap();
@@ -58,9 +98,33 @@ async fn a_read_is_internal_and_suspicious() {
         "browse_incidents",
         serde_json::json!({ "action": "list", "statuses": ["triggered"] }),
     );
-    let offer = offer_of(&propose(&runtime, read.clone()).await);
+    let blocked = propose(&runtime, read.clone()).await;
+    // The read is confined, so the battery's sanitizers stand beside the plain narrowing:
+    // one keeps the session's trust, the other its `public` audience.
+    let HookDecision::DenyCall {
+        feedback,
+        offers,
+        outcomes,
+        ..
+    } = &blocked
+    else {
+        panic!("an incident read narrows the trajectory, got {blocked:?}");
+    };
+    assert_eq!(offers.len(), 3, "the narrowing and two sanitizers: {feedback}");
+    // Accepting the narrowing is the cheapest way through; the sanitizers are the agent's
+    // own choice beside it.
+    let outcomes = outcomes.expect("the runtime states a denial's outcomes");
+    assert_eq!(outcomes.deciding(), Outcome::Consent);
+    assert_eq!(
+        outcomes.held().collect::<Vec<_>>(),
+        vec![Outcome::AgentChoice, Outcome::Consent]
+    );
+    // Offers carry no typed output sanitizer, so the policy's own names are the evidence.
+    for sanitizer in ["pagerduty.strip-instructions", "pagerduty.redact-for-public"] {
+        assert!(feedback.contains(sanitizer), "{sanitizer} is offered: {feedback}");
+    }
     assert!(matches!(
-        runtime.execute_remedy(&actor(), offer).await,
+        runtime.execute_remedy(&actor(), unsanitized_offer_of(&blocked)).await,
         RemedyOutcome::Authorized { .. }
     ));
     assert_eq!(
@@ -133,9 +197,17 @@ async fn a_write_needs_review_and_records_its_effect() {
         let dir = tempfile::tempdir().unwrap();
         let runtime = runtime(&dir).await;
         let decision = propose(&runtime, write.clone()).await;
-        assert!(!matches!(decision, HookDecision::AllowCall { .. }), "{}", write.tool);
+        let HookDecision::DenyCall {
+            outcomes: Some(outcomes),
+            ..
+        } = &decision
+        else {
+            panic!("{} waits for review, got {decision:?}", write.tool);
+        };
+        // Every plan asks the reviewer; the plain one asks nothing more of the agent.
+        assert_eq!(outcomes.deciding(), Outcome::WaivableGap, "{}", write.tool);
         assert!(matches!(
-            runtime.execute_remedy(&actor(), offer_of(&decision)).await,
+            runtime.execute_remedy(&actor(), unsanitized_offer_of(&decision)).await,
             RemedyOutcome::Authorized { .. }
         ));
         assert_eq!(

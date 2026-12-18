@@ -145,3 +145,120 @@ fn the_annotator_asked_by_the_cli_sees_what_the_context_providers_answered() {
     );
     assert_eq!(page["answer"]["delta"]["trust"], "trusted");
 }
+
+/// Trusts a call only when its declaration carries the deployment hint and the hints of
+/// exactly the providers with an entry in its context: `quiet` declines the call.
+const HINTED_CLASSIFIER: &str = r#"
+input="$(cat)"
+case "$input" in
+  *'"context_hints":{"broken":"broken hint","owner":"owner hint"}'*'"deployment_hint":"deployment hint"'*) trust=trusted ;;
+  *) trust=suspicious ;;
+esac
+echo "{\"version\":1,\"answer\":{\"delta\":{\"trust\":\"$trust\"},\"requires\":{\"history\":[],\"attention\":[]},\"emits\":[]}}"
+"#;
+
+#[test]
+fn the_annotator_asked_by_the_cli_reads_the_deployer_hints() {
+    let providers = r#"
+[externals.context.owner]
+command = ["/bin/sh", "owner.sh"]
+hint = "owner hint"
+
+[externals.context.broken]
+command = ["/bin/sh", "-c", "exit 1"]
+hint = "broken hint"
+
+[externals.context.quiet]
+command = ["/bin/sh", "-c", 'cat > /dev/null; printf "%s" "{\"version\":1,\"answer\":null}"']
+hint = "quiet hint"
+
+[policy.deployment]
+hint = "deployment hint"
+"#;
+    let policy = format!("{POLICY}{providers}");
+    let rows = annotate_with(&policy, HINTED_CLASSIFIER, "1");
+    let page = rows
+        .iter()
+        .find(|row| row["id"] == "page")
+        .expect("the page call is reported");
+    assert_eq!(page["outcome"], "answer");
+    assert_eq!(page["answer"]["delta"]["trust"], "trusted");
+}
+
+/// An answer that cannot be written fails the run, and no consult starts after it: one
+/// call in flight at a time, so the first write that meets the closed reader is the last.
+#[test]
+fn an_unwritable_answer_fails_the_run_before_the_next_consult() {
+    let dir = tempfile::tempdir().expect("a temp dir is creatable");
+    let asked = dir.path().join("asked");
+    std::fs::write(dir.path().join("appa.toml"), POLICY).expect("the policy is written");
+    let counting = format!("echo >> '{}'\n{CLASSIFIER}", asked.display());
+    std::fs::write(dir.path().join("classifier.sh"), counting).expect("the annotator is written");
+    let calls = "{\"id\": \"page\", \"tool\": \"fetch\", \"arguments\": {\"url\": \"https://a.example\"}}\n".repeat(5);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_appa"))
+        .args(["runtime", "annotate", "--concurrency", "1", "--config"])
+        .arg(dir.path().join("appa.toml"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("appa starts");
+    // Standard error closes too: the failure is the exit status, never a panic's.
+    drop(child.stdout.take());
+    drop(child.stderr.take());
+    child
+        .stdin
+        .take()
+        .expect("stdin is piped")
+        .write_all(calls.as_bytes())
+        .expect("the calls are written");
+    assert_eq!(child.wait().expect("appa exits").code(), Some(1));
+    let consults = std::fs::read_to_string(&asked)
+        .expect("the annotator was asked")
+        .lines()
+        .count();
+    assert_eq!(consults, 1);
+}
+
+/// Zero repeats would ask nothing and exit as if every call had been answered.
+#[test]
+fn zero_repeats_are_refused_as_a_usage_error() {
+    let status = Command::new(env!("CARGO_BIN_EXE_appa"))
+        .args(["runtime", "annotate", "--repeat", "0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("appa runs");
+    assert_eq!(status.code(), Some(2));
+}
+
+#[test]
+fn zero_concurrency_is_refused_rather_than_hanging() {
+    let dir = tempfile::tempdir().expect("a temp dir is creatable");
+    std::fs::write(dir.path().join("appa.toml"), POLICY).expect("the policy is written");
+    std::fs::write(dir.path().join("classifier.sh"), CLASSIFIER).expect("the annotator is written");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_appa"))
+        .args(["runtime", "annotate", "--concurrency", "0", "--config"])
+        .arg(dir.path().join("appa.toml"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("appa starts");
+    // A refused flag exits before reading, so the write may meet a closed pipe.
+    let _ = child.stdin.take().expect("stdin is piped").write_all(CALLS.as_bytes());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("appa is waitable") {
+            break status;
+        }
+        if std::time::Instant::now() > deadline {
+            child.kill().expect("a hung appa is killable");
+            child.wait().expect("a killed appa is reaped");
+            panic!("annotate with zero concurrency never exited");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert!(!status.success());
+}

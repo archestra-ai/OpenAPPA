@@ -19,7 +19,7 @@
 //!
 //! **Bound and totality.** [`RouteDepth`] is the number of calls a route spans, the blocked call
 //! included. At `RouteDepth::ONE` the routes are exactly the RMD plans. A tool enters a route
-//! only for a `prior` or cap gap of the call it immediately serves — the blocked call, or a
+//! only for a `prior` gap of the call it immediately serves — the blocked call, or a
 //! preceding tool that needs it first — as `RMD-13` names tool plans; a tool that clears nothing
 //! for the call in front of it is never dispatched. A set of preceding tools is planned once, in
 //! the first order the search meets (tool-name order): every order of the same tools folds the
@@ -51,7 +51,7 @@ use crate::engine::Engine;
 use crate::fact::EffectKind;
 use crate::label::{Audience, Expansions, Label, MembershipContext, MembershipNeeded, SymbolicAtom, WithinAssertions};
 use crate::names::{AuthorityName, SanitizerName};
-use crate::plan::{self, ExecutableRemedyPlan, GapPower, RemedyStep};
+use crate::plan::{self, ExecutableRemedyPlan, GapPower, RemedyStep, RulingPower};
 use crate::projection::Views;
 use crate::registry::Registry;
 use crate::value::{CanonicalDigest, ResolvedCall, ToolName};
@@ -128,8 +128,8 @@ pub enum RouteStep {
     },
     Sanitize(SanitizerName),
     /// Declare the child's return policy for a marked spawn: a floor, behind the named untagged
-    /// output sanitizer when one is given.
-    Return(Option<SanitizerName>),
+    /// output sanitizer when one is given, or no return.
+    Return(crate::fact::ReturnRoute),
 }
 
 /// `Complete` ends with the blocked call's release. `Prefix` stops earlier, where the next state
@@ -193,8 +193,13 @@ pub enum RouteError {
     MembershipNeeded(Vec<SymbolicAtom>),
     #[error(transparent)]
     Evidence(#[from] EvidenceRefusal),
-    #[error("the view was built under another policy")]
-    ForeignView,
+    #[error("the view stands at policy revision {view}, later than revision {engine} this engine decides at")]
+    NewerRevision {
+        view: crate::profile::PolicyRevision,
+        engine: crate::profile::PolicyRevision,
+    },
+    #[error("the engine decides at no policy revision of a deployment")]
+    NoRevision,
 }
 
 impl From<MembershipNeeded> for RouteError {
@@ -211,6 +216,7 @@ pub(crate) struct BlockContext {
     call: ResolvedCall,
     stage: CallStage,
     role: CallRole,
+    declaring: plan::Declaring,
     floor: Option<plan::Floor>,
     denied: BTreeSet<AuthorityName>,
     expansions: Expansions,
@@ -261,6 +267,7 @@ impl BlockContext {
         let denied = views.denied_authorities(&call.digest()).cloned().unwrap_or_default();
         let floor = plan::floor_of(registry, views);
         Ok(BlockContext {
+            declaring: plan::Declaring::of(role, views, &call, views.call_occurrence(subject), &Default::default()),
             contract,
             call,
             stage,
@@ -376,6 +383,13 @@ impl Run {
 
 /// A route as found, with what its order needs: the audience the route's rulings disclose to and
 /// the mandate power it assigns per requirement.
+/// A route's power on each requirement it assigns one to.
+type Resolved<'f> = Vec<(&'f Gap, GapPower<'f>)>;
+
+fn resolved_power<'r, 'f>(resolved: &'r Resolved<'f>, key: &Gap) -> Option<&'r GapPower<'f>> {
+    resolved.iter().find(|(gap, _)| *gap == key).map(|(_, power)| power)
+}
+
 struct Found {
     route: RecoveryRoute,
     disclosure: Vec<Audience>,
@@ -479,6 +493,10 @@ impl<'a> Search<'a> {
             &context.stage,
             &membership,
         )?;
+        if eval.is_hard() {
+            return Ok(());
+        }
+        let mut terminal = false;
         if eval.requirement_gaps.is_empty() && eval.narrowing.is_none() {
             found.push(self.found(
                 path.steps.clone(),
@@ -493,7 +511,7 @@ impl<'a> Search<'a> {
             // advisory menu instead of refusing the search.
             let mut unanswered: Vec<SymbolicAtom> = plan::block_atoms(self.registry, &context.contract, &eval)
                 .into_iter()
-                .filter(|atom| !self.context.expansions.answered(atom))
+                .filter(|atom| !self.context.expansions.settled(atom))
                 .collect();
             if !unanswered.is_empty() {
                 unanswered.sort();
@@ -509,6 +527,8 @@ impl<'a> Search<'a> {
                 &context.call,
                 &context.stage,
                 context.role,
+                context.declaring,
+                &context.denied,
                 context.floor.as_ref(),
                 &membership,
             )? {
@@ -525,15 +545,18 @@ impl<'a> Search<'a> {
                         found.push(self.found(steps, RouteOutcome::Prefix(resume), state, &eval.requirement_gaps));
                     }
                     None => {
+                        terminal = true;
                         steps.extend(self.plan_steps(&plan));
                         found.push(self.found(steps, RouteOutcome::Complete, state, &eval.requirement_gaps));
                     }
                 }
             }
         }
-        // A terminal plan covers every gap and no ruling covers `prior` or a cap (CHK-12), so a
-        // tool that clears something exists only where no terminal plan does: the RMD-13
-        // condition on tool plans holds here by construction, at every depth.
+        // RMD-13 names tool plans only where no terminal plan stands: a ruling that waives a
+        // `prior` already covers what a preceding tool would clear.
+        if terminal {
+            return Ok(());
+        }
         for tool in self
             .registry
             .tools()
@@ -542,9 +565,7 @@ impl<'a> Search<'a> {
             if path.excludes(&tool.name) {
                 continue;
             }
-            let mut undecided = plan::NeededAtoms::default();
-            let clears = plan::direct_clears(tool, &eval.requirement_gaps, &state.label, &membership, &mut undecided);
-            undecided.refuse_if_any()?;
+            let clears = plan::direct_clears(tool, &eval.requirement_gaps);
             if clears.is_empty() {
                 continue;
             }
@@ -567,8 +588,9 @@ impl<'a> Search<'a> {
     }
 
     /// Every way `tool` runs first from `state`, with `budget` preceding tools still allowed,
-    /// this one included. Its own `prior`/cap gaps recurse into the tools that clear them; any
-    /// other gap or a call-dependent contract halts the route here.
+    /// this one included. Its own `prior` gaps recurse into the tools that clear them; any
+    /// other gap, `prior` gaps authorities waive, or a call-dependent contract halts the route
+    /// here, where its own block plans the rulings.
     fn run(
         &mut self,
         tool: &ToolAnnotation,
@@ -605,11 +627,14 @@ impl<'a> Search<'a> {
             &self.has_reserved(),
             &membership,
         )?;
-        if eval
-            .requirement_gaps
-            .iter()
-            .any(|gap| !matches!(gap, Gap::Prior(_) | Gap::Cap { .. }))
-        {
+        let waived = |gap: &Gap| {
+            self.registry
+                .authorities()
+                .iter()
+                .any(|authority| plan::covers_gap(authority, gap, &tool.tags, &membership))
+        };
+        let call_bound = eval.requirement_gaps.iter().any(|gap| !matches!(gap, Gap::Prior(_)));
+        if call_bound || (!eval.requirement_gaps.is_empty() && eval.requirement_gaps.iter().all(waived)) {
             return halt(Halt::Block(eval.requirement_gaps));
         }
         if eval.requirement_gaps.is_empty() {
@@ -633,10 +658,7 @@ impl<'a> Search<'a> {
             if goal.excludes(&first.name) {
                 continue;
             }
-            let mut undecided = plan::NeededAtoms::default();
-            let first_clears =
-                plan::direct_clears(first, &eval.requirement_gaps, &state.label, &membership, &mut undecided);
-            undecided.refuse_if_any()?;
+            let first_clears = plan::direct_clears(first, &eval.requirement_gaps);
             if first_clears.is_empty() {
                 continue;
             }
@@ -676,7 +698,7 @@ impl<'a> Search<'a> {
                 RemedyStep::Sanitize(sanitizer) => RouteStep::Sanitize(sanitizer.clone()),
                 RemedyStep::Withhold => RouteStep::Withhold,
                 RemedyStep::Derive(sanitizer) => RouteStep::Derive(sanitizer.clone()),
-                RemedyStep::Return(sanitizer) => RouteStep::Return(sanitizer.clone()),
+                RemedyStep::Return(route) => RouteStep::Return(route.clone()),
             })
             .collect()
     }
@@ -765,7 +787,10 @@ impl<'a> Search<'a> {
                     let crate::authority::DeclaredTransition::Audience { to, .. } = transition else {
                         continue;
                     };
-                    let to = Audience::of_declared(to);
+                    // The hop replaces the arguments only: what the call forwards still
+                    // reaches the sink beside the derived bytes.
+                    let forwarded = check::forwarded_label(&self.context.contract);
+                    let to = Audience::of_declared(to).combine(&forwarded.audience);
                     for gap in gaps {
                         if let Gap::Includes { recipients } = gap
                             && Audience::of_declared(recipients).derives_within_audience(&to, within)
@@ -794,14 +819,15 @@ impl<'a> Search<'a> {
                     authority,
                     reader_ceiling,
                 },
-            )) => GapPower::Ruling {
-                mandate: &self
+            )) => GapPower::Ruling(RulingPower::of(
+                key,
+                &self
                     .registry
                     .authority(authority)
                     .expect("a route names only registered authorities")
                     .mandate,
-                reader_ceiling: reader_ceiling.as_ref(),
-            },
+                reader_ceiling.as_ref(),
+            )),
         }
     }
 
@@ -809,11 +835,16 @@ impl<'a> Search<'a> {
     /// no reader `b` does not, and at least one of those is strict. Requirements compared are the
     /// block's own plus any either route clears by a ruling (a route needing an extra ruling
     /// assigns power where the other assigns none).
-    fn precedes(&self, a: &Found, b: &Found) -> bool {
+    fn precedes(&self, (a, a_powers): (&Found, &Resolved<'_>), (b, b_powers): (&Found, &Resolved<'_>)) -> bool {
         let within = self.registry.audience().within_assertions();
+        let none = GapPower::None;
         let mut strictly_less = false;
         for key in a.keys.iter().chain(b.keys.iter().filter(|key| !a.keys.contains(key))) {
-            match plan::gap_power_cmp(key, &self.power_of(a, key), &self.power_of(b, key), within) {
+            match plan::gap_power_cmp(
+                resolved_power(a_powers, key).unwrap_or(&none),
+                resolved_power(b_powers, key).unwrap_or(&none),
+                within,
+            ) {
                 Some(Ordering::Less) => strictly_less = true,
                 Some(Ordering::Equal) => {}
                 Some(Ordering::Greater) | None => return false,
@@ -842,8 +873,19 @@ impl<'a> Search<'a> {
             .collect();
         let mut after: Vec<Vec<usize>> = vec![Vec::new(); found.len()];
         let mut unplaced_before = vec![0usize; found.len()];
-        for (j, before) in found.iter().enumerate() {
-            for (i, later) in found.iter().enumerate() {
+        // Each route's powers, resolved once: the all-pairs comparison reads them many times.
+        let resolved: Vec<Resolved<'_>> = found
+            .iter()
+            .map(|found| {
+                found
+                    .powers
+                    .iter()
+                    .map(|(gap, _)| (gap, self.power_of(found, gap)))
+                    .collect()
+            })
+            .collect();
+        for (j, before) in found.iter().zip(&resolved).enumerate() {
+            for (i, later) in found.iter().zip(&resolved).enumerate() {
                 if self.precedes(before, later) {
                     after[j].push(i);
                     unplaced_before[i] += 1;
@@ -924,6 +966,7 @@ mod tests {
             tags: vec![],
             delta: Delta::NONE,
             parameters: crate::params::ToolParameters::open(),
+            forwards: Delta::NONE,
             emits: EffectSet::default(),
             requires: Requires::default(),
         }
@@ -967,15 +1010,6 @@ mod tests {
         contract
     }
 
-    fn requiring_cap(mut contract: ToolAnnotation, cap: Audience) -> ToolAnnotation {
-        contract
-            .requires
-            .label
-            .audience
-            .push(AudienceRequirement::Cap(DeclaredAudience::literal(cap)));
-        contract
-    }
-
     fn narrowing_to(mut contract: ToolAnnotation, trust: Option<Trust>, audience: Option<Audience>) -> ToolAnnotation {
         contract.delta = Delta {
             trust,
@@ -986,6 +1020,7 @@ mod tests {
 
     fn authority(name: &str, mandate: Mandate) -> Authority {
         Authority {
+            except: Vec::new(),
             name: AuthorityName::new(name),
             mandate,
             scope: Scope::default(),
@@ -1058,6 +1093,7 @@ mod tests {
 
         fn registry(self) -> Registry {
             Registry::build_covered(RegistryConfig {
+                recorders: Default::default(),
                 trust_chain: TrustChain::new(vec!["suspicious".into(), "trusted".into(), "vetted".into()]),
                 tools: self
                     .tools
@@ -1100,15 +1136,15 @@ mod tests {
             trajectory: traj(),
             dispatch: DispatchId::new(traj(), seed.digest(), 0),
             tool: seed.tool().clone(),
-            declaration: seed.declaration_id(),
             arguments: seed.canonical_arguments().clone(),
             proposed_label: Label::new(TRUSTED, Audience::public()),
             receiving: Label::new(TRUSTED, Audience::public()),
             proposed_effects: EffectSet::new(kinds.iter().map(|kind| effect(kind))).unwrap(),
             annotation: None,
-            file_basis: None,
+            held: None,
             subject: crate::basis::fixture_subject(&traj()),
             evidence: crate::audience::AudienceEvidence::default(),
+            terms: crate::fact::ReleaseTerms::none(),
         }
     }
 
@@ -1161,6 +1197,7 @@ mod tests {
             call: call.clone(),
             stage: CallStage::default(),
             role: CallRole::Ordinary,
+            declaring: plan::Declaring::No,
             floor: None,
             denied: views.denied_authorities(&call.digest()).cloned().unwrap_or_default(),
             expansions: registry
@@ -1227,8 +1264,11 @@ mod tests {
                 RouteStep::Accept(_) => "accept".to_string(),
                 RouteStep::Withhold => "withhold".to_string(),
                 RouteStep::Sanitize(sanitizer) => format!("sanitize:{}", sanitizer.as_str()),
-                RouteStep::Return(None) => "return".to_string(),
-                RouteStep::Return(Some(sanitizer)) => format!("return:{}", sanitizer.as_str()),
+                RouteStep::Return(crate::fact::ReturnRoute::Raw) => "return".to_string(),
+                RouteStep::Return(crate::fact::ReturnRoute::Sanitized(sanitizer)) => {
+                    format!("return:{}", sanitizer.as_str())
+                }
+                RouteStep::Return(crate::fact::ReturnRoute::Void) => "void".to_string(),
             })
             .collect()
     }
@@ -1304,6 +1344,60 @@ mod tests {
                 contingent([tool_outcome("backup")])
             )],
             "re-planning from the realized log continues where the prefix stopped"
+        );
+    }
+
+    fn prior_waiver(name: &str, kind: &str) -> Authority {
+        authority(
+            name,
+            Mandate {
+                prior_waivers: vec![effect(kind)],
+                ..Mandate::default()
+            },
+        )
+    }
+
+    #[test]
+    fn a_ruling_that_waives_the_prior_leaves_no_preceding_call_to_plan() {
+        let registry = Deployment::of(vec![
+            emitting("review", &["reviewed"]),
+            requiring_prior(tool("deploy"), &["reviewed"]),
+        ])
+        .authorities(vec![prior_waiver("desk", "reviewed")])
+        .registry();
+        let log = vec![opened(TRUSTED, Audience::public())];
+        let deploy = call("deploy", json!({}));
+        let waived = vec![route(
+            vec![RouteStep::Authorize {
+                authority: AuthorityName::new("desk"),
+                covers: vec![prior("reviewed")],
+                call: deploy.digest(),
+            }],
+            RouteOutcome::Complete,
+            contingent([decision("desk")]),
+        )];
+
+        assert_eq!(routes(&registry, &log, &deploy, RouteDepth::ONE), waived);
+        assert_eq!(routes(&registry, &log, &deploy, depth(3)), waived);
+    }
+
+    #[test]
+    fn a_prerequisite_whose_own_prior_an_authority_waives_is_proposed_at_its_block() {
+        let registry = Deployment::of(vec![
+            requiring_prior(emitting("review", &["reviewed"]), &["inspected"]),
+            requiring_prior(tool("deploy"), &["reviewed"]),
+        ])
+        .authorities(vec![prior_waiver("desk", "inspected")])
+        .registry();
+        let log = vec![opened(TRUSTED, Audience::public())];
+
+        assert_eq!(
+            routes(&registry, &log, &call("deploy", json!({})), depth(2)),
+            vec![route(
+                vec![],
+                propose("review", vec![prior("reviewed")], Halt::Block(vec![prior("inspected")])),
+                Certainty::Guaranteed
+            )]
         );
     }
 
@@ -1419,35 +1513,6 @@ mod tests {
                 ],
                 RouteOutcome::Complete,
                 contingent([tool_outcome("backup"), decision("officer")])
-            )]
-        );
-    }
-
-    #[test]
-    fn a_cap_gap_is_cleared_by_the_call_whose_committed_label_stays_within_it() {
-        let internal = readers(&["insider"]);
-        let registry = Deployment::of(vec![
-            narrowing_to(tool("read_internal"), None, Some(internal.clone())),
-            requiring_cap(tool("wipe"), internal.clone()),
-        ])
-        .registry();
-        let log = vec![opened(TRUSTED, Audience::public())];
-
-        assert_eq!(
-            routes(&registry, &log, &call("wipe", json!({})), depth(2)),
-            vec![route(
-                vec![RouteStep::Precede {
-                    tool: ToolName::new("read_internal"),
-                    clears: vec![Gap::Cap {
-                        cap: DeclaredAudience::literal(internal.clone())
-                    }],
-                    accepts: Some(Narrowing {
-                        from: Label::new(TRUSTED, Audience::public()),
-                        to: Label::new(TRUSTED, internal),
-                    }),
-                }],
-                RouteOutcome::Complete,
-                contingent([tool_outcome("read_internal")])
             )]
         );
     }
@@ -1753,6 +1818,7 @@ mod tests {
                 &registry,
                 &views,
                 plan::BlockedCall {
+                    occurrence: None,
                     call: &proposal,
                     contract: &contract,
                     raw: &raw_block(&registry, &views, &proposal),
@@ -1789,7 +1855,7 @@ mod tests {
                                     RemedyStep::Withhold => RouteStep::Withhold,
                                     RemedyStep::Sanitize(sanitizer) => RouteStep::Sanitize(sanitizer.clone()),
                                     RemedyStep::Derive(sanitizer) => RouteStep::Derive(sanitizer.clone()),
-                                    RemedyStep::Return(sanitizer) => RouteStep::Return(sanitizer.clone()),
+                                    RemedyStep::Return(route) => RouteStep::Return(route.clone()),
                                 })
                                 .collect(),
                             RouteOutcome::Complete,

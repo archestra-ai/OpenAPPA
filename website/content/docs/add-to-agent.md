@@ -28,7 +28,7 @@ Connect an existing agent through its lifecycle hooks. The hooks pause tool exec
 
 APPA runs alongside the agent as a local process, sidecar, or shared service. For a new harness, your coding agent can build the hook integration and runtime adapter using the existing implementations as references.
 
-[Claude Code](/claude-code) is a ready-made example for a coding agent; [kagent](/kagent) shows the same approach for Kubernetes agents. Their dedicated guides cover setup and configuration.
+[Claude Code](/claude-code) and [AppenCode](/opencode) (for OpenCode V2) are ready-made integrations for coding agents; [kagent](/kagent) shows the same approach for Kubernetes agents. Their dedicated guides cover setup and configuration.
 
 Ask your coding agent to run [this prompt](#start-in-your-repository) to implement it.
 
@@ -96,6 +96,8 @@ The hooks report each stage of the agent's work and apply APPA's response before
 
 Replacement values reach the model unchanged. Blocked results stay out of its context. If the runtime cannot respond, the pending call or result stays blocked.
 
+An integration that reads results from the next model request, such as an inference proxy, sends `answered_call_ids` on `turn_end`, `child_turn_end`, and `child_end`. The list names the calls whose results the stopping request carried. An open call outside the list is still running: APPA answers `held` with the `running` call ids and records nothing. The integration delivers the response unchanged and stops again after those calls report. Without `answered_call_ids`, APPA closes each open call as unreported.
+
 ### How the hooks reach APPA
 
 With a separate runtime, a hook sends the tool name and arguments as JSON to `POST /hook` and waits for the response. With an embedded runtime, it makes a function call inside your agent's process instead. Both paths return a decision for the hook to apply.
@@ -104,7 +106,11 @@ An adapter handles naming differences between your agent and APPA. For example, 
 
 ### One embedded runtime can serve many policies
 
-A host that serves several policies from one embedded runtime, such as one per organization, prepares each policy's deployment with `Runtime::prepare_deployment` and dispatches each event through `runtime.pinned(&deployment)`. Every root that view opens, every decision it makes, and every consult it sends to an annotator, authority, or membership service uses the pinned deployment, whatever the shared runtime serves. A trajectory opened under an earlier policy still decides under its stored policy file.
+A host that serves several policies from one embedded runtime, such as one per organization, gives each policy its own `deployment`. It prepares a policy with `Runtime::prepare_deployment`, publishes it as the deployment's next `policy revision` with `Runtime::publish`, and dispatches each event through `runtime.pinned(&published)`. Every root that view opens, every decision it makes, and every consult it sends to an annotator, authority, or membership service uses the published revision, whatever the shared runtime serves. A trajectory decides under that revision, whichever revision opened it. Publishing a file that the head already names publishes no new revision.
+
+When another publish moves the deployment's head past a pinned revision, the view refuses events with a retryable error. The host then pins the new head and dispatches the event again.
+
+If the host validates policy inputs that other processes can change, it must read the deployment head before validating those inputs. It then calls `Runtime::publish_if_head` with the observed revision, or `None` for a deployment with no head. If another publisher advances the head, `OpenError::PolicyHeadMoved` tells the host to read and validate its inputs again. This operation never retries publication against a newer head. Matching policy bytes reuse the expected revision without publishing.
 
 A pin selects a policy, not whose trajectories a view can reach. When the policies belong to separate tenants, give each dispatch its tenant's store through `runtime.on(store)`, a store that reads and writes only that tenant's trajectory logs. Also keep root trajectory ids unique across the whole runtime, for example by including the tenant id, because the runtime keys some in-process state by root id alone.
 
@@ -118,12 +124,13 @@ In an HTTP integration, the hook checks this request through `POST /hook`. A `pa
 
 ### Subagent results pass through APPA too
 
-Each child has a `child_id`. Three additional events connect its work to the parent:
+Each child has a `child_id`. These events connect its work to the parent:
 
 | Event | What APPA checks | What the integration does |
 |---|---|---|
 | `child_start` | The child belongs to an approved launching call, linked by `spawn_binding`. | Starts on `ack`, supplies returned text on `context`, or stops on `refuse`. |
-| `child_end` | The child's proposed answer. | Keeps the answer on `ack`, uses the replacement on `child_return`, or withholds on `block`. |
+| `child_end` | The child's proposed answer. | Keeps the answer on `ack`, uses the replacement on `child_return`, or withholds on `block`. On `defer_return` it ends the child and delivers nothing: the parent decides on the answer. |
+| `child_turn_end` | The child finishes a turn with no answer. | Ends a child with a void return contract; keeps a child with a crossing return contract available for follow-ups. |
 | `spawn_result` | Delivery of that answer into the parent's context. | Delivers on `ack`, uses `deliver_value` or `replace_output`, or withholds on `block`. |
 
 The [runtime API reference](https://github.com/archestra-ai/OpenAPPA/tree/main/appa-runtime-api) defines the full event payloads and responses.

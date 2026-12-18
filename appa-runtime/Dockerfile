@@ -18,17 +18,19 @@
 #
 # Each FROM pins its base image by digest. The tag beside the digest names the version.
 
-FROM rust:1.96-bookworm@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663 AS builder
+FROM rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea AS builder
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY appa-example-agent appa-example-agent
 COPY appa-agent-python appa-agent-python
 COPY appa-engine appa-engine
+COPY appa-file-tracker appa-file-tracker
 COPY appa-package appa-package
 COPY appa-policy appa-policy
 COPY appa-runtime appa-runtime
 COPY appa-runtime-api appa-runtime-api
 COPY appa-adapter-amp appa-adapter-amp
+COPY appa-adapter-opencode appa-adapter-opencode
 COPY appa-adapter-claude-code appa-adapter-claude-code
 COPY appa-adapter-kagent appa-adapter-kagent
 COPY appa-builtin appa-builtin
@@ -49,20 +51,28 @@ COPY website/public/brand/openappa-lockup-dark.svg website/public/brand/openappa
 COPY receiver/appa-yell/salt.txt receiver/appa-yell/salt.txt
 RUN cargo build --release --locked --package appa
 
-FROM python:3.13-slim@sha256:9d2e5553305c7c7b0097999bb17187c69b921ccd6bc9d40e4bb5ebe652c00285
+FROM dhi.io/python:3.13.18-debian13-dev@sha256:02e72cc2c83c22c06fcb4cbe23c54edb339e248bee4774ac640fabac635529a6
+# curl stays on the 8.14.1-2+deb13u7+dhi1 build and OpenSSL moves to Debian's
+# 3.5.10-1~deb13u1 build: the newer DHI builds of both are inside the 7-day
+# release cooldown. Drop these pins once they are past it.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl \
+    && apt-get install -y --no-install-recommends \
+         curl=8.14.1-2+deb13u7+dhi1 libcurl4t64=8.14.1-2+deb13u7+dhi1 \
+         libssl3t64=3.5.10-1~deb13u1 openssl=3.5.10-1~deb13u1 \
+         openssl-provider-legacy=3.5.10-1~deb13u1 \
     && rm -rf /var/lib/apt/lists/* \
-    && pip install --no-cache-dir 'pyyaml==6.0.2' \
-    && groupadd --system --gid 65532 appa \
-    && useradd --system --uid 65532 --gid 65532 --home-dir /var/lib/appa --create-home appa \
+    && python -m venv /opt/appa-venv \
+    && /opt/appa-venv/bin/pip install --no-cache-dir 'pyyaml==6.0.2' \
     && mkdir -p /opt/appa /etc/appa \
-    && chown appa:appa /var/lib/appa /etc/appa
+    && mkdir -p /var/lib/appa \
+    && chown 65532:65532 /var/lib/appa /etc/appa
 
-COPY --from=builder --chown=appa:appa /build/target/release/appa /usr/local/bin/appa
-COPY --chown=appa:appa marketplace/batteries /opt/appa/batteries
-COPY --chown=appa:appa scripts/appa-refresh-batteries.py /usr/local/bin/appa-refresh-batteries
-COPY --chown=appa:appa scripts/appa-guide-runtime.py /opt/appa/appa-guide-runtime
+ENV PATH=/opt/appa-venv/bin:$PATH
+
+COPY --from=builder --chown=65532:65532 /build/target/release/appa /usr/local/bin/appa
+COPY --chown=65532:65532 marketplace/batteries /opt/appa/batteries
+COPY --chown=65532:65532 scripts/appa-refresh-batteries.py /usr/local/bin/appa-refresh-batteries
+COPY --chown=65532:65532 scripts/appa-guide-runtime.py /opt/appa/appa-guide-runtime
 RUN chmod 0755 /usr/local/bin/appa-refresh-batteries /opt/appa/appa-guide-runtime \
     && for operation in apply-annotator runtime-state include-battery update-policy reload-policy refresh-batteries; do \
          ln -s /opt/appa/appa-guide-runtime "/usr/local/bin/appa-guide-${operation}"; \

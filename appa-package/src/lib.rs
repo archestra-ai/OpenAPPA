@@ -19,17 +19,19 @@ mod validate;
 pub use bundled::{BundledBattery, BundledFile, bundled_batteries};
 pub use digest::{TreeDigest, TreeDigestParseError};
 pub use manifest::{ManifestError, SCHEMA};
-pub use marketplace::{Marketplace, OwnershipError, PackageEntry, check_ownership};
+pub use marketplace::{CATALOG_FILE, CatalogError, Marketplace, OwnershipError, PackageEntry, check_ownership};
 pub use names::{
     CredentialPrefix, ExecutableName, Host, NameError, Namespace, NamespaceError, PackageKind, PackageName,
     RelativePath, RelativePathError,
 };
 pub use package::{
-    Battery, CliAlternative, ImageName, ImageReference, MANIFEST_FILE, Package, Plugin, Readiness, Role,
+    Battery, BatteryTarget, CliAlternative, ImageName, ImageReference, MANIFEST_FILE, Package, Plugin, Readiness, Role,
+    TargetPolicies, TargetPolicy, Targets,
 };
 pub use tree::canonical_tree_digest;
 pub use validate::{
-    BINDABLE_KINDS, BINDABLE_STOCK_SANITIZERS, INCLUDABLE_POLICY_FIELDS, PackageError, validate_package,
+    BINDABLE_KINDS, BINDABLE_STOCK_SANITIZERS, DeclarationKind, INCLUDABLE_POLICY_FIELDS, NamedDeclaration,
+    NamedExternal, PackageError, validate_package,
 };
 
 pub use appa_runtime_api::PROTOCOL;

@@ -36,6 +36,7 @@ pub(crate) const STOP_BUDGET: Duration = Duration::from_secs(10);
 /// finish inside the timeout the SessionStart hook entry declares.
 pub(crate) const START_BUDGET: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_millis(250);
+const START_POLL: Duration = Duration::from_millis(15);
 
 #[derive(Debug, Error)]
 pub enum StartError {
@@ -122,7 +123,11 @@ enum Health {
 }
 
 fn probe(endpoint: &Endpoint) -> Health {
-    let Ok(answer) = get(endpoint, "/health", &Deadline::spanning(PROBE_BUDGET)) else {
+    probe_until(endpoint, &Deadline::spanning(PROBE_BUDGET))
+}
+
+fn probe_until(endpoint: &Endpoint, deadline: &Deadline) -> Health {
+    let Ok(answer) = get(endpoint, "/health", deadline) else {
         return Health::Unreachable;
     };
     if !answer.is_success() {
@@ -142,6 +147,7 @@ fn probe(endpoint: &Endpoint) -> Health {
 pub struct Deployment {
     pub config: PathBuf,
     pub data_dir: PathBuf,
+    pub adapter: appa_runtime_api::AdapterName,
 }
 
 impl Deployment {
@@ -156,6 +162,7 @@ impl Deployment {
         Ok(Self {
             config: config.unwrap_or_else(crate::init::installed_config_path),
             data_dir,
+            adapter: appa_runtime_api::AdapterName::ClaudeCode,
         })
     }
 }
@@ -354,16 +361,26 @@ fn start(
     // Checked here, not left to the runtime: a runtime that refuses at once
     // would otherwise cost the hook its whole health budget.
     require_policy(&deployment.config)?;
-    std::fs::create_dir_all(&deployment.data_dir).map_err(|source| StartError::Directory {
+    // The data dir holds the trajectory log and the runtime's output: private to this user,
+    // whoever created it first.
+    let directory_error = |source| StartError::Directory {
         path: deployment.data_dir.clone(),
         source,
-    })?;
+    };
+    std::fs::create_dir_all(&deployment.data_dir).map_err(directory_error)?;
+    #[cfg(unix)]
+    std::fs::set_permissions(
+        &deployment.data_dir,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .map_err(directory_error)?;
     let stderr_log = deployment.data_dir.join("runtime.stderr.log");
     let log = |name: &str| {
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(deployment.data_dir.join(name))
+        let mut file = std::fs::OpenOptions::new();
+        file.create(true).append(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut file, 0o600);
+        file.open(deployment.data_dir.join(name))
             .map_err(|source| StartError::Directory {
                 path: deployment.data_dir.join(name),
                 source,
@@ -372,6 +389,8 @@ fn start(
     let mut command = Command::new(executable);
     command
         .arg("runtime")
+        .arg("--adapter")
+        .arg(deployment.adapter.as_str())
         .arg("--listen")
         .arg(endpoint.authority())
         .arg("--config")
@@ -395,11 +414,20 @@ fn start(
     // lost the port to a concurrent one is waited on the same way, for the
     // runtime that won it.
     let deadline = Instant::now() + START_BUDGET;
-    while Instant::now() < deadline {
-        if let Health::Ok = probe(endpoint) {
+    let mut interval = START_POLL;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let cutoff = deadline.min(now + PROBE_BUDGET);
+        if let Health::Ok = probe_until(endpoint, &Deadline::until(cutoff))
+            && Instant::now() < deadline
+        {
             return Ok(());
         }
-        std::thread::sleep(POLL);
+        std::thread::sleep(interval.min(deadline.saturating_duration_since(Instant::now())));
+        interval = (interval * 2).min(POLL);
     }
     Err(StartError::NotHealthy {
         url: url.to_owned(),
@@ -445,6 +473,7 @@ mod tests {
         let deployment = Deployment {
             config: PathBuf::from("unused.toml"),
             data_dir: PathBuf::from("unused"),
+            adapter: appa_runtime_api::AdapterName::ClaudeCode,
         };
         ensure(&target, &deployment, Path::new("unused"), &[]).expect("the session's own runtime is left as it is");
     }
@@ -469,6 +498,7 @@ mod tests {
         let deployment = Deployment {
             config: root.path().join("appa.toml"),
             data_dir: root.path().join("data"),
+            adapter: appa_runtime_api::AdapterName::ClaudeCode,
         };
         let target = RuntimeTarget { url, user_owned: false };
         let error = ensure(&target, &deployment, Path::new("unused"), &[]).expect_err("no policy");
@@ -491,6 +521,7 @@ mod tests {
         let deployment = Deployment {
             config: root.path().join("config/appa.toml"),
             data_dir: root.path().join("data"),
+            adapter: appa_runtime_api::AdapterName::ClaudeCode,
         };
         let target = RuntimeTarget { url, user_owned: true };
         let error =
@@ -515,8 +546,16 @@ mod tests {
         let deployment = Deployment {
             config: root.path().join("appa.toml"),
             data_dir: root.path().join("data"),
+            adapter: appa_runtime_api::AdapterName::ClaudeCode,
         };
         std::fs::write(&deployment.config, "[policy]\nversion = 2\n").expect("the policy is written");
+        std::fs::create_dir(&deployment.data_dir).expect("an installer created the data directory");
+        #[cfg(unix)]
+        std::fs::set_permissions(
+            &deployment.data_dir,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .expect("the installer's mode");
         let target = RuntimeTarget {
             url: vacated_url(),
             user_owned: false,
@@ -524,6 +563,14 @@ mod tests {
         let error = ensure(&target, &deployment, &root.path().join("absent/appa"), &[]).expect_err("nothing to start");
         assert!(matches!(error, StartError::Spawn { .. }), "{error}");
         assert!(root.path().join("data").is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |path: PathBuf| std::fs::metadata(path).expect("the path exists").permissions().mode() & 0o777;
+            assert_eq!(mode(root.path().join("data")), 0o700);
+            assert_eq!(mode(root.path().join("data/runtime.stdout.log")), 0o600);
+            assert_eq!(mode(root.path().join("data/runtime.stderr.log")), 0o600);
+        }
     }
 
     /// No policy on disk: nothing is spawned and nothing of the deployment is
@@ -534,6 +581,7 @@ mod tests {
         let deployment = Deployment {
             config: root.path().join("config/appa.toml"),
             data_dir: root.path().join("data"),
+            adapter: appa_runtime_api::AdapterName::ClaudeCode,
         };
         let target = RuntimeTarget {
             url: vacated_url(),

@@ -70,7 +70,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout project
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           # Load the workflow from the trusted caller before validating and
           # switching to the exact release source.
@@ -79,10 +79,16 @@ jobs:
           fetch-depth: 1
 
       - name: Verify and checkout release source
-        uses: ./.github/actions/verify-release-source
+        uses: $/.github/actions/verify-release-source
         with:
           release_ref: ${{ inputs.release_ref }}
           source_commit: ${{ inputs.source_commit }}
+
+      # The image's own toolchain differs per runner and lags: v0.44.0 shipped
+      # binaries from Rust 1.98.0 to 1.100.0. Every target builds with the
+      # newest stable, which carries every point-release fix.
+      - name: Setup Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
 
       # The binary accepts only the batteries artifact whose digest it is built
       # with. Baking it in at compile time is what makes a shipped binary
@@ -323,7 +329,7 @@ jobs:
           }
 
       - name: Upload package
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: ${{ matrix.asset }}
           path: dist/${{ matrix.archive }}

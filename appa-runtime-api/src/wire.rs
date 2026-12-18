@@ -26,6 +26,11 @@
 //! on any other call, or on any other event — no other event reads one —
 //! the envelope asserting one is refused.
 //!
+//! A session's principal crosses by the same rule: only on
+//! `session_start`, only under a host that reviews through its own
+//! channel, and only when the runtime opts in ([`PrincipalSource::Wire`]).
+//! Anywhere else the envelope naming one is refused.
+//!
 //! A decision that stands in for a result says on the wire which of the
 //! two it carries, because a client may rewrite one and may not rewrite
 //! the other. `deliver_value` and `child_return` carry a `value` the
@@ -44,9 +49,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use crate::{
-    Actor, AdapterName, CanonicalTool, HookDecision, HookEvent, LaunchStart, LaunchToken, OfferedInputSanitizer,
-    OfferedRemedy, OfferedReturn, OutcomeBody, ParseRefusal, PeerAddress, PeerFrame, PromptKey, ProposedCall, Review,
-    ReviewChannel, Ruling, SessionTitle, SpawnBinding, SpawnKind, SpawnRef, StartKind, ToolOutcome, TrajectoryId,
+    Actor, AdapterName, AutoApply, CanonicalTool, DeclaredReturn, HookDecision, HookEvent, LaunchStart, LaunchToken,
+    LineVariant, OfferedInputSanitizer, OfferedRemedy, OfferedReturn, OpenCalls, Outcome, OutcomeBody, Outcomes,
+    ParseRefusal, PeerAddress, PeerFrame, PromptKey, ProposedCall, RefusalClass, Remediable, Remedy, RetryHint, Review,
+    ReviewChannel, ReviewScopeItem, Ruling, SessionSettings, SessionTitle, SpawnBinding, SpawnKind, SpawnNaming,
+    SpawnRef, StartKind, ToolOutcome, TrajectoryId,
 };
 
 /// The protocol this crate speaks. A wire event or decision carrying
@@ -129,6 +136,7 @@ pub enum EventName {
     SpawnResult,
     ChildStart,
     ChildEnd,
+    ChildTurnEnd,
     ChildReturn,
 }
 
@@ -156,10 +164,16 @@ enum Field {
     Launch,
     Start,
     ForkedFrom,
+    Principal,
+    AnsweredCallIds,
+    Declares,
+    SpawnNaming,
+    AutoApply,
+    LineVariant,
 }
 
 impl Field {
-    const ALL: [Field; 20] = [
+    const ALL: [Field; 26] = [
         Field::RootId,
         Field::ChildId,
         Field::Text,
@@ -180,6 +194,12 @@ impl Field {
         Field::Launch,
         Field::Start,
         Field::ForkedFrom,
+        Field::Principal,
+        Field::AnsweredCallIds,
+        Field::Declares,
+        Field::SpawnNaming,
+        Field::AutoApply,
+        Field::LineVariant,
     ];
 
     fn spelling(self) -> &'static str {
@@ -204,6 +224,12 @@ impl Field {
             Field::Launch => "launch",
             Field::Start => "start",
             Field::ForkedFrom => "forked_from",
+            Field::Principal => "principal",
+            Field::AnsweredCallIds => "answered_call_ids",
+            Field::Declares => "declares",
+            Field::SpawnNaming => "spawn_naming",
+            Field::AutoApply => "auto_apply",
+            Field::LineVariant => "line_variant",
         }
     }
 }
@@ -228,6 +254,9 @@ fn fields_read(name: EventName) -> &'static [Field] {
             Field::Launch,
             Field::Start,
             Field::ForkedFrom,
+            Field::Principal,
+            Field::AutoApply,
+            Field::LineVariant,
         ],
         EventName::Prompt => &[
             Field::RootId,
@@ -237,7 +266,7 @@ fn fields_read(name: EventName) -> &'static [Field] {
             Field::Peer,
             Field::Title,
         ],
-        EventName::TurnEnd => &[Field::RootId, Field::ChildId],
+        EventName::TurnEnd => &[Field::RootId, Field::ChildId, Field::AnsweredCallIds],
         EventName::ToolCall => &[
             Field::RootId,
             Field::ChildId,
@@ -247,6 +276,8 @@ fn fields_read(name: EventName) -> &'static [Field] {
             Field::Ruling,
             Field::Cwd,
             Field::PromptId,
+            Field::Declares,
+            Field::SpawnNaming,
         ],
         EventName::SpawnResume => &[
             Field::RootId,
@@ -266,7 +297,9 @@ fn fields_read(name: EventName) -> &'static [Field] {
             Field::Value,
         ],
         EventName::ChildStart => &[Field::RootId, Field::ChildId, Field::SpawnBinding, Field::PromptId],
-        EventName::ChildEnd | EventName::ChildReturn => &[Field::RootId, Field::ChildId, Field::Value],
+        EventName::ChildTurnEnd => &[Field::RootId, Field::ChildId, Field::AnsweredCallIds],
+        EventName::ChildEnd => &[Field::RootId, Field::ChildId, Field::Value, Field::AnsweredCallIds],
+        EventName::ChildReturn => &[Field::RootId, Field::ChildId, Field::Value],
     }
 }
 
@@ -286,14 +319,52 @@ fn checked_ruling(adapter: AdapterName, ruling: Option<Ruling>) -> Result<Option
     }
 }
 
+/// Whether this runtime reads a session principal off the wire. `None` refuses every
+/// envelope naming one; `Wire` admits it under a host with its own review channel, the
+/// same hosts a [`Ruling`] crosses under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrincipalSource {
+    None,
+    Wire,
+}
+
+impl PrincipalSource {
+    pub fn parse(spelling: &str) -> Option<Self> {
+        match spelling {
+            "none" => Some(Self::None),
+            "wire" => Some(Self::Wire),
+            _ => None,
+        }
+    }
+}
+
+fn checked_principal(
+    adapter: AdapterName,
+    source: PrincipalSource,
+    principal: Option<String>,
+) -> Result<Option<String>, ParseRefusal> {
+    match (principal, source, adapter.review_channel()) {
+        (None, _, _) => Ok(None),
+        (Some(principal), PrincipalSource::Wire, ReviewChannel::Host) => Ok(Some(principal)),
+        (Some(_), PrincipalSource::None, _) => Err(malformed(
+            "a session principal, which this runtime does not read off the wire",
+        )),
+        (Some(_), PrincipalSource::Wire, ReviewChannel::Runtime) => Err(malformed(format!(
+            "a session principal under adapter {adapter}, whose host reviews through no channel of its own"
+        ))),
+    }
+}
+
 /// The status a wire outcome carries. `success_without_body` is the
 /// success whose body the wire does not carry, so that an available
 /// body is exactly the `body` field — JSON `null` included.
+/// `success_too_large` is the success whose body was over a byte cap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OutcomeStatus {
     Success,
     SuccessWithoutBody,
+    SuccessTooLarge,
     Failure,
     Indeterminate,
 }
@@ -303,6 +374,7 @@ fn status_name(status: OutcomeStatus) -> &'static str {
     match status {
         OutcomeStatus::Success => "success",
         OutcomeStatus::SuccessWithoutBody => "success_without_body",
+        OutcomeStatus::SuccessTooLarge => "success_too_large",
         OutcomeStatus::Failure => "failure",
         OutcomeStatus::Indeterminate => "indeterminate",
     }
@@ -311,7 +383,9 @@ fn status_name(status: OutcomeStatus) -> &'static str {
 /// A dispatched tool's outcome as the host observed it. Each status has
 /// exactly one shape: `success` carries `body` and no `message`,
 /// `failure` carries `message` and no `body`, and
-/// `success_without_body` and `indeterminate` carry neither. Any other
+/// `success_without_body` and `indeterminate` carry neither, and
+/// `success_too_large` carries neither but may carry `limit_bytes`, the cap
+/// the body was over. Any other
 /// combination is malformed — a field the status has no place for is an
 /// observation the host made, and dropping it would lose it from the
 /// trajectory.
@@ -338,6 +412,8 @@ pub struct WireOutcome {
         skip_serializing_if = "Option::is_none"
     )]
     pub message: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_bytes: Option<usize>,
 }
 
 /// `Option`'s own deserializer reads a present `null` as absent, which
@@ -368,6 +444,7 @@ impl WireOutcome {
                         .map_err(|error| malformed(format!("a success outcome whose body is not JSON: {error}")))?,
                 ),
                 message: None,
+                limit_bytes: None,
             },
             ToolOutcome::Success {
                 body: OutcomeBody::Unavailable,
@@ -375,16 +452,27 @@ impl WireOutcome {
                 status: OutcomeStatus::SuccessWithoutBody,
                 body: None,
                 message: None,
+                limit_bytes: None,
+            },
+            ToolOutcome::Success {
+                body: OutcomeBody::TooLarge { limit_bytes },
+            } => Self {
+                status: OutcomeStatus::SuccessTooLarge,
+                body: None,
+                message: None,
+                limit_bytes: *limit_bytes,
             },
             ToolOutcome::Failure { message } => Self {
                 status: OutcomeStatus::Failure,
                 body: None,
                 message: Some(Some(message.clone())),
+                limit_bytes: None,
             },
             ToolOutcome::Indeterminate => Self {
                 status: OutcomeStatus::Indeterminate,
                 body: None,
                 message: None,
+                limit_bytes: None,
             },
         })
     }
@@ -402,6 +490,9 @@ impl WireOutcome {
         let without = |field: &str| malformed(format!("a {status} outcome without its {field}"));
         let carrying = |field: &str| malformed(format!("a {status} outcome carrying a {field}"));
         let spelled_null = |field: &str| malformed(format!("a {status} outcome whose {field} is null"));
+        if self.limit_bytes.is_some() && self.status != OutcomeStatus::SuccessTooLarge {
+            return Err(carrying("limit_bytes"));
+        }
         match (self.status, self.body, self.message) {
             // The body is the largest thing on this path: it moves out of
             // its box as the string it already is, rather than being copied
@@ -416,6 +507,13 @@ impl WireOutcome {
             }),
             (OutcomeStatus::SuccessWithoutBody, Some(_), _) => Err(carrying("body")),
             (OutcomeStatus::SuccessWithoutBody, None, Some(_)) => Err(carrying("message")),
+            (OutcomeStatus::SuccessTooLarge, None, None) => Ok(ToolOutcome::Success {
+                body: OutcomeBody::TooLarge {
+                    limit_bytes: self.limit_bytes,
+                },
+            }),
+            (OutcomeStatus::SuccessTooLarge, Some(_), _) => Err(carrying("body")),
+            (OutcomeStatus::SuccessTooLarge, None, Some(_)) => Err(carrying("message")),
             (OutcomeStatus::Failure, None, Some(Some(message))) => Ok(ToolOutcome::Failure { message }),
             (OutcomeStatus::Failure, None, Some(None)) => Err(spelled_null("message")),
             (OutcomeStatus::Failure, Some(_), _) => Err(carrying("body")),
@@ -490,6 +588,27 @@ pub struct WireEvent {
     /// The host id of the session a fork copied, unprefixed like `root_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_from: Option<String>,
+    /// The user the host authenticated for a starting session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal: Option<String>,
+    /// On a stop: the calls whose results the stopping step carried. Present means
+    /// [`OpenCalls::Hold`]; absent means [`OpenCalls::Abandon`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_call_ids: Option<Vec<String>>,
+    /// On a spawn's tool call: the return it declares for its subagents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declares: Option<DeclaredReturn>,
+    /// On a single spawn's tool call: how its child names it when it starts. `named` says
+    /// the child presents the spawn's `spawn_binding`. Absent is `unnamed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn_naming: Option<SpawnNaming>,
+    /// On a session start: what the runtime applies at a block on its own, if the start
+    /// opens the family. Absent is [`AutoApply::RulingsOnly`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_apply: Option<AutoApply>,
+    /// On a session start: the host's name for the authority line it composed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_variant: Option<LineVariant>,
 }
 
 /// A parsed wire event with what the server identified from it.
@@ -500,6 +619,46 @@ pub struct Accepted {
     /// Set on a tool call only; empty otherwise, because a tool call is
     /// the one event whose named children are asked for.
     pub names_children: Vec<TrajectoryId>,
+}
+
+/// A refusal's outcomes as the wire states them, held to the invariants [`Outcomes`] keeps;
+/// `remedies` says the decision names offers or reviews, which a missing fact never does.
+/// A remediable denial's deciding outcome is the cheapest offer's, so it is read, not derived.
+fn refusal_outcomes(
+    held: Option<Vec<Outcome>>,
+    deciding: Option<Outcome>,
+    retry: Option<RetryHint>,
+    remedies: bool,
+) -> Result<Option<Outcomes>, &'static str> {
+    let (held, deciding) = match (held, deciding, retry) {
+        (None, None, None) => return Ok(None),
+        (None, _, _) => return Err("a deciding outcome or a retry hint but no outcomes"),
+        (Some(_), None, _) => return Err("outcomes without their deciding one"),
+        (Some(held), Some(deciding), _) => (held, deciding),
+    };
+    Ok(Some(match (held.as_slice(), deciding, retry, remedies) {
+        ([Outcome::Integrity], Outcome::Integrity, None, false) => Outcomes::Integrity,
+        ([Outcome::HardBlock], Outcome::HardBlock, None, false) => Outcomes::HardBlock,
+        (_, Outcome::Integrity | Outcome::HardBlock, None, true) => {
+            return Err("an integrity fault or a hard block with offers or reviews");
+        }
+        ([Outcome::MissingFact], Outcome::MissingFact, Some(retry), false) => Outcomes::MissingFact(retry),
+        (_, _, Some(_), _) => {
+            return Err("a retry hint on anything but a missing fact alone, with no offers or reviews");
+        }
+        (_, deciding, None, _) => match (
+            deciding.remedy(),
+            held.iter()
+                .map(|outcome| outcome.remedy())
+                .collect::<Option<Vec<Remedy>>>(),
+        ) {
+            (Some(deciding), Some(held)) if held.contains(&deciding) => {
+                Outcomes::Remediable(Remediable::new(deciding, held))
+            }
+            (Some(_), Some(_)) => return Err("a deciding outcome its outcomes do not hold"),
+            _ => return Err("an integrity fault, a hard block or a missing fact beside other outcomes"),
+        },
+    }))
 }
 
 fn malformed(detail: impl Into<String>) -> ParseRefusal {
@@ -533,6 +692,12 @@ impl WireEvent {
             launch: None,
             start: None,
             forked_from: None,
+            principal: None,
+            answered_call_ids: None,
+            declares: None,
+            spawn_naming: None,
+            auto_apply: None,
+            line_variant: None,
         }
     }
 
@@ -560,6 +725,12 @@ impl WireEvent {
             Field::Launch => self.launch.is_some(),
             Field::Start => self.start.is_some(),
             Field::ForkedFrom => self.forked_from.is_some(),
+            Field::Principal => self.principal.is_some(),
+            Field::AnsweredCallIds => self.answered_call_ids.is_some(),
+            Field::Declares => self.declares.is_some(),
+            Field::SpawnNaming => self.spawn_naming.is_some(),
+            Field::AutoApply => self.auto_apply.is_some(),
+            Field::LineVariant => self.line_variant.is_some(),
         }
     }
 
@@ -584,16 +755,14 @@ impl WireEvent {
     pub fn from_event(adapter: AdapterName, event: &HookEvent) -> Result<Self, ParseRefusal> {
         let ids = |actor: &Actor| host_ids(adapter, actor);
         let wire = match event {
-            HookEvent::SessionStart { principal: Some(_), .. } => {
-                return Err(malformed("a session principal is named in process, never on the wire"));
-            }
             HookEvent::SessionStart {
                 root,
-                principal: None,
+                principal,
                 address,
                 title,
                 start,
                 launch,
+                settings,
             } => {
                 let (root_id, _) = ids(&Actor {
                     root: root.clone(),
@@ -616,6 +785,9 @@ impl WireEvent {
                     launch: launch.as_ref().map(|launch| launch.launch.clone()),
                     start: *start,
                     forked_from,
+                    principal: checked_principal(adapter, PrincipalSource::Wire, principal.clone())?,
+                    auto_apply: (settings.auto_apply != AutoApply::default()).then_some(settings.auto_apply),
+                    line_variant: settings.line_variant.clone(),
                     ..Self::bare(adapter, EventName::SessionStart)
                 }
             }
@@ -637,11 +809,12 @@ impl WireEvent {
                     ..Self::bare(adapter, EventName::Prompt)
                 }
             }
-            HookEvent::TurnEnd { actor } => {
+            HookEvent::TurnEnd { actor, open_calls } => {
                 let (root_id, child_id) = ids(actor)?;
                 Self {
                     root_id: Some(root_id),
                     child_id,
+                    answered_call_ids: answered_on_wire(open_calls),
                     ..Self::bare(adapter, EventName::TurnEnd)
                 }
             }
@@ -649,9 +822,10 @@ impl WireEvent {
                 actor,
                 call,
                 call_id,
+                spawn,
                 prompt,
                 ruling,
-                ..
+                declares,
             } => {
                 let (root_id, child_id) = ids(actor)?;
                 Self {
@@ -663,6 +837,11 @@ impl WireEvent {
                     ruling: checked_ruling(adapter, *ruling)?,
                     cwd: call.cwd.clone(),
                     prompt_id: prompt.as_ref().map(|prompt| prompt.0.clone()),
+                    declares: declares.clone(),
+                    spawn_naming: match spawn {
+                        Some(SpawnKind::Single(SpawnNaming::Named)) => Some(SpawnNaming::Named),
+                        Some(SpawnKind::Single(SpawnNaming::Unnamed) | SpawnKind::FanOut) | None => None,
+                    },
                     ..Self::bare(adapter, EventName::ToolCall)
                 }
             }
@@ -737,7 +916,28 @@ impl WireEvent {
                     ..Self::bare(adapter, EventName::ChildStart)
                 }
             }
-            HookEvent::ChildEnd { root, child, value } => {
+            HookEvent::ChildTurnEnd {
+                root,
+                child,
+                open_calls,
+            } => {
+                let (root_id, _) = ids(&Actor {
+                    root: root.clone(),
+                    child: None,
+                })?;
+                Self {
+                    root_id: Some(root_id),
+                    child_id: Some(child_host_id(root, child)?),
+                    answered_call_ids: answered_on_wire(open_calls),
+                    ..Self::bare(adapter, EventName::ChildTurnEnd)
+                }
+            }
+            HookEvent::ChildEnd {
+                root,
+                child,
+                value,
+                open_calls,
+            } => {
                 let (root_id, _) = ids(&Actor {
                     root: root.clone(),
                     child: None,
@@ -746,6 +946,7 @@ impl WireEvent {
                     root_id: Some(root_id),
                     child_id: Some(child_host_id(root, child)?),
                     value: value.clone(),
+                    answered_call_ids: answered_on_wire(open_calls),
                     ..Self::bare(adapter, EventName::ChildEnd)
                 }
             }
@@ -767,7 +968,7 @@ impl WireEvent {
 
     /// The server's reading: the typed event with the configured
     /// adapter's prefixes and tool identification applied, or `None` for a ping.
-    pub fn into_event(self, served: &Adapter) -> Result<Option<Accepted>, ParseRefusal> {
+    pub fn into_event(self, served: &Adapter, source: PrincipalSource) -> Result<Option<Accepted>, ParseRefusal> {
         if self.protocol != PROTOCOL {
             return Err(malformed(format!(
                 "protocol {} is not served; this runtime speaks protocol {PROTOCOL}",
@@ -813,6 +1014,7 @@ impl WireEvent {
         // Whether this host can assert a person's ruling at all is
         // settled here, on the envelope, before any event exists.
         let ruling = checked_ruling(served.name, self.ruling)?;
+        let principal = checked_principal(served.name, source, self.principal)?;
         // The envelope's fields, moved out of it now that the rule above
         // has read which of them are there. Arguments and a result's body
         // are the large payloads on this path, and one reader below takes
@@ -838,6 +1040,11 @@ impl WireEvent {
             launch,
             start,
             forked_from,
+            answered_call_ids,
+            declares,
+            spawn_naming,
+            auto_apply,
+            line_variant,
             ..
         } = self;
         let root = || -> Result<TrajectoryId, ParseRefusal> {
@@ -895,11 +1102,15 @@ impl WireEvent {
             EventName::Ping => Ok(None),
             EventName::SessionStart => accepted(HookEvent::SessionStart {
                 root: root()?,
-                principal: None,
+                principal,
                 address,
                 title,
                 start,
                 launch: launch_start(served.name, launch, start, forked_from)?,
+                settings: SessionSettings {
+                    auto_apply: auto_apply.unwrap_or_default(),
+                    line_variant,
+                },
             }),
             EventName::Prompt => match text {
                 Some(text) => accepted(HookEvent::Prompt {
@@ -911,11 +1122,14 @@ impl WireEvent {
                 }),
                 None => Err(malformed("prompt without its text")),
             },
-            EventName::TurnEnd => accepted(HookEvent::TurnEnd { actor: actor()? }),
+            EventName::TurnEnd => accepted(HookEvent::TurnEnd {
+                actor: actor()?,
+                open_calls: open_calls_of(answered_call_ids),
+            }),
             EventName::SpawnResume => {
                 let actor = actor()?;
                 let (raw, identified) = identified_call(tool, arguments)?;
-                if identified.spawn != Some(SpawnKind::Single) {
+                if !matches!(identified.spawn, Some(SpawnKind::Single(_))) {
                     return Err(malformed("spawn_resume requires an agent tool"));
                 }
                 let id = spawned_id
@@ -951,8 +1165,34 @@ impl WireEvent {
                         )));
                     }
                 };
+                // Only a spawn declares its return. Refused here, before the server takes in an
+                // inventory or opens a root for the call.
+                if declares.is_some() && identified.spawn.is_none() {
+                    return Err(malformed(format!(
+                        "a return declaration on {}, which this adapter does not identify as a spawn",
+                        identified.canonical
+                    )));
+                }
+                // Settling a deferred return takes the embedded caller's stamped trajectory,
+                // which no served control call carries.
+                if matches!(declares, Some(crate::DeclaredReturn::Deferred)) {
+                    return Err(malformed(format!(
+                        "a deferred return declared on {}, which only an embedded host declares",
+                        identified.canonical
+                    )));
+                }
+                // Only a single spawn's child names it. Refused here, as a declaration is.
+                let spawn = match (identified.spawn, spawn_naming) {
+                    (spawn, None) => spawn,
+                    (Some(SpawnKind::Single(_)), Some(naming)) => Some(SpawnKind::Single(naming)),
+                    (Some(SpawnKind::FanOut) | None, Some(_)) => {
+                        return Err(malformed(format!(
+                            "a spawn naming on {}, which this adapter does not identify as a single spawn",
+                            identified.canonical
+                        )));
+                    }
+                };
                 let names_children = (served.names_children)(&actor, &raw);
-                let spawn = identified.spawn;
                 Ok(Some(Accepted {
                     inventory,
                     event: HookEvent::ToolCall {
@@ -966,6 +1206,7 @@ impl WireEvent {
                         spawn,
                         prompt,
                         ruling,
+                        declares,
                     },
                     names_children,
                 }))
@@ -998,7 +1239,7 @@ impl WireEvent {
                 // start and return on their own, so its call closes as an
                 // ordinary one.
                 match spawn {
-                    Some(SpawnKind::Single) => accepted(HookEvent::SpawnResult {
+                    Some(SpawnKind::Single(_)) => accepted(HookEvent::SpawnResult {
                         actor,
                         call,
                         call_id,
@@ -1047,9 +1288,22 @@ impl WireEvent {
                 };
                 accepted(HookEvent::ChildStart { root, child, spawn })
             }
+            EventName::ChildTurnEnd => {
+                let (root, child) = named_child()?;
+                accepted(HookEvent::ChildTurnEnd {
+                    root,
+                    child,
+                    open_calls: open_calls_of(answered_call_ids),
+                })
+            }
             EventName::ChildEnd => {
                 let (root, child) = named_child()?;
-                accepted(HookEvent::ChildEnd { root, child, value })
+                accepted(HookEvent::ChildEnd {
+                    root,
+                    child,
+                    value,
+                    open_calls: open_calls_of(answered_call_ids),
+                })
             }
             EventName::ChildReturn => {
                 let (root, child) = named_child()?;
@@ -1124,8 +1378,10 @@ pub enum DecisionName {
     ReplaceOutput,
     DeliverValue,
     ChildReturn,
+    DeferReturn,
     Context,
     Refuse,
+    Held,
 }
 
 /// One offer a block carries: the id `execute_remedy_plan` takes and,
@@ -1151,20 +1407,27 @@ pub struct WireInputSanitizer {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum WireReturn {
-    AsSpoken(AsSpoken),
+    Unsanitized(UnsanitizedReturn),
     Sanitized { sanitizer: String },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum AsSpoken {
+pub enum UnsanitizedReturn {
     AsSpoken,
+    Void,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WireReview {
     pub offer_id: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<Vec<ReviewScopeItem>>,
 }
 
 /// The runtime's answer on the wire.
@@ -1189,7 +1452,19 @@ pub struct WireDecision {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class: Option<RefusalClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running: Option<Vec<String>>,
+    /// Every outcome a refusal holds: one alone, or the remedy kinds its offers ask for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcomes: Option<Vec<Outcome>>,
+    /// The outcome that decides the refusal: for remedies, what the cheapest offer asks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deciding: Option<Outcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<RetryHint>,
 }
 
 impl WireDecision {
@@ -1205,7 +1480,21 @@ impl WireDecision {
             output: None,
             value: None,
             text: None,
+            class: None,
             detail: None,
+            running: None,
+            outcomes: None,
+            deciding: None,
+            retry: None,
+        }
+    }
+
+    fn refusal(outcomes: Option<&Outcomes>, decision: DecisionName) -> Self {
+        Self {
+            outcomes: outcomes.map(|outcomes| outcomes.held().collect()),
+            deciding: outcomes.map(Outcomes::deciding),
+            retry: outcomes.and_then(Outcomes::retry),
+            ..Self::bare(decision)
         }
     }
 
@@ -1221,6 +1510,7 @@ impl WireDecision {
                 feedback,
                 offers,
                 review,
+                outcomes,
             } => Self {
                 feedback: Some(feedback.clone()),
                 offers: Some(
@@ -1229,10 +1519,11 @@ impl WireDecision {
                         .map(|offer| WireOffer {
                             offer_id: offer.id.clone(),
                             returns: offer.returns.as_ref().map(|returns| match returns {
-                                OfferedReturn::AsSpoken => WireReturn::AsSpoken(AsSpoken::AsSpoken),
+                                OfferedReturn::AsSpoken => WireReturn::Unsanitized(UnsanitizedReturn::AsSpoken),
                                 OfferedReturn::Sanitized { sanitizer } => WireReturn::Sanitized {
                                     sanitizer: sanitizer.clone(),
                                 },
+                                OfferedReturn::Void => WireReturn::Unsanitized(UnsanitizedReturn::Void),
                             }),
                             input_sanitizer: offer.input_sanitizer.as_ref().map(|sanitizer| WireInputSanitizer {
                                 name: sanitizer.name.clone(),
@@ -1248,18 +1539,21 @@ impl WireDecision {
                         .map(|entry| WireReview {
                             offer_id: entry.offer.clone(),
                             text: entry.text.clone(),
+                            authority: entry.authority.clone(),
+                            hint: entry.hint.clone(),
+                            scope: entry.scope.clone(),
                         })
                         .collect(),
                 ),
-                ..Self::bare(DecisionName::DenyCall)
+                ..Self::refusal(outcomes.as_ref(), DecisionName::DenyCall)
             },
-            HookDecision::Block { reason } => Self {
+            HookDecision::Block { reason, outcomes } => Self {
                 reason: Some(reason.clone()),
-                ..Self::bare(DecisionName::Block)
+                ..Self::refusal(outcomes.as_ref(), DecisionName::Block)
             },
-            HookDecision::ReplaceOutput { output } => Self {
+            HookDecision::ReplaceOutput { output, outcomes } => Self {
                 output: Some(output.clone()),
-                ..Self::bare(DecisionName::ReplaceOutput)
+                ..Self::refusal(outcomes.as_ref(), DecisionName::ReplaceOutput)
             },
             HookDecision::DeliverValue { value } => Self {
                 value: Some(value.clone()),
@@ -1269,13 +1563,22 @@ impl WireDecision {
                 value: Some(value.clone()),
                 ..Self::bare(DecisionName::ChildReturn)
             },
+            HookDecision::DeferReturn => Self::bare(DecisionName::DeferReturn),
             HookDecision::Context { text } => Self {
                 text: Some(text.clone()),
                 ..Self::bare(DecisionName::Context)
             },
-            HookDecision::Refuse { detail } => Self {
+            HookDecision::Refuse { class, detail, retry } => Self {
+                class: Some(*class),
                 detail: Some(detail.clone()),
-                ..Self::bare(DecisionName::Refuse)
+                ..Self::refusal(
+                    Some(&retry.map_or(Outcomes::Integrity, Outcomes::MissingFact)),
+                    DecisionName::Refuse,
+                )
+            },
+            HookDecision::Held { running } => Self {
+                running: Some(running.clone()),
+                ..Self::bare(DecisionName::Held)
             },
         }
     }
@@ -1290,49 +1593,78 @@ impl WireDecision {
             )));
         }
         let name = self.decision;
-        let required = |field: &str, value: Option<String>| {
-            value.ok_or_else(|| malformed(format!("{name:?} without its {field}")))
+        let missing = |field: &str| malformed(format!("{name:?} without its {field}"));
+        let required = |field: &str, value: Option<String>| value.ok_or_else(|| missing(field));
+        let (held, deciding, retry) = (self.outcomes, self.deciding, self.retry);
+        let remedies = self.offers.as_ref().is_some_and(|offers| !offers.is_empty())
+            || self.review.as_ref().is_some_and(|review| !review.is_empty());
+        let stated = |remedies: bool| {
+            refusal_outcomes(held.clone(), deciding, retry, remedies)
+                .map_err(|problem| malformed(format!("{name:?} with {problem}")))
         };
+        // A block or a replacement carries no offers or reviews, so outcomes stated beside them
+        // would describe remedies the decision drops.
+        let unremedied = || match (stated(false)?, remedies) {
+            (Some(_), true) => Err(malformed(format!("{name:?} with outcomes beside offers or reviews"))),
+            (outcomes, _) => Ok(outcomes),
+        };
+        match name {
+            DecisionName::DenyCall | DecisionName::Block | DecisionName::ReplaceOutput | DecisionName::Refuse => {}
+            _ if held.is_some() || deciding.is_some() || retry.is_some() => {
+                return Err(malformed(format!("{name:?} with refusal outcomes")));
+            }
+            _ => {}
+        }
         Ok(match name {
             DecisionName::Ack => HookDecision::Ack,
             DecisionName::AllowCall => HookDecision::AllowCall {
                 spawn: self.spawn_binding.map(SpawnBinding),
             },
             DecisionName::PassControl => HookDecision::PassControl,
-            DecisionName::DenyCall => HookDecision::DenyCall {
-                feedback: required("feedback", self.feedback)?,
-                offers: self
-                    .offers
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|offer| OfferedRemedy {
-                        id: offer.offer_id,
-                        returns: offer.returns.map(|returns| match returns {
-                            WireReturn::AsSpoken(_) => OfferedReturn::AsSpoken,
-                            WireReturn::Sanitized { sanitizer } => OfferedReturn::Sanitized { sanitizer },
-                        }),
-                        input_sanitizer: offer.input_sanitizer.map(|sanitizer| OfferedInputSanitizer {
-                            name: sanitizer.name,
-                            target: sanitizer.target,
-                            description: sanitizer.description,
-                        }),
-                    })
-                    .collect(),
-                review: self
-                    .review
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|entry| Review {
-                        offer: entry.offer_id,
-                        text: entry.text,
-                    })
-                    .collect(),
-            },
+            DecisionName::DenyCall => {
+                let outcomes = stated(remedies)?;
+                HookDecision::DenyCall {
+                    feedback: required("feedback", self.feedback)?,
+                    offers: self
+                        .offers
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|offer| OfferedRemedy {
+                            id: offer.offer_id,
+                            returns: offer.returns.map(|returns| match returns {
+                                WireReturn::Unsanitized(UnsanitizedReturn::AsSpoken) => OfferedReturn::AsSpoken,
+                                WireReturn::Unsanitized(UnsanitizedReturn::Void) => OfferedReturn::Void,
+                                WireReturn::Sanitized { sanitizer } => OfferedReturn::Sanitized { sanitizer },
+                            }),
+                            input_sanitizer: offer.input_sanitizer.map(|sanitizer| OfferedInputSanitizer {
+                                name: sanitizer.name,
+                                target: sanitizer.target,
+                                description: sanitizer.description,
+                            }),
+                        })
+                        .collect(),
+                    review: self
+                        .review
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|entry| Review {
+                            offer: entry.offer_id,
+                            text: entry.text,
+                            authority: entry.authority,
+                            hint: entry.hint,
+                            scope: entry.scope,
+                        })
+                        .collect(),
+                    outcomes,
+                }
+            }
             DecisionName::Block => HookDecision::Block {
                 reason: required("reason", self.reason)?,
+                outcomes: unremedied()?,
             },
             DecisionName::ReplaceOutput => HookDecision::ReplaceOutput {
                 output: required("output", self.output)?,
+                outcomes: unremedied()?,
             },
             DecisionName::DeliverValue => HookDecision::DeliverValue {
                 value: required("value", self.value)?,
@@ -1340,22 +1672,297 @@ impl WireDecision {
             DecisionName::ChildReturn => HookDecision::ChildReturn {
                 value: required("value", self.value)?,
             },
+            DecisionName::DeferReturn => HookDecision::DeferReturn,
             DecisionName::Context => HookDecision::Context {
                 text: required("text", self.text)?,
             },
-            DecisionName::Refuse => HookDecision::Refuse {
-                detail: required("detail", self.detail)?,
+            DecisionName::Refuse => {
+                let retry = match unremedied()? {
+                    None | Some(Outcomes::Integrity) => None,
+                    Some(Outcomes::MissingFact(retry)) => Some(retry),
+                    Some(_) => {
+                        return Err(malformed(format!(
+                            "{name:?} with an outcome other than integrity or a missing fact"
+                        )));
+                    }
+                };
+                HookDecision::Refuse {
+                    class: self.class.ok_or_else(|| missing("class"))?,
+                    detail: required("detail", self.detail)?,
+                    retry,
+                }
+            }
+            DecisionName::Held => HookDecision::Held {
+                running: self.running.ok_or_else(|| missing("running"))?,
             },
         })
+    }
+}
+
+fn answered_on_wire(open_calls: &OpenCalls) -> Option<Vec<String>> {
+    match open_calls {
+        OpenCalls::Abandon => None,
+        OpenCalls::Hold { answered } => Some(answered.iter().cloned().collect()),
+    }
+}
+
+fn open_calls_of(answered: Option<Vec<String>>) -> OpenCalls {
+    match answered {
+        None => OpenCalls::Abandon,
+        Some(answered) => OpenCalls::Hold {
+            answered: answered.into_iter().collect(),
+        },
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ReviewRequirement;
 
     fn raw(json: &str) -> Box<RawValue> {
         RawValue::from_string(json.to_string()).expect("the fixture is JSON")
+    }
+
+    fn denied_with(review: Review) -> HookDecision {
+        HookDecision::DenyCall {
+            feedback: "no".to_string(),
+            offers: Vec::new(),
+            review: vec![review],
+            outcomes: None,
+        }
+    }
+
+    #[test]
+    fn a_refusals_outcomes_cross_the_wire_and_a_decision_without_them_reads() {
+        let denied = HookDecision::DenyCall {
+            feedback: "no".to_string(),
+            offers: Vec::new(),
+            review: Vec::new(),
+            outcomes: Some(Outcomes::Remediable(Remediable::new(
+                Remedy::WaivableGap,
+                [Remedy::Consent, Remedy::AgentChoice],
+            ))),
+        };
+        let wire = WireDecision::of(&denied);
+        assert_eq!(
+            wire.outcomes,
+            Some(vec![Outcome::AgentChoice, Outcome::WaivableGap, Outcome::Consent])
+        );
+        assert_eq!(wire.deciding, Some(Outcome::WaivableGap));
+        assert_eq!(wire.retry, None);
+        assert_eq!(round_trip(&denied), denied);
+
+        let revise = HookDecision::DenyCall {
+            feedback: "revise".to_string(),
+            offers: Vec::new(),
+            review: Vec::new(),
+            outcomes: Some(Outcomes::MissingFact(RetryHint::Revise)),
+        };
+        let json = serde_json::to_value(WireDecision::of(&revise)).expect("serializes");
+        assert_eq!(json["outcomes"], serde_json::json!(["missing_fact"]));
+        assert_eq!(json["deciding"], "missing_fact");
+        assert_eq!(json["retry"], "revise");
+        assert_eq!(round_trip(&revise), revise);
+
+        let missing = HookDecision::DenyCall {
+            feedback: "no".to_string(),
+            offers: Vec::new(),
+            review: Vec::new(),
+            outcomes: Some(Outcomes::MissingFact(RetryHint::AfterRepair)),
+        };
+        let json = serde_json::to_value(WireDecision::of(&missing)).expect("serializes");
+        assert_eq!(json["outcomes"], serde_json::json!(["missing_fact"]));
+        assert_eq!(json["deciding"], "missing_fact");
+        assert_eq!(json["retry"], "after_repair");
+        assert_eq!(round_trip(&missing), missing);
+
+        let refused = WireDecision::of(&HookDecision::Refuse {
+            retry: None,
+            class: RefusalClass::Storage,
+            detail: "d".to_string(),
+        });
+        assert_eq!(refused.deciding, Some(Outcome::Integrity));
+        assert_eq!(refused.outcomes, Some(vec![Outcome::Integrity]));
+        let unobtained = HookDecision::Refuse {
+            retry: Some(RetryHint::Later),
+            class: RefusalClass::Contended,
+            detail: "d".to_string(),
+        };
+        let json = serde_json::to_value(WireDecision::of(&unobtained)).expect("serializes");
+        assert_eq!(json["outcomes"], serde_json::json!(["missing_fact"]));
+        assert_eq!(json["retry"], "later");
+        assert_eq!(round_trip(&unobtained), unobtained);
+        let remedied: WireDecision = serde_json::from_str(
+            r#"{"protocol":1,"decision":"refuse","class":"contended","detail":"d","outcomes":["missing_fact"],"deciding":"missing_fact","retry":"later","offers":[{"offer_id":"o1"}]}"#,
+        )
+        .expect("reads");
+        assert!(matches!(remedied.into_decision(), Err(ParseRefusal::Malformed { .. })));
+
+        let unstated: WireDecision =
+            serde_json::from_str(r#"{"protocol":1,"decision":"deny_call","feedback":"no"}"#).expect("reads");
+        assert!(matches!(
+            unstated.into_decision(),
+            Ok(HookDecision::DenyCall { outcomes: None, .. })
+        ));
+        let acked: WireDecision = serde_json::from_str(r#"{"protocol":1,"decision":"ack"}"#).expect("reads");
+        assert_eq!(acked.into_decision().expect("parses"), HookDecision::Ack);
+        let offer = r#""offers":[{"offer_id":"o1"}]"#;
+        for fields in [
+            r#""outcomes":["hard_block","consent"],"deciding":"consent""#.to_string(),
+            r#""outcomes":["agent_choice"],"deciding":"consent""#.to_string(),
+            r#""outcomes":["consent"]"#.to_string(),
+            r#""deciding":"consent""#.to_string(),
+            r#""retry":"later""#.to_string(),
+            r#""outcomes":["consent"],"deciding":"consent","retry":"later""#.to_string(),
+            r#""outcomes":["missing_fact"],"deciding":"missing_fact""#.to_string(),
+            r#""outcomes":["missing_fact","consent"],"deciding":"missing_fact","retry":"later""#.to_string(),
+            format!(r#""outcomes":["missing_fact"],"deciding":"missing_fact","retry":"later",{offer}"#),
+            r#""outcomes":[],"deciding":"consent""#.to_string(),
+            format!(r#""outcomes":["hard_block"],"deciding":"hard_block",{offer}"#),
+            format!(r#""outcomes":["integrity"],"deciding":"integrity",{offer}"#),
+        ] {
+            let body = format!(r#"{{"protocol":1,"decision":"deny_call","feedback":"no",{fields}}}"#);
+            let wire: WireDecision = serde_json::from_str(&body).expect("reads");
+            assert!(
+                matches!(wire.into_decision(), Err(ParseRefusal::Malformed { .. })),
+                "{fields}"
+            );
+        }
+        let missing = r#""outcomes":["missing_fact"],"deciding":"missing_fact","retry":"later""#;
+        let integrity = r#""outcomes":["integrity"],"deciding":"integrity""#;
+        for body in [
+            format!(
+                r#"{{"protocol":1,"decision":"deny_call","feedback":"no","review":[{{"offer_id":"o1","text":"approve?"}}],{missing}}}"#
+            ),
+            format!(r#"{{"protocol":1,"decision":"allow_call",{integrity}}}"#),
+            r#"{"protocol":1,"decision":"ack","deciding":"integrity"}"#.to_string(),
+            r#"{"protocol":1,"decision":"deliver_value","value":"v","retry":"later"}"#.to_string(),
+            r#"{"protocol":1,"decision":"refuse","class":"storage","detail":"d","outcomes":["hard_block"],"deciding":"hard_block"}"#
+                .to_string(),
+            r#"{"protocol":1,"decision":"block","reason":"r","outcomes":["missing_fact"],"deciding":"missing_fact"}"#
+                .to_string(),
+            r#"{"protocol":1,"decision":"block","reason":"r","offers":[{"offer_id":"o1"}],"outcomes":["hard_block"],"deciding":"hard_block"}"#
+                .to_string(),
+            r#"{"protocol":1,"decision":"replace_output","output":"o","review":[{"offer_id":"o1","text":"approve?"}],"outcomes":["consent"],"deciding":"consent"}"#
+                .to_string(),
+        ] {
+            let wire: WireDecision = serde_json::from_str(&body).expect("reads");
+            assert!(
+                matches!(wire.into_decision(), Err(ParseRefusal::Malformed { .. })),
+                "{body}"
+            );
+        }
+    }
+
+    fn review_with(authority: Option<&str>, scope: Option<Vec<ReviewScopeItem>>) -> Review {
+        Review {
+            offer: "o1".to_string(),
+            text: "approve?".to_string(),
+            authority: authority.map(str::to_string),
+            hint: None,
+            scope,
+        }
+    }
+
+    fn round_trip(decision: &HookDecision) -> HookDecision {
+        let json = serde_json::to_string(&WireDecision::of(decision)).expect("serializes");
+        serde_json::from_str::<WireDecision>(&json)
+            .expect("reads")
+            .into_decision()
+            .expect("parses")
+    }
+
+    #[test]
+    fn a_review_entry_stored_before_the_typed_fields_reads_them_as_unknown() {
+        let stored: WireDecision = serde_json::from_str(
+            r#"{"protocol":1,"decision":"deny_call","feedback":"no","offers":[],"review":[{"offer_id":"o1","text":"approve?"}]}"#,
+        )
+        .expect("an old receipt reads");
+        assert_eq!(
+            stored.into_decision().expect("parses"),
+            denied_with(review_with(None, None))
+        );
+    }
+
+    #[test]
+    fn an_unknown_scope_and_an_empty_scope_differ_on_the_wire_and_after_a_round_trip() {
+        let unknown = denied_with(review_with(None, None));
+        let empty = denied_with(review_with(Some("operator"), Some(Vec::new())));
+        let entry = |decision: &HookDecision| {
+            serde_json::to_value(WireDecision::of(decision)).expect("serializes")["review"][0].clone()
+        };
+        assert_eq!(
+            entry(&unknown),
+            serde_json::json!({"offer_id": "o1", "text": "approve?"})
+        );
+        assert_eq!(
+            entry(&empty),
+            serde_json::json!({"offer_id": "o1", "text": "approve?", "authority": "operator", "scope": []})
+        );
+        assert_eq!(round_trip(&unknown), unknown);
+        assert_eq!(round_trip(&empty), empty);
+    }
+
+    #[test]
+    fn every_scope_kind_has_one_wire_shape_and_round_trips() {
+        let cases = [
+            (
+                ReviewScopeItem::Attention {
+                    mark: "signoff".to_string(),
+                    text: "attention: signoff".to_string(),
+                },
+                serde_json::json!({"kind": "attention", "mark": "signoff", "text": "attention: signoff"}),
+            ),
+            (
+                ReviewScopeItem::Requirement {
+                    requirement: ReviewRequirement::Trust {
+                        required: "trusted".to_string(),
+                    },
+                    text: "t".to_string(),
+                },
+                serde_json::json!({"kind": "requirement", "requirement": {"type": "trust", "required": "trusted"}, "text": "t"}),
+            ),
+            (
+                ReviewScopeItem::Requirement {
+                    requirement: ReviewRequirement::PublicAudience,
+                    text: "t".to_string(),
+                },
+                serde_json::json!({"kind": "requirement", "requirement": {"type": "public_audience"}, "text": "t"}),
+            ),
+            (
+                ReviewScopeItem::Requirement {
+                    requirement: ReviewRequirement::Audience {
+                        readers: vec!["alice".to_string()],
+                    },
+                    text: "t".to_string(),
+                },
+                serde_json::json!({"kind": "requirement", "requirement": {"type": "audience", "readers": ["alice"]}, "text": "t"}),
+            ),
+            (
+                ReviewScopeItem::Requirement {
+                    requirement: ReviewRequirement::Effect {
+                        excludes: "deploy".to_string(),
+                    },
+                    text: "t".to_string(),
+                },
+                serde_json::json!({"kind": "requirement", "requirement": {"type": "effect", "excludes": "deploy"}, "text": "t"}),
+            ),
+            (
+                ReviewScopeItem::Requirement {
+                    requirement: ReviewRequirement::Prior {
+                        contains: "reviewed".to_string(),
+                    },
+                    text: "t".to_string(),
+                },
+                serde_json::json!({"kind": "requirement", "requirement": {"type": "prior", "contains": "reviewed"}, "text": "t"}),
+            ),
+        ];
+        for (item, expected) in cases {
+            assert_eq!(serde_json::to_value(&item).expect("serializes"), expected);
+            let decision = denied_with(review_with(Some("operator"), Some(vec![item])));
+            assert_eq!(round_trip(&decision), decision);
+        }
     }
 
     /// The one raw spelling this fixture host gives the control tool,
@@ -1374,7 +1981,7 @@ mod tests {
         Ok(IdentifiedTool {
             canonical,
             spawn: match raw {
-                "spawn" | "Agent" => Some(SpawnKind::Single),
+                "spawn" | "Agent" => Some(SpawnKind::Single(SpawnNaming::Unnamed)),
                 "Workflow" => Some(SpawnKind::FanOut),
                 _ => None,
             },
@@ -1423,7 +2030,11 @@ mod tests {
         let body = br#"{"protocol":1,"adapter":"kagent","event":"session_start","root_id":"r1","inventory":{"tools":[{"name":"read","tool":"read"}],"sources":[{"server":"test","status":"partial","dynamic":true}]}}"#;
         let event = WireEvent::read(body).unwrap();
         let encoded = serde_json::to_vec(&event).unwrap();
-        let accepted = WireEvent::read(&encoded).unwrap().into_event(&SERVED).unwrap().unwrap();
+        let accepted = WireEvent::read(&encoded)
+            .unwrap()
+            .into_event(&SERVED, PrincipalSource::None)
+            .unwrap()
+            .unwrap();
         let inventory = accepted.inventory.unwrap();
         assert_eq!(inventory.tools.len(), 1);
         assert!(inventory.sources[0].dynamic);
@@ -1480,13 +2091,31 @@ mod tests {
 
     #[test]
     fn inventory_on_an_event_that_does_not_consume_it_is_refused() {
-        for event in ["ping", "prompt", "turn_end", "tool_result", "child_end"] {
-            let body = serde_json::json!({"protocol":1,"adapter":"kagent","event":event,"root_id":"r1","inventory":{}});
-            assert!(
-                WireEvent::read(&serde_json::to_vec(&body).unwrap())
+        for (event, fields) in [
+            ("ping", serde_json::json!({})),
+            ("prompt", serde_json::json!({"text":"hi"})),
+            ("turn_end", serde_json::json!({})),
+            (
+                "tool_result",
+                serde_json::json!({"tool":"read","arguments":{},"outcome":{"status":"success","body":{"content":"done"}}}),
+            ),
+            ("child_end", serde_json::json!({"child_id":"c1"})),
+            ("child_turn_end", serde_json::json!({"child_id":"c1"})),
+        ] {
+            let mut body = serde_json::json!({"protocol":1,"adapter":"kagent","event":event,"root_id":"r1"});
+            body.as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            let parsed = |body: &serde_json::Value| {
+                WireEvent::read(&serde_json::to_vec(body).unwrap())
                     .unwrap()
-                    .into_event(&SERVED)
-                    .is_err()
+                    .into_event(&SERVED, PrincipalSource::None)
+            };
+            assert!(parsed(&body).is_ok(), "{event} is accepted without the inventory");
+            body["inventory"] = serde_json::json!({});
+            assert!(
+                matches!(parsed(&body), Err(ParseRefusal::Malformed { detail }) if detail.contains("inventory")),
+                "{event} is refused for its inventory"
             );
         }
     }
@@ -1494,7 +2123,11 @@ mod tests {
     #[test]
     fn a_child_start_carries_its_own_inventory() {
         let body = br#"{"protocol":1,"adapter":"kagent","event":"child_start","root_id":"r1","child_id":"c1","inventory":{"tools":[{"name":"read","tool":"read"}]}}"#;
-        let accepted = WireEvent::read(body).unwrap().into_event(&SERVED).unwrap().unwrap();
+        let accepted = WireEvent::read(body)
+            .unwrap()
+            .into_event(&SERVED, PrincipalSource::None)
+            .unwrap()
+            .unwrap();
         assert!(matches!(accepted.event, HookEvent::ChildStart { .. }));
         assert_eq!(accepted.inventory.unwrap().tools[0].name, "read");
     }
@@ -1504,7 +2137,7 @@ mod tests {
         let body = br#"{"protocol":1,"adapter":"kagent","event":"tool_call","root_id":"r1","tool":"spawn","arguments":{"a":1,"a":2}}"#;
         let accepted = WireEvent::read(body)
             .expect("reads")
-            .into_event(&SERVED)
+            .into_event(&SERVED, PrincipalSource::None)
             .expect("parses")
             .expect("is an event");
         match accepted.event {
@@ -1515,6 +2148,7 @@ mod tests {
                 spawn,
                 prompt,
                 ruling,
+                declares: None,
             } => {
                 assert_eq!(actor.root.0, "kagent:r1");
                 assert_eq!(prompt, None);
@@ -1522,7 +2156,7 @@ mod tests {
                 assert_eq!(call.arguments.get(), r#"{"a":1,"a":2}"#, "arguments cross unparsed");
                 assert_eq!(
                     spawn,
-                    Some(SpawnKind::Single),
+                    Some(SpawnKind::Single(SpawnNaming::Unnamed)),
                     "spawn is identified, never read from the wire"
                 );
                 assert_eq!(ruling, None);
@@ -1534,11 +2168,112 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_call_carries_the_return_it_declares_and_no_other_event_does() {
+        let declares = DeclaredReturn::Arguments(crate::DeclaredArguments {
+            label: Some(crate::LabelSpelling::default()),
+            return_schema: Some(serde_json::json!({ "type": "object" })),
+            no_return: false,
+        });
+        let call = HookEvent::ToolCall {
+            actor: Actor {
+                root: TrajectoryId("kagent:r1".to_string()),
+                child: None,
+            },
+            call: ProposedCall {
+                tool: "spawn".to_string(),
+                arguments: raw(r#"{"a":1}"#),
+                cwd: None,
+            },
+            call_id: Some("call-1".to_string()),
+            spawn: None,
+            prompt: None,
+            ruling: None,
+            declares: Some(declares.clone()),
+        };
+        let wire = WireEvent::from_event(AdapterName::Kagent, &call).expect("translates");
+        let bytes = serde_json::to_vec(&wire).expect("serializes");
+        let accepted = WireEvent::read(&bytes)
+            .expect("reads")
+            .into_event(&SERVED, PrincipalSource::None)
+            .expect("parses")
+            .expect("is an event");
+        match accepted.event {
+            HookEvent::ToolCall {
+                declares: crossed,
+                spawn,
+                ..
+            } => {
+                assert_eq!(crossed, Some(declares));
+                assert_eq!(spawn, Some(SpawnKind::Single(SpawnNaming::Unnamed)));
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let read = |body: &[u8]| {
+            WireEvent::read(body).and_then(|event| event.into_event(&NEVER_SCANNED, PrincipalSource::None))
+        };
+        let unknown = br#"{"protocol":1,"adapter":"kagent","event":"tool_call","root_id":"r1","tool":"spawn","arguments":{},"declares":{"label":{},"floor":{}}}"#;
+        assert!(matches!(read(unknown), Err(ParseRefusal::Malformed { .. })));
+        let on_result = br#"{"protocol":1,"adapter":"kagent","event":"tool_result","root_id":"r1","tool":"spawn","arguments":{},"outcome":{"status":"indeterminate"},"declares":{"label":{}}}"#;
+        assert!(matches!(read(on_result), Err(ParseRefusal::Malformed { .. })));
+    }
+
+    #[test]
+    fn a_served_tool_call_cannot_declare_a_deferred_return() {
+        let read =
+            |body: &[u8]| WireEvent::read(body).and_then(|event| event.into_event(&SERVED, PrincipalSource::None));
+        let floor = br#"{"protocol":1,"adapter":"kagent","event":"tool_call","root_id":"r1","tool":"spawn","arguments":{"a":1},"declares":{"label":{}}}"#;
+        assert!(read(floor).is_ok());
+        let deferred = br#"{"protocol":1,"adapter":"kagent","event":"tool_call","root_id":"r1","tool":"spawn","arguments":{"a":1},"declares":{"deferred":true}}"#;
+        assert!(matches!(read(deferred), Err(ParseRefusal::Malformed { .. })));
+    }
+
+    #[test]
+    fn a_single_spawn_carries_how_its_child_names_it_and_no_other_call_does() {
+        let call = HookEvent::ToolCall {
+            actor: Actor {
+                root: TrajectoryId("kagent:r1".to_string()),
+                child: None,
+            },
+            call: ProposedCall {
+                tool: "spawn".to_string(),
+                arguments: raw(r#"{"a":1}"#),
+                cwd: None,
+            },
+            call_id: Some("call-1".to_string()),
+            spawn: Some(SpawnKind::Single(SpawnNaming::Named)),
+            prompt: None,
+            ruling: None,
+            declares: None,
+        };
+        let wire = WireEvent::from_event(AdapterName::Kagent, &call).expect("translates");
+        let bytes = serde_json::to_vec(&wire).expect("serializes");
+        let accepted = WireEvent::read(&bytes)
+            .expect("reads")
+            .into_event(&SERVED, PrincipalSource::None)
+            .expect("parses")
+            .expect("is an event");
+        match accepted.event {
+            HookEvent::ToolCall { spawn, .. } => assert_eq!(spawn, Some(SpawnKind::Single(SpawnNaming::Named))),
+            other => panic!("{other:?}"),
+        }
+
+        let read =
+            |body: &[u8]| WireEvent::read(body).and_then(|event| event.into_event(&SERVED, PrincipalSource::None));
+        let off_spawn = br#"{"protocol":1,"adapter":"kagent","event":"tool_call","root_id":"r1","tool":"read","arguments":{},"call_id":"c1","spawn_naming":"named"}"#;
+        assert!(matches!(read(off_spawn), Err(ParseRefusal::Malformed { .. })));
+        let fan_out = br#"{"protocol":1,"adapter":"kagent","event":"tool_call","root_id":"r1","tool":"Workflow","arguments":{},"call_id":"c1","spawn_naming":"named"}"#;
+        assert!(matches!(read(fan_out), Err(ParseRefusal::Malformed { .. })));
+        let on_result = br#"{"protocol":1,"adapter":"kagent","event":"spawn_result","root_id":"r1","tool":"spawn","arguments":{},"outcome":{"status":"indeterminate"},"spawn_naming":"named"}"#;
+        assert!(matches!(read(on_result), Err(ParseRefusal::Malformed { .. })));
+    }
+
+    #[test]
     fn a_wire_spawn_field_is_ignored_and_names_children_are_computed() {
         let body = br#"{"protocol":1,"adapter":"kagent","event":"tool_call","root_id":"r1","tool":"read","spawn":true,"arguments":{"path":"tasks/child-1.output"}}"#;
         let accepted = WireEvent::read(body)
             .expect("reads")
-            .into_event(&SERVED)
+            .into_event(&SERVED, PrincipalSource::None)
             .expect("parses")
             .expect("event");
         match accepted.event {
@@ -1563,7 +2298,7 @@ mod tests {
             );
             let accepted = WireEvent::read(body.as_bytes())
                 .expect("reads")
-                .into_event(&NEVER_SCANNED)
+                .into_event(&NEVER_SCANNED, PrincipalSource::None)
                 .expect("parses")
                 .expect("is an event");
             assert!(accepted.names_children.is_empty(), "{event}");
@@ -1576,7 +2311,7 @@ mod tests {
             "root_id":"r1","tool":"spawn","arguments":{"request":"continue"},"spawned_id":"c1"});
         let accepted = WireEvent::read(&serde_json::to_vec(&body).unwrap())
             .unwrap()
-            .into_event(&SERVED)
+            .into_event(&SERVED, PrincipalSource::None)
             .unwrap()
             .unwrap();
         assert!(matches!(accepted.event, HookEvent::SpawnResume { .. }));
@@ -1592,7 +2327,7 @@ mod tests {
             assert!(
                 WireEvent::read(&serde_json::to_vec(&invalid).unwrap())
                     .unwrap()
-                    .into_event(&SERVED)
+                    .into_event(&SERVED, PrincipalSource::None)
                     .is_err(),
                 "{field}"
             );
@@ -1603,15 +2338,15 @@ mod tests {
     fn another_protocol_or_adapter_is_refused_and_a_ping_is_no_event() {
         let refused = WireEvent::read(br#"{"protocol":2,"adapter":"kagent","event":"ping"}"#)
             .expect("reads")
-            .into_event(&SERVED);
+            .into_event(&SERVED, PrincipalSource::None);
         assert!(matches!(refused, Err(ParseRefusal::Malformed { .. })));
         let refused = WireEvent::read(br#"{"protocol":1,"adapter":"claude-code","event":"ping"}"#)
             .expect("reads")
-            .into_event(&SERVED);
+            .into_event(&SERVED, PrincipalSource::None);
         assert!(matches!(refused, Err(ParseRefusal::Malformed { .. })));
         let ping = WireEvent::read(br#"{"protocol":1,"adapter":"kagent","event":"ping"}"#)
             .expect("reads")
-            .into_event(&SERVED)
+            .into_event(&SERVED, PrincipalSource::None)
             .expect("parses");
         assert!(ping.is_none());
         assert!(matches!(
@@ -1622,6 +2357,40 @@ mod tests {
             WireEvent::read(br#"{"protocol":1,"adapter":"kagent","event":"teleport"}"#),
             Err(ParseRefusal::Malformed { .. })
         ));
+    }
+
+    #[test]
+    fn an_empty_child_turn_round_trips_and_rejects_output_or_missing_child() {
+        let event = HookEvent::ChildTurnEnd {
+            root: TrajectoryId("cc:s1".into()),
+            child: TrajectoryId("cc:s1:c1".into()),
+            open_calls: crate::OpenCalls::Abandon,
+        };
+        let wire = WireEvent::from_event(AdapterName::ClaudeCode, &event).unwrap();
+        let bytes = serde_json::to_vec(&wire).unwrap();
+        let parsed = WireEvent::read(&bytes)
+            .unwrap()
+            .into_event(&CLAUDE_CODE, PrincipalSource::None)
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(parsed.event, HookEvent::ChildTurnEnd { root, child, open_calls: crate::OpenCalls::Abandon }
+            if root.0 == "cc:s1" && child.0 == "cc:s1:c1")
+        );
+        for extra in [
+            serde_json::json!({"value":"not empty", "child_id":"c1"}),
+            serde_json::json!({}),
+        ] {
+            let mut body =
+                serde_json::json!({"protocol":1,"adapter":"claude-code","event":"child_turn_end","root_id":"s1"});
+            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            assert!(
+                WireEvent::read(&serde_json::to_vec(&body).unwrap())
+                    .unwrap()
+                    .into_event(&CLAUDE_CODE, PrincipalSource::None)
+                    .is_err()
+            );
+        }
     }
 
     #[test]
@@ -1653,7 +2422,7 @@ mod tests {
         assert!(!text.contains("spawn\""), "the wire carries no spawn claim: {text}");
         let back = WireEvent::read(&bytes)
             .expect("reads")
-            .into_event(&CLAUDE_CODE)
+            .into_event(&CLAUDE_CODE, PrincipalSource::None)
             .expect("parses")
             .expect("event");
         match back.event {
@@ -1678,6 +2447,7 @@ mod tests {
             title: None,
             launch: None,
             start: None,
+            settings: Default::default(),
         };
         assert!(WireEvent::from_event(AdapterName::ClaudeCode, &foreign).is_err());
         let principal = HookEvent::SessionStart {
@@ -1687,6 +2457,7 @@ mod tests {
             title: None,
             launch: None,
             start: None,
+            settings: Default::default(),
         };
         assert!(WireEvent::from_event(AdapterName::ClaudeCode, &principal).is_err());
     }
@@ -1702,7 +2473,7 @@ mod tests {
             let bytes = serde_json::to_vec(&wire).expect("serializes");
             WireEvent::read(&bytes)
                 .expect("reads")
-                .into_event(&CLAUDE_CODE)
+                .into_event(&CLAUDE_CODE, PrincipalSource::None)
                 .expect("parses")
                 .expect("event")
                 .event
@@ -1722,6 +2493,7 @@ mod tests {
             spawn: None,
             prompt: Some(PromptKey("p1".to_string())),
             ruling: None,
+            declares: None,
         };
         match through(&call) {
             HookEvent::ToolCall { spawn, prompt, .. } => {
@@ -1773,9 +2545,19 @@ mod tests {
         }
 
         let both = br#"{"protocol":1,"adapter":"claude-code","event":"child_start","root_id":"s1","child_id":"a1","spawn_binding":"b","prompt_id":"p1"}"#;
-        assert!(WireEvent::read(both).expect("reads").into_event(&CLAUDE_CODE).is_err());
+        assert!(
+            WireEvent::read(both)
+                .expect("reads")
+                .into_event(&CLAUDE_CODE, PrincipalSource::None)
+                .is_err()
+        );
         let bare = br#"{"protocol":1,"adapter":"claude-code","event":"child_return","root_id":"s1","child_id":"a1"}"#;
-        assert!(WireEvent::read(bare).expect("reads").into_event(&CLAUDE_CODE).is_err());
+        assert!(
+            WireEvent::read(bare)
+                .expect("reads")
+                .into_event(&CLAUDE_CODE, PrincipalSource::None)
+                .is_err()
+        );
     }
 
     /// A prompt's peer frame and title, and a session start's address, cross the wire and back
@@ -1787,7 +2569,7 @@ mod tests {
             let bytes = serde_json::to_vec(&wire).expect("serializes");
             WireEvent::read(&bytes)
                 .expect("reads")
-                .into_event(&CLAUDE_CODE)
+                .into_event(&CLAUDE_CODE, PrincipalSource::None)
                 .expect("parses")
                 .expect("event")
                 .event
@@ -1823,8 +2605,91 @@ mod tests {
                 title,
                 launch: None,
                 start: None,
+                settings: Default::default(),
             };
             assert_eq!(through(&start), start);
+        }
+    }
+
+    /// A start's settings cross the wire and back; a start that names none reads the
+    /// defaults and spells nothing for them, another event naming one is refused, and a line
+    /// variant that is no token does not read.
+    #[test]
+    fn session_settings_round_trip_and_cross_only_on_a_start() {
+        use crate::{AutoApply, LineVariant};
+        let through = |event: &HookEvent| {
+            let wire = WireEvent::from_event(AdapterName::ClaudeCode, event).expect("translates");
+            let bytes = serde_json::to_vec(&wire).expect("serializes");
+            WireEvent::read(&bytes)
+                .expect("reads")
+                .into_event(&CLAUDE_CODE, PrincipalSource::None)
+                .expect("parses")
+                .expect("event")
+                .event
+        };
+        let observe = LineVariant::parse("observe").expect("a token");
+        for settings in [
+            SessionSettings {
+                auto_apply: AutoApply::RulingsAndAccept,
+                line_variant: Some(observe.clone()),
+            },
+            SessionSettings {
+                auto_apply: AutoApply::RulingsOnly,
+                line_variant: Some(observe),
+            },
+            SessionSettings {
+                auto_apply: AutoApply::RulingsAndAccept,
+                line_variant: None,
+            },
+            SessionSettings::default(),
+        ] {
+            let start = HookEvent::SessionStart {
+                root: TrajectoryId("cc:s1".to_string()),
+                principal: None,
+                address: None,
+                title: None,
+                launch: None,
+                start: None,
+                settings,
+            };
+            assert_eq!(through(&start), start);
+        }
+
+        let posted = |row: &str| {
+            WireEvent::read(row.as_bytes()).and_then(|wire| wire.into_event(&CLAUDE_CODE, PrincipalSource::None))
+        };
+        let old = r#"{"protocol":1,"adapter":"claude-code","event":"session_start","root_id":"s1"}"#;
+        let Ok(Some(Accepted {
+            event: HookEvent::SessionStart { settings, .. },
+            ..
+        })) = posted(old)
+        else {
+            panic!("a start that names no settings reads");
+        };
+        assert_eq!(settings, SessionSettings::default());
+        let default_start = HookEvent::SessionStart {
+            root: TrajectoryId("cc:s1".to_string()),
+            principal: None,
+            address: None,
+            title: None,
+            launch: None,
+            start: None,
+            settings: SessionSettings::default(),
+        };
+        let spelled = WireEvent::from_event(AdapterName::ClaudeCode, &default_start).expect("translates");
+        assert_eq!(serde_json::to_vec(&spelled).expect("serializes"), old.as_bytes());
+
+        for row in [
+            r#"{"protocol":1,"adapter":"claude-code","event":"prompt","root_id":"s1","text":"hi","line_variant":"observe"}"#,
+            r#"{"protocol":1,"adapter":"claude-code","event":"turn_end","root_id":"s1","auto_apply":"rulings_and_accept"}"#,
+            r#"{"protocol":1,"adapter":"claude-code","event":"session_start","root_id":"s1","line_variant":"not a token"}"#,
+            r#"{"protocol":1,"adapter":"claude-code","event":"session_start","root_id":"s1","auto_apply":"everything"}"#,
+        ] {
+            let read = posted(row);
+            assert!(
+                matches!(read, Err(ParseRefusal::Malformed { .. })),
+                "{row} must be refused, got {read:?}"
+            );
         }
     }
 
@@ -1837,7 +2702,7 @@ mod tests {
             let bytes = serde_json::to_vec(&wire).expect("serializes");
             WireEvent::read(&bytes)
                 .expect("reads")
-                .into_event(&CLAUDE_CODE)
+                .into_event(&CLAUDE_CODE, PrincipalSource::None)
                 .expect("parses")
                 .expect("event")
                 .event
@@ -1858,6 +2723,7 @@ mod tests {
                     launch: launch.clone(),
                     forked_from,
                 }),
+                settings: Default::default(),
             };
             assert_eq!(through(&event), event);
         }
@@ -1865,7 +2731,7 @@ mod tests {
         let posted = |fields: &str| {
             let row =
                 format!(r#"{{"protocol":1,"adapter":"claude-code","event":"session_start","root_id":"s1",{fields}}}"#);
-            WireEvent::read(row.as_bytes()).and_then(|wire| wire.into_event(&CLAUDE_CODE))
+            WireEvent::read(row.as_bytes()).and_then(|wire| wire.into_event(&CLAUDE_CODE, PrincipalSource::None))
         };
         let token = r#""launch":"0b6c1f5e-8f0a-4a57-9d6e-2f7c3e1a9b10""#;
         for fields in [
@@ -1890,7 +2756,7 @@ mod tests {
     fn invalid_or_misplaced_peer_fields_are_refused() {
         let posted = |event: &str, field: &str| {
             let row = format!(r#"{{"protocol":1,"adapter":"claude-code","event":"{event}","root_id":"s1",{field}}}"#);
-            WireEvent::read(row.as_bytes()).and_then(|wire| wire.into_event(&CLAUDE_CODE))
+            WireEvent::read(row.as_bytes()).and_then(|wire| wire.into_event(&CLAUDE_CODE, PrincipalSource::None))
         };
         let refused = [
             ("session_start", r#""address":"tcp://127.0.0.1:9""#.to_string()),
@@ -1938,13 +2804,14 @@ mod tests {
             spawn: None,
             prompt: None,
             ruling: None,
+            declares: None,
         };
         let wire = WireEvent::from_event(AdapterName::ClaudeCode, &event).expect("translates");
         assert_eq!(wire.cwd.as_deref(), Some("/work/checkout"));
         let bytes = serde_json::to_vec(&wire).expect("serializes");
         let back = WireEvent::read(&bytes)
             .expect("reads")
-            .into_event(&CLAUDE_CODE)
+            .into_event(&CLAUDE_CODE, PrincipalSource::None)
             .expect("parses")
             .expect("event");
         match back.event {
@@ -1955,7 +2822,7 @@ mod tests {
             br#"{"protocol":1,"adapter":"claude-code","event":"turn_end","root_id":"s1","cwd":"/work"}"#,
         )
         .expect("reads")
-        .into_event(&CLAUDE_CODE);
+        .into_event(&CLAUDE_CODE, PrincipalSource::None);
         assert!(matches!(refused, Err(ParseRefusal::Malformed { .. })));
     }
 
@@ -1997,7 +2864,9 @@ mod tests {
         ];
         for (event, field) in refused {
             let row = carried(event, field);
-            let read = WireEvent::read(row.as_bytes()).expect("reads").into_event(&SERVED);
+            let read = WireEvent::read(row.as_bytes())
+                .expect("reads")
+                .into_event(&SERVED, PrincipalSource::None);
             assert!(
                 matches!(read, Err(ParseRefusal::Malformed { .. })),
                 "{row} must be refused, got {read:?}"
@@ -2009,7 +2878,7 @@ mod tests {
         assert!(
             WireEvent::read(result.as_bytes())
                 .expect("reads")
-                .into_event(&SERVED)
+                .into_event(&SERVED, PrincipalSource::None)
                 .expect("a result event reads a result")
                 .is_some(),
             "{result} is the event those fields belong to"
@@ -2028,7 +2897,11 @@ mod tests {
                 r#"{{"protocol":1,"adapter":"kagent","event":"child_start","root_id":"r1","child_id":"c1"{binding}}}"#
             )
         };
-        let crossed = |row: &str| WireEvent::read(row.as_bytes()).expect("reads").into_event(&SERVED);
+        let crossed = |row: &str| {
+            WireEvent::read(row.as_bytes())
+                .expect("reads")
+                .into_event(&SERVED, PrincipalSource::None)
+        };
         let spawn_of = |row: String| match crossed(&row) {
             Ok(Some(accepted)) => match accepted.event {
                 HookEvent::ChildStart { spawn, .. } => spawn,
@@ -2127,7 +3000,9 @@ mod tests {
         ];
         for (served, event, tool, asserted, expected) in table {
             let row = posted(served.name.as_str(), event, tool, asserted);
-            let read = WireEvent::read(row.as_bytes()).expect("reads").into_event(served);
+            let read = WireEvent::read(row.as_bytes())
+                .expect("reads")
+                .into_event(served, PrincipalSource::None);
             match (&expected, read) {
                 (Expected::Ruled(ruled), Ok(Some(accepted))) => match accepted.event {
                     HookEvent::ToolCall { ruling, .. } => assert_eq!(ruling, *ruled, "{row}"),
@@ -2158,6 +3033,7 @@ mod tests {
             spawn: None,
             prompt: None,
             ruling,
+            declares: None,
         };
         let wire = WireEvent::from_event(AdapterName::Kagent, &call(Some(Ruling::Deny))).expect("translates");
         assert_eq!(wire.ruling, Some(Ruling::Deny));
@@ -2185,6 +3061,14 @@ mod tests {
             },
             ToolOutcome::Success {
                 body: OutcomeBody::Unavailable,
+            },
+            ToolOutcome::Success {
+                body: OutcomeBody::TooLarge { limit_bytes: None },
+            },
+            ToolOutcome::Success {
+                body: OutcomeBody::TooLarge {
+                    limit_bytes: Some(65_536),
+                },
             },
             ToolOutcome::Failure {
                 message: "connection refused".to_string(),
@@ -2222,7 +3106,7 @@ mod tests {
                 let bytes = serde_json::to_vec(&wire).expect("serializes");
                 let back = WireEvent::read(&bytes)
                     .expect("reads")
-                    .into_event(&SERVED)
+                    .into_event(&SERVED, PrincipalSource::None)
                     .unwrap_or_else(|refusal| panic!("{outcome:?} is admitted: {refusal:?}"))
                     .expect("is an event");
                 let crossed = match &back.event {
@@ -2256,43 +3140,58 @@ mod tests {
                 r#"{{"protocol":1,"adapter":"kagent","event":"tool_result","root_id":"r1","tool":"read","arguments":{{}},"outcome":{outcome}}}"#
             )
         };
-        for status in ["success", "success_without_body", "failure", "indeterminate"] {
+        for status in [
+            "success",
+            "success_without_body",
+            "success_too_large",
+            "failure",
+            "indeterminate",
+        ] {
             for body in [None, Some("null"), Some(r#"{"content":"done"}"#)] {
                 for message in [None, Some("null"), Some(r#""connection refused""#)] {
-                    let mut outcome = format!(r#"{{"status":"{status}""#);
-                    if let Some(body) = body {
-                        outcome.push_str(&format!(r#","body":{body}"#));
-                    }
-                    if let Some(message) = message {
-                        outcome.push_str(&format!(r#","message":{message}"#));
-                    }
-                    outcome.push('}');
-                    let expected = match (status, body, message) {
-                        ("success", Some(body), None) => Some(ToolOutcome::Success {
-                            body: OutcomeBody::Available(body.to_string()),
-                        }),
-                        ("success_without_body", None, None) => Some(ToolOutcome::Success {
-                            body: OutcomeBody::Unavailable,
-                        }),
-                        ("failure", None, Some(r#""connection refused""#)) => Some(ToolOutcome::Failure {
-                            message: "connection refused".to_string(),
-                        }),
-                        ("indeterminate", None, None) => Some(ToolOutcome::Indeterminate),
-                        _ => None,
-                    };
-                    let read = WireEvent::read(posted(&outcome).as_bytes())
-                        .expect("reads")
-                        .into_event(&SERVED);
-                    match (expected, read) {
-                        (Some(expected), Ok(Some(accepted))) => match accepted.event {
-                            HookEvent::ToolResult { outcome: crossed, .. } => {
-                                assert_eq!(crossed, expected, "{outcome}")
-                            }
-                            other => panic!("{outcome} crossed as {other:?}"),
-                        },
-                        (Some(_), other) => panic!("{outcome} is admitted, got {other:?}"),
-                        (None, Err(ParseRefusal::Malformed { .. })) => {}
-                        (None, other) => panic!("{outcome} is refused, got {other:?}"),
+                    for limit in [None, Some(65_536)] {
+                        let mut outcome = format!(r#"{{"status":"{status}""#);
+                        if let Some(body) = body {
+                            outcome.push_str(&format!(r#","body":{body}"#));
+                        }
+                        if let Some(message) = message {
+                            outcome.push_str(&format!(r#","message":{message}"#));
+                        }
+                        if let Some(limit) = limit {
+                            outcome.push_str(&format!(r#","limit_bytes":{limit}"#));
+                        }
+                        outcome.push('}');
+                        let expected = match (status, body, message, limit) {
+                            ("success_too_large", None, None, limit) => Some(ToolOutcome::Success {
+                                body: OutcomeBody::TooLarge { limit_bytes: limit },
+                            }),
+                            (_, _, _, Some(_)) => None,
+                            ("success", Some(body), None, None) => Some(ToolOutcome::Success {
+                                body: OutcomeBody::Available(body.to_string()),
+                            }),
+                            ("success_without_body", None, None, None) => Some(ToolOutcome::Success {
+                                body: OutcomeBody::Unavailable,
+                            }),
+                            ("failure", None, Some(r#""connection refused""#), None) => Some(ToolOutcome::Failure {
+                                message: "connection refused".to_string(),
+                            }),
+                            ("indeterminate", None, None, None) => Some(ToolOutcome::Indeterminate),
+                            _ => None,
+                        };
+                        let read = WireEvent::read(posted(&outcome).as_bytes())
+                            .expect("reads")
+                            .into_event(&SERVED, PrincipalSource::None);
+                        match (expected, read) {
+                            (Some(expected), Ok(Some(accepted))) => match accepted.event {
+                                HookEvent::ToolResult { outcome: crossed, .. } => {
+                                    assert_eq!(crossed, expected, "{outcome}")
+                                }
+                                other => panic!("{outcome} crossed as {other:?}"),
+                            },
+                            (Some(_), other) => panic!("{outcome} is admitted, got {other:?}"),
+                            (None, Err(ParseRefusal::Malformed { .. })) => {}
+                            (None, other) => panic!("{outcome} is refused, got {other:?}"),
+                        }
                     }
                 }
             }
@@ -2398,7 +3297,9 @@ mod tests {
         ];
         for (event, tool, spawn_fields, expected) in table {
             let row = posted(event, tool, spawn_fields);
-            let read = WireEvent::read(row.as_bytes()).expect("reads").into_event(&SERVED);
+            let read = WireEvent::read(row.as_bytes())
+                .expect("reads")
+                .into_event(&SERVED, PrincipalSource::None);
             match (&expected, read) {
                 (Expected::Ordinary, Ok(Some(accepted))) => match accepted.event {
                     HookEvent::ToolResult { call, .. } => assert_eq!(call.tool, format!("host/test/{tool}")),
@@ -2455,22 +3356,54 @@ mod tests {
                         }),
                         input_sanitizer: None,
                     },
+                    OfferedRemedy {
+                        id: "o4".to_string(),
+                        returns: Some(OfferedReturn::Void),
+                        input_sanitizer: None,
+                    },
                 ],
                 review: vec![Review {
                     offer: "o1".to_string(),
                     text: "approve?".to_string(),
+                    authority: None,
+                    hint: None,
+                    scope: None,
                 }],
+                outcomes: Some(Outcomes::Remediable(Remediable::new(
+                    Remedy::Consent,
+                    [Remedy::WaivableGap],
+                ))),
+            },
+            HookDecision::DenyCall {
+                feedback: "no".to_string(),
+                offers: Vec::new(),
+                review: Vec::new(),
+                outcomes: Some(Outcomes::MissingFact(RetryHint::Later)),
             },
             HookDecision::Block {
                 reason: "r".to_string(),
+                outcomes: None,
+            },
+            HookDecision::Block {
+                reason: "r".to_string(),
+                outcomes: Some(Outcomes::MissingFact(RetryHint::AfterRepair)),
             },
             HookDecision::ReplaceOutput {
                 output: "o".to_string(),
+                outcomes: Some(Outcomes::Remediable(Remediable::new(Remedy::Consent, []))),
             },
             HookDecision::DeliverValue { value: "v".to_string() },
             HookDecision::ChildReturn { value: "v".to_string() },
+            HookDecision::DeferReturn,
             HookDecision::Context { text: "t".to_string() },
             HookDecision::Refuse {
+                retry: None,
+                class: RefusalClass::UntrustedLog,
+                detail: "d".to_string(),
+            },
+            HookDecision::Refuse {
+                retry: None,
+                class: RefusalClass::SpawnNotTaken,
                 detail: "d".to_string(),
             },
         ];
@@ -2488,6 +3421,7 @@ mod tests {
                 input_sanitizer: None,
             }],
             review: Vec::new(),
+            outcomes: None,
         }))
         .expect("serializes");
         assert_eq!(offers["offers"][0]["returns"], "as_spoken");
@@ -2496,7 +3430,71 @@ mod tests {
         let valueless: WireDecision =
             serde_json::from_str(r#"{"protocol":1,"decision":"deliver_value"}"#).expect("reads");
         assert!(matches!(valueless.into_decision(), Err(ParseRefusal::Malformed { .. })));
+        let classless: WireDecision =
+            serde_json::from_str(r#"{"protocol":1,"decision":"refuse","detail":"d"}"#).expect("reads");
+        assert!(matches!(classless.into_decision(), Err(ParseRefusal::Malformed { .. })));
+        let classed = serde_json::to_value(WireDecision::of(&HookDecision::Refuse {
+            retry: None,
+            class: RefusalClass::PolicyUnavailable,
+            detail: "d".to_string(),
+        }))
+        .expect("serializes");
+        assert_eq!(classed["class"], "policy_unavailable");
         let foreign: WireDecision = serde_json::from_str(r#"{"protocol":9,"decision":"ack"}"#).expect("reads");
         assert!(matches!(foreign.into_decision(), Err(ParseRefusal::Malformed { .. })));
+    }
+
+    /// A principal crosses on `session_start` under a reviewing host when the runtime opts
+    /// in, and is refused everywhere else rather than dropped.
+    #[test]
+    fn a_session_principal_crosses_only_where_admitted() {
+        let start = br#"{"protocol":1,"adapter":"kagent","event":"session_start","root_id":"r1","principal":"alice@corp.example"}"#;
+        let read =
+            |body: &[u8], served: &Adapter, source| WireEvent::read(body).expect("reads").into_event(served, source);
+        match read(start, &SERVED, PrincipalSource::Wire) {
+            Ok(Some(Accepted {
+                event: HookEvent::SessionStart { root, principal, .. },
+                ..
+            })) => {
+                assert_eq!(root.0, "kagent:r1");
+                assert_eq!(principal.as_deref(), Some("alice@corp.example"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            read(start, &SERVED, PrincipalSource::None),
+            Err(ParseRefusal::Malformed { .. })
+        ));
+        let claude = br#"{"protocol":1,"adapter":"claude-code","event":"session_start","root_id":"s1","principal":"alice@corp.example"}"#;
+        assert!(matches!(
+            read(claude, &CLAUDE_CODE, PrincipalSource::Wire),
+            Err(ParseRefusal::Malformed { .. })
+        ));
+        let prompt = br#"{"protocol":1,"adapter":"kagent","event":"prompt","root_id":"r1","text":"hi","principal":"alice@corp.example"}"#;
+        assert!(matches!(
+            read(prompt, &SERVED, PrincipalSource::Wire),
+            Err(ParseRefusal::Malformed { .. })
+        ));
+    }
+
+    #[test]
+    fn a_session_principal_round_trips_through_the_wire() {
+        let event = HookEvent::SessionStart {
+            root: TrajectoryId("kagent:r1".to_string()),
+            principal: Some("alice@corp.example".to_string()),
+            address: None,
+            title: None,
+            launch: None,
+            start: None,
+            settings: Default::default(),
+        };
+        let wire = WireEvent::from_event(AdapterName::Kagent, &event).expect("translates");
+        let bytes = serde_json::to_vec(&wire).expect("serializes");
+        let back = WireEvent::read(&bytes)
+            .expect("reads")
+            .into_event(&SERVED, PrincipalSource::Wire)
+            .expect("parses")
+            .expect("event");
+        assert_eq!(back.event, event);
     }
 }

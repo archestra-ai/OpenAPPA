@@ -16,6 +16,8 @@ pub enum ConfigError {
     UnknownTrustRank { name: String, context: String },
     #[error("bad reader set in {context}: {reason}")]
     BadAudience { context: String, reason: String },
+    #[error("bad requires in {context}: {reason}")]
+    BadRequires { context: String, reason: String },
     #[error("bad sanitizer point {token:?}: expected \"tool_input\" or \"tool_output\"")]
     UnknownSanitizerPoint { token: String },
     #[error("sanitizer {name} declares no application point (`on` is empty)")]
@@ -43,6 +45,23 @@ pub enum ConfigError {
         "annotator {name} names unknown builtin {builtin:?}; the stock annotator builtins are \"claude-code\" and \"llm\""
     )]
     UnknownAnnotatorBuiltin { name: String, builtin: String },
+    #[cfg_attr(
+        not(feature = "archestra"),
+        error(
+            "sanitizer {name} names unknown builtin {builtin:?}; the model sanitizer builtins are \"claude-code\" and \"llm\""
+        )
+    )]
+    #[cfg_attr(
+        feature = "archestra",
+        error(
+            "sanitizer {name} names unknown builtin {builtin:?}; the model sanitizer builtins are \"claude-code\", \"llm\" and \"archestra\""
+        )
+    )]
+    UnknownSanitizerBuiltin { name: String, builtin: String },
+    #[error(
+        "sanitizer attest-schema names builtin {builtin:?}; the engine applies attest-schema itself, so it takes no model builtin"
+    )]
+    ReservedSanitizerBuiltin { builtin: String },
     #[error(
         "annotator {annotator} input {input} reads {spelling:?}, which is not an input source: an input reads `$tool_call`, `$tool_call.name`, `$tool_call.description`, `$tool_call.arguments`, or `$tool_call.arguments.<name>`"
     )]
@@ -52,13 +71,19 @@ pub enum ConfigError {
         spelling: String,
     },
     #[error(
-        "tool {tool} names annotator {annotator} and also declares `{field}`; `annotator` replaces the static semantic fields"
+        "tool {tool} names annotator {annotator} and also declares `{field}`; beside an Annotator a rule writes only a label floor: `requires.trust`, `requires.audience.contains`, and `delta.trust`"
     )]
     AnnotatorWithStatics {
         tool: String,
         annotator: String,
         field: &'static str,
     },
+    #[error("tool {tool} declares `on_no_answer` without an annotator")]
+    FallbackWithoutAnnotator { tool: String },
+    #[error("tool {tool} `on_no_answer` declares no attention requirement")]
+    FallbackWithoutAttention { tool: String },
+    #[error("tool {tool} names an empty recorder")]
+    EmptyRecorder { tool: String },
     #[error("tool {tool}: annotator {annotator} input {input} reads {reads}, {reason}")]
     AnnotatorInput {
         tool: String,
@@ -86,7 +111,7 @@ pub enum ConfigError {
     #[error("bad named audience {name:?}: {reason}")]
     BadNamedAudience { name: String, reason: String },
     #[error(
-        "audience source {provider:?} in {context} declares no selectors: bind it under [externals.audience.{provider}] with `selectors`"
+        "audience source {provider:?} in {context} declares no selectors: include the config that declares [externals.audience.{provider}], or declare it here with `selectors` — not both"
     )]
     UndeclaredProvider { context: String, provider: String },
     #[error("registry rejected: {0}")]

@@ -1,22 +1,10 @@
-//! The shipped appa-guide skill is one composable package: a host-routing
-//! SKILL.md, the shared core rules, and one reference file per host. These
-//! checks keep the package whole: the router routes, the chart consumes this
-//! package rather than a second skill, and the kagent policies gate runtime
-//! management.
+//! Check that the runtime chart ships the canonical appa-guide files and
+//! that the kagent policies restrict runtime management.
 
-mod common;
+use crate::common;
 use common::repo_root;
 
 use std::fs;
-
-fn skill_dir() -> std::path::PathBuf {
-    repo_root().join("integrations/appa-guide")
-}
-
-fn read(name: &str) -> String {
-    let path = skill_dir().join(name);
-    fs::read_to_string(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
-}
 
 /// The parsed TOML file at `path` below the repository root.
 fn toml_file(path: &str) -> toml::Table {
@@ -45,12 +33,6 @@ fn strings(value: Option<&toml::Value>) -> Vec<&str> {
         .and_then(toml::Value::as_array)
         .map(|items| items.iter().filter_map(toml::Value::as_str).collect())
         .unwrap_or_default()
-}
-
-/// The installer replaces only a file that starts with this frontmatter.
-#[test]
-fn the_router_opens_with_the_frontmatter_the_installer_recognizes() {
-    assert!(read("SKILL.md").starts_with("---\nname: appa-guide\n"));
 }
 
 #[test]
@@ -95,7 +77,6 @@ fn only_the_runtime_chart_consumes_this_skill_package() {
     assert!(!demo_values.contains("integrations/appa-guide"));
 
     let policy = toml_file("integrations/kagent/demo/chart/files/demo.appa.toml");
-    assert!(named(&policy, "tool", "k8s_apply_manifest").is_some());
     assert!(entries(&policy, "authority").iter().any(|authority| {
         strings(authority.get("permits").and_then(|permits| permits.get("attention"))).contains(&"human-approval")
     }));

@@ -4,7 +4,9 @@ Shared OpenAPPA runtime for a Kubernetes cluster. One replica. Agents
 that set `APPA_RUNTIME_URL` to this Service, with `APPA_ENABLED=true`,
 are gated by the policy in the ConfigMap.
 
-The image of this chart version is `europe-west1-docker.pkg.dev/friendly-path-465518-r6/appa-public/appa-runtime:v0.31.1`. # x-release-please-version
+The image of this chart version is `ghcr.io/archestra-ai/appa-runtime:v0.49.0`. # x-release-please-version
+
+OpenAPPA publishes its images to `ghcr.io/archestra-ai/<image>` and its charts to `ghcr.io/archestra-ai/charts/<chart>`. A `v<version>` image tag never moves. `latest` names the newest stable release. Each chart pulls its images by the digest released with it. `ghcr.io/archestra-ai/ci/<image>` holds unreleased builds of `main`.
 
 ## Install
 
@@ -12,7 +14,7 @@ Install a released chart from Artifact Registry after setting
 `APPA_VERSION` to an OpenAPPA release that contains the chart:
 
 ```sh
-helm install appa-runtime oci://europe-west1-docker.pkg.dev/friendly-path-465518-r6/appa-public/charts/appa-runtime \
+helm install appa-runtime oci://ghcr.io/archestra-ai/charts/appa-runtime \
   --version "$APPA_VERSION" --namespace appa --create-namespace
 ```
 
@@ -31,7 +33,7 @@ checkout.
 The chart can install the configuring kagent Agent with the runtime:
 
 ```sh
-helm install appa-runtime oci://europe-west1-docker.pkg.dev/friendly-path-465518-r6/appa-public/charts/appa-runtime \
+helm install appa-runtime oci://ghcr.io/archestra-ai/charts/appa-runtime \
   --version "$APPA_VERSION" --namespace appa --create-namespace \
   --set appaGuide.enabled=true \
   --set appaGuide.namespace=kagent
@@ -102,6 +104,19 @@ skill does not refresh either directory.
 If a process stops between the two directory renames, the chart's init
 container restores `.release-batteries.previous` before the runtime
 starts. The prior layer remains on the PVC throughout the transaction.
+
+## Runtime upgrades
+
+The chart runs one replica with the `Recreate` strategy. An upgrade restarts
+the runtime. With persistence enabled, stored trajectory families resume
+from the same PVC after startup.
+
+The runtime's SQLite database uses schema 9. Supported existing databases
+upgrade in place and keep their trajectories. An image without schema 9
+support refuses to open that database. An image rollback does not downgrade
+the stored schema: preserve the PVC and use a compatible runtime.
+
+Pause policy and battery changes until the replacement runtime is ready.
 
 ## Policy
 
@@ -207,3 +222,39 @@ replace the NetworkPolicy.
 include. An `include = ["batteries/<name>/appa.toml"]` line in the
 root policy resolves against those directories. Root rules still run
 first.
+
+This runtime serves many users, so `env.APPA_BATTERY_TARGET` defaults to
+`multi-user`: each included battery composes its multi-user target
+policy. Set it to `single-user` only for a runtime that acts for one
+person.
+
+`env.APPA_SESSION_PRINCIPAL` defaults to `none`. Set it to `wire` to make
+the user that kagent names in its `x-user-id` header each session's
+principal, the member of its `self` audience. The principal must be an
+email address, or the session start is refused. `/hook` does not
+authenticate its caller, so set `wire` only when kagent authenticates
+its users (for example behind oauth2-proxy) and the NetworkPolicy keeps
+other clients off `/hook`.
+
+A multi-user target may route member lookups to a roster in the root
+policy. The GitHub battery names people `github:<numeric id>` and asks
+`[externals.audience.host-members]`. When `appa_include_battery` adds
+such a battery, it appends the missing roster empty:
+
+```toml
+[externals.audience.host-members]
+readers = {}
+```
+
+An empty roster maps nobody, so every lookup through it denies until you
+map each member to an address, through `appa_update_policy` or your own
+ConfigMap:
+
+```toml
+[externals.audience.host-members]
+readers = { "github:583231" = "ana@corp.example" }
+```
+
+`gh api users/<login> --jq .id` prints a GitHub account's numeric id. A
+root you write yourself (`config.contents`, `config.existingConfigMap`)
+must declare the roster too, or the runtime refuses it.

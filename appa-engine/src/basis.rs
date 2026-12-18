@@ -1,6 +1,6 @@
 //! `PolicyBasis` — what makes an offer or a call approval current.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
@@ -125,6 +125,10 @@ pub enum DecidedAct {
     ChildReturn(ChildReturnId),
     Binding(ForkId),
     Offer(OfferId),
+    /// The parent's decision on a deferred return, named by the occurrence it settles.
+    Settlement(ChildReturnId),
+    /// Context of other trajectories imported into this one.
+    Import(TrajectoryId),
 }
 
 /// What one decision declares it moves. `family` and `flow` move at most once in a decision;
@@ -172,9 +176,9 @@ impl BasisAdvance {
 /// whole [`BasisAdvance`], so a component cannot move without something declaring or implying it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Versions {
-    family: FamilyVersion,
-    flows: BTreeMap<TrajectoryId, FlowVersion>,
-    generations: BTreeMap<SubjectKey, SubjectGeneration>,
+    pub(crate) family: FamilyVersion,
+    pub(crate) flows: imbl::OrdMap<TrajectoryId, FlowVersion>,
+    pub(crate) generations: imbl::OrdMap<SubjectKey, SubjectGeneration>,
 }
 
 impl Versions {

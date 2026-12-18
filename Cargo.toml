@@ -5,10 +5,12 @@ members = [
     "appa-agent-python",
     "appa-builtin",
     "appa-engine",
+    "appa-file-tracker",
     "appa-package",
     "appa-eventlog",
     "appa-policy",
     "appa-adapter-amp",
+    "appa-adapter-opencode",
     "appa-adapter-claude-code",
     "appa-adapter-kagent",
     "appa-runtime-api",
@@ -18,12 +20,12 @@ members = [
     "website-chat-playground",
     "bench/corp-agent",
 ]
-exclude = ["bench/corp-systems"]
+exclude = ["bench/corp-systems", "scripts/mixed-version"]
 
 [workspace.package]
 edition = "2024"
 publish = false
-version = "0.31.1"
+version = "0.49.0"
 
 [workspace.lints.rust]
 dead_code = "deny"
@@ -51,6 +53,14 @@ opt-level = 3
 [profile.release.package.sha2]
 opt-level = 3
 
+# The integration tests install, copy and digest the `appa` they built, many times
+# per run. Full debug info makes that binary over 500 MB; line tables keep
+# backtraces' file:line at a fraction of the size, compile and link time. The test
+# profile inherits this, and `cargo build` and `cargo test` share their compiled
+# dependencies only while the two profiles agree. A debugger loses local variables.
+[profile.dev]
+debug = "line-tables-only"
+
 # A served runtime digests its own executable before it binds, and a debug build is
 # well over a hundred megabytes: through an unoptimized sha2 that is tens of seconds
 # of startup, past the served tests' health deadline. Optimizing the one crate keeps
@@ -58,14 +68,31 @@ opt-level = 3
 [profile.dev.package.sha2]
 opt-level = 3
 
+# `appa plugin install` and `appa bundle` gzip that same executable into the
+# runtime archive, and an install unpacks it again. Through an unoptimized deflate
+# a debug build's archive takes minutes per install; these crates are the codec.
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
+[profile.dev.package.adler2]
+opt-level = 3
+
+[profile.dev.package.crc32fast]
+opt-level = 3
+
+[profile.dev.package.flate2]
+opt-level = 3
+
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde_json_canonicalizer = "0.3"
+serde_json_canonicalizer = "0.4"
 sha2 = "0.11"
 thiserror = "2"
 toml = "1"
 tracing = "0.1"
+imbl = "=7.0.2"
+criterion = { version = "=0.8.2", default-features = false, features = ["cargo_bench_support"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "macros", "sync", "process"] }
 # 0.13 is the version rig-core speaks: one reqwest in the graph rather than two
 # whole HTTP stacks. `rustls-no-provider` leaves the crypto provider to `rustls`

@@ -6,15 +6,20 @@ publish = false
 
 [dependencies]
 appa-runtime-api = { workspace = true }
+imbl = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_json_canonicalizer = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
-tracing = { workspace = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
 proptest = "1"
+
+[[bench]]
+name = "decisions"
+harness = false
 
 [lints]
 workspace = true

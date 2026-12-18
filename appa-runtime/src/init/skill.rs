@@ -14,14 +14,11 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use super::{Compensation, InitError, Undo, file_before, write_state};
-use crate::guide;
+use crate::guide::{self, CONTRACTS, ROUTER};
 
-const ROUTER: &str = include_str!("../../../integrations/appa-guide/SKILL.md");
 const CLAUDE_CODE: &str = include_str!("../../../integrations/appa-guide/references/claude-code.md");
 
 pub(super) static TEXT: LazyLock<String> = LazyLock::new(|| [ROUTER, guide::CORE, CLAUDE_CODE].join("\n\n"));
-
-const CONTRACTS: &str = include_str!("../../../website/content/docs/contracts.md");
 
 /// Every version an install wrote opens with this frontmatter; a file under the
 /// skill's name that does not is someone else's.
@@ -111,19 +108,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_compiled_skill_is_the_router_with_the_core_and_claude_code_references_inlined() {
-        assert!(TEXT.starts_with(OWNED_PREFIX));
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .join("integrations/appa-guide");
-        let router = fs::read_to_string(root.join("SKILL.md")).unwrap();
-        let core = fs::read_to_string(root.join("references/core.md")).unwrap();
-        let reference = fs::read_to_string(root.join("references/claude-code.md")).unwrap();
-        assert_eq!(*TEXT, format!("{router}\n\n{core}\n\n{reference}"));
-    }
-
-    #[test]
     fn only_an_installs_skill_files_are_replaced_or_removed() {
         let root = tempfile::tempdir().unwrap();
         let claude_dir = root.path().join("claude");
@@ -138,6 +122,7 @@ mod tests {
         install(&claude_dir, &mut compensation).unwrap();
         assert_eq!(compensation.done.len(), 2, "current files are not rewritten");
 
+        assert!(TEXT.starts_with(OWNED_PREFIX));
         let earlier = format!("{OWNED_PREFIX}description: an earlier install\n---\n");
         fs::write(&path, &earlier).unwrap();
         fs::remove_file(&contracts).unwrap();

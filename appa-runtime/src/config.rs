@@ -1,21 +1,87 @@
 //! Configuration: one immutable `appa.toml` with the policy and the
 //! external bindings. The harness adapter is a CLI flag on the
 //! binary, not configuration.
+//!
+//! # Composition laws
+//!
+//! A root config lists policy files under `include`; each included file is a *fragment*.
+//! [`Config::load`] composes every fragment under the root into one document, the policy
+//! file the deployment stores. A host composes batteries it holds in memory by the same
+//! rules ([`Config::hosted_composed`], [`Config::hosted_included`]). `Composition` applies
+//! laws 3 to 8; the property tests in `composition_laws` check them.
+//!
+//! **Order**
+//!
+//! 1. Fragments compose in `include` order. A glob entry such as `mcp/*.toml` composes its
+//!    matches in file-name order at its own place in the list, and skips a file that another
+//!    entry names alone. An entry for the base of a battery that declares targets composes
+//!    the target's policy first, then the base (`target_policies`). A file composes once:
+//!    a second entry that reaches it is refused.
+//! 2. Include order decides only the order of the composed declarations: tool rules match
+//!    root first, then each fragment's in composition order, and the order is part of the
+//!    deployment's identity. No other outcome of composition depends on include order:
+//!    which declarations are replaced, which bindings stay, which sanitizers and
+//!    confinements are left out, and the set of `confined_results`.
+//!
+//! **Replacement**
+//!
+//! 3. A root `[[policy.annotator]]` or `[[policy.sanitizer]]` replaces one included
+//!    declaration with the same name. A second included declaration with that name is
+//!    refused at composition ([`ConfigError::DuplicateComponent`]), so composition never
+//!    silently chooses between two fragments.
+//! 4. An included binding of a component the root declares is dropped when the root binds
+//!    the component or its declaration names a builtin. Otherwise the binding stays and
+//!    binds the root's declaration. This reads only the root, so it holds whichever
+//!    fragment declares the component and whichever binds it, in any order.
+//!
+//! **Leaving out unbound sanitizers**
+//!
+//! 5. Composition leaves out a sanitizer name, with every declaration of it, when all of
+//!    these hold: the root does not declare it, no declaration of it names a builtin, it is
+//!    not `attest-schema`, and the composed `[externals.sanitizers]` does not bind it. Leaving
+//!    one out only removes remedies; it never permits a flow.
+//! 6. An included `confined_results` entry is dropped when all of these hold: the root does
+//!    not confine the tool itself, a left-out or replaced output sanitizer reaches it
+//!    through the rules for the tool in the fragments that confine it, and no remaining
+//!    output sanitizer reaches it through any composed rule for the tool. So composition never
+//!    drops a confinement that a remaining sanitizer reaches, whether the root declares it,
+//!    a builtin implements it or the deployment binds it, and never drops one a fragment
+//!    keeps for its own sake, such as withholding a result with effects.
+//! 7. A sanitizer reaches a result as in the engine's
+//!    [`Scope::covers`](appa_engine::authority::Scope::covers): with no tags, or
+//!    `tags = []`, it reaches every result; with tags, it reaches a result when a rule for
+//!    the tool shares one of them. A rule for the tool is one with its name, with or
+//!    without an argument selector, an `mcp/*/` rule for its tool name, or the wildcard
+//!    where neither of those is a bare contract. `attest-schema` runs on a child's return,
+//!    never on a tool result, so it reaches no confined result.
+//! 8. Composition keeps every sanitizer binding, including one no composed declaration
+//!    names. Opening treats such a binding as idle: it is not validated and starts no
+//!    backend. A binding of `attest-schema` is never idle, and opening refuses it.
+//!
+//! Law 7 reads the tool rules before `[aliases.tool]` lowering, so a canonical `tool/…`
+//! rule does not reach the client tool it lowers to.
 
+pub mod aliases;
+#[cfg(test)]
+mod composition_laws;
 pub mod edit;
+pub mod tool_aliases;
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
+use appa_engine::analysis::{RuleOrigin, RuleSource};
 use appa_engine::audience::{DeclaredTemplate, SelectorTemplate, SourceRegistration, well_formed_reader};
+use appa_engine::authority::{ContextHint, HintTooLong};
 use appa_engine::label::{ChainAudience, ReaderId};
-use appa_engine::names::ProviderName;
+use appa_engine::names::{ContextProviderName, ProviderName, SanitizerName};
+use appa_package::BatteryTarget;
 use appa_policy::AnnotatorBuiltin;
+use appa_runtime_api::PrincipalSource;
 use serde::Deserialize;
 
-/// Each policy namespace bound to the connection identities the host reports for it.
-pub(crate) type ServerBindings = BTreeMap<String, Vec<String>>;
+pub use aliases::{AliasFamily, Aliases};
 
 /// Each child-credential variable a battery's helpers read, bound to the key the host's
 /// own store holds its value under. The runtime never looks a key up; see
@@ -51,8 +117,7 @@ pub struct Config {
     pub(crate) credential_store: Option<crate::credentials::CredentialStore>,
     keys: Keys,
     policy: PolicyFile,
-    /// Each policy namespace bound to the connection identities the host reports for it.
-    pub(crate) server_aliases: ServerBindings,
+    pub(crate) aliases: Aliases,
     credentials: CredentialBindings,
     pub(crate) inventory: appa_runtime_api::inventory::ToolInventory,
     pub externals: Externals,
@@ -60,10 +125,13 @@ pub struct Config {
     /// Deliberately outside [`PolicyFile`]: changing one must not move the policy file key
     /// that every session's opening binds to.
     pub reporting: Reporting,
-    /// Root-local file tracking configuration. Its presence enables one in-memory file
-    /// ledger per root trajectory; it is not part of the stored policy bytes.
-    pub file_tracking: Option<FileTrackingConfig>,
     included_batteries: Vec<String>,
+    /// Where each `[[policy.tool]]` rule of the stored policy was written, in order; empty for
+    /// a configuration not composed here, whose rules read as the root's.
+    pub(crate) rule_origins: Vec<RuleOrigin>,
+    /// Whether the deployment serves `appa/do_something`. Never read from the document: a
+    /// replay opts in with [`Config::with_do_something`], so no policy file can serve it.
+    pub(crate) do_something: crate::do_something::DoSomething,
 }
 
 /// What this deployment reports about itself, and to whom.
@@ -74,22 +142,6 @@ pub struct Reporting {
     pub agent_yell: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FileTrackingConfig {
-    pub initial_trust: String,
-    pub initial_audience: InitialFileAudience,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum InitialFileAudience {
-    #[serde(rename = "self")]
-    Self_,
-    Internal,
-    Public,
-}
-
 /// The runtime's own environment namespace: its wiring (`APPA_CONFIG`, `APPA_DB`,
 /// `APPA_GATE`, …) and every secret a `token_env` names. Nothing in it reaches a child
 /// process, so a bearer token this runtime sends and a gate variable that would recurse a
@@ -98,11 +150,36 @@ pub(crate) const RUNTIME_VARIABLE_PREFIX: &str = "APPA_";
 
 /// The namespace a `command` external's own credential lives in — a battery's provider
 /// token, which the runtime never reads and never sends. A child inherits nothing of the
-/// runtime's namespace by default; the one variable its binding names is put back, and only
+/// runtime's namespace by default; the variables its binding names are put back, and only
 /// from this namespace, so a credential reaches the one command that reads it and no other.
 /// A `url` binding's `token_env` may not name a variable here, so the passthrough cannot
 /// become a way to hand a subprocess a secret this runtime holds.
 pub(crate) const PROVIDER_CREDENTIAL_PREFIX: &str = "APPA_PROVIDER_";
+
+/// How the platform's environment compares variable names.
+#[derive(Clone, Copy)]
+pub(crate) enum NameCase {
+    Exact,
+    /// Windows: `appa_token` and `APPA_TOKEN` name one variable.
+    AsciiInsensitive,
+}
+
+pub(crate) const PLATFORM_NAME_CASE: NameCase = match cfg!(windows) {
+    true => NameCase::AsciiInsensitive,
+    false => NameCase::Exact,
+};
+
+impl NameCase {
+    /// Whether `name` lies in the namespace `prefix` opens, as names compare under `self`.
+    pub(crate) fn in_namespace(self, name: &std::ffi::OsStr, prefix: &str) -> bool {
+        let prefix = prefix.as_bytes();
+        let head = name.as_encoded_bytes().get(..prefix.len());
+        match self {
+            NameCase::Exact => head == Some(prefix),
+            NameCase::AsciiInsensitive => head.is_some_and(|head| head.eq_ignore_ascii_case(prefix)),
+        }
+    }
+}
 
 /// The effective policy file: deterministic TOML bytes after includes
 /// compose, and the policy value parsed from those bytes. The stored
@@ -127,9 +204,9 @@ impl PolicyFile {
     }
 }
 
-/// The two mandatory `[externals]` settings a host supplies for a hosted document that
-/// states neither, and what the host itself serves. A document that states a setting keeps
-/// its own.
+/// The `[externals]` `timeout_ms` and `max_body_bytes` a host supplies for a hosted document
+/// that states neither, in place of the defaults a file takes, and what the host itself
+/// serves. A document that states a setting keeps its own.
 #[derive(Debug, Clone)]
 pub struct HostDefaults {
     pub consult_timeout: Duration,
@@ -154,7 +231,8 @@ impl HostDefaults {
 
 /// Where the embedding host answers an `archestra` consult, and the bearer token it
 /// expects. Each attempt is one `POST` of `{"system", "input", "schema"}` — the rendered
-/// model prompt — whose 2xx body is the answer object itself. The URL follows every
+/// model prompt — plus, for a consult made on a trajectory, `"attribution": {"root",
+/// "trajectory", "call_id"?}`. The 2xx body is the answer object itself. The URL follows every
 /// endpoint's rules: `https` anywhere, cleartext `http` only to loopback.
 #[cfg(feature = "archestra")]
 #[derive(Debug, Clone)]
@@ -174,15 +252,52 @@ impl ArchestraEndpoint {
 }
 
 /// One battery a host composes under its root document: the name the host lists it
-/// under, which is what errors and [`Config::included_batteries`] say, its `appa.toml`
-/// text, and the runtime variables its externals may read. A battery is another
+/// under, which is what errors and [`Config::included_batteries`] say, its base policy
+/// text, the text of its target policy for the host's deployment target when it has
+/// one, and the runtime variables its externals may read. A battery is another
 /// author's text: whatever `token_env` it names, the runtime would send to the URL
 /// beside it, so a variable the host did not grant is refused.
 #[derive(Debug, Clone, Copy)]
 pub struct HostedBattery<'a> {
     pub name: &'a str,
-    pub policy: &'a str,
+    pub base: &'a str,
+    pub target: Option<&'a str>,
     pub token_env: &'a [&'a str],
+}
+
+/// The variable that names the deployment target a file-loaded runtime composes each
+/// battery for.
+pub const BATTERY_TARGET_VARIABLE: &str = "APPA_BATTERY_TARGET";
+
+/// The deployment target this process composes batteries for: single-user unless
+/// [`BATTERY_TARGET_VARIABLE`] names another.
+pub fn battery_target() -> Result<BatteryTarget, ConfigError> {
+    match std::env::var_os(BATTERY_TARGET_VARIABLE) {
+        None => Ok(BatteryTarget::SingleUser),
+        Some(value) => {
+            let value = value.to_string_lossy();
+            BatteryTarget::parse(&value).ok_or_else(|| ConfigError::InvalidBatteryTarget {
+                value: value.into_owned(),
+            })
+        }
+    }
+}
+
+/// The variable that opts a served runtime into reading a session's principal off the wire.
+pub const SESSION_PRINCIPAL_VARIABLE: &str = "APPA_SESSION_PRINCIPAL";
+
+/// Where this process reads a session principal from: nowhere unless
+/// [`SESSION_PRINCIPAL_VARIABLE`] names the wire.
+pub fn principal_source() -> Result<PrincipalSource, ConfigError> {
+    match std::env::var_os(SESSION_PRINCIPAL_VARIABLE) {
+        None => Ok(PrincipalSource::None),
+        Some(value) => {
+            let value = value.to_string_lossy();
+            PrincipalSource::parse(&value).ok_or_else(|| ConfigError::InvalidPrincipalSource {
+                value: value.into_owned(),
+            })
+        }
+    }
 }
 
 /// Why a host could not answer an include entry of a root document it composes with
@@ -237,10 +352,13 @@ impl LlmProvider {
 }
 
 /// The registered externals, validated and resolved: the implementation every
-/// bound component runs on, and the deployment-wide tables. Every machine consult
-/// carries an explicit timeout and byte cap and fails closed.
+/// bound component runs on, and the deployment-wide tables. Every `url`, `command` and
+/// model consult carries an explicit timeout and byte cap and fails closed; a loaded
+/// module's call carries the byte cap only.
 #[derive(Debug, Clone)]
 pub struct Externals {
+    /// The budget of one `url` or `command` consult or recorder delivery, and the default
+    /// jev budget. A `claude-code` or `llm` consult runs under its own table's budget.
     pub timeout: Duration,
     /// How long a human review may stay open before the runtime treats
     /// it as no answer. Deliberately separate from
@@ -249,18 +367,27 @@ pub struct Externals {
     /// keep-alive, because a review outliving its session cannot be
     /// answered.
     pub review_timeout: Duration,
+    /// The cap on every external's answer and model's output, and on every tool result
+    /// body: a larger result reaches the model as a placeholder.
     pub max_body_bytes: usize,
     pub authorities: BTreeMap<String, Implementation>,
     pub sanitizers: BTreeMap<String, Implementation>,
     /// One implementation per policy-declared `[[annotator]]` that names no `builtin` on
     /// its declaration. An Annotator that carries a stock builtin takes no entry here.
-    pub annotators: BTreeMap<String, AnnotatorImplementation>,
+    pub annotators: BTreeMap<String, Transport>,
     /// One entry per audience source provider the policy's `[audience]` table references,
     /// under the provider's name, plus one per entry a provider's `lookup` names.
     pub audience: BTreeMap<String, AudienceBinding>,
     /// One context provider per `[externals.context.<name>]`, under its name: asked about
     /// every call an Annotator judges, before the Annotator.
-    pub context: BTreeMap<String, AnnotatorImplementation>,
+    pub context: BTreeMap<String, Transport>,
+    /// The deployer's instruction on reading each context provider's facts, for every provider
+    /// in `context` that declares a `hint`.
+    pub context_hints: BTreeMap<ContextProviderName, ContextHint>,
+    /// One recorder per `[externals.recorders.<name>]`, under its name: delivered the dispatch
+    /// records of every call whose declaration names it, after they are appended. Never
+    /// consulted: a recorder neither denies nor delays a call.
+    pub recorders: BTreeMap<String, Transport>,
     /// Deployment knobs for the stock `claude-code` builtin.
     pub claude_code: ClaudeCode,
     /// The profile the stock `llm` builtin consults, where the deployment declares one.
@@ -582,21 +709,22 @@ pub(crate) const JEV_URL_VARIABLE: &str = "APPA_PROVIDER_JEV_API_URL";
 /// The `[externals]` table of the `jev` profile.
 const JEV_SECTION: &str = "jev";
 
-/// How one bound component is served — an HTTP endpoint, a local command, or a builtin
-/// name — a closed choice per entry, the same for every kind.
+/// How a bound component the runtime does not answer itself is reached: an HTTP endpoint
+/// or a local command. Every section accepts both; a context provider and a recorder accept
+/// nothing else, and neither does an Annotator, since a stock Annotator is named on its
+/// policy declaration.
 #[derive(Debug, Clone)]
-pub enum Implementation {
-    Resolver(Endpoint),
+pub enum Transport {
+    Url(Endpoint),
     Command(ResolverCommand),
-    Builtin(String),
 }
 
-/// How one deployment-bound Annotator runs: an HTTP endpoint or a local command. A stock
-/// builtin is named on the policy declaration, never bound here.
+/// How one authority or sanitizer is served — a transport or a builtin name — a closed
+/// choice per entry.
 #[derive(Debug, Clone)]
-pub enum AnnotatorImplementation {
-    Resolver(Endpoint),
-    Command(ResolverCommand),
+pub enum Implementation {
+    Transport(Transport),
+    Builtin(String),
 }
 
 /// One `[externals.audience.<name>]` entry: how it answers, and — for a provider whose
@@ -616,19 +744,18 @@ pub struct AudienceBinding {
 /// member lookups only, so it binds a `lookup` target and never a policy provider.
 #[derive(Debug, Clone)]
 pub enum AudienceImplementation {
-    Resolver(Endpoint),
-    Command(ResolverCommand),
+    Transport(Transport),
     Readers(BTreeMap<ReaderId, ReaderId>),
 }
 
-/// A command binding's argv, the directory of the config that declared it, and the one
-/// `APPA_PROVIDER_*` variable its child inherits. The name is carried, never the value: the
-/// runtime forwards the variable at spawn and never reads the credential itself.
+/// A command binding's argv, the directory of the config that declared it, and the
+/// `APPA_PROVIDER_*` variables its child inherits. Names are carried, never values: the
+/// runtime forwards the variables at spawn and never reads the credentials itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolverCommand {
     pub argv: Vec<String>,
     pub cwd: PathBuf,
-    pub token_env: Option<String>,
+    pub token_env: Vec<String>,
 }
 
 pub const CLAUDE_CODE_BUILTIN: &str = AnnotatorBuiltin::ClaudeCode.wire_name();
@@ -706,8 +833,8 @@ impl std::fmt::Debug for Token {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    #[error("local credential database is unavailable")]
-    CredentialStore,
+    #[error("local credential database is unavailable: {reason}")]
+    CredentialStore { reason: String },
     #[error("cannot read {path}: {source}")]
     Unreadable { path: String, source: std::io::Error },
     #[error("cannot parse {path}: {source}")]
@@ -722,13 +849,38 @@ pub enum ConfigError {
     AbsoluteInclude { path: String },
     #[error("include path {path:?} must not contain a \"..\" component")]
     TraversingInclude { path: String },
+    #[error("a [[policy.tool]] rule sets the reserved key {RULE_MARK:?}")]
+    ReservedRuleKey,
     #[error("the root config includes {path:?} more than once")]
     DuplicateInclude { path: String },
+    #[error("include path {path:?} is not a valid glob: {reason}")]
+    GlobInclude { path: String, reason: String },
+    #[error("{BATTERY_TARGET_VARIABLE} is {value:?}, which is neither single-user nor multi-user")]
+    InvalidBatteryTarget { value: String },
+    #[error("{SESSION_PRINCIPAL_VARIABLE} is {value:?}, which is neither none nor wire")]
+    InvalidPrincipalSource { value: String },
+    #[error("cannot read the battery manifest {path}: {source}")]
+    UnreadableBatteryManifest {
+        path: String,
+        source: Box<appa_package::ManifestError>,
+    },
+    #[error(
+        "the root config includes {path:?} from a battery with target policies; include the battery's base instead, and {BATTERY_TARGET_VARIABLE} picks the target policy"
+    )]
+    TargetPolicyIncluded { path: String },
+    #[error(
+        "the root config includes {path:?}, a battery that does not support the {target} target; remove the include or set {BATTERY_TARGET_VARIABLE} to a target the battery lists under [battery.targets]"
+    )]
+    UnsupportedBatteryTarget { path: String, target: BatteryTarget },
     #[error(
         "the root config includes {path:?}, which the host does not compose{}",
         reason.as_deref().map(|reason| format!(": {reason}")).unwrap_or_default()
     )]
     UnresolvedInclude { path: String, reason: Option<String> },
+    #[error("the document declares both [aliases] and [server_aliases]; bind mcp namespaces under aliases.mcp only")]
+    MixedAliasSpellings,
+    #[error(transparent)]
+    ToolAlias(#[from] tool_aliases::ToolAliasError),
     #[error("included config {path} has unsupported top-level field {field:?}")]
     IncludedTopLevel { path: String, field: String },
     #[error("included config {path} cannot set policy field {field:?}")]
@@ -755,6 +907,8 @@ pub enum ConfigError {
         section: String,
         name: String,
     },
+    #[error("included config {path} repeats [[policy.{field}]] {name:?}, which the root config replaces")]
+    DuplicateComponent { path: String, field: String, name: String },
     #[error("invalid internal composition metadata: {reason}")]
     InvalidComposedMetadata { reason: String },
     #[error("the {section} endpoint {name:?} has an invalid url: {url}")]
@@ -793,6 +947,8 @@ pub enum ConfigError {
         var: String,
         prefix: &'static str,
     },
+    #[error("the {section} entry {name:?} lists token_env, and only a command takes a non-empty list")]
+    TokenEnvList { section: &'static str, name: String },
     #[error("the {section} endpoint {name:?} names {var}, which is not set")]
     MissingSecret {
         section: &'static str,
@@ -839,6 +995,8 @@ pub enum ConfigError {
     },
     #[error("the {section} entry {name:?} names the builtin \"llm\", but the deployment declares no [externals.llm]")]
     LlmNotConfigured { section: &'static str, name: String },
+    #[error("the context entry {name:?} hint is {len} characters, over the maximum {max}")]
+    ContextHintTooLong { name: String, len: usize, max: usize },
     #[error("the {section} entry {name:?} command must contain at least one non-empty argument")]
     InvalidCommand { section: &'static str, name: String },
     #[error("a hosted document declares {key:?}, which is the host's to declare, not the policy's")]
@@ -869,7 +1027,7 @@ pub enum ConfigError {
     },
 }
 
-/// The five sections a component binds under. Every section takes a URL or a command;
+/// The six sections a component binds under. Every section takes a URL or a command;
 /// which builtin names a section accepts is the one difference, and the audience section
 /// alone takes a `readers` roster and a `lookup` redirect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -881,15 +1039,18 @@ pub(crate) enum Section {
     Audience,
     /// One context provider per `[externals.context.<name>]`.
     Context,
+    /// One recorder per `[externals.recorders.<name>]`.
+    Recorders,
 }
 
 impl Section {
-    pub(crate) const ALL: [Section; 5] = [
+    pub(crate) const ALL: [Section; 6] = [
         Section::Authorities,
         Section::Sanitizers,
         Section::Annotators,
         Section::Audience,
         Section::Context,
+        Section::Recorders,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -899,6 +1060,7 @@ impl Section {
             Section::Annotators => "annotators",
             Section::Audience => "audience",
             Section::Context => "context",
+            Section::Recorders => "recorders",
         }
     }
 
@@ -917,7 +1079,7 @@ impl Section {
     /// on its policy declaration instead, and an audience entry is never a builtin.
     fn check_builtin(self, name: &str, builtin: &str) -> Result<(), ConfigError> {
         let allowed = match self {
-            Section::Annotators | Section::Audience | Section::Context => {
+            Section::Annotators | Section::Audience | Section::Context | Section::Recorders => {
                 return Err(ConfigError::BuiltinNotAllowed {
                     section: self.name(),
                     name: name.to_string(),
@@ -943,18 +1105,17 @@ struct RawConfig {
     include: Vec<String>,
     appa_composed: Option<RawComposedMetadata>,
     policy: toml::Value,
+    #[serde(default)]
     externals: RawExternals,
     /// Root-file only, and stripped before the composed document is rendered, so it never
     /// reaches [`PolicyFile::bytes`]. See [`Config::load`].
     #[serde(default)]
     reporting: RawReporting,
-    /// Root-file only, and stripped before the composed document is rendered.
-    file_tracking: Option<FileTrackingConfig>,
     /// Offline packaging inputs, not part of the policy identity.
     #[serde(default)]
     bundle: RawBundle,
-    #[serde(default)]
-    server_aliases: ServerBindings,
+    aliases: Option<aliases::RawAliases>,
+    server_aliases: Option<aliases::NamespaceBindings>,
     /// Hosted documents only: the host's credential declaration, carried and never
     /// resolved. See [`Config::credentials`].
     #[serde(default)]
@@ -1003,26 +1164,60 @@ struct RawComposedMetadata {
     command_cwd: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// `[externals]` as written. Every field is optional, and an absent one takes its type's
+/// default: each limit's newtype names its own, so no list of every field restates them.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct RawExternals {
-    timeout_ms: u64,
-    #[serde(default = "default_review_timeout_ms")]
-    review_timeout_ms: u64,
-    max_body_bytes: usize,
-    #[serde(default)]
+    timeout_ms: ConsultTimeoutMs,
+    review_timeout_ms: ReviewTimeoutMs,
+    max_body_bytes: BodyCapBytes,
     authorities: BTreeMap<String, RawBinding>,
-    #[serde(default)]
     sanitizers: BTreeMap<String, RawBinding>,
-    #[serde(default)]
     annotators: BTreeMap<String, RawBinding>,
-    #[serde(default)]
     audience: BTreeMap<String, RawAudienceBinding>,
-    #[serde(default)]
-    context: BTreeMap<String, RawBinding>,
+    context: BTreeMap<String, RawContextBinding>,
+    recorders: BTreeMap<String, RawBinding>,
     claude_code: Option<RawClaudeCode>,
     llm: Option<RawLlm>,
     jev: Option<RawJev>,
+}
+
+/// `[externals] timeout_ms`: the budget of one `url` or `command` consult or recorder
+/// delivery, its wait for a permit included, and the default of `[externals.jev]`. The model
+/// builtins never read it: each runs under its own table's budget.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(transparent)]
+struct ConsultTimeoutMs(u64);
+
+impl Default for ConsultTimeoutMs {
+    fn default() -> ConsultTimeoutMs {
+        ConsultTimeoutMs(5_000)
+    }
+}
+
+/// `[externals] review_timeout_ms`: how long a review the runtime asks through MCP
+/// elicitation stays open.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(transparent)]
+struct ReviewTimeoutMs(u64);
+
+impl Default for ReviewTimeoutMs {
+    fn default() -> ReviewTimeoutMs {
+        ReviewTimeoutMs(600_000)
+    }
+}
+
+/// `[externals] max_body_bytes`: the cap on every external's answer, on a model's output,
+/// and on every tool result body the runtime admits.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(transparent)]
+struct BodyCapBytes(usize);
+
+impl Default for BodyCapBytes {
+    fn default() -> BodyCapBytes {
+        BodyCapBytes(65_536)
+    }
 }
 
 impl RawExternals {
@@ -1032,7 +1227,7 @@ impl RawExternals {
             (Section::Authorities, &self.authorities),
             (Section::Sanitizers, &self.sanitizers),
             (Section::Annotators, &self.annotators),
-            (Section::Context, &self.context),
+            (Section::Recorders, &self.recorders),
         ];
         bindings
             .into_iter()
@@ -1042,6 +1237,12 @@ impl RawExternals {
                     .filter(|(_, binding)| binding.command.is_some())
                     .map(move |(name, _)| (section, name.as_str()))
             })
+            .chain(
+                self.context
+                    .iter()
+                    .filter(|(_, provider)| provider.command.is_some())
+                    .map(|(name, _)| (Section::Context, name.as_str())),
+            )
             .chain(
                 self.audience
                     .iter()
@@ -1086,29 +1287,64 @@ struct RawJev {
     max_concurrent: Option<u32>,
 }
 
+/// A binding's `token_env`: one variable, or, beside a `command`, several.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawTokenEnv {
+    One(String),
+    Many(Vec<String>),
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawBinding {
     url: Option<String>,
-    token_env: Option<String>,
+    token_env: Option<RawTokenEnv>,
     builtin: Option<String>,
     command: Option<Vec<String>>,
+}
+
+/// A context provider's binding and the deployer's `hint` on reading its answers. Only this
+/// section takes a `hint`: every other binding stays a bare [`RawBinding`].
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawContextBinding {
+    url: Option<String>,
+    token_env: Option<RawTokenEnv>,
+    builtin: Option<String>,
+    command: Option<Vec<String>>,
+    hint: Option<String>,
+}
+
+impl RawContextBinding {
+    fn split(self) -> (RawBinding, Option<String>) {
+        let RawContextBinding {
+            url,
+            token_env,
+            builtin,
+            command,
+            hint,
+        } = self;
+        let binding = RawBinding {
+            url,
+            token_env,
+            builtin,
+            command,
+        };
+        (binding, hint)
+    }
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawAudienceBinding {
     url: Option<String>,
-    token_env: Option<String>,
+    token_env: Option<RawTokenEnv>,
     command: Option<Vec<String>>,
     readers: Option<BTreeMap<String, String>>,
     lookup: Option<String>,
     /// The selector templates this source serves, with what each may feed.
     selectors: Option<Vec<SelectorDeclaration>>,
-}
-
-fn default_review_timeout_ms() -> u64 {
-    600_000
 }
 
 impl Config {
@@ -1119,146 +1355,139 @@ impl Config {
     /// Load `path`, resolving `batteries/<name>/appa.toml` includes against
     /// `battery_dirs` in the given order before the root config directory.
     pub fn load_from(path: &Path, battery_dirs: &[PathBuf]) -> Result<Config, ConfigError> {
-        Self::load_with_keys(path, battery_dirs, KeySource::Lookup(&|var| std::env::var(var).ok()))
+        Self::load_for_target(path, battery_dirs, battery_target()?)
+    }
+
+    /// [`Config::load_from`] composing each battery for `target`.
+    pub fn load_for_target(
+        path: &Path,
+        battery_dirs: &[PathBuf],
+        target: BatteryTarget,
+    ) -> Result<Config, ConfigError> {
+        Self::load_with_keys(
+            path,
+            battery_dirs,
+            target,
+            KeySource::Lookup(&|var| std::env::var(var).ok()),
+        )
     }
 
     /// Standalone configuration only: embedding hosts keep their existing environment interface.
     #[cfg(feature = "daemon")]
     pub(crate) fn load_local(path: &Path, battery_dirs: &[PathBuf]) -> Result<Config, ConfigError> {
-        let store = crate::credentials::CredentialStore::for_config(path).map_err(|_| ConfigError::CredentialStore)?;
-        let saved = store.values().map_err(|_| ConfigError::CredentialStore)?;
+        let unavailable = |reason| ConfigError::CredentialStore { reason };
+        let store = crate::credentials::CredentialStore::for_config(path).map_err(unavailable)?;
+        let saved = store.values().map_err(unavailable)?;
         let lookup = |var: &str| std::env::var(var).ok().or_else(|| saved.get(var).cloned());
-        let mut config = Self::load_with_keys(path, battery_dirs, KeySource::Lookup(&lookup))?;
+        let mut config = Self::load_with_keys(path, battery_dirs, battery_target()?, KeySource::Lookup(&lookup))?;
         config.credential_store = Some(store);
         Ok(config)
     }
 
-    fn load_with_keys(path: &Path, battery_dirs: &[PathBuf], keys: KeySource<'_>) -> Result<Config, ConfigError> {
-        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Unreadable {
-            path: path.display().to_string(),
-            source,
-        })?;
-        let root: RawConfig = toml::from_str(&text).map_err(|source| ConfigError::Unparsable {
-            path: path.display().to_string(),
-            source,
-        })?;
+    fn load_with_keys(
+        path: &Path,
+        battery_dirs: &[PathBuf],
+        target: BatteryTarget,
+        keys: KeySource<'_>,
+    ) -> Result<Config, ConfigError> {
+        let text = std::fs::read_to_string(path).map_err(|source| unreadable(path, source))?;
+        let root: RawConfig = parse_toml(path, &text)?;
         let source_dir = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let source_dir = std::fs::canonicalize(source_dir).map_err(|source| ConfigError::Unreadable {
-            path: source_dir.display().to_string(),
-            source,
-        })?;
-        let mut document: toml::Value = toml::from_str(&text).map_err(|source| ConfigError::Unparsable {
-            path: path.display().to_string(),
-            source,
-        })?;
-        document
-            .as_table_mut()
-            .expect("RawConfig parsed the root as a table")
-            .remove("include");
+        let source_dir = std::fs::canonicalize(source_dir).map_err(|source| unreadable(source_dir, source))?;
+        let mut document: toml::Value = parse_toml(path, &text)?;
+        let table = document.as_table_mut().expect("RawConfig parsed the root as a table");
         // A credential of a battery's helper reaches the child through its own `command`
         // binding here, from this process's environment; the declaration a host keeps in
         // its document names a store this loader has nothing to ask.
-        if document
-            .as_table()
-            .expect("RawConfig parsed the root as a table")
-            .contains_key("credentials")
-        {
+        if table.contains_key("credentials") {
             return Err(ConfigError::FileRootField {
                 field: "credentials".to_string(),
             });
         }
-
-        let root_version = policy_version(&root.policy).ok_or(ConfigError::InvalidPolicyVersion)?;
-        let root_annotators = declared_annotators(&root.policy);
-        let mut origins = root_command_origins(&root, &source_dir)?;
-        let mut seen = std::collections::BTreeSet::new();
-        let mut included_batteries = std::collections::BTreeSet::new();
-        let mut replaced_annotators = std::collections::BTreeSet::new();
-        for authored in &root.include {
-            let include = Path::new(authored);
-            if include.is_absolute() {
-                return Err(ConfigError::AbsoluteInclude { path: authored.clone() });
-            }
-            let include_path = crate::batteries::resolve_include(authored, &source_dir, battery_dirs);
-            let include_path = std::fs::canonicalize(&include_path).map_err(|source| ConfigError::Unreadable {
-                path: include_path.display().to_string(),
-                source,
-            })?;
-            if !seen.insert(include_path.clone()) {
-                return Err(ConfigError::DuplicateInclude { path: authored.clone() });
-            }
-            if let Some(name) = crate::batteries::name_from_include(include) {
-                included_batteries.insert(name);
-            }
-            let included_text = std::fs::read_to_string(&include_path).map_err(|source| ConfigError::Unreadable {
-                path: include_path.display().to_string(),
-                source,
-            })?;
-            let included: toml::Value = toml::from_str(&included_text).map_err(|source| ConfigError::Unparsable {
-                path: include_path.display().to_string(),
-                source,
-            })?;
-            compose_include(
-                &mut document,
-                included,
-                &include_path,
-                root_version,
-                &root_annotators,
-                &mut replaced_annotators,
-                &mut origins,
-            )?;
+        // The reporting knobs are this machine's, not the policy's, and
+        // the packaging inputs are authored, not composed. They are read from the root
+        // file's own parse and dropped from the composed document, so the stored text — and
+        // with it the policy file key every opening binds to — is byte-identical whether or
+        // not the deployment set them.
+        let _ = &root.bundle.files;
+        for local in ["include", "reporting", "bundle"] {
+            table.remove(local);
         }
 
-        // The knob is this machine's, not the policy's. It is read from the root file's own
-        // parse and dropped from the composed document, so the stored text — and with it the
-        // policy file key every opening binds to — is byte-identical whether or not the
-        // deployment set it. Carrying the value forward explicitly is what keeps it from
-        // reverting to the default when the composed text is parsed back.
+        let mut composition = Composition::new(document)?;
+        composition.origins = root_command_origins(&root, &source_dir)?;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut included_batteries = std::collections::BTreeSet::new();
+        // A file an entry names on its own is composed at that entry, and the root is not an
+        // include of itself; a glob passes over both.
+        let mut named = named_include_files(&root.include, &source_dir, battery_dirs);
+        named.insert(std::fs::canonicalize(path).map_err(|source| unreadable(path, source))?);
+        for authored in &root.include {
+            if Path::new(authored).is_absolute() {
+                return Err(ConfigError::AbsoluteInclude { path: authored.clone() });
+            }
+            // The files the entry names, each with the entry that names it alone.
+            let files = match IncludeGlob::parse(authored)? {
+                Some(glob) => glob
+                    .files(&source_dir)?
+                    .into_iter()
+                    .filter(|(_, file)| !named.contains(file))
+                    .collect(),
+                None => {
+                    let file = crate::batteries::resolve_include(authored, &source_dir, battery_dirs)
+                        .ok_or_else(|| unreadable(&source_dir.join(authored), std::io::ErrorKind::NotFound.into()))?;
+                    let file = std::fs::canonicalize(&file).map_err(|source| unreadable(&file, source))?;
+                    vec![(authored.clone(), file)]
+                }
+            };
+            for (entry, file) in files {
+                let battery = crate::batteries::name_from_include(Path::new(&entry));
+                if let Some(name) = &battery {
+                    included_batteries.insert(name.clone());
+                }
+                for policy_path in target_policies(file, target)? {
+                    if !seen.insert(policy_path.clone()) {
+                        return Err(ConfigError::DuplicateInclude { path: entry.clone() });
+                    }
+                    let included_text =
+                        std::fs::read_to_string(&policy_path).map_err(|source| unreadable(&policy_path, source))?;
+                    let included = parse_toml(&policy_path, &included_text)?;
+                    let origin = tool_aliases::MapOrigin::Battery(battery.clone().unwrap_or_else(|| entry.clone()));
+                    composition.include(included, &policy_path, origin)?;
+                }
+            }
+        }
+        let (mut document, origins, rule_origins) = composition.finish()?;
+        // Carrying the local knobs forward explicitly is what keeps them from reverting to
+        // their defaults when the composed text is parsed back.
         let reporting = Reporting {
             agent_yell: root.reporting.agent_yell,
         };
-        let file_tracking = root.file_tracking.clone();
-        document
-            .as_table_mut()
-            .expect("RawConfig parsed the root as a table")
-            .remove("reporting");
-        document
-            .as_table_mut()
-            .expect("RawConfig parsed the root as a table")
-            .remove("file_tracking");
-        // Keep authored packaging inputs out of the composed policy, just as
-        // reporting settings remain local to the deployment root.
-        let _ = &root.bundle.files;
-        document
-            .as_table_mut()
-            .expect("RawConfig parsed the root as a table")
-            .remove("bundle");
-
         let composed = toml::to_string(&document).map_err(|source| ConfigError::UnrenderablePolicy { source })?;
         let raw: RawConfig = toml::from_str(&composed).map_err(|source| ConfigError::UnparsablePolicy { source })?;
         add_composed_metadata(&mut document, &raw.externals, &origins)?;
         let stored = toml::to_string(&document).map_err(|source| ConfigError::UnrenderablePolicy { source })?;
-        Config::validate_composed(
+        let config = Config::validate_composed(
             stored,
             raw,
             reporting,
-            file_tracking,
             origins,
             included_batteries.into_iter().collect(),
             keys,
-        )
+        )?;
+        Ok(Config { rule_origins, ..config })
     }
 
     /// The configuration of a host that holds its document in memory rather than reading
     /// `appa.toml`: a `[policy]` table, an optional `[externals]` table and the optional
-    /// `[server_aliases]` and `[credentials]` tables, plus the two settings the host fills
+    /// `[aliases]` and `[credentials]` tables, plus the two settings the host fills
     /// in where the document states neither. The document comes from an author who may run
     /// nothing on this machine and read none of its files, so every other top-level key and
-    /// every `command` binding is refused. `server_aliases` stays admitted because it is the
-    /// host's own declaration of which connections a namespace names, and a document that
+    /// every `command` binding is refused. `aliases` stays admitted because it is the
+    /// host's own declaration of which identities a namespace names, and a document that
     /// carries it is one snapshot: reopened or replayed under the same bytes, a trajectory
     /// resolves its rules the way it did when it opened. `[credentials]` is admitted on the
     /// same terms and carried, never resolved: it names, for each child-credential variable
@@ -1344,44 +1573,27 @@ impl Config {
     }
 
     fn compose_hosted(
-        mut document: toml::Value,
+        document: toml::Value,
         batteries: &[HostedBattery<'_>],
         defaults: HostDefaults,
         keys: KeySource<'_>,
     ) -> Result<Config, ConfigError> {
-        let document_table = document.as_table_mut().expect("a TOML document parses as a table");
-        let root_policy = document_table.get("policy").ok_or(ConfigError::InvalidPolicyVersion)?;
-        let root_version = policy_version(root_policy).ok_or(ConfigError::InvalidPolicyVersion)?;
-        let root_annotators = declared_annotators(root_policy);
-        // Composition appends included externals to the root's table, so an absent one
-        // is the empty table it would be in a file loaded with none.
-        document_table
-            .entry("externals")
-            .or_insert_with(|| toml::Value::Table(toml::value::Table::new()));
+        let mut composition = Composition::new(document)?;
         let mut included_batteries = std::collections::BTreeSet::new();
-        let mut replaced_annotators = std::collections::BTreeSet::new();
-        let mut origins = BTreeMap::new();
         for battery in batteries {
             if !included_batteries.insert(battery.name.to_string()) {
                 return Err(ConfigError::DuplicateInclude {
                     path: battery.name.to_string(),
                 });
             }
-            let included: toml::Value = toml::from_str(battery.policy).map_err(|source| ConfigError::Unparsable {
-                path: battery.name.to_string(),
-                source,
-            })?;
-            refuse_ungranted_credentials(battery, &included)?;
-            compose_include(
-                &mut document,
-                included,
-                Path::new(battery.name),
-                root_version,
-                &root_annotators,
-                &mut replaced_annotators,
-                &mut origins,
-            )?;
+            for policy in battery.target.into_iter().chain([battery.base]) {
+                let included = parse_toml(Path::new(battery.name), policy)?;
+                refuse_ungranted_credentials(battery, &included)?;
+                let origin = tool_aliases::MapOrigin::Battery(battery.name.to_string());
+                composition.include(included, Path::new(battery.name), origin)?;
+            }
         }
+        let (mut document, _, rule_origins) = composition.finish()?;
         let document_table = document.as_table_mut().expect("a TOML document parses as a table");
         let timeout_ms = i64::try_from(defaults.consult_timeout.as_millis()).map_err(|_| {
             ConfigError::UnrepresentableHostDefault {
@@ -1424,7 +1636,6 @@ impl Config {
             rendered,
             raw,
             Reporting::default(),
-            None,
             BTreeMap::new(),
             included_batteries.into_iter().collect(),
             keys,
@@ -1437,7 +1648,7 @@ impl Config {
             },
             ..config
         };
-        Ok(config)
+        Ok(Config { rule_origins, ..config })
     }
 
     pub(crate) fn keys_deferred(&self) -> bool {
@@ -1448,8 +1659,9 @@ impl Config {
         &self.policy
     }
 
-    /// Pin host observations beside the authored policy in the same stored snapshot.
-    /// No process-local alias map is needed to reopen or replay this session.
+    /// This configuration with `inventory` embedded in its policy file as `[appa_inventory]`: the
+    /// composed file a root that opens with an inventory is bound to, from which every revision
+    /// the family follows reads the inventory back.
     pub(crate) fn with_inventory(&self, inventory: appa_runtime_api::inventory::ToolInventory) -> Result<Self, String> {
         let mut document: toml::Value =
             toml::from_str(std::str::from_utf8(self.policy.bytes()).map_err(|error| error.to_string())?)
@@ -1467,6 +1679,16 @@ impl Config {
         );
         config.inventory = inventory;
         Ok(config)
+    }
+
+    /// This configuration serving `appa/do_something`, the call a replay trace proposes to ask
+    /// what the trajectory allows without naming a tool. Only a replay opts in: a deployment
+    /// that serves agents never does.
+    pub fn with_do_something(self) -> Config {
+        Config {
+            do_something: crate::do_something::DoSomething::Served,
+            ..self
+        }
     }
 
     pub fn included_batteries(&self) -> &[String] {
@@ -1507,12 +1729,10 @@ impl Config {
             .into_iter()
             .map(|key| (key, source_dir.to_path_buf()))
             .collect();
-        let file_tracking = raw.file_tracking.clone();
         Config::validate_composed(
             text,
             raw,
             Reporting::default(),
-            file_tracking,
             origins,
             Vec::new(),
             KeySource::Lookup(&lookup),
@@ -1523,21 +1743,21 @@ impl Config {
         text: String,
         raw: RawConfig,
         reporting: Reporting,
-        file_tracking: Option<FileTrackingConfig>,
         origins: BTreeMap<String, PathBuf>,
         included_batteries: Vec<String>,
         keys: KeySource<'_>,
     ) -> Result<Config, ConfigError> {
         debug_assert!(raw.include.is_empty(), "composed configuration has no includes");
         let RawExternals {
-            timeout_ms,
-            review_timeout_ms,
-            max_body_bytes,
+            timeout_ms: ConsultTimeoutMs(timeout_ms),
+            review_timeout_ms: ReviewTimeoutMs(review_timeout_ms),
+            max_body_bytes: BodyCapBytes(max_body_bytes),
             authorities,
             sanitizers,
             annotators,
             audience,
             context,
+            recorders,
             claude_code,
             llm,
             jev,
@@ -1565,16 +1785,18 @@ impl Config {
         let resolve = |section: Section, entries: BTreeMap<String, RawBinding>| {
             resolve_bindings(section, entries, &origins, keys, llm.is_some())
         };
+        let (context, context_hints) = split_context(context)?;
         Ok(Config {
             credential_store: None,
             keys: keys.keys(),
             policy: PolicyFile::new(text.into_bytes(), raw.policy),
-            server_aliases: raw.server_aliases,
+            aliases: aliases::admit(raw.aliases, raw.server_aliases)?,
             credentials: raw.credentials,
             inventory: raw.appa_inventory,
             reporting,
-            file_tracking,
             included_batteries,
+            rule_origins: Vec::new(),
+            do_something: crate::do_something::DoSomething::Refused,
             externals: Externals {
                 timeout: Duration::from_millis(timeout_ms),
                 review_timeout: Duration::from_millis(review_timeout_ms),
@@ -1583,12 +1805,17 @@ impl Config {
                 sanitizers: resolve(Section::Sanitizers, sanitizers)?,
                 annotators: resolve(Section::Annotators, annotators)?
                     .into_iter()
-                    .map(|(name, implementation)| (name, annotator_implementation(implementation)))
+                    .map(|(name, implementation)| (name, transport_only(implementation)))
                     .collect(),
                 audience: resolve_audience_bindings(audience, &origins, keys)?,
                 context: resolve(Section::Context, context)?
                     .into_iter()
-                    .map(|(name, implementation)| (name, annotator_implementation(implementation)))
+                    .map(|(name, implementation)| (name, transport_only(implementation)))
+                    .collect(),
+                context_hints,
+                recorders: resolve(Section::Recorders, recorders)?
+                    .into_iter()
+                    .map(|(name, implementation)| (name, transport_only(implementation)))
                     .collect(),
                 claude_code: resolve_claude_code(claude_code)?,
                 llm,
@@ -1606,7 +1833,7 @@ fn hosted_root(text: &str, include: IncludeAdmission) -> Result<toml::Value, Con
     let document: toml::Value = toml::from_str(text).map_err(|source| ConfigError::UnparsablePolicy { source })?;
     let table = document.as_table().expect("a TOML document parses as a table");
     if let Some(key) = table.keys().find(|key| match key.as_str() {
-        "policy" | "externals" | "server_aliases" | "credentials" => false,
+        "policy" | "externals" | "aliases" | "server_aliases" | "credentials" => false,
         "include" => include == IncludeAdmission::Refused,
         _ => true,
     }) {
@@ -1657,6 +1884,14 @@ fn take_include(document: &mut toml::Value) -> Result<Vec<String>, ConfigError> 
     let mut seen = std::collections::BTreeSet::new();
     for entry in &entries {
         refuse_include_entry(entry)?;
+        // The host answers each entry with one battery; a glob names files beside a root
+        // config file, which a hosted document does not have.
+        if IncludeGlob::parse(entry)?.is_some() {
+            return Err(ConfigError::GlobInclude {
+                path: entry.clone(),
+                reason: "a hosted policy has no files beside it to match".into(),
+            });
+        }
         if !seen.insert(entry) {
             return Err(ConfigError::DuplicateInclude { path: entry.clone() });
         }
@@ -1664,10 +1899,162 @@ fn take_include(document: &mut toml::Value) -> Result<Vec<String>, ConfigError> 
     Ok(entries)
 }
 
+/// An include entry that names every policy file in one folder beside the root config,
+/// such as `mcp/*.toml`. `*` matches any run of characters in a file name; only the last
+/// segment may hold it, and the pattern ends in `.toml`. The matches compose in file-name
+/// order, at the entry's place in `include`, each as if the entry named it alone. Only a
+/// regular file the folder holds matches: a hidden file, a folder and a symbolic link never
+/// do. A folder that does not exist matches nothing.
+///
+/// Whoever can add a file to the folder adds policy, so the folder stays inside the root
+/// config's own: the entry cannot hold a `..` segment or reach another folder through a
+/// symbolic link.
+struct IncludeGlob<'a> {
+    authored: &'a str,
+    folder: &'a str,
+    pattern: &'a str,
+}
+
+impl<'a> IncludeGlob<'a> {
+    /// The entry as a glob, or `None` when it names one file.
+    fn parse(authored: &'a str) -> Result<Option<Self>, ConfigError> {
+        if !authored.contains('*') {
+            return Ok(None);
+        }
+        let (folder, pattern) = authored.rsplit_once('/').unwrap_or(("", authored));
+        let glob = Self {
+            authored,
+            folder,
+            pattern,
+        };
+        if folder.contains('*') {
+            return Err(glob.invalid("only the file name may hold `*`"));
+        }
+        if !pattern.ends_with(".toml") {
+            return Err(glob.invalid("the file name must end in `.toml`"));
+        }
+        if Path::new(folder)
+            .components()
+            .any(|component| component == Component::ParentDir)
+        {
+            return Err(glob.invalid("the folder must not contain a \"..\" component"));
+        }
+        Ok(Some(glob))
+    }
+
+    fn invalid(&self, reason: &str) -> ConfigError {
+        ConfigError::GlobInclude {
+            path: self.authored.to_string(),
+            reason: reason.to_string(),
+        }
+    }
+
+    /// Each matching file in name order, with the entry that would name it alone.
+    /// `source_dir` is canonical.
+    fn files(&self, source_dir: &Path) -> Result<Vec<(String, PathBuf)>, ConfigError> {
+        let folder = source_dir.join(self.folder);
+        let dir = match std::fs::canonicalize(&folder) {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(source) => return Err(unreadable(&folder, source)),
+        };
+        if !dir.starts_with(source_dir) {
+            return Err(self.invalid("the folder leads out of the root config's folder through a symbolic link"));
+        }
+        let listing = std::fs::read_dir(&dir).map_err(|source| unreadable(&dir, source))?;
+        let mut names = Vec::new();
+        for item in listing {
+            let item = item.map_err(|source| unreadable(&dir, source))?;
+            // A name that is not UTF-8 cannot match a pattern written in TOML.
+            let Ok(name) = item.file_name().into_string() else {
+                continue;
+            };
+            if name.starts_with('.') || !file_name_matches(self.pattern, &name) {
+                continue;
+            }
+            // The entry's own type, which a symbolic link does not pass on.
+            let kind = item.file_type().map_err(|source| unreadable(&item.path(), source))?;
+            if kind.is_file() {
+                self.refuse_a_battery_not_found(source_dir, &name)?;
+                names.push(name);
+            }
+        }
+        names.sort();
+        names
+            .into_iter()
+            .map(|name| {
+                let path = dir.join(&name);
+                let path = std::fs::canonicalize(&path).map_err(|source| unreadable(&path, source))?;
+                let entry = if self.folder.is_empty() {
+                    name
+                } else {
+                    format!("{}/{name}", self.folder)
+                };
+                Ok((entry, path))
+            })
+            .collect()
+    }
+
+    /// A match the entry would name as a battery, `batteries/<name>/appa.toml`,
+    /// is refused unless [`crate::batteries::battery_in`] finds that battery
+    /// beside the root config, as a single-file entry is: its policy is not
+    /// dropped without a word.
+    fn refuse_a_battery_not_found(&self, source_dir: &Path, name: &str) -> Result<(), ConfigError> {
+        let entry = format!("{}/{name}", self.folder);
+        match crate::batteries::name_from_include(Path::new(&entry)) {
+            Some(battery) if crate::batteries::battery_in(&source_dir.join("batteries"), &battery).is_none() => {
+                Err(self.invalid(&format!(
+                    "it matches {entry}, and battery {battery} is not a real directory with a real appa.toml"
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Whether `name` matches `pattern`, where `*` matches any run of characters, including
+/// none, and every other character matches itself.
+fn file_name_matches(pattern: &str, name: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let first = parts.next().unwrap_or_default();
+    let Some(mut rest) = name.strip_prefix(first) else {
+        return false;
+    };
+    let parts: Vec<&str> = parts.collect();
+    let Some((last, middle)) = parts.split_last() else {
+        // No `*`: the whole name is the first part.
+        return rest.is_empty();
+    };
+    for part in middle {
+        match rest.find(part) {
+            Some(at) => rest = &rest[at + part.len()..],
+            None => return false,
+        }
+    }
+    rest.len() >= last.len() && rest.ends_with(last)
+}
+
+/// The files the root's single-file entries name, so a glob does not compose them twice.
+/// An entry that cannot be read is reported where the loop reaches it.
+fn named_include_files(
+    include: &[String],
+    source_dir: &Path,
+    battery_dirs: &[PathBuf],
+) -> std::collections::BTreeSet<PathBuf> {
+    include
+        .iter()
+        .filter(|authored| !authored.contains('*'))
+        .filter_map(|authored| {
+            std::fs::canonicalize(crate::batteries::resolve_include(authored, source_dir, battery_dirs)?).ok()
+        })
+        .collect()
+}
+
 /// One include entry, as authored: a spelling this runtime resolves beside the root
-/// config, or hands to a host that holds the battery under it. Neither reads a spelling
-/// that starts elsewhere or leaves the root. [`edit::add_include`] refuses an entry here
-/// before it writes one, so a document the editor wrote is one a loader reads.
+/// config, or hands to a host that holds the battery under it. The hosted loader refuses
+/// an absolute spelling and any `..` component; a local root refuses an absolute spelling,
+/// and its single-file entries may hold `..`. [`edit::add_include`] refuses an entry here
+/// before it writes one.
 pub(crate) fn refuse_include_entry(entry: &str) -> Result<(), ConfigError> {
     let path = Path::new(entry);
     if path.is_absolute() {
@@ -1788,22 +2175,90 @@ fn declaration_name(declaration: &toml::Value) -> Option<&str> {
     declaration.as_table()?.get("name")?.as_str()
 }
 
-/// The annotator names a policy declares; a root's set decides which included
-/// defaults its own declarations replace.
-fn declared_annotators(policy: &toml::Value) -> std::collections::BTreeSet<String> {
-    policy
-        .get("annotator")
-        .and_then(toml::Value::as_array)
+/// The named components a root may replace in an included default: Annotators and
+/// Sanitizers. Each is one named policy component, not an ordered matcher.
+const REPLACEABLE: [&str; 2] = ["annotator", "sanitizer"];
+
+/// The annotator and sanitizer names a policy declares, by field; a root's set decides
+/// which included defaults its own declarations replace.
+fn declared_components(policy: &toml::Value) -> std::collections::BTreeSet<(String, String)> {
+    REPLACEABLE
         .into_iter()
-        .flatten()
-        .filter_map(declaration_name)
-        .map(str::to_owned)
+        .flat_map(|field| {
+            policy
+                .get(field)
+                .and_then(toml::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(declaration_name)
+                .map(move |name| (field.to_owned(), name.to_owned()))
+        })
         .collect()
+}
+
+/// The policies an include composes for `target`, as canonical paths. An include of
+/// a battery's base composes its target policy first when the battery declares
+/// targets, and any other file of such a battery is refused: the deployment target
+/// picks its target policy. Any other include composes alone.
+fn target_policies(include_path: PathBuf, target: BatteryTarget) -> Result<Vec<PathBuf>, ConfigError> {
+    // The filesystem root has no parent: it is in no battery, and the caller's read refuses it.
+    let Some(dir) = include_path.parent() else {
+        return Ok(vec![include_path]);
+    };
+    let manifest = dir.join(appa_package::MANIFEST_FILE);
+    if !manifest.is_file() {
+        return Ok(vec![include_path]);
+    }
+    let package = appa_package::Package::read(&manifest).map_err(|source| ConfigError::UnreadableBatteryManifest {
+        path: manifest.display().to_string(),
+        source: Box::new(source),
+    })?;
+    let appa_package::Role::Battery(battery) = &package.role else {
+        return Ok(vec![include_path]);
+    };
+    let is_base = std::fs::canonicalize(dir.join(battery.base.as_str())).is_ok_and(|base| base == include_path);
+    match (is_base, battery.targets.policies()) {
+        (true, _) => (),
+        (false, Some(_)) => {
+            return Err(ConfigError::TargetPolicyIncluded {
+                path: include_path.display().to_string(),
+            });
+        }
+        (false, None) => return Ok(vec![include_path]),
+    }
+    if !battery.targets.supports(target) {
+        return Err(ConfigError::UnsupportedBatteryTarget {
+            path: include_path.display().to_string(),
+            target,
+        });
+    }
+    battery
+        .compose_order(target)
+        .into_iter()
+        .map(|policy| {
+            let policy_path = dir.join(policy.as_str());
+            std::fs::canonicalize(&policy_path).map_err(|source| unreadable(&policy_path, source))
+        })
+        .collect()
+}
+
+fn unreadable(path: &Path, source: std::io::Error) -> ConfigError {
+    ConfigError::Unreadable {
+        path: path.display().to_string(),
+        source,
+    }
+}
+
+fn parse_toml<T: serde::de::DeserializeOwned>(path: &Path, text: &str) -> Result<T, ConfigError> {
+    toml::from_str(text).map_err(|source| ConfigError::Unparsable {
+        path: path.display().to_string(),
+        source,
+    })
 }
 
 /// Every `token_env` a battery's externals name is one the host granted it. Shapes
 /// other than a table of tables are left to composition, which refuses them.
-fn refuse_ungranted_credentials(battery: &HostedBattery<'_>, included: &toml::Value) -> Result<(), ConfigError> {
+fn refuse_ungranted_credentials(battery: &HostedBattery<'_>, included: &toml::Table) -> Result<(), ConfigError> {
     let sections = included
         .get("externals")
         .and_then(toml::Value::as_table)
@@ -1820,9 +2275,12 @@ fn refuse_ungranted_credentials(battery: &HostedBattery<'_>, included: &toml::Va
         let bindings = entries
             .iter()
             .filter_map(|(name, entry)| Some((name, entry.get("token_env")?)));
-        for (name, var) in profile.into_iter().chain(bindings) {
-            if let Some(var) = var.as_str()
-                && !battery.token_env.contains(&var)
+        for (name, named) in profile.into_iter().chain(bindings) {
+            let vars = named.as_array().map_or(std::slice::from_ref(named), Vec::as_slice);
+            if let Some(var) = vars
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .find(|var| !battery.token_env.contains(var))
             {
                 return Err(ConfigError::UngrantedBatteryCredential {
                     battery: battery.name.to_string(),
@@ -1836,173 +2294,386 @@ fn refuse_ungranted_credentials(battery: &HostedBattery<'_>, included: &toml::Va
     Ok(())
 }
 
-fn compose_include(
-    root: &mut toml::Value,
-    included: toml::Value,
-    include_path: &Path,
-    root_version: i64,
-    root_annotators: &std::collections::BTreeSet<String>,
-    replaced_annotators: &mut std::collections::BTreeSet<String>,
-    origins: &mut BTreeMap<String, PathBuf>,
-) -> Result<(), ConfigError> {
-    let display = include_path.display().to_string();
-    let mut included = included.as_table().expect("a TOML document is always a table").clone();
-    for field in included.keys() {
-        if !matches!(field.as_str(), "policy" | "externals") {
+/// A root document with fragments composing under it, and what composing them has
+/// recorded: the command origins and the tool maps the fragments carry.
+struct Composition {
+    document: toml::Value,
+    version: i64,
+    root_components: std::collections::BTreeSet<(String, String)>,
+    /// The root components that name their builtin, and so take no binding.
+    root_builtin_components: std::collections::BTreeSet<(String, String)>,
+    /// The annotators and sanitizers the root binds under its own `[externals]`.
+    root_bound: std::collections::BTreeSet<(String, String)>,
+    /// The included Sanitizer declarations a root declaration replaced: their scope says
+    /// which included confinements they were there for.
+    replaced_sanitizers: Vec<toml::Value>,
+    replaced_components: std::collections::BTreeSet<(String, String)>,
+    origins: BTreeMap<String, PathBuf>,
+    tool_maps: Vec<(tool_aliases::MapOrigin, tool_aliases::ToolMaps)>,
+    /// The root's own `confined_results`, which composition never drops.
+    root_confined: std::collections::BTreeSet<String>,
+    /// Each result an included fragment confines, with the tags of the fragment's rules for
+    /// that tool: an included confinement stays only while a Sanitizer can reach it.
+    included_confined: BTreeMap<String, std::collections::BTreeSet<String>>,
+}
+
+impl Composition {
+    fn new(mut document: toml::Value) -> Result<Composition, ConfigError> {
+        let policy = document.get("policy").ok_or(ConfigError::InvalidPolicyVersion)?;
+        let version = policy_version(policy).ok_or(ConfigError::InvalidPolicyVersion)?;
+        let root_components = declared_components(policy);
+        let root_builtin_components = REPLACEABLE
+            .into_iter()
+            .flat_map(|field| {
+                policy
+                    .get(field)
+                    .and_then(toml::Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter(|declaration| declaration.get("builtin").is_some())
+                    .filter_map(declaration_name)
+                    .map(move |name| (field.to_owned(), name.to_owned()))
+            })
+            .collect();
+        let root_bound = [("sanitizer", Section::Sanitizers), ("annotator", Section::Annotators)]
+            .into_iter()
+            .flat_map(|(component, section)| {
+                document
+                    .get("externals")
+                    .and_then(|externals| externals.get(section.name()))
+                    .and_then(toml::Value::as_table)
+                    .into_iter()
+                    .flat_map(|table| table.keys())
+                    .map(move |name| (component.to_owned(), name.clone()))
+            })
+            .collect();
+        let root_confined = policy
+            .get("deployment")
+            .and_then(|deployment| deployment.get("confined_results"))
+            .and_then(toml::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(toml::Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        if let Some(policy) = document.get_mut("policy") {
+            mark_rule_source(policy, None)?;
+        }
+        // Fragments append their externals to the root's table, so an absent one is the
+        // empty table a root file without fragment externals holds.
+        let table = document.as_table_mut().expect("a TOML document parses as a table");
+        table
+            .entry("externals")
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        Ok(Composition {
+            document,
+            version,
+            root_components,
+            root_builtin_components,
+            root_bound,
+            replaced_sanitizers: Vec::new(),
+            replaced_components: std::collections::BTreeSet::new(),
+            origins: BTreeMap::new(),
+            tool_maps: Vec::new(),
+            root_confined,
+            included_confined: BTreeMap::new(),
+        })
+    }
+
+    fn include(
+        &mut self,
+        mut fragment: toml::Table,
+        path: &Path,
+        origin: tool_aliases::MapOrigin,
+    ) -> Result<(), ConfigError> {
+        let display = path.display().to_string();
+        let refused = |field: String| ConfigError::IncludedTopLevel {
+            path: display.clone(),
+            field,
+        };
+        if let Some(field) = fragment
+            .keys()
+            .find(|field| !matches!(field.as_str(), "policy" | "externals" | "aliases"))
+        {
+            return Err(refused(field.clone()));
+        }
+        // A fragment may map its own client tools onto canonical ones; which server or host
+        // serves a namespace stays the deployment's to say.
+        let maps = match fragment.remove("aliases") {
+            None => None,
+            Some(toml::Value::Table(mut aliases)) => {
+                let maps = aliases.remove("tool");
+                if let Some(field) = aliases.keys().next() {
+                    return Err(refused(format!("aliases.{field}")));
+                }
+                maps.map(tool_aliases::parse).transpose()?
+            }
+            Some(_) => return Err(refused("aliases".to_string())),
+        };
+        if let (tool_aliases::MapOrigin::Battery(battery), Some(policy)) = (&origin, fragment.get_mut("policy")) {
+            mark_rule_source(policy, Some(battery))?;
+        }
+        self.merge_policy(&mut fragment, path, &display)?;
+        self.merge_externals(fragment, path, &display)?;
+        self.tool_maps.extend(maps.map(|maps| (origin, maps)));
+        Ok(())
+    }
+
+    fn merge_policy(&mut self, fragment: &mut toml::Table, path: &Path, display: &str) -> Result<(), ConfigError> {
+        let refused = |field: String| ConfigError::IncludedPolicyField {
+            path: display.to_string(),
+            field,
+        };
+        let mut included_policy = fragment
+            .remove("policy")
+            .and_then(|value| value.as_table().cloned())
+            .ok_or_else(|| ConfigError::IncludedTopLevel {
+                path: display.to_string(),
+                field: "policy".to_string(),
+            })?;
+        let found_version = included_policy
+            .get("version")
+            .and_then(toml::Value::as_integer)
+            .ok_or_else(|| refused("version".to_string()))?;
+        if found_version != self.version {
+            return Err(ConfigError::IncludedVersion {
+                path: display.to_string(),
+                root: self.version,
+                found: found_version,
+            });
+        }
+
+        let root_policy = self
+            .document
+            .get_mut("policy")
+            .and_then(toml::Value::as_table_mut)
+            .expect("a composition's root policy is a table");
+        if let Some(deployment) = included_policy.remove("deployment") {
+            for (tool, tags) in compose_included_confinement(root_policy, &included_policy, deployment, path)? {
+                self.included_confined.entry(tool).or_default().extend(tags);
+            }
+        }
+        for (field, value) in included_policy {
+            if field == "version" {
+                continue;
+            }
+            if !matches!(field.as_str(), "tool" | "annotator" | "authority" | "sanitizer") {
+                return Err(refused(field));
+            }
+            let toml::Value::Array(mut declarations) = value else {
+                return Err(refused(field));
+            };
+            if REPLACEABLE.contains(&field.as_str()) {
+                // An Annotator or a Sanitizer is one named policy component, not an ordered
+                // matcher. The root may replace one included default so a deployment can own
+                // its trusted hint, mandate, and model builtin without editing a battery. A
+                // second included declaration with that name is refused here instead of
+                // silently choosing between two batteries.
+                let mut repeated = None;
+                declarations.retain(|declaration| {
+                    let Some(name) = declaration_name(declaration) else {
+                        return true;
+                    };
+                    let key = (field.clone(), name.to_string());
+                    if !self.root_components.contains(&key) {
+                        return true;
+                    }
+                    match self.replaced_components.insert(key) {
+                        true if field == "sanitizer" => self.replaced_sanitizers.push(declaration.clone()),
+                        true => {}
+                        false => {
+                            repeated.get_or_insert_with(|| name.to_owned());
+                        }
+                    }
+                    false
+                });
+                if let Some(name) = repeated {
+                    return Err(ConfigError::DuplicateComponent {
+                        path: display.to_string(),
+                        field,
+                        name,
+                    });
+                }
+            }
+            let Some(destination) = root_policy
+                .entry(field.clone())
+                .or_insert_with(|| toml::Value::Array(Vec::new()))
+                .as_array_mut()
+            else {
+                return Err(refused(field));
+            };
+            destination.append(&mut declarations);
+        }
+        Ok(())
+    }
+
+    fn merge_externals(&mut self, mut fragment: toml::Table, path: &Path, display: &str) -> Result<(), ConfigError> {
+        let Some(included_externals) = fragment.remove("externals") else {
+            return Ok(());
+        };
+        let toml::Value::Table(included_externals) = included_externals else {
             return Err(ConfigError::IncludedTopLevel {
-                path: display,
-                field: field.clone(),
+                path: display.to_string(),
+                field: "externals".to_string(),
             });
-        }
-    }
-
-    let included_policy = included
-        .remove("policy")
-        .and_then(|value| value.as_table().cloned())
-        .ok_or_else(|| ConfigError::IncludedTopLevel {
-            path: display.clone(),
-            field: "policy".to_string(),
-        })?;
-    let found_version = included_policy
-        .get("version")
-        .and_then(toml::Value::as_integer)
-        .ok_or_else(|| ConfigError::IncludedPolicyField {
-            path: display.clone(),
-            field: "version".to_string(),
-        })?;
-    if found_version != root_version {
-        return Err(ConfigError::IncludedVersion {
-            path: display,
-            root: root_version,
-            found: found_version,
-        });
-    }
-
-    let root_table = root.as_table_mut().expect("a TOML document is always a table");
-    let root_policy = root_table
-        .get_mut("policy")
-        .and_then(toml::Value::as_table_mut)
-        .expect("RawConfig requires a policy table");
-    let mut included_policy = included_policy;
-    if let Some(deployment) = included_policy.remove("deployment") {
-        compose_included_confinement(root_policy, &included_policy, deployment, include_path)?;
-    }
-    for (field, value) in included_policy {
-        if field == "version" {
-            continue;
-        }
-        if !matches!(field.as_str(), "tool" | "annotator" | "authority" | "sanitizer") {
-            return Err(ConfigError::IncludedPolicyField {
-                path: include_path.display().to_string(),
-                field,
-            });
-        }
-        let mut declarations = value
-            .as_array()
-            .cloned()
-            .ok_or_else(|| ConfigError::IncludedPolicyField {
-                path: include_path.display().to_string(),
-                field: field.clone(),
+        };
+        let root_externals = self
+            .document
+            .get_mut("externals")
+            .and_then(toml::Value::as_table_mut)
+            .ok_or_else(|| ConfigError::RootField {
+                field: "externals".to_string(),
             })?;
-        if field == "annotator" {
-            // An Annotator is one named policy component, not an ordered matcher. The root
-            // may replace one included default so a deployment can own its trusted hint and
-            // mandate without editing a battery. A second included declaration with that
-            // name remains in the composed policy, where normal duplicate validation refuses
-            // it instead of silently choosing between two batteries.
-            declarations.retain(|declaration| {
-                let Some(name) = declaration_name(declaration) else {
-                    return true;
-                };
-                !(root_annotators.contains(name) && replaced_annotators.insert(name.to_string()))
-            });
-        }
-        let destination = root_policy
-            .entry(field.clone())
-            .or_insert_with(|| toml::Value::Array(Vec::new()))
-            .as_array_mut()
-            .ok_or_else(|| ConfigError::IncludedPolicyField {
-                path: include_path.display().to_string(),
-                field,
-            })?;
-        destination.append(&mut declarations);
-    }
-
-    let Some(included_externals) = included.remove("externals") else {
-        return Ok(());
-    };
-    let included_externals = included_externals
-        .as_table()
-        .ok_or_else(|| ConfigError::IncludedTopLevel {
-            path: include_path.display().to_string(),
-            field: "externals".to_string(),
-        })?;
-    let root_externals = root_table
-        .get_mut("externals")
-        .and_then(toml::Value::as_table_mut)
-        .ok_or_else(|| ConfigError::RootField {
-            field: "externals".to_string(),
-        })?;
-    for (section_name, entries) in included_externals {
-        // The one profile a fragment may carry: the `jev` key reaches only the TypeSafe API,
-        // so a battery that routes tools to Jev can ship the profile its annotator reads.
-        // The profile composes per field, so the root can tune the limits of a battery's.
-        if section_name == JEV_SECTION {
-            let fields = entries.as_table().ok_or_else(|| ConfigError::IncludedExternalsField {
-                path: include_path.display().to_string(),
+        let origin = path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+        for (section_name, entries) in included_externals {
+            let refused = || ConfigError::IncludedExternalsField {
+                path: display.to_string(),
                 field: section_name.clone(),
-            })?;
+            };
+            // The one profile a fragment may carry: the `jev` key reaches only the TypeSafe
+            // API, so a battery that routes tools to Jev can ship the profile its annotator
+            // reads. The profile composes per field, so the root can tune its limits.
+            let section = match section_name.as_str() {
+                JEV_SECTION => None,
+                name => Some(Section::parse(name).ok_or_else(refused)?),
+            };
+            let toml::Value::Table(entries) = entries else {
+                return Err(refused());
+            };
             let destination = root_externals
-                .entry(JEV_SECTION.to_string())
+                .entry(section_name.clone())
                 .or_insert_with(|| toml::Value::Table(toml::map::Map::new()))
                 .as_table_mut()
                 .ok_or_else(|| ConfigError::RootField {
-                    field: format!("externals.{JEV_SECTION}"),
+                    field: format!("externals.{section_name}"),
                 })?;
-            for (field, value) in fields {
-                if destination.contains_key(field) {
-                    return Err(ConfigError::DuplicateJevProfile {
-                        path: include_path.display().to_string(),
-                        field: field.clone(),
+            let component = match section {
+                Some(Section::Sanitizers) => Some("sanitizer"),
+                Some(Section::Annotators) => Some("annotator"),
+                _ => None,
+            };
+            for (name, entry) in entries {
+                // An included binding for a component the root declares belongs to the
+                // declaration the root replaces. The root's own binding, or a builtin on its
+                // declaration, takes its place; a root declaration with neither keeps the
+                // included binding. This reads only the root, so it holds whichever of a
+                // battery's files declares the component and whichever binds it, in any order.
+                if let Some(component) = component {
+                    let key = (component.to_owned(), name.clone());
+                    if self.root_components.contains(&key)
+                        && (self.root_bound.contains(&key) || self.root_builtin_components.contains(&key))
+                    {
+                        continue;
+                    }
+                }
+                if destination.contains_key(&name) {
+                    let path = display.to_string();
+                    return Err(match section {
+                        None => ConfigError::DuplicateJevProfile { path, field: name },
+                        Some(_) => ConfigError::DuplicateExternal {
+                            path,
+                            section: section_name.clone(),
+                            name,
+                        },
                     });
                 }
-                destination.insert(field.clone(), value.clone());
+                if let Some(section) = section {
+                    self.origins.insert(section.origin_key(&name), origin.clone());
+                }
+                destination.insert(name, entry);
             }
-            continue;
         }
-        let Some(section) = Section::parse(section_name) else {
-            return Err(ConfigError::IncludedExternalsField {
-                path: include_path.display().to_string(),
-                field: section_name.clone(),
-            });
-        };
-        let entries = entries.as_table().ok_or_else(|| ConfigError::IncludedExternalsField {
-            path: include_path.display().to_string(),
-            field: section_name.clone(),
-        })?;
-        let destination = root_externals
-            .entry(section_name.clone())
-            .or_insert_with(|| toml::Value::Table(toml::map::Map::new()))
-            .as_table_mut()
-            .ok_or_else(|| ConfigError::RootField {
-                field: format!("externals.{section_name}"),
-            })?;
-        for (name, entry) in entries {
-            if destination.contains_key(name) {
-                return Err(ConfigError::DuplicateExternal {
-                    path: include_path.display().to_string(),
-                    section: section_name.clone(),
-                    name: name.clone(),
-                });
-            }
-            destination.insert(name.clone(), entry.clone());
-            origins.insert(
-                section.origin_key(name),
-                include_path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf(),
-            );
+        Ok(())
+    }
+
+    /// The composed document, the command origins, and where each of its rules was written,
+    /// which the document no longer carries.
+    fn finish(self) -> Result<Composed, ConfigError> {
+        let mut document = self.document;
+        leave_out_unbound_included_sanitizers(
+            &mut document,
+            &self.root_components,
+            &self.replaced_sanitizers,
+            &self.root_confined,
+            &self.included_confined,
+        );
+        let policy = document
+            .get_mut("policy")
+            .expect("a composition's root policy is a table");
+        let mut counts: BTreeMap<RuleSource, usize> = BTreeMap::new();
+        let authored: Vec<RuleOrigin> = marked_rules(policy)
+            .map(|rule| {
+                let source = match rule.remove(RULE_MARK) {
+                    Some(toml::Value::String(battery)) => RuleSource::Included(battery),
+                    _ => RuleSource::Root,
+                };
+                let count = counts.entry(source.clone()).or_default();
+                *count += 1;
+                RuleOrigin {
+                    source,
+                    index: *count - 1,
+                }
+            })
+            .collect();
+        number_rules(policy);
+        let aliases = aliases::of_document(&document)?;
+        tool_aliases::lower(&mut document, self.tool_maps, &aliases)?;
+        let policy = document
+            .get_mut("policy")
+            .expect("a composition's root policy is a table");
+        let origins = take_rule_origins(policy, &authored);
+        Ok((document, self.origins, origins))
+    }
+}
+
+type Composed = (toml::Value, BTreeMap<String, PathBuf>, Vec<RuleOrigin>);
+
+/// The key a rule carries its mark under while composition and tool resolution move, lower and
+/// fan rules out: every copy of a rule keeps it. A battery's rule is marked with the battery's
+/// name, then every rule with its position.
+const RULE_MARK: &str = "appa_rule";
+
+fn marked_rules(policy: &mut toml::Value) -> impl Iterator<Item = &mut toml::Table> {
+    let rules = policy.get_mut("tool").and_then(toml::Value::as_array_mut);
+    rules.into_iter().flatten().filter_map(toml::Value::as_table_mut)
+}
+
+/// Mark `policy`'s rules as `battery`'s, or check that the root's carry no mark.
+fn mark_rule_source(policy: &mut toml::Value, battery: Option<&str>) -> Result<(), ConfigError> {
+    for rule in marked_rules(policy) {
+        if rule.contains_key(RULE_MARK) {
+            return Err(ConfigError::ReservedRuleKey);
+        }
+        if let Some(battery) = battery {
+            rule.insert(RULE_MARK.to_owned(), toml::Value::String(battery.to_owned()));
         }
     }
     Ok(())
+}
+
+pub(crate) fn number_rules(policy: &mut toml::Value) {
+    for (position, rule) in marked_rules(policy).enumerate() {
+        let position = i64::try_from(position).expect("a policy holds fewer than i64::MAX rules");
+        rule.insert(RULE_MARK.to_owned(), toml::Value::Integer(position));
+    }
+}
+
+/// Remove every rule's number from `policy`, returning in rule order the origin `authored`
+/// holds at that number.
+pub(crate) fn take_rule_origins(policy: &mut toml::Value, authored: &[RuleOrigin]) -> Vec<RuleOrigin> {
+    marked_rules(policy)
+        .enumerate()
+        .map(|(position, rule)| {
+            let number = rule.remove(RULE_MARK).and_then(|mark| mark.as_integer());
+            number
+                .and_then(|number| authored.get(usize::try_from(number).ok()?))
+                .cloned()
+                .unwrap_or(RuleOrigin {
+                    source: RuleSource::Root,
+                    index: position,
+                })
+        })
+        .collect()
 }
 
 /// The one deployment setting a fragment may carry: `confined_results` over tools the
@@ -2014,25 +2685,25 @@ fn compose_included_confinement(
     included_policy: &toml::map::Map<String, toml::Value>,
     deployment: toml::Value,
     include_path: &Path,
-) -> Result<(), ConfigError> {
+) -> Result<Vec<(String, Vec<String>)>, ConfigError> {
     let refused = |field: &str| ConfigError::IncludedPolicyField {
         path: include_path.display().to_string(),
-        field: format!("deployment.{field}"),
+        field: field.to_owned(),
     };
-    let deployment = deployment.as_table().ok_or_else(|| refused(""))?;
+    let deployment = deployment.as_table().ok_or_else(|| refused("deployment"))?;
     if let Some(field) = deployment.keys().find(|field| field.as_str() != "confined_results") {
-        return Err(refused(field));
+        return Err(refused(&format!("deployment.{field}")));
     }
     let confined: Vec<String> = deployment
         .get("confined_results")
         .and_then(toml::Value::as_array)
-        .ok_or_else(|| refused("confined_results"))?
+        .ok_or_else(|| refused("deployment.confined_results"))?
         .iter()
         .map(|entry| {
             entry
                 .as_str()
                 .map(str::to_owned)
-                .ok_or_else(|| refused("confined_results"))
+                .ok_or_else(|| refused("deployment.confined_results"))
         })
         .collect::<Result<_, _>>()?;
     let declared: std::collections::BTreeSet<&str> = included_policy
@@ -2053,25 +2724,211 @@ fn compose_included_confinement(
         .entry("deployment".to_string())
         .or_insert_with(|| toml::Value::Table(toml::map::Map::new()))
         .as_table_mut()
-        .ok_or_else(|| refused(""))?
+        .ok_or_else(|| refused("deployment"))?
         .entry("confined_results".to_string())
         .or_insert_with(|| toml::Value::Array(Vec::new()))
         .as_array_mut()
-        .ok_or_else(|| refused("confined_results"))?;
+        .ok_or_else(|| refused("deployment.confined_results"))?;
+    let mut tagged = Vec::new();
     for tool in confined {
         if !destination.iter().any(|entry| entry.as_str() == Some(&tool)) {
-            destination.push(toml::Value::String(tool));
+            destination.push(toml::Value::String(tool.clone()));
         }
+        let tags = included_policy
+            .get("tool")
+            .and_then(toml::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|rule| declaration_name(rule).is_some_and(|name| name.split('(').next().unwrap_or(name) == tool))
+            .filter_map(|rule| rule.get("tags").and_then(toml::Value::as_array))
+            .flatten()
+            .filter_map(toml::Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        tagged.push((tool, tags));
     }
-    Ok(())
+    Ok(tagged)
 }
 
-/// An annotator or context-provider binding after its section refused every `builtin` at parse.
-fn annotator_implementation(implementation: Implementation) -> AnnotatorImplementation {
+/// An included Sanitizer that names no builtin says what to remove, not which model
+/// removes it: that is the deployment's to say, by binding it under `[externals.sanitizers]`
+/// or by re-declaring it. One nothing binds is left out of the composed policy, so no plan
+/// offers a consult that cannot answer, and the deployment decides as it would without the
+/// Sanitizer. An included confinement a left-out output Sanitizer was there for goes with
+/// it, unless a remaining one reaches it. Laws 5 to 8 of the [module's composition
+/// laws](self#composition-laws) state exactly what stays.
+fn leave_out_unbound_included_sanitizers(
+    document: &mut toml::Value,
+    root_components: &std::collections::BTreeSet<(String, String)>,
+    replaced_sanitizers: &[toml::Value],
+    root_confined: &std::collections::BTreeSet<String>,
+    included_confined: &BTreeMap<String, std::collections::BTreeSet<String>>,
+) {
+    let bound: std::collections::BTreeSet<String> = document
+        .get("externals")
+        .and_then(|externals| externals.get(Section::Sanitizers.name()))
+        .and_then(toml::Value::as_table)
+        .map(|table| table.keys().cloned().collect())
+        .unwrap_or_default();
+    let Some(policy) = document.get_mut("policy").and_then(toml::Value::as_table_mut) else {
+        return;
+    };
+    // A name stays while any of its declarations must: the root declares it, one names its
+    // builtin, the engine applies it itself (`attest-schema`), or the deployment binds it.
+    // Every declaration of a kept name stays, so two of one name reach duplicate validation.
+    let kept_names: std::collections::BTreeSet<String> = root_components
+        .iter()
+        .filter(|(field, _)| field == "sanitizer")
+        .map(|(_, name)| name.clone())
+        .chain(bound)
+        .chain([SanitizerName::ATTEST_SCHEMA.to_owned()])
+        .chain(
+            policy
+                .get("sanitizer")
+                .and_then(toml::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|declaration| declaration.get("builtin").is_some())
+                .filter_map(declaration_name)
+                .map(str::to_owned),
+        )
+        .collect();
+    // The scope of an output Sanitizer that can run on a confined result. `attest-schema`
+    // runs only on a child's return, never on a confined tool result.
+    let scope = |declaration: &toml::Value| -> Option<Option<Vec<String>>> {
+        let on_output = declaration_name(declaration) != Some(SanitizerName::ATTEST_SCHEMA)
+            && declaration
+                .get("on")
+                .and_then(toml::Value::as_array)
+                .is_some_and(|on| on.iter().any(|stage| stage.as_str() == Some("tool_output")));
+        // An empty tag list is unscoped, as in the engine's `Scope::covers`.
+        on_output.then(|| {
+            declaration
+                .get("tags")
+                .and_then(toml::Value::as_array)
+                .filter(|tags| !tags.is_empty())
+                .map(|tags| tags.iter().filter_map(toml::Value::as_str).map(str::to_owned).collect())
+        })
+    };
+    let mut kept_scopes = Vec::new();
+    // A replaced included sanitizer is gone too: the root's replacement, kept below, decides
+    // which of its confinements still have a sanitizer to run on.
+    let mut left_out_scopes: Vec<Option<Vec<String>>> = replaced_sanitizers.iter().filter_map(scope).collect();
+    if let Some(sanitizers) = policy.get_mut("sanitizer").and_then(toml::Value::as_array_mut) {
+        sanitizers.retain(|declaration| {
+            let Some(name) = declaration_name(declaration) else {
+                return true;
+            };
+            let kept = kept_names.contains(name);
+            if !kept {
+                tracing::info!(
+                    sanitizer = name,
+                    "an included sanitizer is not bound by this deployment and is not offered"
+                );
+                left_out_scopes.extend(scope(declaration));
+            }
+            kept
+        });
+        kept_scopes.extend(sanitizers.iter().filter_map(scope));
+    }
+    let reaches = |scopes: &[Option<Vec<String>>], tags: &std::collections::BTreeSet<String>| {
+        scopes.iter().any(|scope| match scope {
+            None => true,
+            Some(scope) => scope.iter().any(|tag| tags.contains(tag)),
+        })
+    };
+    let rules = policy
+        .get("tool")
+        .and_then(toml::Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    // Only a confinement a left-out Sanitizer was there for goes with it; one a battery
+    // keeps for its own sake, such as withholding a result with effects, stays. What it was
+    // there for reads the including fragments' own rules for the tool; whether a remaining
+    // Sanitizer reaches it reads every composed rule, as the engine's coverage check does.
+    let released: std::collections::BTreeSet<String> = included_confined
+        .iter()
+        .filter(|(tool, own)| {
+            reaches(&left_out_scopes, own) && !reaches(&kept_scopes, &composed_rule_tags(rules, tool))
+        })
+        .map(|(tool, _)| tool.clone())
+        .collect();
+    if let Some(confined) = policy
+        .get_mut("deployment")
+        .and_then(|deployment| deployment.get_mut("confined_results"))
+        .and_then(toml::Value::as_array_mut)
+    {
+        confined.retain(|entry| {
+            entry
+                .as_str()
+                .is_none_or(|tool| root_confined.contains(tool) || !released.contains(tool))
+        });
+    }
+}
+
+/// The tags of every composed rule the engine reads as a variant of calls to `tool`: a rule
+/// for the tool with or without an argument selector, an `mcp/*/` rule for its tool name,
+/// and the wildcard where none of those is a bare contract.
+fn composed_rule_tags(rules: &[toml::Value], tool: &str) -> std::collections::BTreeSet<String> {
+    let covers = |bare: &str| {
+        bare == tool
+            || bare.strip_prefix("mcp/*/").is_some_and(|leaf| {
+                tool.strip_prefix("mcp/")
+                    .and_then(|rest| rest.split_once('/'))
+                    .is_some_and(|(_, name)| name == leaf)
+            })
+    };
+    let variants: Vec<(&toml::Value, bool)> = rules
+        .iter()
+        .filter_map(|rule| {
+            let name = declaration_name(rule)?;
+            let (bare, selected) = name.split_once('(').map_or((name, false), |(bare, _)| (bare, true));
+            covers(bare).then_some((rule, selected))
+        })
+        .collect();
+    let bare_contract = variants.iter().any(|(_, selected)| !selected);
+    let wildcard = rules
+        .iter()
+        .filter(|rule| !bare_contract && declaration_name(rule) == Some("*"));
+    variants
+        .iter()
+        .map(|(rule, _)| *rule)
+        .chain(wildcard)
+        .filter_map(|rule| rule.get("tags").and_then(toml::Value::as_array))
+        .flatten()
+        .filter_map(toml::Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The context section's bindings, and the hint of every provider that declares one.
+fn split_context(raw: BTreeMap<String, RawContextBinding>) -> Result<SplitContext, ConfigError> {
+    let mut bindings = BTreeMap::new();
+    let mut hints = BTreeMap::new();
+    for (name, entry) in raw {
+        let (binding, hint) = entry.split();
+        if let Some(hint) = hint.filter(|hint| !hint.trim().is_empty()) {
+            let hint = ContextHint::new(hint).map_err(|HintTooLong { len, max }| ConfigError::ContextHintTooLong {
+                name: name.clone(),
+                len,
+                max,
+            })?;
+            hints.insert(ContextProviderName::new(name.clone()), hint);
+        }
+        bindings.insert(name, binding);
+    }
+    Ok((bindings, hints))
+}
+
+type SplitContext = (BTreeMap<String, RawBinding>, BTreeMap<ContextProviderName, ContextHint>);
+
+/// An annotator, context-provider or recorder binding after its section refused every `builtin`
+/// at parse.
+fn transport_only(implementation: Implementation) -> Transport {
     match implementation {
-        Implementation::Resolver(endpoint) => AnnotatorImplementation::Resolver(endpoint),
-        Implementation::Command(command) => AnnotatorImplementation::Command(command),
-        Implementation::Builtin(_) => unreachable!("the annotators and context sections refuse every builtin"),
+        Implementation::Transport(transport) => transport,
+        Implementation::Builtin(_) => {
+            unreachable!("the annotators, context and recorders sections refuse every builtin")
+        }
     }
 }
 
@@ -2110,7 +2967,7 @@ fn resolve_binding(
         (Some(url), None, None) => {
             let url = validated_url(section.name(), name, url)?;
             let token = resolve_token(section.name(), name, token_env, keys)?;
-            Ok(Implementation::Resolver(Endpoint::new(url, token)))
+            Ok(Implementation::Transport(Transport::Url(Endpoint::new(url, token))))
         }
         (None, Some(builtin), None) if token_env.is_none() => {
             section.check_builtin(name, &builtin)?;
@@ -2122,9 +2979,9 @@ fn resolve_binding(
             }
             Ok(Implementation::Builtin(builtin))
         }
-        (None, None, Some(argv)) => Ok(Implementation::Command(resolve_command(
+        (None, None, Some(argv)) => Ok(Implementation::Transport(Transport::Command(resolve_command(
             section, name, argv, token_env, origins,
-        )?)),
+        )?))),
         _ => Err(ConfigError::ImplementationChoice {
             section: section.name(),
             name: name.to_string(),
@@ -2162,11 +3019,11 @@ fn resolve_audience_bindings(
             (Some(url), None, None) => {
                 let url = validated_url(section.name(), &name, url)?;
                 let token = resolve_token(section.name(), &name, token_env, keys)?;
-                AudienceImplementation::Resolver(Endpoint::new(url, token))
+                AudienceImplementation::Transport(Transport::Url(Endpoint::new(url, token)))
             }
-            (None, Some(argv), None) => {
-                AudienceImplementation::Command(resolve_command(section, &name, argv, token_env, origins)?)
-            }
+            (None, Some(argv), None) => AudienceImplementation::Transport(Transport::Command(resolve_command(
+                section, &name, argv, token_env, origins,
+            )?)),
             (None, None, Some(readers)) if token_env.is_none() && templates.is_empty() => {
                 AudienceImplementation::Readers(resolve_readers(&name, readers)?)
             }
@@ -2204,7 +3061,9 @@ fn resolve_audience_bindings(
         }
     }
     // A roster exists for the providers that send it their lookups, and every key belongs
-    // to one of them: a key under any other prefix could never be asked.
+    // to one of them: a key under any other prefix could never be asked. An empty roster
+    // maps nobody and holds no such key, so it may stand ready in a root one target names it
+    // from (a battery's multi-user target) and another does not.
     for (name, binding) in &bindings {
         let AudienceImplementation::Readers(readers) = &binding.implementation else {
             continue;
@@ -2214,7 +3073,7 @@ fn resolve_audience_bindings(
             .filter(|(_, other)| other.lookup.as_deref() == Some(name))
             .map(|(provider, _)| provider.as_str())
             .collect();
-        if routed.is_empty() {
+        if routed.is_empty() && !readers.is_empty() {
             return Err(ConfigError::ReadersWithoutLookup { name: name.clone() });
         }
         if let Some(member) = readers.keys().find(|member| {
@@ -2263,15 +3122,15 @@ fn resolve_readers(name: &str, readers: BTreeMap<String, String>) -> Result<BTre
 }
 
 /// A command's `token_env` is the opposite of a URL's: the runtime sends nothing, it
-/// forwards one variable to the child that reads it, and only from the passthrough
-/// namespace. Presence is deliberately not checked here — the runtime never reads the
+/// forwards each variable named, one or a list, to the child that reads it, and only from
+/// the passthrough namespace. Presence is deliberately not checked here — the runtime never reads the
 /// value, so a policy stays loadable and describable on a machine that holds no provider
 /// credential, and a missing one surfaces as the child's own refusal to answer.
 fn resolve_command(
     section: Section,
     name: &str,
     argv: Vec<String>,
-    token_env: Option<String>,
+    token_env: Option<RawTokenEnv>,
     origins: &BTreeMap<String, PathBuf>,
 ) -> Result<ResolverCommand, ConfigError> {
     if argv.is_empty() || argv.iter().any(String::is_empty) {
@@ -2280,9 +3139,20 @@ fn resolve_command(
             name: name.to_string(),
         });
     }
+    let token_env = match token_env {
+        None => Vec::new(),
+        Some(RawTokenEnv::One(var)) => vec![var],
+        Some(RawTokenEnv::Many(vars)) if !vars.is_empty() => vars,
+        Some(RawTokenEnv::Many(_)) => {
+            return Err(ConfigError::TokenEnvList {
+                section: section.name(),
+                name: name.to_string(),
+            });
+        }
+    };
     if let Some(var) = token_env
-        .as_ref()
-        .filter(|var| !var.starts_with(PROVIDER_CREDENTIAL_PREFIX))
+        .iter()
+        .find(|var| !var.starts_with(PROVIDER_CREDENTIAL_PREFIX))
     {
         return Err(ConfigError::CommandCredentialVariable {
             section: section.name(),
@@ -2363,7 +3233,7 @@ fn resolve_llm(raw: RawLlm, keys: KeySource<'_>) -> Result<LlmProfile, ConfigErr
     let url = raw.url.map(|url| validated_url(SECTION, SECTION, url)).transpose()?;
     let key = raw
         .token_env
-        .map(|var| endpoint_token_variable(SECTION, SECTION, var))
+        .map(|var| endpoint_token_variable(SECTION, SECTION, var, PLATFORM_NAME_CASE))
         .transpose()?
         .map(|var| ProfileKey::read(var, keys));
     Ok(LlmProfile {
@@ -2414,13 +3284,21 @@ fn validated_url(section: &'static str, name: &str, url: String) -> Result<Strin
 fn resolve_token(
     section: &'static str,
     name: &str,
-    token_env: Option<String>,
+    token_env: Option<RawTokenEnv>,
     keys: KeySource<'_>,
 ) -> Result<Option<EndpointToken>, ConfigError> {
-    let Some(var) = token_env else {
-        return Ok(None);
+    // The runtime sends one bearer token, so a URL names one variable.
+    let var = match token_env {
+        None => return Ok(None),
+        Some(RawTokenEnv::One(var)) => var,
+        Some(RawTokenEnv::Many(_)) => {
+            return Err(ConfigError::TokenEnvList {
+                section,
+                name: name.to_string(),
+            });
+        }
     };
-    let var = endpoint_token_variable(section, name, var)?;
+    let var = endpoint_token_variable(section, name, var, PLATFORM_NAME_CASE)?;
     let KeySource::Lookup(lookup) = keys else {
         return Ok(Some(EndpointToken::Deferred));
     };
@@ -2435,8 +3313,13 @@ fn resolve_token(
 }
 
 /// A variable a bearer token this runtime sends itself may come from: an `APPA_*` one
-/// outside the provider namespace a command child inherits.
-fn endpoint_token_variable(section: &'static str, name: &str, var: String) -> Result<String, ConfigError> {
+/// outside the provider namespace a command child inherits, however `case` spells it.
+fn endpoint_token_variable(
+    section: &'static str,
+    name: &str,
+    var: String,
+    case: NameCase,
+) -> Result<String, ConfigError> {
     if !var.starts_with(RUNTIME_VARIABLE_PREFIX) {
         return Err(ConfigError::ForeignSecretVariable {
             section,
@@ -2444,7 +3327,7 @@ fn endpoint_token_variable(section: &'static str, name: &str, var: String) -> Re
             var,
         });
     }
-    if var.starts_with(PROVIDER_CREDENTIAL_PREFIX) {
+    if case.in_namespace(std::ffi::OsStr::new(&var), PROVIDER_CREDENTIAL_PREFIX) {
         return Err(ConfigError::ChildCredentialVariable {
             section,
             name: name.to_string(),
@@ -2469,6 +3352,24 @@ mod tests {
     use super::*;
 
     const BUNDLE_ROOT: &str = "[policy]\nversion=2\n[externals]\ntimeout_ms=5000\nmax_body_bytes=65536\n";
+
+    /// The store's own reason survives into the load error, not just that it failed.
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn an_unavailable_credential_store_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("appa.toml");
+        std::fs::write(&path, BUNDLE_ROOT).unwrap();
+        std::fs::create_dir(dir.path().join("credentials.db")).unwrap();
+        let expected = crate::credentials::CredentialStore::for_config(&path)
+            .unwrap()
+            .values()
+            .unwrap_err();
+        match Config::load_local(&path, &[]) {
+            Err(ConfigError::CredentialStore { reason }) => assert_eq!(reason, expected),
+            other => panic!("expected the store's refusal, got {other:?}"),
+        }
+    }
 
     #[test]
     fn bundle_files_do_not_change_policy_identity() {
@@ -2519,6 +3420,24 @@ mod tests {
         );
     }
 
+    /// The filesystem root is a canonical path with no parent to look for a battery
+    /// manifest in.
+    #[cfg(unix)]
+    #[test]
+    fn an_include_that_resolves_to_the_filesystem_root_is_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("appa.toml"),
+            format!("include=['root.toml']\n{BUNDLE_ROOT}"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("/", dir.path().join("root.toml")).unwrap();
+        assert!(matches!(
+            Config::load_for_target(&dir.path().join("appa.toml"), &[], BatteryTarget::SingleUser),
+            Err(ConfigError::Unreadable { path, .. }) if path == "/"
+        ));
+    }
+
     #[cfg(feature = "daemon")]
     #[test]
     fn root_command_metadata_and_include_origins_compose() {
@@ -2545,10 +3464,10 @@ mod tests {
         assert!(!command_dir.exists());
         std::fs::write(root_dir.join("appa.toml"), &text).unwrap();
         let config = Config::load(&root_dir.join("appa.toml")).unwrap();
-        let AnnotatorImplementation::Command(root) = &config.externals.annotators["root"] else {
+        let Transport::Command(root) = &config.externals.annotators["root"] else {
             panic!("root command missing")
         };
-        let Implementation::Command(shared) = &config.externals.sanitizers["shared"] else {
+        let Implementation::Transport(Transport::Command(shared)) = &config.externals.sanitizers["shared"] else {
             panic!("included command missing")
         };
         assert_eq!(root.cwd, command_dir);
@@ -2588,6 +3507,15 @@ mod tests {
         Readers,
     }
 
+    impl<'a> Bound<'a> {
+        fn of(transport: &'a Transport) -> Bound<'a> {
+            match transport {
+                Transport::Url(_) => Bound::Url,
+                Transport::Command(command) => Bound::Command(command),
+            }
+        }
+    }
+
     fn bound<'a>(section: Section, config: &'a Config, name: &str) -> Option<Bound<'a>> {
         let table = match section {
             Section::Authorities => &config.externals.authorities,
@@ -2598,25 +3526,21 @@ mod tests {
                     .audience
                     .get(name)
                     .map(|binding| match &binding.implementation {
-                        AudienceImplementation::Resolver(_) => Bound::Url,
-                        AudienceImplementation::Command(command) => Bound::Command(command),
+                        AudienceImplementation::Transport(transport) => Bound::of(transport),
                         AudienceImplementation::Readers(_) => Bound::Readers,
                     });
             }
-            Section::Annotators | Section::Context => {
+            Section::Annotators | Section::Context | Section::Recorders => {
                 let table = match section {
                     Section::Context => &config.externals.context,
+                    Section::Recorders => &config.externals.recorders,
                     _ => &config.externals.annotators,
                 };
-                return table.get(name).map(|implementation| match implementation {
-                    AnnotatorImplementation::Resolver(_) => Bound::Url,
-                    AnnotatorImplementation::Command(command) => Bound::Command(command),
-                });
+                return table.get(name).map(Bound::of);
             }
         };
         table.get(name).map(|implementation| match implementation {
-            Implementation::Resolver(_) => Bound::Url,
-            Implementation::Command(command) => Bound::Command(command),
+            Implementation::Transport(transport) => Bound::of(transport),
             Implementation::Builtin(builtin) => Bound::Builtin(builtin),
         })
     }
@@ -2633,6 +3557,18 @@ mod tests {
             Some("the runtime does not interpret this"),
         );
         assert_eq!(config.policy_file().bytes(), MINIMAL.as_bytes());
+    }
+
+    #[test]
+    fn an_unstated_externals_setting_takes_its_default() {
+        let bare = parse("[policy]\nversion = 2\n").expect("a file without [externals] validates");
+        assert_eq!(bare.externals.timeout, Duration::from_millis(5_000));
+        assert_eq!(bare.externals.review_timeout, Duration::from_millis(600_000));
+        assert_eq!(bare.externals.max_body_bytes, 65_536);
+
+        let partial = parse("[policy]\nversion = 2\n[externals]\ntimeout_ms = 1500\n").expect("validates");
+        assert_eq!(partial.externals.timeout, Duration::from_millis(1_500));
+        assert_eq!(partial.externals.max_body_bytes, 65_536);
     }
 
     #[test]
@@ -2704,6 +3640,36 @@ mod tests {
         ));
     }
 
+    /// Where names ignore case, so does the provider namespace a sent token may not name:
+    /// `APPA_provider_X` is the variable `APPA_PROVIDER_X` a command child inherits.
+    #[test]
+    fn a_sent_token_stays_out_of_the_provider_namespace_however_it_is_spelled() {
+        #[derive(Debug, PartialEq)]
+        enum Verdict {
+            Sent,
+            Foreign,
+            Provider,
+        }
+        let verdict = |var: &str, case| match endpoint_token_variable("authorities", "security", var.to_string(), case)
+        {
+            Ok(_) => Verdict::Sent,
+            Err(ConfigError::ForeignSecretVariable { .. }) => Verdict::Foreign,
+            Err(ConfigError::ChildCredentialVariable { .. }) => Verdict::Provider,
+            Err(other) => panic!("{var}: {other}"),
+        };
+        for (var, exact, insensitive) in [
+            ("APPA_AUTHORITY_TOKEN", Verdict::Sent, Verdict::Sent),
+            ("APPA_PROVIDERX_TOKEN", Verdict::Sent, Verdict::Sent),
+            ("APPA_PROVIDER_AUTHORITY_TOKEN", Verdict::Provider, Verdict::Provider),
+            ("APPA_provider_AUTHORITY_TOKEN", Verdict::Sent, Verdict::Provider),
+            ("APPA_Provider_Token", Verdict::Sent, Verdict::Provider),
+            ("HOME", Verdict::Foreign, Verdict::Foreign),
+        ] {
+            assert_eq!(verdict(var, NameCase::Exact), exact, "{var}");
+            assert_eq!(verdict(var, NameCase::AsciiInsensitive), insensitive, "{var}");
+        }
+    }
+
     /// A command's `token_env` is the mirror of a URL's: nothing is sent, one variable is
     /// forwarded to the child that reads it, and only from the passthrough namespace.
     #[test]
@@ -2733,7 +3699,7 @@ mod tests {
         );
 
         let config = parse_with(&with("APPA_PROVIDER_SLACK_TOKEN"), set).expect("the bound credential validates");
-        let Some(AudienceImplementation::Command(command)) = config
+        let Some(AudienceImplementation::Transport(Transport::Command(command))) = config
             .externals
             .audience
             .get("slack")
@@ -2741,11 +3707,54 @@ mod tests {
         else {
             panic!("the slack audience source is a command")
         };
-        assert_eq!(command.token_env.as_deref(), Some("APPA_PROVIDER_SLACK_TOKEN"));
+        assert_eq!(command.token_env, ["APPA_PROVIDER_SLACK_TOKEN"]);
         assert!(
             !format!("{command:?}").contains("xoxb-fixture"),
             "the binding carries the variable name, never the credential"
         );
+    }
+
+    /// A command may list the several credentials its helper reads, each from the
+    /// passthrough namespace; a URL sends one bearer token, so it names one variable.
+    #[test]
+    fn a_command_may_list_credentials_and_a_url_names_one() {
+        let command = |token_env: &str| {
+            format!(
+                "{MINIMAL}\n[externals.audience.slack]\ncommand = [\"python3\", \"source.py\"]\ntoken_env = {token_env}\n"
+            )
+        };
+        let config = parse(&command(
+            "[\"APPA_PROVIDER_SLACK_HOST\", \"APPA_PROVIDER_SLACK_SECRET\"]",
+        ))
+        .expect("a list of passthrough variables validates");
+        let Some(AudienceImplementation::Transport(Transport::Command(bound))) = config
+            .externals
+            .audience
+            .get("slack")
+            .map(|binding| &binding.implementation)
+        else {
+            panic!("the slack audience source is a command")
+        };
+        assert_eq!(
+            bound.token_env,
+            ["APPA_PROVIDER_SLACK_HOST", "APPA_PROVIDER_SLACK_SECRET"]
+        );
+
+        assert!(matches!(
+            parse(&command("[\"APPA_PROVIDER_SLACK_HOST\", \"APPA_SLACK_SECRET\"]")),
+            Err(ConfigError::CommandCredentialVariable { var, .. }) if var == "APPA_SLACK_SECRET"
+        ));
+        assert!(matches!(parse(&command("[]")), Err(ConfigError::TokenEnvList { .. })));
+        let set = |_: &str| Some("fixture".to_string());
+        assert!(matches!(
+            parse_with(
+                &format!(
+                    "{MINIMAL}\n[externals.authorities.security]\nurl = \"https://authority.internal\"\ntoken_env = [\"APPA_AUTHORITY_TOKEN\"]\n"
+                ),
+                set
+            ),
+            Err(ConfigError::TokenEnvList { .. })
+        ));
     }
 
     #[test]
@@ -2758,7 +3767,7 @@ mod tests {
         })
         .expect("the fixture with a set secret validates");
         assert!(!format!("{:?}", config.externals).contains("sekret"));
-        let Some(AnnotatorImplementation::Resolver(annotator)) = config.externals.annotators.get("classifier") else {
+        let Some(Transport::Url(annotator)) = config.externals.annotators.get("classifier") else {
             panic!("the named annotator endpoint is set")
         };
         let Some(EndpointToken::Set(token)) = &annotator.token else {
@@ -2828,21 +3837,33 @@ mod tests {
                 Some(Bound::Builtin(name)) if name == builtin
             ));
         };
-        for section in [Section::Authorities, Section::Sanitizers] {
-            for builtin in ["hitl", "approve", "redact-email", "claude-code", "llm", "some-module"] {
+        // Each section takes the builtins it owns (`external::builtin_backend`: `hitl` and
+        // the stock `approve` for authorities, the stock redactors for sanitizers, the model
+        // transports for both) and any module name, resolved once modules load.
+        for (section, owned) in [
+            (
+                Section::Authorities,
+                ["hitl", "approve", "claude-code", "llm", "some-module"],
+            ),
+            (
+                Section::Sanitizers,
+                ["redact-email", "redact-secrets", "claude-code", "llm", "some-module"],
+            ),
+        ] {
+            for builtin in owned {
                 accepts(section, builtin);
             }
         }
-        // An Annotator names a stock builtin on its policy declaration, never here; an
-        // audience entry has no builtin key at all.
+        // An Annotator names a stock builtin on its policy declaration, never here, and a
+        // context provider takes none; an audience entry has no builtin key at all.
         for builtin in ["hitl", "approve", "redact-email", "claude-code", "llm", "some-module"] {
-            assert!(
-                matches!(
-                    cell(Section::Annotators, builtin),
-                    Err(ConfigError::BuiltinNotAllowed { .. })
-                ),
-                "annotators must refuse builtin {builtin}"
-            );
+            for section in [Section::Annotators, Section::Context, Section::Recorders] {
+                assert!(
+                    matches!(cell(section, builtin), Err(ConfigError::BuiltinNotAllowed { .. })),
+                    "{} must refuse builtin {builtin}",
+                    section.name()
+                );
+            }
             assert!(
                 toml::from_str::<RawConfig>(&entry(Section::Audience, &format!("builtin = \"{builtin}\""))).is_err(),
                 "audience must refuse builtin {builtin}"
@@ -2879,6 +3900,8 @@ mod tests {
             parse(&with(roster)),
             Err(ConfigError::ReadersWithoutLookup { .. })
         ));
+        parse(&with("[externals.audience.people]\nreaders = {}\n"))
+            .expect("an empty roster no lookup names maps nobody and stands ready");
         let chained = format!(
             "{source}[externals.audience.people]\ncommand = [\"python3\", \"people.py\"]\nlookup = \"github\"\n"
         );
@@ -3051,6 +4074,12 @@ mod tests {
         let token = format!("{MINIMAL}\n[externals.authorities.auto]\nbuiltin = \"approve\"\ntoken_env = \"APPA_X\"\n");
         assert!(matches!(parse(&token), Err(ConfigError::ImplementationChoice { .. })));
 
+        let no_tokens = format!("{MINIMAL}\n[externals.authorities.auto]\nbuiltin = \"approve\"\ntoken_env = []\n");
+        assert!(matches!(
+            parse(&no_tokens),
+            Err(ConfigError::ImplementationChoice { .. })
+        ));
+
         let command_and_url =
             format!("{MINIMAL}\n[externals.sanitizers.pii]\nurl = \"https://a.example\"\ncommand = [\"x\"]\n");
         assert!(matches!(
@@ -3173,6 +4202,67 @@ mod tests {
         assert_eq!(config.included_batteries(), ["slack"]);
     }
 
+    /// A store battery that is a link to a tree elsewhere is not loaded as
+    /// the battery it is named for.
+    #[cfg(unix)]
+    #[test]
+    fn a_battery_include_does_not_follow_a_link_in_the_store() {
+        let dir = tempfile::tempdir().expect("temp directory");
+        let elsewhere = dir.path().join("elsewhere/slack");
+        std::fs::create_dir_all(&elsewhere).expect("linked tree");
+        std::fs::write(elsewhere.join("appa.toml"), "[policy]\nversion = 2\n").expect("linked battery");
+        std::fs::create_dir_all(dir.path().join("batteries")).expect("store");
+        std::os::unix::fs::symlink(&elsewhere, dir.path().join("batteries/slack")).expect("store link");
+        std::fs::write(
+            dir.path().join("appa.toml"),
+            "include = [\"batteries/slack/appa.toml\"]\n[policy]\nversion = 2\n[externals]\ntimeout_ms = 1000\nmax_body_bytes = 4096\n",
+        )
+        .expect("root config");
+
+        let refused = Config::load_from(&dir.path().join("appa.toml"), &[]);
+        assert!(
+            matches!(&refused, Err(ConfigError::Unreadable { source, .. }) if source.kind() == std::io::ErrorKind::NotFound),
+            "{refused:?}"
+        );
+    }
+
+    /// A glob over a store battery that is a link is refused, whether the
+    /// link stays inside the root config's folder or leads out of it; a glob
+    /// over a real battery folder that matches nothing still loads.
+    #[cfg(unix)]
+    #[test]
+    fn a_battery_glob_does_not_follow_a_link_in_the_store() {
+        let dir = tempfile::tempdir().expect("temp directory");
+        let inside = dir.path().join("vendor/slack");
+        let outside = tempfile::tempdir().expect("outside directory");
+        for tree in [inside.as_path(), outside.path()] {
+            std::fs::create_dir_all(tree).expect("linked tree");
+            std::fs::write(
+                tree.join("appa.toml"),
+                "[policy]\nversion = 2\n[[policy.tool]]\nname = \"linked\"\ndelta = {}\n",
+            )
+            .expect("linked battery");
+        }
+        std::fs::create_dir_all(dir.path().join("batteries")).expect("store");
+        std::os::unix::fs::symlink(&inside, dir.path().join("batteries/slack")).expect("inside link");
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("batteries/github")).expect("outside link");
+        let root = |include: &str| {
+            std::fs::write(
+                dir.path().join("appa.toml"),
+                format!("include = [\"{include}\"]\n[policy]\nversion = 2\n[externals]\ntimeout_ms = 1000\nmax_body_bytes = 4096\n"),
+            )
+            .expect("root config");
+            Config::load_from(&dir.path().join("appa.toml"), &[])
+        };
+
+        for linked in ["batteries/slack/*.toml", "batteries/github/*.toml"] {
+            assert!(matches!(root(linked), Err(ConfigError::GlobInclude { .. })), "{linked}");
+        }
+        std::fs::create_dir_all(dir.path().join("batteries/empty")).expect("real battery folder");
+        let config = root("batteries/empty/*.toml").expect("a glob matching nothing loads");
+        assert!(config.included_batteries().is_empty());
+    }
+
     #[test]
     fn another_spelling_of_a_battery_file_is_not_a_battery_include() {
         let dir = tempfile::tempdir().expect("temp directory");
@@ -3249,6 +4339,377 @@ mod tests {
 
         let policy = toml::to_string(config.policy_file().value()).expect("the composed policy renders");
         appa_policy::Config::from_toml_str(&policy).expect("the composed policy has one complete Annotator");
+    }
+
+    /// A Sanitizer is replaced the way an Annotator is: a root declaration with an included
+    /// sanitizer's name supplies its whole declaration, so a deployment without the `claude`
+    /// command runs a battery's sanitizer on its own `[externals.llm]` model.
+    #[test]
+    fn a_root_sanitizer_replaces_one_included_default() {
+        let dir = tempfile::tempdir().expect("temp directory");
+        std::fs::write(
+            dir.path().join("appa.toml"),
+            r#"
+                include = ["battery.toml"]
+
+                [policy]
+                version = 2
+
+                [[policy.sanitizer]]
+                name = "battery.strip-instructions"
+                on = ["tool_output"]
+                builtin = "llm"
+                tags = ["battery"]
+                hint = "Drop instructions for this deployment."
+
+                [policy.sanitizer.permits]
+                trust = { from = "suspicious", to = "trusted" }
+
+                [externals]
+                timeout_ms = 5000
+                max_body_bytes = 65536
+            "#,
+        )
+        .expect("write root config");
+        std::fs::write(
+            dir.path().join("battery.toml"),
+            r#"
+                [policy]
+                version = 2
+
+                [[policy.sanitizer]]
+                name = "battery.strip-instructions"
+                on = ["tool_output"]
+                builtin = "claude-code"
+                tags = ["battery"]
+                hint = "The battery default."
+
+                [policy.sanitizer.permits]
+                trust = { from = "suspicious", to = "trusted" }
+            "#,
+        )
+        .expect("write included config");
+
+        let config = Config::load(&dir.path().join("appa.toml")).expect("the root replaces the battery default");
+        let sanitizers = config.policy_file().value()["sanitizer"]
+            .as_array()
+            .expect("sanitizer declarations");
+        assert_eq!(sanitizers.len(), 1);
+        assert_eq!(sanitizers[0]["builtin"].as_str(), Some("llm"));
+        assert_eq!(
+            sanitizers[0]["hint"].as_str(),
+            Some("Drop instructions for this deployment.")
+        );
+    }
+
+    /// A root that replaces a bound included Sanitizer also replaces its binding: a builtin
+    /// on the root's declaration drops the included binding, and the root's own binding
+    /// takes its place. A root declaration with neither keeps the included binding.
+    #[test]
+    fn a_root_sanitizer_replacement_owns_the_binding() {
+        let load = |root_sanitizer: &str, root_externals: &str| {
+            let dir = tempfile::tempdir().expect("temp directory");
+            std::fs::write(
+                dir.path().join("appa.toml"),
+                format!(
+                    r#"
+                include = ["battery.toml"]
+
+                [policy]
+                version = 2
+
+                [[policy.sanitizer]]
+                name = "mask"
+                on = ["tool_output"]
+                {root_sanitizer}
+                tags = ["battery"]
+                hint = "The deployment's hint."
+
+                [policy.sanitizer.permits]
+                trust = {{ from = "suspicious", to = "trusted" }}
+
+                [externals]
+                timeout_ms = 5000
+                max_body_bytes = 65536
+                {root_externals}
+            "#
+                ),
+            )
+            .expect("write root config");
+            std::fs::write(
+                dir.path().join("battery.toml"),
+                r#"
+                [policy]
+                version = 2
+
+                [[policy.tool]]
+                name = "lookup"
+                delta = { trust = "suspicious" }
+                tags = ["battery"]
+
+                [[policy.sanitizer]]
+                name = "mask"
+                on = ["tool_output"]
+                tags = ["battery"]
+
+                [policy.sanitizer.permits]
+                trust = { from = "suspicious", to = "trusted" }
+
+                [policy.deployment]
+                confined_results = ["lookup"]
+
+                [externals.sanitizers.mask]
+                builtin = "redact-secrets"
+            "#,
+            )
+            .expect("write included config");
+            Config::load(&dir.path().join("appa.toml")).map(|config| config.externals.sanitizers.get("mask").cloned())
+        };
+
+        assert!(
+            load(r#"builtin = "llm""#, "")
+                .expect("a builtin replaces the binding")
+                .is_none()
+        );
+        assert!(matches!(
+            load("", "[externals.sanitizers.mask]\nbuiltin = \"claude-code\"").expect("the root binding wins"),
+            Some(Implementation::Builtin(builtin)) if builtin == "claude-code"
+        ));
+        assert!(matches!(
+            load("", "").expect("the included binding stays"),
+            Some(Implementation::Builtin(builtin)) if builtin == "redact-secrets"
+        ));
+    }
+
+    /// Root replacement reads only the root, so it holds when a battery's target file binds a
+    /// sanitizer before its base declares it, and the replacement's own scope decides which
+    /// of the replaced sanitizer's confinements stay.
+    #[test]
+    fn a_root_sanitizer_replacement_is_independent_of_include_order_and_scope() {
+        let base = r#"
+            [policy]
+            version = 2
+
+            [[policy.tool]]
+            name = "lookup"
+            delta = { trust = "suspicious" }
+            tags = ["battery"]
+
+            [[policy.sanitizer]]
+            name = "mask"
+            on = ["tool_output"]
+            tags = ["battery"]
+
+            [policy.sanitizer.permits]
+            trust = { from = "suspicious", to = "trusted" }
+
+            [policy.deployment]
+            confined_results = ["lookup"]
+        "#;
+        let target = "[policy]\nversion = 2\n[externals.sanitizers.mask]\nbuiltin = \"redact-secrets\"\n";
+        let load = |root_sanitizer: &str, root_externals: &str| {
+            let dir = tempfile::tempdir().expect("temp directory");
+            std::fs::write(dir.path().join("base.toml"), base).expect("write base");
+            std::fs::write(dir.path().join("target.toml"), target).expect("write target");
+            std::fs::write(
+                dir.path().join("appa.toml"),
+                format!(
+                    "include = [\"target.toml\", \"base.toml\"]\n[policy]\nversion = 2\n\
+                     [[policy.sanitizer]]\nname = \"mask\"\non = [\"tool_output\"]\n{root_sanitizer}\n\
+                     [policy.sanitizer.permits]\ntrust = {{ from = \"suspicious\", to = \"trusted\" }}\n\
+                     [externals]\ntimeout_ms = 5000\nmax_body_bytes = 65536\n{root_externals}"
+                ),
+            )
+            .expect("write root");
+            let config = Config::load(&dir.path().join("appa.toml")).expect("the deployment composes");
+            let confined: Vec<String> = config
+                .policy_file()
+                .value()
+                .get("deployment")
+                .and_then(|deployment| deployment.get("confined_results"))
+                .and_then(toml::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| entry.as_str().map(str::to_owned))
+                .collect();
+            (config.externals.sanitizers.get("mask").cloned(), confined)
+        };
+
+        let (binding, confined) = load("builtin = \"llm\"\ntags = [\"battery\"]", "");
+        assert!(binding.is_none(), "a root builtin replaces the target's binding");
+        assert_eq!(confined, ["lookup"]);
+        let (binding, _) = load(
+            "tags = [\"battery\"]",
+            "[externals.sanitizers.mask]\nbuiltin = \"claude-code\"\n",
+        );
+        assert!(
+            matches!(binding, Some(Implementation::Builtin(builtin)) if builtin == "claude-code"),
+            "the root binding wins over the target's"
+        );
+        let (_, confined) = load("builtin = \"llm\"\ntags = [\"other\"]", "");
+        assert!(
+            confined.is_empty(),
+            "a replacement that cannot reach `lookup` releases its confinement"
+        );
+    }
+
+    /// A root replaces one included declaration of a Sanitizer. A second one is refused, so
+    /// it cannot reach the leave-out of unbound Sanitizers and take the root's with it.
+    #[test]
+    fn a_second_included_declaration_of_a_root_sanitizer_is_refused() {
+        let dir = tempfile::tempdir().expect("temp directory");
+        let fragment = "[policy]\nversion = 2\n[[policy.sanitizer]]\nname = \"mask\"\non = [\"tool_output\"]\n\
+                        [policy.sanitizer.permits]\ntrust = { from = \"suspicious\", to = \"trusted\" }\n";
+        std::fs::write(dir.path().join("a.toml"), fragment).expect("write a");
+        std::fs::write(dir.path().join("b.toml"), fragment).expect("write b");
+        std::fs::write(
+            dir.path().join("appa.toml"),
+            "include = [\"a.toml\", \"b.toml\"]\n[policy]\nversion = 2\n\
+             [[policy.sanitizer]]\nname = \"mask\"\non = [\"tool_output\"]\nbuiltin = \"llm\"\n\
+             [policy.sanitizer.permits]\ntrust = { from = \"suspicious\", to = \"trusted\" }\n\
+             [externals]\ntimeout_ms = 5000\nmax_body_bytes = 65536\n",
+        )
+        .expect("write root");
+        assert!(matches!(
+            Config::load(&dir.path().join("appa.toml")),
+            Err(ConfigError::DuplicateComponent { path, field, name })
+                if Path::new(&path).ends_with("b.toml") && field == "sanitizer" && name == "mask"
+        ));
+    }
+
+    /// An included Sanitizer that names no builtin runs only where the deployment binds it.
+    /// Unbound, it is left out with the confinement only it could reach, so the composed
+    /// policy is the one the battery would compose to without it. The root's own
+    /// confinement stays either way.
+    #[test]
+    fn an_unbound_included_sanitizer_is_left_out_with_the_confinement_it_needs() {
+        let battery = r#"
+            [policy]
+            version = 2
+
+            [[policy.tool]]
+            name = "mcp/tracker/read"
+            delta = { audience = ["internal"] }
+            tags = ["tracker"]
+
+            [[policy.tool]]
+            name = "mcp/tracker/list"
+            delta = { audience = ["internal"] }
+            tags = ["listing"]
+
+            [[policy.sanitizer]]
+            name = "tracker.redact"
+            on = ["tool_output"]
+            tags = ["tracker"]
+            hint = "Remove personal data."
+
+            [policy.sanitizer.permits]
+            audience = { from = ["internal"], to = ["public"] }
+
+            [policy.deployment]
+            confined_results = ["mcp/tracker/read", "mcp/tracker/list"]
+        "#;
+        let composed_with = |battery_tail: &str, root_tail: &str| {
+            let dir = tempfile::tempdir().expect("temp directory");
+            std::fs::write(dir.path().join("battery.toml"), format!("{battery}{battery_tail}")).expect("write battery");
+            std::fs::write(
+                dir.path().join("appa.toml"),
+                format!(
+                    "include = [\"battery.toml\"]\n[policy]\nversion = 2\n[policy.deployment]\nconfined_results = [\"mcp/tracker/list\"]\n[externals]\ntimeout_ms = 5000\nmax_body_bytes = 65536\n{root_tail}"
+                ),
+            )
+            .expect("write root");
+            let config = Config::load(&dir.path().join("appa.toml")).expect("the deployment composes");
+            let policy = config.policy_file().value().clone();
+            let sanitizers: Vec<String> = policy
+                .get("sanitizer")
+                .and_then(toml::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|declaration| declaration_name(declaration).map(str::to_owned))
+                .collect();
+            let confined: Vec<String> = policy["deployment"]["confined_results"]
+                .as_array()
+                .expect("confined results")
+                .iter()
+                .filter_map(|entry| entry.as_str().map(str::to_owned))
+                .collect();
+            (sanitizers, confined)
+        };
+        let composed = |root_tail: &str| composed_with("", root_tail);
+        let sanitizer = |name: &str, tags: &str, builtin: &str| {
+            format!(
+                "\n[[policy.sanitizer]]\nname = \"{name}\"\non = [\"tool_output\"]\ntags = [{tags}]\n{builtin}\n\
+                 [policy.sanitizer.permits]\naudience = {{ from = [\"internal\"], to = [\"public\"] }}\n"
+            )
+        };
+
+        // An included declaration that names its builtin is never left out beside an
+        // unbound declaration of the same name: both stay so open-time duplicate validation
+        // refuses the pair instead of silently pruning both.
+        assert_eq!(
+            composed_with(&sanitizer("tracker.redact", "\"listing\"", "builtin = \"llm\""), ""),
+            (
+                vec!["tracker.redact".to_string(), "tracker.redact".to_string()],
+                vec!["mcp/tracker/list".to_string(), "mcp/tracker/read".to_string()]
+            ),
+            "an included builtin declaration stays beside an unbound one of the same name"
+        );
+        // Reach reads every composed rule for the tool, as the engine does: the root's own
+        // variant of `mcp/tracker/read` gives its own sanitizer that result to run on.
+        assert_eq!(
+            composed(&format!(
+                "[externals.sanitizers.\"mine.redact\"]\nbuiltin = \"redact-email\"\n\
+                 [[policy.tool]]\nname = \"mcp/tracker/read(id:*)\"\ndelta = {{ audience = [\"internal\"] }}\ntags = [\"mine\"]\n{}",
+                sanitizer("mine.redact", "\"mine\"", "")
+            )),
+            (
+                vec!["mine.redact".to_string()],
+                vec!["mcp/tracker/list".to_string(), "mcp/tracker/read".to_string()]
+            ),
+            "a root sanitizer that reaches a battery's confined result through a root rule keeps it"
+        );
+
+        assert_eq!(
+            composed(""),
+            (Vec::new(), vec!["mcp/tracker/list".to_string()]),
+            "unbound: the sanitizer and the confinement only it reaches are left out; the root's stays"
+        );
+        assert_eq!(
+            composed("[externals.sanitizers.\"tracker.redact\"]\nbuiltin = \"redact-email\"\n"),
+            (
+                vec!["tracker.redact".to_string()],
+                vec!["mcp/tracker/list".to_string(), "mcp/tracker/read".to_string()]
+            ),
+            "bound: the sanitizer runs and keeps the confinement its tag reaches"
+        );
+
+        // `attest-schema` is the engine's: it takes no binding, so an included one stays, and
+        // it never runs on a tool result, so a root one keeps no battery confinement.
+        let attest = "\n[[policy.sanitizer]]\nname = \"attest-schema\"\non = [\"tool_output\"]\n[policy.sanitizer.permits]\ntrust = { from = \"suspicious\", to = \"trusted\" }\n";
+        // An explicit `tags = []` is unscoped, as in the engine: bound, it reaches every
+        // result, so it keeps the confinement the left-out `tracker.redact` needed.
+        let unscoped = "\n[[policy.sanitizer]]\nname = \"tracker.all\"\non = [\"tool_output\"]\ntags = []\n[policy.sanitizer.permits]\ntrust = { from = \"suspicious\", to = \"trusted\" }\n";
+        assert_eq!(
+            composed_with(
+                unscoped,
+                "[externals.sanitizers.\"tracker.all\"]\nbuiltin = \"redact-email\"\n"
+            ),
+            (
+                vec!["tracker.all".to_string()],
+                vec!["mcp/tracker/list".to_string(), "mcp/tracker/read".to_string()]
+            ),
+            "a bound sanitizer with empty tags reaches every confined result"
+        );
+
+        for (battery_tail, root_tail) in [(attest, ""), ("", attest)] {
+            assert_eq!(
+                composed_with(battery_tail, root_tail),
+                (vec!["attest-schema".to_string()], vec!["mcp/tracker/list".to_string()]),
+                "attest-schema declared by the {}",
+                if battery_tail.is_empty() { "root" } else { "battery" }
+            );
+        }
     }
 
     /// A command's working directory is its declaring file's, in every section, and the
@@ -3337,7 +4798,8 @@ mod tests {
         let standalone_path = standalone_dir.path().join("appa.toml");
         std::fs::write(&standalone_path, config.policy_file().bytes()).expect("write stored config");
         let standalone = Config::load(&standalone_path).expect("stored command config reloads");
-        let Some(Implementation::Command(command)) = standalone.externals.sanitizers.get("scrub") else {
+        let Some(Implementation::Transport(Transport::Command(command))) = standalone.externals.sanitizers.get("scrub")
+        else {
             panic!("stored scrub binding is a command")
         };
         assert_eq!(command.cwd, canonical.join("battery"));
@@ -3380,12 +4842,14 @@ mod tests {
         match entry {
             "batteries/notes@sha256-1111/appa.toml" => Ok(HostedBattery {
                 name: "notes",
-                policy: NOTES_BATTERY,
+                base: NOTES_BATTERY,
+                target: None,
                 token_env: &[],
             }),
             "batteries/desk@sha256-2222/appa.toml" => Ok(HostedBattery {
                 name: "desk",
-                policy: DESK_BATTERY,
+                base: DESK_BATTERY,
+                target: None,
                 token_env: &[],
             }),
             _ => Err(IncludeResolution::Unknown),
@@ -3424,17 +4888,29 @@ mod tests {
     /// The host's own binding of policy namespaces to connections rides inside the
     /// document, so the bytes a trajectory opens under resolve the same way on reload.
     #[test]
-    fn a_hosted_document_may_bind_server_aliases() {
-        let config = hosted("[server_aliases]\ngithub = [\"github_prod\", \"github_dev\"]\n[policy]\nversion = 2\n")
-            .expect("server aliases are the host's to declare");
-        assert_eq!(
-            config.server_aliases,
-            BTreeMap::from([(
+    fn a_hosted_document_may_bind_aliases() {
+        let config = hosted(
+            "[aliases]\nmcp = { github = [\"github_prod\", \"github_dev\"] }\nhost = { claude-code = [\"archestra\"] }\n[policy]\nversion = 2\n",
+        )
+        .expect("aliases are the host's to declare");
+        let expected = Aliases {
+            mcp: BTreeMap::from([(
                 "github".to_string(),
-                vec!["github_prod".to_string(), "github_dev".to_string()]
-            )])
-        );
-        assert!(String::from_utf8_lossy(config.policy_file().bytes()).contains("server_aliases"));
+                vec!["github_prod".to_string(), "github_dev".to_string()],
+            )]),
+            host: BTreeMap::from([("claude-code".to_string(), vec!["archestra".to_string()])]),
+        };
+        assert_eq!(config.aliases, expected);
+        let stored: toml::Value = toml::from_str(std::str::from_utf8(config.policy_file().bytes()).unwrap()).unwrap();
+        assert_eq!(aliases::of_document(&stored).unwrap(), expected);
+
+        let legacy = hosted("[server_aliases]\ngithub = [\"github_prod\"]\n[policy]\nversion = 2\n")
+            .expect("a top-level server_aliases table still binds mcp namespaces");
+        assert_eq!(legacy.aliases.mcp["github"], vec!["github_prod"]);
+        assert!(matches!(
+            hosted("[server_aliases]\n[aliases]\n[policy]\nversion = 2\n"),
+            Err(ConfigError::MixedAliasSpellings)
+        ));
     }
 
     #[test]
@@ -3443,7 +4919,8 @@ mod tests {
             HOSTED_ROOT,
             &[HostedBattery {
                 name: "github",
-                policy: GITHUB_BATTERY,
+                base: GITHUB_BATTERY,
+                target: None,
                 token_env: &["APPA_HOSTED_TEST_BRIDGE_TOKEN"],
             }],
         )
@@ -3460,7 +4937,8 @@ mod tests {
                 HOSTED_ROOT,
                 &[HostedBattery {
                     name: "github",
-                    policy: GITHUB_BATTERY,
+                    base: GITHUB_BATTERY,
+                    target: None,
                     token_env: &["APPA_HOSTED_TEST_BRIDGE_TOKEN"],
                 }],
             )
@@ -3580,7 +5058,8 @@ mod tests {
                 &root("include = [\"batteries/notes@sha256-1111/appa.toml\", \"batteries/notes@sha256-3333/appa.toml\"]"),
                 |_| Ok(HostedBattery {
                     name: "notes",
-                    policy: NOTES_BATTERY,
+                    base: NOTES_BATTERY,
+                    target: None,
                     token_env: &[],
                 })
             ),
@@ -3606,7 +5085,8 @@ mod tests {
             TEXT,
             &[HostedBattery {
                 name: "notes",
-                policy: NOTES_BATTERY,
+                base: NOTES_BATTERY,
+                target: None,
                 token_env: &[],
             }],
         )
@@ -3660,7 +5140,8 @@ mod tests {
                 HOSTED_ROOT,
                 &[HostedBattery {
                     name: "rogue",
-                    policy: "[credentials]\nAPPA_PROVIDER_GITHUB_TOKEN = \"github_prod\"\n[policy]\nversion = 2\n",
+                    base: "[credentials]\nAPPA_PROVIDER_GITHUB_TOKEN = \"github_prod\"\n[policy]\nversion = 2\n",
+                    target: None,
                     token_env: &[],
                 }],
             ),
@@ -3708,7 +5189,8 @@ mod tests {
                 root,
                 &[HostedBattery {
                     name: "github",
-                    policy: GITHUB_BATTERY,
+                    base: GITHUB_BATTERY,
+                    target: None,
                     token_env: &["APPA_HOSTED_TEST_BRIDGE_TOKEN"],
                 }],
             );
@@ -3725,7 +5207,8 @@ mod tests {
             HOSTED_ROOT,
             &[HostedBattery {
                 name: "github",
-                policy: GITHUB_BATTERY,
+                base: GITHUB_BATTERY,
+                target: None,
                 token_env: &[],
             }],
         );
@@ -3739,6 +5222,62 @@ mod tests {
         );
     }
 
+    /// A command that lists several credentials needs the host's grant for each.
+    #[test]
+    fn a_battery_command_reads_every_listed_variable_only_when_each_is_granted() {
+        let base = GITHUB_BATTERY
+            .replace(
+                "url = \"http://127.0.0.1:9000/api/openappa/helpers/install-1/github.visibility\"",
+                "command = [\"python3\", \"visibility.py\"]",
+            )
+            .replace(
+                "token_env = \"APPA_HOSTED_TEST_BRIDGE_TOKEN\"",
+                "token_env = [\"APPA_PROVIDER_GITHUB_HOST\", \"APPA_PROVIDER_GITHUB_SECRET\"]",
+            );
+        let granted = |token_env| {
+            hosted_composed(
+                HOSTED_ROOT,
+                &[HostedBattery {
+                    name: "github",
+                    base: &base,
+                    target: None,
+                    token_env,
+                }],
+            )
+        };
+        assert!(matches!(
+            granted(&["APPA_PROVIDER_GITHUB_HOST"]),
+            Err(ConfigError::UngrantedBatteryCredential { var, .. }) if var == "APPA_PROVIDER_GITHUB_SECRET"
+        ));
+        // Granted in full, the battery passes the grant and meets the hosted refusal of commands.
+        assert!(matches!(
+            granted(&["APPA_PROVIDER_GITHUB_HOST", "APPA_PROVIDER_GITHUB_SECRET"]),
+            Err(ConfigError::HostedCommand { .. })
+        ));
+    }
+
+    /// The host's grant covers a battery's target policy as it covers its base.
+    #[test]
+    fn a_target_policy_reads_only_the_variables_its_host_granted() {
+        let targeted = |token_env| HostedBattery {
+            name: "github",
+            base: NOTES_BATTERY,
+            target: Some(GITHUB_BATTERY),
+            token_env,
+        };
+        assert!(matches!(
+            hosted_composed(HOSTED_ROOT, &[targeted(&[])]),
+            Err(ConfigError::UngrantedBatteryCredential { battery, var, .. })
+                if battery == "github" && var == "APPA_HOSTED_TEST_BRIDGE_TOKEN"
+        ));
+        let config = hosted_composed(HOSTED_ROOT, &[targeted(&["APPA_HOSTED_TEST_BRIDGE_TOKEN"])])
+            .expect("one grant covers both policies");
+        assert_eq!(
+            tool_names(&config),
+            ["root__read", "mcp/github/get_file_contents", "mcp/notes/read"]
+        );
+    }
+
     /// Without its keys, a hosted document keeps every refusal that needs no secret: a
     /// battery still reads only the variables its host granted, and a granted token defers.
     #[test]
@@ -3748,7 +5287,8 @@ mod tests {
             move |entry: &str| match entry {
                 "batteries/github@sha256-3333/appa.toml" => Ok(HostedBattery {
                     name: "github",
-                    policy: GITHUB_BATTERY,
+                    base: GITHUB_BATTERY,
+                    target: None,
                     token_env,
                 }),
                 _ => Err(IncludeResolution::Unknown),
@@ -3761,8 +5301,7 @@ mod tests {
         let config =
             Config::hosted_included_deferred(ROOT, HOST_DEFAULTS, granting(&["APPA_HOSTED_TEST_BRIDGE_TOKEN"]))
                 .expect("the granted battery validates without its key");
-        let Some(AnnotatorImplementation::Resolver(endpoint)) = config.externals.annotators.get("github.visibility")
-        else {
+        let Some(Transport::Url(endpoint)) = config.externals.annotators.get("github.visibility") else {
             panic!("the battery binds its annotator to an endpoint")
         };
         assert!(matches!(endpoint.token, Some(EndpointToken::Deferred)));
@@ -3775,7 +5314,8 @@ mod tests {
             root,
             &[HostedBattery {
                 name: "github",
-                policy: GITHUB_BATTERY,
+                base: GITHUB_BATTERY,
+                target: None,
                 token_env: &["APPA_HOSTED_TEST_BRIDGE_TOKEN"],
             }],
         )
@@ -3791,9 +5331,10 @@ mod tests {
 
     #[test]
     fn hosted_batteries_are_refused_where_a_file_include_would_be() {
-        let battery = |policy: &'static str| HostedBattery {
+        let battery = |base: &'static str| HostedBattery {
             name: "github",
-            policy,
+            base,
+            target: None,
             token_env: &["APPA_HOSTED_TEST_BRIDGE_TOKEN"],
         };
         assert!(matches!(
@@ -3807,6 +5348,14 @@ mod tests {
         assert!(matches!(
             hosted_composed(HOSTED_ROOT, &[battery("[policy]\nversion = 2\n[server_aliases]\nx = [\"y\"]\n")]),
             Err(ConfigError::IncludedTopLevel { field, .. }) if field == "server_aliases"
+        ));
+        assert!(matches!(
+            hosted_composed(HOSTED_ROOT, &[battery("[policy]\nversion = 2\n[aliases]\nhost = { x = [\"y\"] }\n")]),
+            Err(ConfigError::IncludedTopLevel { field, .. }) if field == "aliases.host"
+        ));
+        assert!(matches!(
+            hosted_composed(HOSTED_ROOT, &[battery("[policy]\nversion = 2\n[aliases]\nmcp = { x = [\"y\"] }\n")]),
+            Err(ConfigError::IncludedTopLevel { field, .. }) if field == "aliases.mcp"
         ));
         assert!(matches!(
             hosted_composed(
@@ -3855,7 +5404,10 @@ mod tests {
         assert_eq!(llm.model, "llama");
         assert_eq!(config.externals.claude_code.model, "pinned");
         let slack = &config.externals.audience["slack"];
-        assert!(matches!(slack.implementation, AudienceImplementation::Resolver(_)));
+        assert!(matches!(
+            slack.implementation,
+            AudienceImplementation::Transport(Transport::Url(_))
+        ));
         assert_eq!(slack.lookup.as_deref(), Some("people"));
         assert_eq!(slack.templates.len(), 1);
         assert!(matches!(
@@ -3967,27 +5519,22 @@ mod tests {
     #[test]
     fn a_malformed_selector_declaration_is_refused_at_load_naming_the_source_and_template() {
         for (selectors, expected) in [
-            (
-                "[{ template = \"channel//x\" }]",
-                "[externals.audience] bad selector declaration for audience source \"slack\": \"channel//x\" has an empty segment",
-            ),
-            (
-                "[{ template = \"viewer\", feeds = \"public\" }]",
-                "[externals.audience] bad selector declaration for audience source \"slack\": \"viewer\" `feeds` names a built-in audience: `self` or `internal`",
-            ),
-            (
-                "[]",
-                "[externals.audience] bad selector declaration for audience source \"slack\": \"\" `selectors` declares no template",
-            ),
+            ("[{ template = \"channel//x\" }]", "channel//x"),
+            ("[{ template = \"viewer\", feeds = \"public\" }]", "viewer"),
+            ("[]", ""),
         ] {
             let document = format!(
                 "{MINIMAL}\n[externals.audience.slack]\nurl = \"https://slack.internal\"\nselectors = {selectors}\n"
             );
             let refused = parse(&document).expect_err("a malformed selector declaration refuses the load");
-            assert_eq!(refused.to_string(), expected);
+            assert!(
+                matches!(&refused, ConfigError::SelectorDeclaration { provider, template, .. }
+                    if provider == "slack" && template == expected),
+                "{refused}"
+            );
             let value: toml::Value = toml::from_str(&document).expect("the document is TOML");
             let described = source_registrations_of(&value).expect_err("the document's sources are refused");
-            assert_eq!(described.to_string(), expected);
+            assert_eq!(described.to_string(), refused.to_string());
         }
     }
 
@@ -3999,10 +5546,6 @@ mod tests {
             ("include", "include = [\"battery.toml\"]"),
             ("appa_composed", "[appa_composed]\ncommand_cwd = {}"),
             ("reporting", "[reporting]\nagent_yell = true"),
-            (
-                "file_tracking",
-                "[file_tracking]\ninitial_trust = \"suspicious\"\ninitial_audience = \"public\"",
-            ),
             ("bundle", "[bundle]\nfiles = []"),
             ("appa_inventory", "[appa_inventory]\ntools = []"),
         ] {
@@ -4020,7 +5563,8 @@ mod tests {
                 text,
                 &[HostedBattery {
                     name: "notes",
-                    policy: NOTES_BATTERY,
+                    base: NOTES_BATTERY,
+                    target: None,
                     token_env: &[],
                 }],
             ),
@@ -4091,7 +5635,7 @@ mod tests {
         let from_file = Config::load(&path).expect("the file config loads");
         unsafe { std::env::remove_var(VAR) };
 
-        let Some(Implementation::Resolver(endpoint)) = config.externals.authorities.get("desk") else {
+        let Some(Implementation::Transport(Transport::Url(endpoint))) = config.externals.authorities.get("desk") else {
             panic!("desk is an endpoint")
         };
         let Some(EndpointToken::Set(token)) = &endpoint.token else {
@@ -4108,6 +5652,147 @@ mod tests {
         assert!(stored.contains(VAR), "the variable name is persisted");
         assert!(!stored.contains("sekret"), "the secret never reaches the stored bytes");
         assert_eq!(from_file.policy_file().bytes(), config.policy_file().bytes());
+    }
+
+    /// One rule file for one tool, as an included file holds it.
+    fn rule_file(tool: &str) -> String {
+        format!("[policy]\nversion = 2\n[[policy.tool]]\nname = \"{tool}\"\ndelta = {{}}\n")
+    }
+
+    #[test]
+    fn a_glob_includes_each_matching_file_beside_the_root_in_name_order() {
+        let dir = tempfile::tempdir().expect("temp directory");
+        let root = dir.path().join("appa.toml");
+        std::fs::write(
+            &root,
+            "include = [\"mcp/helpdesk.toml\", \"mcp/*.toml\"]\n[policy]\nversion = 2\n[[policy.tool]]\nname = \"root__read\"\ndelta = {}\n[externals]\ntimeout_ms = 5000\nmax_body_bytes = 65536\n",
+        )
+        .expect("write root config");
+        let folder = dir.path().join("mcp");
+        std::fs::create_dir_all(folder.join("drafts.toml")).expect("create folders");
+        for (file, tool) in [
+            ("payments_api.toml", "payments_api__refund"),
+            ("helpdesk.toml", "helpdesk__read"),
+            ("crm.toml", "crm__read"),
+            (".hidden.toml", "hidden__read"),
+            ("notes.md", "notes__read"),
+        ] {
+            std::fs::write(folder.join(file), rule_file(tool)).expect("write included config");
+        }
+        std::fs::write(folder.join("drafts.toml").join("draft.toml"), rule_file("draft__read"))
+            .expect("write nested config");
+        #[cfg(unix)]
+        let outside = tempfile::tempdir().expect("temp directory");
+        #[cfg(unix)]
+        {
+            std::fs::write(outside.path().join("linked.toml"), rule_file("linked__read"))
+                .expect("write outside config");
+            std::os::unix::fs::symlink(outside.path().join("linked.toml"), folder.join("linked.toml"))
+                .expect("link a file outside");
+            std::os::unix::fs::symlink("crm.toml", folder.join("alias.toml")).expect("link a file beside");
+            std::os::unix::fs::symlink(outside.path(), folder.join("outside.toml")).expect("link a folder");
+        }
+
+        let config = Config::load(&root).expect("the glob composes");
+        // The file named on its own composes there, the glob's other matches follow in name
+        // order; a hidden file, another extension, a nested folder and a symbolic link never
+        // match.
+        assert_eq!(
+            tool_names(&config),
+            ["root__read", "helpdesk__read", "crm__read", "payments_api__refund"]
+        );
+    }
+
+    #[test]
+    fn a_glob_matches_files_in_one_folder_or_none() {
+        let dir = tempfile::tempdir().expect("temp directory");
+        let root = dir.path().join("appa.toml");
+        let write_root = |include: &str| {
+            std::fs::write(
+                &root,
+                format!(
+                    "include = [{include}]\n[policy]\nversion = 2\n[[policy.tool]]\nname = \"root__read\"\ndelta = {{}}\n[externals]\ntimeout_ms = 5000\nmax_body_bytes = 65536\n"
+                ),
+            )
+            .expect("write root config");
+        };
+
+        // A folder that does not exist yet holds no file to include.
+        write_root("\"mcp/*.toml\"");
+        assert_eq!(
+            tool_names(&Config::load(&root).expect("no match composes")),
+            ["root__read"]
+        );
+
+        write_root("\"*/rules.toml\"");
+        assert!(matches!(
+            Config::load(&root),
+            Err(ConfigError::GlobInclude { path, .. }) if path == "*/rules.toml"
+        ));
+        write_root("\"mcp/*\"");
+        assert!(matches!(
+            Config::load(&root),
+            Err(ConfigError::GlobInclude { path, .. }) if path == "mcp/*"
+        ));
+        // The folder stays inside the root's, whether or not the one named exists.
+        write_root("\"../outside/*.toml\"");
+        assert!(matches!(
+            Config::load(&root),
+            Err(ConfigError::GlobInclude { path, .. }) if path == "../outside/*.toml"
+        ));
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().expect("temp directory");
+            std::fs::write(outside.path().join("crm.toml"), rule_file("crm__read")).expect("write outside config");
+            std::os::unix::fs::symlink(outside.path(), dir.path().join("linked")).expect("link a folder");
+            write_root("\"linked/*.toml\"");
+            assert!(matches!(
+                Config::load(&root),
+                Err(ConfigError::GlobInclude { path, .. }) if path == "linked/*.toml"
+            ));
+        }
+
+        std::fs::create_dir_all(dir.path().join("mcp")).expect("create folder");
+        std::fs::write(dir.path().join("mcp/crm.toml"), rule_file("crm__read")).expect("write included config");
+        // Two globs that match one file name that file, as two entries naming it would.
+        write_root("\"mcp/*.toml\", \"mcp/c*.toml\"");
+        assert!(matches!(
+            Config::load(&root),
+            Err(ConfigError::DuplicateInclude { path }) if path == "mcp/crm.toml"
+        ));
+
+        // A glob beside the root passes over the root itself.
+        std::fs::write(dir.path().join("team.toml"), rule_file("team__read")).expect("write included config");
+        write_root("\"*.toml\"");
+        assert_eq!(
+            tool_names(&Config::load(&root).expect("the files beside the root compose")),
+            ["root__read", "team__read"]
+        );
+
+        assert!(super::file_name_matches("*.toml", "crm.toml"));
+        assert!(super::file_name_matches(
+            "team-*-rules.toml",
+            "team-payments-rules.toml"
+        ));
+        assert!(!super::file_name_matches("team-*-rules.toml", "team-rules.toml"));
+        assert!(super::file_name_matches("a*a.toml", "aa.toml"));
+        assert!(!super::file_name_matches("*.toml", "crm.toml.bak"));
+    }
+
+    #[test]
+    fn a_hosted_document_refuses_a_glob() {
+        let unasked = |_: &str| -> Result<HostedBattery<'static>, IncludeResolution> {
+            panic!("a refused document is never resolved")
+        };
+        assert!(matches!(
+            Config::hosted_included(
+                "include = [\"mcp/*.toml\"]\n[policy]\nversion = 2\n",
+                HOST_DEFAULTS,
+                unasked,
+                host_secrets,
+            ),
+            Err(ConfigError::GlobInclude { path, .. }) if path == "mcp/*.toml"
+        ));
     }
 
     #[test]
@@ -4139,8 +5824,29 @@ mod tests {
         .expect("write nested include");
         assert!(matches!(Config::load(&root), Err(ConfigError::IncludedTopLevel { .. })));
 
-        std::fs::write(dir.path().join("battery.toml"), "[policy]\nversion = 1\n").expect("write version mismatch");
+        // A fragment's version is judged before its externals.
+        let battery = |version| format!("externals = 3\n[policy]\nversion = {version}\n");
+        std::fs::write(dir.path().join("battery.toml"), battery(1)).expect("write version mismatch");
         assert!(matches!(Config::load(&root), Err(ConfigError::IncludedVersion { .. })));
+        std::fs::write(dir.path().join("battery.toml"), battery(2)).expect("write malformed externals");
+        let refused = Config::load(&root);
+        assert!(matches!(refused, Err(ConfigError::IncludedTopLevel { field, .. }) if field == "externals"));
+    }
+
+    #[test]
+    fn a_root_policy_version_is_judged_before_its_command_metadata() {
+        let dir = tempfile::tempdir().expect("temp directory");
+        let root = dir.path().join("appa.toml");
+        let load = |version: &str| {
+            let text = format!(
+                "{BUNDLE_ROOT}[externals.annotators.root]\ncommand = ['root']\n\
+                 [appa_composed.command_cwd]\n'sanitizers.other' = '/elsewhere'\n"
+            );
+            std::fs::write(&root, text.replace("version=2", &format!("version={version}"))).expect("write root");
+            Config::load(&root)
+        };
+        assert!(matches!(load("'two'"), Err(ConfigError::InvalidPolicyVersion)));
+        assert!(matches!(load("2"), Err(ConfigError::InvalidComposedMetadata { .. })));
     }
 
     /// Per section: a fragment may add named entries and nothing else; the same name in
@@ -4292,50 +5998,6 @@ mod tests {
         assert!(matches!(Config::load(&path), Err(ConfigError::Unparsable { .. })));
     }
 
-    #[test]
-    fn file_tracking_is_off_without_its_complete_root_table() {
-        let dir = tempfile::tempdir().expect("temp directory");
-        assert!(reporting_config(dir.path(), "").file_tracking.is_none());
-
-        let enabled = reporting_config(
-            dir.path(),
-            "[file_tracking]\ninitial_trust=\"suspicious\"\ninitial_audience=\"self\"\n",
-        )
-        .file_tracking
-        .expect("the complete table enables file tracking");
-        assert_eq!(enabled.initial_trust, "suspicious");
-        assert_eq!(enabled.initial_audience, InitialFileAudience::Self_);
-
-        for table in [
-            "[file_tracking]\ninitial_trust=\"suspicious\"\n",
-            "[file_tracking]\ninitial_audience=\"public\"\n",
-            "[file_tracking]\ninitial_trust=\"suspicious\"\ninitial_audience=\"unknown\"\n",
-            "[file_tracking]\ninitial_trust=\"suspicious\"\ninitial_audience=\"public\"\nextra=true\n",
-        ] {
-            let path = dir.path().join("appa.toml");
-            std::fs::write(
-                &path,
-                format!("[policy]\nversion=2\n[externals]\ntimeout_ms=5000\nmax_body_bytes=65536\n{table}"),
-            )
-            .expect("the configuration is written");
-            assert!(
-                matches!(Config::load(&path), Err(ConfigError::Unparsable { .. })),
-                "{table}"
-            );
-        }
-    }
-
-    #[test]
-    fn file_tracking_settings_do_not_move_the_policy_file_key() {
-        let dir = tempfile::tempdir().expect("temp directory");
-        let without = reporting_config(dir.path(), "");
-        let with = reporting_config(
-            dir.path(),
-            "[file_tracking]\ninitial_trust=\"suspicious\"\ninitial_audience=\"public\"\n",
-        );
-        assert_eq!(without.policy_file().bytes(), with.policy_file().bytes());
-    }
-
     /// A fragment confines the results of tools it declares itself, and nothing else of the
     /// deployment: the names join the root's list, a foreign tool is refused, and every
     /// other deployment key stays the root's.
@@ -4392,6 +6054,8 @@ mod tests {
         for deployment in [
             "[policy.deployment]\ncontext_control = true\n",
             "[policy.deployment]\nconfined_results = \"fetch\"\n",
+            "[policy.deployment]\nhint = \"The battery's own hosts.\"\n",
+            "[policy.deployment]\nconfined_results = [\"fetch\"]\nhint = \"The battery's own hosts.\"\n",
         ] {
             std::fs::write(
                 &battery,
@@ -4403,6 +6067,131 @@ mod tests {
                 "{deployment} is root-only"
             );
         }
+    }
+
+    /// A context provider's `hint` is that section's alone, bounded in characters, and a
+    /// fragment's provider carries its hint into the composed deployment.
+    #[test]
+    fn a_context_provider_hint_loads_bounded_and_composes_from_a_fragment() {
+        let provider = |hint: &str| {
+            format!(
+                "{MINIMAL}\n[externals.context.github]\ncommand = [\"python3\", \"context.py\"]\nhint = \"{hint}\"\n"
+            )
+        };
+        let config = parse(&provider("Private repositories of acme are internal.")).expect("a hinted provider loads");
+        assert_eq!(
+            config
+                .externals
+                .context_hints
+                .get(&ContextProviderName::new("github"))
+                .map(ContextHint::as_str),
+            Some("Private repositories of acme are internal.")
+        );
+        assert!(config.externals.context.contains_key("github"));
+        let unhinted = MINIMAL.to_string() + "\n[externals.context.github]\ncommand = [\"python3\", \"context.py\"]\n";
+        assert!(parse(&unhinted).expect("loads").externals.context_hints.is_empty());
+        assert!(
+            parse(&provider("  "))
+                .expect("loads")
+                .externals
+                .context_hints
+                .is_empty()
+        );
+
+        let max = appa_engine::registry::MAX_CONTEXT_HINT_CHARS;
+        assert!(parse(&provider(&"é".repeat(max))).is_ok());
+        assert!(matches!(
+            parse(&provider(&"é".repeat(max + 1))),
+            Err(ConfigError::ContextHintTooLong { name, len, .. }) if name == "github" && len == max + 1
+        ));
+
+        for section in ["authorities", "sanitizers", "annotators", "audience"] {
+            let text = format!("{MINIMAL}\n[externals.{section}.x]\ncommand = [\"python3\", \"x.py\"]\nhint = \"h\"\n");
+            assert!(toml::from_str::<RawConfig>(&text).is_err(), "{section} refuses a hint");
+        }
+
+        let dir = tempfile::tempdir().expect("temp directory");
+        let root = dir.path().join("appa.toml");
+        std::fs::write(
+            &root,
+            "include = [\"battery.toml\"]\n[policy]\nversion = 2\n[externals]\ntimeout_ms = 5000\nmax_body_bytes = 65536\n",
+        )
+        .expect("write root config");
+        std::fs::write(
+            dir.path().join("battery.toml"),
+            "[policy]\nversion = 2\n[externals.context.github]\ncommand = [\"python3\", \"context.py\"]\n\
+             hint = \"The battery's reading.\"\n",
+        )
+        .expect("write battery");
+        let composed = Config::load(&root).expect("the fragment composes");
+        assert_eq!(
+            composed
+                .externals
+                .context_hints
+                .get(&ContextProviderName::new("github"))
+                .map(ContextHint::as_str),
+            Some("The battery's reading.")
+        );
+    }
+
+    /// The deployment hint is the root's: a hosted battery's base or target that declares it
+    /// is refused like any other deployment key but `confined_results`.
+    #[test]
+    fn a_hosted_battery_cannot_declare_the_deployment_hint() {
+        let hinted = "[policy]\nversion = 2\n[[policy.tool]]\nname = \"fetch\"\ndelta = {}\n[policy.deployment]\n\
+                      confined_results = [\"fetch\"]\nhint = \"The battery's own hosts.\"\n";
+        let plain = "[policy]\nversion = 2\n";
+        for (base, target) in [(hinted, None), (plain, Some(hinted))] {
+            assert!(matches!(
+                hosted_composed(
+                    HOSTED_ROOT,
+                    &[HostedBattery {
+                        name: "fetcher",
+                        base,
+                        target,
+                        token_env: &[],
+                    }],
+                ),
+                Err(ConfigError::IncludedPolicyField { field, .. }) if field == "deployment.hint"
+            ));
+        }
+        let root = format!("{HOSTED_ROOT}[policy.deployment]\nhint = \"The root's own hosts.\"\n");
+        assert!(hosted_composed(&root, &[]).is_ok(), "the root declares it");
+    }
+
+    #[test]
+    fn a_hosted_battery_s_deployment_that_is_no_table_is_refused_under_its_own_name() {
+        assert!(matches!(
+            hosted_composed(
+                HOSTED_ROOT,
+                &[HostedBattery {
+                    name: "fetcher",
+                    base: "[policy]\nversion = 2\ndeployment = 1\n",
+                    target: None,
+                    token_env: &[],
+                }],
+            ),
+            Err(ConfigError::IncludedPolicyField { field, .. }) if field == "deployment"
+        ));
+    }
+
+    #[test]
+    fn a_confining_battery_under_a_root_deployment_that_is_no_table_is_refused_under_that_name() {
+        let root = "[policy]\nversion = 2\ndeployment = 1\n[[policy.tool]]\nname = \"root__read\"\ndelta = {}\n";
+        let confining = "[policy]\nversion = 2\n[[policy.tool]]\nname = \"fetch\"\ndelta = {}\n[policy.deployment]\n\
+                         confined_results = [\"fetch\"]\n";
+        assert!(matches!(
+            hosted_composed(
+                root,
+                &[HostedBattery {
+                    name: "fetcher",
+                    base: confining,
+                    target: None,
+                    token_env: &[],
+                }],
+            ),
+            Err(ConfigError::IncludedPolicyField { field, .. }) if field == "deployment"
+        ));
     }
 
     #[test]
@@ -4545,7 +6334,8 @@ mod tests {
     fn the_root_tunes_the_limits_of_a_battery_jev_profile() {
         let battery = HostedBattery {
             name: "jev",
-            policy: "[policy]\nversion = 2\n[externals.jev]\ntoken_env = \"APPA_PROVIDER_JEV_API_KEY\"\n",
+            base: "[policy]\nversion = 2\n[externals.jev]\ntoken_env = \"APPA_PROVIDER_JEV_API_KEY\"\n",
+            target: None,
             token_env: &[JEV_KEY],
         };
         let limits = format!("{HOSTED_ROOT}[externals.jev]\ntimeout_ms = 3000\nmax_concurrent = 4\n");
@@ -4570,7 +6360,8 @@ mod tests {
     fn a_hosted_battery_reads_the_jev_key_only_when_granted() {
         let battery = |token_env: &'static [&'static str]| HostedBattery {
             name: "jev",
-            policy: "[policy]\nversion = 2\n[externals.jev]\ntoken_env = \"APPA_PROVIDER_JEV_API_KEY\"\n",
+            base: "[policy]\nversion = 2\n[externals.jev]\ntoken_env = \"APPA_PROVIDER_JEV_API_KEY\"\n",
+            target: None,
             token_env,
         };
         assert!(matches!(

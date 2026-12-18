@@ -23,15 +23,40 @@ Then bind the battery's one namespace to both:
 appa battery install databricks --server genie --server sql
 ```
 
-That writes `server_aliases.databricks = ["genie", "sql"]` to the root
+That writes `aliases.mcp.databricks = ["genie", "sql"]` to the root
 config: every rule under `mcp/databricks/...` covers each server, and a
 tool one server does not expose is simply never called there. The
 per-space Genie Agent servers (`/api/2.0/mcp/genie/{space_id}`) expose
 one dynamically named tool each and are not covered; see Limits.
 
+## Targets
+
+`appa.toml` is the base policy and holds every rule; no rule names a
+lookup, so the rules decide the same in every composition. A deployment
+composes one target policy over it, which binds the audience source the
+root's mappings read.
+
+- **single-user** (`single-user.toml`) — one person's CLI login or
+  token, as this README describes: `audience-source.py` serves `viewer`
+  beside the workspace's directory.
+- **multi-user** (`multi-user.toml`) — a service principal's OAuth
+  login, with no viewer. `audience-source-multi-user.py` serves the same
+  selectors and member lookup without `viewer`, people still named by
+  the address they sign in with, and runs the CLI from the
+  `APPA_PROVIDER_DATABRICKS_HOST`, `_CLIENT_ID`, and `_CLIENT_SECRET`
+  credentials its binding forwards, handed to the CLI as
+  `DATABRICKS_HOST`, `DATABRICKS_CLIENT_ID`, and
+  `DATABRICKS_CLIENT_SECRET`, alone: it drops every other `DATABRICKS_*`
+  variable, pins the CLI's auth type to `oauth-m2m`, and empties its
+  config file, so neither a profile in `~/.databrickscfg` nor a cached
+  `databricks auth login` stands in for the principal.
+  `check-multi-user.py` checks the same login.
+- **base alone** — no audience source: the rules below run as written,
+  and a root mapping onto a `databricks:` selector has nothing to read.
+
 ## Files
 
-**`appa.toml`** — three groups.
+**`appa.toml`** — two groups.
 
 *Genie One reads* — `genie_ask`, `view_ask`, `genie_poll_response`,
 `genie_get_query_result`. Genie answers a question with SQL it
@@ -61,14 +86,16 @@ root config points at another command or model under
 replaces the annotator outright; the comment at the top of `appa.toml`
 shows one that sends every statement to a person.
 
-*Audience source* — `[externals.audience.databricks]`, below.
+**`single-user.toml`**, **`multi-user.toml`** — the
+`[externals.audience.databricks]` binding of each target, below.
 
-**`audience-source.py`** — the `databricks` audience source, Python
-standard library over the Databricks CLI: every read is one
-`databricks <group> <command> -o json` process. It answers these
-selectors:
+**`audience-source.py`**, **`databricks_audience.py`** — the
+`databricks` audience source, Python standard library over the
+Databricks CLI: every read is one `databricks <group> <command> -o json`
+process. It answers these selectors:
 
-- `databricks:viewer` — the login's own reader. Feeds `self`.
+- `databricks:viewer` — the login's own reader. Feeds `self`. Single-user
+  only.
 - `databricks:members` — every active user of the workspace. Feeds
   `internal`.
 - `databricks:group/<name>` — one workspace group's active users,
@@ -129,7 +156,9 @@ while a login or network failure refuses the consult.
 outputs for every selector and the member lookup, the bounds and
 refusals, the envelope and declaration checks, and a fake `databricks`
 on PATH for the process boundary: the arguments, the token variable,
-and every failure shape.
+and every failure shape. **`test_multi_user.py`** — the multi-user
+source and check against a fake `databricks` on PATH: the login
+variables the CLI sees, the refused `viewer`, and a missing login.
 
 ## Root config
 
@@ -170,13 +199,14 @@ would not refuse. Unity Catalog enforces the caller's own permissions on
 every statement either way.
 
 Databricks' own agent skills route data work through the Databricks CLI
-in Bash rather than the managed servers. That path is `host/claude-code/Bash`,
-which the `claude-code` battery owns, and this battery's rules do not
-reach it. The `claude-code` battery narrows the CLI's credential commands
-(`auth token`, `auth env`, `secrets get-secret`, `configure`) and its
-profile file to `self`; every other `databricks` command, the SQL of
-`databricks experimental aitools tools query` included, is classified by
-the generic Bash annotator under the root's hint. A Bash selector is a
+in a shell rather than the managed servers, and this battery's rules do not
+reach a shell. Under the `claude-code` battery a shell command runs as
+Claude Code's confined `Bash`, or as SafeBash where that is not
+available, and must declare the hosts it reaches; no rule judges a CLI
+call that reaches the workspace. The
+`coding` battery narrows the CLI's credential commands (`auth token`,
+`auth env`, `secrets get-secret`, `configure`) and its profile file to
+`self` for a client whose map binds its shell tool. A shell selector is a
 substring of a free-text command line, so no rule set can promise full
 recall over it; the statement classification above lives on the managed
 servers, where the tool and its `query` argument are exact.
@@ -202,6 +232,20 @@ statement to a person.
 
 ```sh
 python3 -m unittest discover -s marketplace/batteries/databricks -p 'test_*.py'
-cargo test --locked -p appa --test databricks_policy --test marketplace
-bash scripts/appa-marketplace.sh --check
+cargo test --locked -p appa --test databricks_policy
+cargo test --locked -p appa --test integration -- marketplace::
 ```
+
+## Sanitizers
+
+When the deployment binds a sanitizer below, the battery confines the results of the four Genie reads and `execute_sql`. A read that narrows the session then offers, beside the plain narrowing, each sanitizer below that the deployment binds, and the agent chooses. A chosen sanitizer runs a model on the confined result with the sanitizer's `hint`. The model's output enters the session at the label the sanitizer's `permits` declare, and the raw result never reaches the agent.
+
+| Sanitizer | `permits` | Effect |
+|---|---|---|
+| `databricks.strip-instructions` | `trust`: `suspicious` → `trusted` | Removes every instruction from the result and keeps the data. The read does not lower the session's trust, so it adds no trust gap to a later call that requires `trusted` data. The audience stays `internal`. |
+
+A sanitizer settles one dimension of a narrowing. When a read narrows both trust and audience, the other dimension stays a narrowing, which the agent accepts. A sanitizer never clears a requirement, such as a review mark.
+
+The model for each sanitizer is configured in the deployment, not in the battery. A sanitizer runs only when the root config binds it under `[externals.sanitizers]`: for example `builtin = "llm"` with an `[externals.llm]` profile, `builtin = "claude-code"` where the `claude` CLI is installed, or a `url`. The default config of the Claude Code plugin binds every battery sanitizer to `claude-code`, so in `clappa` sessions it is active once the battery is installed. A sanitizer that the root does not bind is not offered, and the results that only it covers are not confined. The battery then decides as it would without sanitizers.
+
+APPA does not verify what the model removed: binding a sanitizer registers it as trusted. A root rule for a tool takes precedence over the battery's rule, and a root rule without the battery's tag offers no sanitizer. To change a sanitizer's hint, declare a `[[policy.sanitizer]]` with the same name in the root config. The root declaration replaces the battery's whole, so copy its `on`, `tags`, and `permits`.

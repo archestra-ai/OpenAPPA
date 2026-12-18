@@ -34,6 +34,72 @@ impl Trust {
     }
 }
 
+/// How trust crosses from one policy's trust chain to another's. A [`Trust`] is a rank index into
+/// a chain, and a chain names its ranks, so a rank crosses to the rank of the same name. A name
+/// the arriving chain lacks crosses by role, toward the restrictive end: a value's trust drops to
+/// the arriving chain's lowest rank, and a floor's requirement rises to its highest. Top trust,
+/// the fold identity above every chain, crosses unchanged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrustCrossing {
+    /// The arriving rank of each leaving rank, by leaving ordinal; `None` for a name the
+    /// arriving chain lacks.
+    ranks: Vec<Option<Trust>>,
+    highest: Trust,
+}
+
+impl TrustCrossing {
+    /// The crossing between two chains given as their rank names, lowest first, or `None` when
+    /// the names are the same and the crossing is the identity.
+    pub(crate) fn between<'a>(
+        leaving: impl IntoIterator<Item = &'a str>,
+        arriving: &[&'a str],
+    ) -> Option<TrustCrossing> {
+        // The loader refuses a policy whose trust chain names no rank. Preserve that invariant
+        // even on the identity path; otherwise the return floor has no highest rank to name.
+        assert!(!arriving.is_empty(), "a trust chain names at least one rank");
+        let leaving: Vec<&str> = leaving.into_iter().collect();
+        if leaving == arriving {
+            return None;
+        }
+        let ranks = leaving
+            .iter()
+            .map(|name| {
+                arriving
+                    .iter()
+                    .position(|candidate| candidate == name)
+                    .and_then(|rank| u8::try_from(rank).ok())
+                    .map(Trust)
+            })
+            .collect();
+        let highest = Trust(u8::try_from(arriving.len().saturating_sub(1)).unwrap_or(u8::MAX));
+        Some(TrustCrossing { ranks, highest })
+    }
+
+    /// Where a value's trust lands: a rank the arriving chain lacks drops to its lowest.
+    pub(crate) fn value(&self, trust: Trust) -> Trust {
+        if trust.0 == u8::MAX {
+            return trust;
+        }
+        self.ranks
+            .get(usize::from(trust.0))
+            .copied()
+            .flatten()
+            .unwrap_or(Trust(0))
+    }
+
+    /// Where a required trust lands: a rank the arriving chain lacks rises to its highest.
+    pub(crate) fn floor(&self, trust: Trust) -> Trust {
+        if trust.0 == u8::MAX {
+            return trust;
+        }
+        self.ranks
+            .get(usize::from(trust.0))
+            .copied()
+            .flatten()
+            .unwrap_or(self.highest)
+    }
+}
+
 /// A literal reader identity — an opaque atom to the pure algebra. Restricted audiences
 /// intersect and compare readers exactly, so equality is exact string equality; a
 /// provider-qualified reader (`slack:U012345`) is canonicalized to its principal by a
@@ -128,7 +194,7 @@ pub enum ChainAudience {
     /// configured `viewer` sources.
     Self_,
     /// The organization: extensionally the union of the configured `internal` sources, the
-    /// members of `self`, and every group declared `within` either.
+    /// members of `self`, and every group declared `within` it.
     Internal,
 }
 
@@ -397,9 +463,7 @@ impl Clause {
         chain_ok
             && self.groups.iter().all(|group| {
                 other.groups.contains(group)
-                    || other
-                        .chain
-                        .is_some_and(|theirs| within.target(group).is_some_and(|target| target <= theirs))
+                    || (other.chain == Some(ChainAudience::Internal) && within.asserts_internal(group))
             })
             && self.readers.is_subset(&other.readers)
     }
@@ -562,26 +626,26 @@ impl DeclaredAudience {
     }
 }
 
-/// The declared `within` assertions: each configured named audience's chain target. A trusted
-/// policy assertion — `@finance within internal` makes every finance member internal, whoever
-/// the source reports — consulted by derivation and by extensional closure, never by
-/// canonicalization.
+/// The declared `within` assertions: the configured named audiences asserted within
+/// `internal`. A trusted policy assertion — `@finance within internal` makes every finance
+/// member internal, whoever the source reports — consulted by derivation and by extensional
+/// closure, never by canonicalization.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct WithinAssertions {
-    targets: BTreeMap<GroupName, ChainAudience>,
+    internal: BTreeSet<GroupName>,
 }
 
 impl WithinAssertions {
-    pub(crate) fn new(targets: impl IntoIterator<Item = (GroupName, ChainAudience)>) -> WithinAssertions {
+    pub(crate) fn new(internal: impl IntoIterator<Item = GroupName>) -> WithinAssertions {
         WithinAssertions {
-            targets: targets.into_iter().collect(),
+            internal: internal.into_iter().collect(),
         }
     }
 
-    fn target(&self, group: &GroupRef) -> Option<ChainAudience> {
+    fn asserts_internal(&self, group: &GroupRef) -> bool {
         match group {
-            GroupRef::Named(name) => self.targets.get(name).copied(),
-            GroupRef::Source { .. } => None,
+            GroupRef::Named(name) => self.internal.contains(name),
+            GroupRef::Source { .. } => false,
         }
     }
 }
@@ -595,22 +659,25 @@ pub struct MembershipNeeded {
 /// The membership answers one operation reads: one exact reader set per group or chain
 /// atom, post-lookup and post-closure, and one principal per canonicalized reader. Built
 /// by the operation's driver from pinned primitive evidence — source answers and member
-/// lookups — and rebuilt identically on replay, so a live decision and
-/// its replay read the same directory answers. An empty set is a valid answer.
+/// lookups. An empty set is a valid answer.
 ///
 /// Every ask — answered or not — lands in the reads log, so after a decision runs the log
 /// names exactly the atoms the operation deterministically requested. The log is
 /// bookkeeping, never an answer: it takes no part in equality.
+///
+/// `unmapped` names the chain levels no source and no principal can ever answer under this
+/// policy. It is a classification of the policy, not an answer, so reading it logs nothing.
 #[derive(Clone, Debug, Default)]
 pub struct Expansions {
     members: BTreeMap<SymbolicAtom, BTreeSet<ReaderId>>,
     principals: BTreeMap<ReaderId, ReaderId>,
+    unmapped: BTreeSet<ChainAudience>,
     reads: std::cell::RefCell<BTreeSet<SymbolicAtom>>,
 }
 
 impl PartialEq for Expansions {
     fn eq(&self, other: &Expansions) -> bool {
-        self.members == other.members && self.principals == other.principals
+        self.members == other.members && self.principals == other.principals && self.unmapped == other.unmapped
     }
 }
 
@@ -624,7 +691,44 @@ impl Expansions {
         Expansions {
             members: members.into_iter().collect(),
             principals: principals.into_iter().collect(),
+            unmapped: BTreeSet::new(),
             reads: std::cell::RefCell::default(),
+        }
+    }
+
+    pub(crate) fn with_unmapped(mut self, levels: impl IntoIterator<Item = ChainAudience>) -> Expansions {
+        self.unmapped = levels.into_iter().collect();
+        self
+    }
+
+    /// Does `needed` name an atom no operation can ever answer under this policy?
+    pub(crate) fn unanswerable(&self, needed: &MembershipNeeded) -> bool {
+        needed.needed.iter().any(|atom| match atom {
+            SymbolicAtom::Chain(level) => self.unmapped.contains(level),
+            SymbolicAtom::Group(_) | SymbolicAtom::Reader(_) => false,
+        })
+    }
+
+    /// An inclusion short of `needed`. One no source or principal can ever answer is never
+    /// established, so it fails on either side: reading the level as empty instead would let
+    /// every requirement that names it hold.
+    pub(crate) fn undecided(&self, needed: MembershipNeeded) -> Evaluation {
+        match self.unanswerable(&needed) {
+            true => Evaluation::Fails,
+            false => Evaluation::Needs(needed),
+        }
+    }
+
+    /// The chain levels no source and no principal can ever answer under this policy.
+    pub(crate) fn unmapped(&self) -> &BTreeSet<ChainAudience> {
+        &self.unmapped
+    }
+
+    /// Is the atom answered, or one no operation can ever answer? A gate asks for neither.
+    pub(crate) fn settled(&self, atom: &SymbolicAtom) -> bool {
+        match atom {
+            SymbolicAtom::Chain(level) if self.unmapped.contains(level) => true,
+            _ => self.answered(atom),
         }
     }
 
@@ -830,7 +934,7 @@ impl Audience {
             .collect()
     }
 
-    fn combine(&self, other: &Self) -> Self {
+    pub(crate) fn combine(&self, other: &Self) -> Self {
         Audience::of_clauses(self.clauses.iter().chain(other.clauses.iter()).cloned())
     }
 
@@ -853,41 +957,21 @@ impl Audience {
         {
             return Evaluation::Holds;
         }
-        let wanted = match recipients.members(context) {
-            Ok(wanted) => wanted,
-            Err(needed) => return Evaluation::Needs(needed),
-        };
-        match self.exact_members(context) {
-            Ok(held) => Evaluation::of_exact(wanted.is_subset(&held)),
-            Err(needed) => Evaluation::Needs(needed),
-        }
-    }
-
-    /// `⟦self⟧ ⊆ ⟦cap⟧` — the audience stays within the declared cap. Same three steps as
-    /// [`includes`](Self::includes), from the other side.
-    pub(crate) fn within(&self, cap: &DeclaredAudience, context: &MembershipContext<'_>) -> Evaluation {
-        let cap = match cap {
-            DeclaredAudience::Public => return Evaluation::Holds,
-            DeclaredAudience::Union(clause) => clause,
-        };
-        if self.is_public() {
-            // The universe never fits a restricted cap: every denotation here is finite.
-            return Evaluation::Fails;
-        }
-        if self
-            .clauses
-            .iter()
-            .any(|clause| clause.derives_within(cap, context.within))
-        {
-            return Evaluation::Holds;
-        }
-        let allowed = match cap.members(context) {
-            Ok(allowed) => allowed,
-            Err(needed) => return Evaluation::Needs(needed),
-        };
-        match self.exact_members(context) {
-            Ok(held) => Evaluation::of_exact(held.is_subset(&allowed)),
-            Err(needed) => Evaluation::Needs(needed),
+        // Both sides are read before either is asked for: a side no source can ever answer
+        // refutes the inclusion whatever the other's members are, so asking for those first
+        // would only put a settled refusal behind a lookup that can fail.
+        match (recipients.members(context), self.exact_members(context)) {
+            (Ok(wanted), Ok(held)) => Evaluation::of_exact(wanted.is_subset(&held)),
+            (wanted, held) => {
+                let mut needed: Vec<SymbolicAtom> = [wanted.err(), held.err()]
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|missing| missing.needed)
+                    .collect();
+                needed.sort();
+                needed.dedup();
+                context.expansions.undecided(MembershipNeeded { needed })
+            }
         }
     }
 
@@ -950,6 +1034,18 @@ impl Label {
         Label { trust, audience }
     }
 
+    /// This label as a value under the chain `crossing` arrives at: a rank the arriving chain
+    /// lacks drops to its lowest. The audience is the same under every policy.
+    pub(crate) fn cross_value(&mut self, crossing: &TrustCrossing) {
+        self.trust = crossing.value(self.trust);
+    }
+
+    /// This label as a floor under the chain `crossing` arrives at: a rank the arriving chain
+    /// lacks rises to its highest, so a crossing never loosens a requirement.
+    pub(crate) fn cross_floor(&mut self, crossing: &TrustCrossing) {
+        self.trust = crossing.floor(self.trust);
+    }
+
     /// The fold identity: maximally permissive (top trust, public audience). Top trust is
     /// `u8::MAX`, an upper bound on any configured chain rank, so it clears every floor;
     /// audience `public` includes every recipient.
@@ -958,9 +1054,10 @@ impl Label {
     }
 
     /// The maximally restrictive label: the lowest rank and no readers at all. The fail-closed
-    /// reading of a basis source whose record the log does not hold — folding it narrows the
-    /// trajectory to the floor, and can never widen anything.
-    pub(crate) fn bottom() -> Self {
+    /// reading of a basis source whose record the log does not hold, and of imported context
+    /// whose source label is unreadable — folding it narrows the trajectory to the floor, and
+    /// can never widen anything.
+    pub fn bottom() -> Self {
         Label {
             trust: Trust::new(0),
             audience: Audience::nobody(),
@@ -990,11 +1087,6 @@ impl Label {
     /// Do this label's readers include every named recipient?
     pub(crate) fn covers(&self, recipients: &DeclaredAudience, context: &MembershipContext<'_>) -> Evaluation {
         self.audience.includes(recipients, context)
-    }
-
-    /// Do this label's readers stay within `cap`?
-    pub(crate) fn within_cap(&self, cap: &DeclaredAudience, context: &MembershipContext<'_>) -> Evaluation {
-        self.audience.within(cap, context)
     }
 }
 
@@ -1071,7 +1163,7 @@ mod tests {
     }
 
     /// A membership assignment every deployment could really produce: `self ⊆ internal`
-    /// always, each group asserted `within` a chain level lands inside that level's set (the
+    /// always, a group asserted `within` `internal` lands inside its set (the
     /// runtime's symmetric closure guarantees exactly that), and the one qualified test
     /// reader has one pinned principal — possibly colliding with a plain reader, which is
     /// exactly the cross-provider matching the canonicalization exists for.
@@ -1082,26 +1174,19 @@ mod tests {
             reader_set_strategy(),
             reader_set_strategy(),
             reader_set_strategy(),
-            prop::option::of(prop_oneof![Just(ChainAudience::Self_), Just(ChainAudience::Internal)]),
+            any::<bool>(),
             prop_oneof![Just(ReaderId::new("a")), Just(ReaderId::new("u1@corp.example")),],
         )
             .prop_map(
                 |(self_members, extra_internal, finance, legal, eng, finance_within, principal)| {
-                    let within =
-                        WithinAssertions::new(finance_within.map(|target| (GroupName::new("finance"), target)));
-                    let mut self_closed = self_members;
-                    let mut internal: BTreeSet<ReaderId> = self_closed.union(&extra_internal).cloned().collect();
-                    if let Some(target) = finance_within {
+                    let within = WithinAssertions::new(finance_within.then(|| GroupName::new("finance")));
+                    let mut internal: BTreeSet<ReaderId> = self_members.union(&extra_internal).cloned().collect();
+                    if finance_within {
                         internal.extend(finance.iter().cloned());
-                        if target == ChainAudience::Self_ {
-                            // A within="self" assertion folds the group into self's closure too.
-                            self_closed.extend(finance.iter().cloned());
-                            internal.extend(self_closed.iter().cloned());
-                        }
                     }
                     let expansions = Expansions::new(
                         [
-                            (SymbolicAtom::Chain(ChainAudience::Self_), self_closed),
+                            (SymbolicAtom::Chain(ChainAudience::Self_), self_members),
                             (SymbolicAtom::Chain(ChainAudience::Internal), internal),
                             (SymbolicAtom::Group(named("finance")), finance),
                             (SymbolicAtom::Group(named("legal")), legal),
@@ -1175,9 +1260,8 @@ mod tests {
             prop_assert_eq!(eval(&Audience::nobody(), &context), Some(BTreeSet::new()));
         }
 
-        /// The four universal edges decide without a single membership answer: public covers
-        /// everything and fits only a public cap; a restricted audience never covers the
-        /// universe and always fits it.
+        /// The universal edges decide without a single membership answer: public covers
+        /// everything; a restricted audience never covers the universe.
         #[test]
         fn universal_edges_decide_without_membership(
             label in label_strategy(),
@@ -1188,11 +1272,9 @@ mod tests {
             let providers = providers();
             let context = MembershipContext::new(&within, &providers, &nothing);
             let restricted = DeclaredAudience::Union(clause);
-            prop_assert_eq!(label.within_cap(&DeclaredAudience::Public, &context), Evaluation::Holds);
             if label.audience.is_public() {
                 prop_assert_eq!(label.covers(&DeclaredAudience::Public, &context), Evaluation::Holds);
                 prop_assert_eq!(label.covers(&restricted, &context), Evaluation::Holds);
-                prop_assert_eq!(label.within_cap(&restricted, &context), Evaluation::Fails);
             } else {
                 prop_assert_eq!(label.covers(&DeclaredAudience::Public, &context), Evaluation::Fails);
             }
@@ -1268,12 +1350,6 @@ mod tests {
                 Evaluation::Fails => prop_assert!(!exact_covers, "refuted covers must fail exactly"),
                 Evaluation::Needs(_) => prop_assert!(false, "total assignment cannot leave needs"),
             }
-            let exact_within = contained(&eval(&label.audience, &context), &declared_members(&recipients));
-            match label.within_cap(&recipients, &context) {
-                Evaluation::Holds => prop_assert!(exact_within, "derived within must hold exactly"),
-                Evaluation::Fails => prop_assert!(!exact_within, "refuted within must fail exactly"),
-                Evaluation::Needs(_) => prop_assert!(false, "total assignment cannot leave needs"),
-            }
         }
 
         /// Every admitted value contributes one concrete label, so the trajectory fold is the
@@ -1347,13 +1423,13 @@ mod tests {
     fn the_chain_derives_without_answers() {
         let (nothing, providers, unanswered) = context_free();
         let context = MembershipContext::new(&nothing, &providers, &unanswered);
-        let self_label = Label::new(
+        let internal_label = Label::new(
             Trust::new(1),
-            Audience::of_clauses([clause([ChainAudience::Self_], [], [])]),
+            Audience::of_clauses([clause([ChainAudience::Internal], [], [])]),
         );
-        let internal_cap = DeclaredAudience::Union(clause([ChainAudience::Internal], [], []));
+        let self_recipients = DeclaredAudience::Union(clause([ChainAudience::Self_], [], []));
         assert_eq!(
-            self_label.within_cap(&internal_cap, &context),
+            internal_label.covers(&self_recipients, &context),
             Evaluation::Holds,
             "self ⊆ internal is built in — zero consults"
         );
@@ -1361,14 +1437,17 @@ mod tests {
 
     #[test]
     fn within_assertions_derive_but_never_canonicalize() {
-        let within = WithinAssertions::new([(GroupName::new("finance"), ChainAudience::Internal)]);
+        let within = WithinAssertions::new([GroupName::new("finance")]);
         let providers = providers();
         let unanswered = Expansions::default();
         let context = MembershipContext::new(&within, &providers, &unanswered);
-        let finance_label = Label::new(Trust::new(1), Audience::of_clauses([clause([], ["finance"], [])]));
-        let internal_cap = DeclaredAudience::Union(clause([ChainAudience::Internal], [], []));
+        let internal_label = Label::new(
+            Trust::new(1),
+            Audience::of_clauses([clause([ChainAudience::Internal], [], [])]),
+        );
+        let finance_recipients = DeclaredAudience::Union(clause([], ["finance"], []));
         assert_eq!(
-            finance_label.within_cap(&internal_cap, &context),
+            internal_label.covers(&finance_recipients, &context),
             Evaluation::Holds,
             "@finance within internal derives symbolically — zero consults"
         );
@@ -1408,6 +1487,35 @@ mod tests {
             Evaluation::Fails,
             "an empty member set is a valid answer"
         );
+    }
+
+    #[test]
+    fn a_held_level_no_source_answers_refutes_before_the_recipients_are_asked_for() {
+        let (nothing, providers, _) = context_free();
+        let self_label = Label::new(
+            Trust::new(1),
+            Audience::of_clauses([clause([ChainAudience::Self_], [], [])]),
+        );
+        let finance = DeclaredAudience::Union(clause([], ["finance"], []));
+        let unmapped = Expansions::default().with_unmapped([ChainAudience::Self_]);
+        assert_eq!(
+            self_label.covers(&finance, &MembershipContext::new(&nothing, &providers, &unmapped)),
+            Evaluation::Fails
+        );
+        // Where both sides are answerable, both are asked for in one round.
+        match self_label.covers(
+            &finance,
+            &MembershipContext::new(&nothing, &providers, &Expansions::default()),
+        ) {
+            Evaluation::Needs(MembershipNeeded { needed }) => assert_eq!(
+                needed,
+                vec![
+                    SymbolicAtom::Chain(ChainAudience::Self_),
+                    SymbolicAtom::Group(named("finance"))
+                ]
+            ),
+            other => panic!("expected a membership ask, got {other:?}"),
+        }
     }
 
     #[test]

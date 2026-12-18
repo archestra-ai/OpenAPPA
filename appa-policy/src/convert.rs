@@ -1,24 +1,25 @@
 use std::collections::BTreeMap;
 
 use appa_engine::authority::{
-    Attends, Authority, DeclaredTransition, Hint, HintTooLong, Mandate, Sanitizer, SanitizerPoints, Scope,
+    Attends, Authority, ContextHint, DeclaredTransition, Hint, HintTooLong, Mandate, Sanitizer, SanitizerPoints, Scope,
 };
 use appa_engine::contract::{
-    AudienceRequirement, Delta, DeltaAudience, HistoryRequirement, LabelRequirements, RecipientSpec, Requires,
-    SelectorPlaceholder, ToolAnnotation, ToolDeclaration,
+    AudienceRequirement, Delta, DeltaAudience, HistoryRequirement, LabelRequirements, ProducedAnnotation,
+    RecipientSpec, Requires, SelectorPlaceholder, ToolAnnotation, ToolDeclaration,
 };
 use appa_engine::fact::{EffectKind, EffectSet};
 use appa_engine::label::{Audience, DeclaredAudience, Label, Trust};
 use appa_engine::names::{AnnotatorName, AuthorityName, MarkName, SanitizerName, SurfaceName, TagName};
 use appa_engine::params::ToolParameters;
 use appa_engine::profile::{BindingMode, ExecutorClass, ProfileDeclaration, neutral_starting_label};
-use appa_engine::registry::{AudienceVocabulary, LoadError, MAX_HINT_CHARS, TrustChain};
+use appa_engine::registry::{AudienceVocabulary, LoadError, TrustChain, url_host_wildcards};
 use appa_engine::value::ToolName;
 
+use crate::annotator::AnnotatorBuiltin;
 use crate::error::ConfigError;
 use crate::raw::{
-    RawAuthority, RawBoundary, RawDelta, RawDeployment, RawPermits, RawRequires, RawSanitizer, RawSanitizerPermits,
-    RawStartingAudience, RawTool,
+    RawAnnotationFallback, RawAuthority, RawBoundary, RawDelta, RawDeployment, RawPermits, RawRequires, RawSanitizer,
+    RawSanitizerPermits, RawStartingAudience, RawTool,
 };
 
 impl RawDeployment {
@@ -117,6 +118,12 @@ impl RawTool {
             self.name = format!("{id}{selector}");
         }
         let ctx = || format!("tool {}", self.name);
+        for argument in url_host_wildcards(&ToolName::new(self.name.clone())) {
+            tracing::warn!(
+                "{}: `*` inside the URL host of `{argument}` matches any URL that contains the rest of the pattern; end the host with `/` and list each subdomain",
+                ctx()
+            );
+        }
         refuse_inline_binding("tool", &self.name, self.implementation.as_ref())?;
         let parameters = match &self.parameters {
             Some(authored) => ToolParameters::compile(authored).map_err(|source| ConfigError::ToolParameters {
@@ -125,26 +132,55 @@ impl RawTool {
             })?,
             None => ToolParameters::open(),
         };
+        if self.annotator.is_none() && self.on_no_answer.is_some() {
+            return Err(ConfigError::FallbackWithoutAnnotator { tool: self.name });
+        }
         if let Some(annotator) = self.annotator {
-            let statics = match (&self.delta, &self.requires, self.effects.is_empty()) {
-                (Some(_), _, _) => Some("delta"),
-                (None, Some(_), _) => Some("requires"),
-                (None, None, false) => Some("effects"),
-                (None, None, true) => None,
+            // Beside an Annotator a rule may write a label floor: a trust floor, the readers
+            // the data must reach, and a lowest result trust. Every other field is the
+            // Annotator's to answer.
+            let refused = |field: &'static str| ConfigError::AnnotatorWithStatics {
+                tool: self.name.clone(),
+                annotator: annotator.clone(),
+                field,
             };
-            if let Some(field) = statics {
-                return Err(ConfigError::AnnotatorWithStatics {
-                    tool: self.name,
-                    annotator,
-                    field,
-                });
+            if self.forwards.is_some() {
+                return Err(refused("forwards"));
             }
+            if !self.effects.is_empty() {
+                return Err(refused("effects"));
+            }
+            let delta_trust = match self.delta {
+                Some(RawDelta { audience: Some(_), .. }) => return Err(refused("delta.audience")),
+                Some(delta) => delta.convert(chain, &ctx())?.trust,
+                None => None,
+            };
+            let requires = match self.requires {
+                Some(raw) => {
+                    let requires = raw.convert(chain, &ctx())?;
+                    if !requires.history.is_empty() {
+                        return Err(refused("requires.effects"));
+                    }
+                    if !requires.attention.is_empty() {
+                        return Err(refused("requires.attention"));
+                    }
+                    requires.label
+                }
+                None => LabelRequirements::default(),
+            };
+            let on_no_answer = self
+                .on_no_answer
+                .map(|fallback| fallback.convert(chain, &self.name))
+                .transpose()?;
             return Ok(ToolDeclaration::Annotated {
                 name: ToolName::new(self.name),
                 tags: self.tags.into_iter().map(TagName::new).collect(),
                 description: self.description,
                 parameters,
                 annotator: AnnotatorName::new(annotator),
+                requires,
+                delta_trust,
+                on_no_answer,
             });
         }
         // Declaring the tool is the deployment saying it knows it, so an omitted `delta` and
@@ -153,6 +189,10 @@ impl RawTool {
         let delta = match self.delta {
             Some(d) => d.convert(chain, &ctx())?,
             None => Delta::default(),
+        };
+        let forwards = match self.forwards {
+            Some(f) => f.convert_literal(chain, &ctx())?,
+            None => Delta::NONE,
         };
         let requires = match self.requires {
             Some(r) => r.convert(chain, &ctx())?,
@@ -170,9 +210,39 @@ impl RawTool {
             tags: self.tags.into_iter().map(TagName::new).collect(),
             parameters,
             delta,
+            forwards,
             emits,
             requires,
         }))
+    }
+}
+
+impl RawAnnotationFallback {
+    fn convert(self, chain: &TrustChain, tool: &str) -> Result<ProducedAnnotation, ConfigError> {
+        let context = format!("tool {tool} on_no_answer");
+        let delta = self
+            .delta
+            .map(|delta| delta.convert(chain, &context))
+            .transpose()?
+            .unwrap_or_default();
+        let forwards = self.forwards.convert_literal(chain, &context)?;
+        let requires = self.requires.convert(chain, &context)?;
+        if requires.attention.is_empty() {
+            return Err(ConfigError::FallbackWithoutAttention { tool: tool.to_string() });
+        }
+        let emits = EffectSet::new(self.effects.into_iter().map(EffectKind::new)).map_err(|duplicate| {
+            ConfigError::DuplicateEffect {
+                tool: tool.to_string(),
+                kind: duplicate.0.as_str().to_string(),
+            }
+        })?;
+        Ok(ProducedAnnotation {
+            delta: delta.into(),
+            forwards,
+            emits,
+            requires,
+            evidence: None,
+        })
     }
 }
 
@@ -184,6 +254,33 @@ impl RawDelta {
         };
         let audience = match self.audience {
             Some(a) => Some(parse_delta_audience(&a, &format!("{ctx} delta audience"))?),
+            None => None,
+        };
+        // `public` is the audience fold identity, so this delta narrows nothing yet reads like a
+        // decision: an author who meant to mark a source confidential gets no protection. Warn
+        // rather than refuse, so a deployed policy keeps loading. The chain's highest named rank
+        // is not the trust analogue: it narrows a value below the fold identity, which matters
+        // when the value crosses into a chain that lacks that rank.
+        if matches!(audience, Some(DeltaAudience::Static(DeclaredAudience::Public))) {
+            tracing::warn!(
+                "{ctx}: `delta` audience `public` narrows nothing; omit it, or name the readers this source's data may reach"
+            );
+        }
+        Ok(Delta { trust, audience })
+    }
+
+    /// A tool's `forwards`: the same shape as `delta`, written as a literal. It labels content
+    /// the call sends whatever its arguments say, so no entry reads them.
+    fn convert_literal(self, chain: &TrustChain, ctx: &str) -> Result<Delta, ConfigError> {
+        let trust = match self.trust.as_deref() {
+            Some(value) => Some(parse_trust(value, chain, ctx)?),
+            None => None,
+        };
+        let audience = match self.audience {
+            Some(a) => Some(DeltaAudience::Static(parse_declared_audience(
+                &a,
+                &format!("{ctx} forwards audience"),
+            )?)),
             None => None,
         };
         Ok(Delta { trust, audience })
@@ -202,11 +299,8 @@ impl RawRequires {
                     &format!("{ctx} requires contains"),
                 )?));
             }
-            if let Some(cap) = a.within {
-                audience.push(AudienceRequirement::Cap(parse_declared_audience(
-                    &cap,
-                    &format!("{ctx} requires within"),
-                )?));
+            if a.within.is_some() {
+                tracing::warn!("{ctx}: `requires.audience.within` is ignored; it is not a requirement APPA keeps");
             }
         }
         let mut history = Vec::new();
@@ -250,6 +344,7 @@ impl RawAuthority {
             scope: Scope {
                 tags: self.tags.into_iter().map(TagName::new).collect(),
             },
+            except: self.except_tags.into_iter().map(TagName::new).collect(),
             hint,
         })
     }
@@ -264,6 +359,7 @@ impl RawPermits {
                 .map(|r| parse_declared_audience(&r, &format!("{ctx} audience_missing")))
                 .transpose()?,
             waivers: self.effects_containing.into_iter().map(EffectKind::new).collect(),
+            prior_waivers: self.prior_effects_containing.into_iter().map(EffectKind::new).collect(),
             attends: parse_attends(self.attention, ctx)?,
         })
     }
@@ -283,12 +379,27 @@ fn parse_attends(attention: Vec<String>, context: &str) -> Result<Attends, Confi
 }
 
 impl RawSanitizer {
-    pub(crate) fn convert(self, chain: &TrustChain) -> Result<Sanitizer, ConfigError> {
+    /// The registered sanitizer, and the model builtin its declaration names, if any.
+    pub(crate) fn convert(self, chain: &TrustChain) -> Result<(Sanitizer, Option<AnnotatorBuiltin>), ConfigError> {
         refuse_inline_binding("sanitizer", &self.name, self.implementation.as_ref())?;
+        if self.name == SanitizerName::ATTEST_SCHEMA
+            && let Some(builtin) = self.builtin
+        {
+            return Err(ConfigError::ReservedSanitizerBuiltin { builtin });
+        }
+        let builtin = self
+            .builtin
+            .map(|builtin| {
+                AnnotatorBuiltin::parse_sanitizer(&builtin).ok_or_else(|| ConfigError::UnknownSanitizerBuiltin {
+                    name: self.name.clone(),
+                    builtin,
+                })
+            })
+            .transpose()?;
         let on = parse_points(&self.on, &self.name)?;
         let transition = self.permits.convert(chain, &self.name)?;
         let hint = parse_hint(self.hint, &format!("sanitizer {}", self.name))?;
-        Ok(Sanitizer {
+        let sanitizer = Sanitizer {
             name: SanitizerName::new(self.name),
             on,
             transition,
@@ -296,7 +407,8 @@ impl RawSanitizer {
                 tags: self.tags.into_iter().map(TagName::new).collect(),
             },
             hint,
-        })
+        };
+        Ok((sanitizer, builtin))
     }
 }
 
@@ -339,6 +451,18 @@ pub fn parse_delta(
     .convert(chain, context)
 }
 
+/// One `requires` table in the spelling a tool contract takes, read from JSON rather than
+/// TOML — for requirements a runtime reads at its own boundary, such as the argument of
+/// `appa replay`'s `appa/do_something`. The same keys and conversions apply as in a contract.
+pub fn parse_requires(value: &serde_json::Value, chain: &TrustChain, context: &str) -> Result<Requires, ConfigError> {
+    serde_json::from_value::<RawRequires>(value.clone())
+        .map_err(|error| ConfigError::BadRequires {
+            context: context.to_string(),
+            reason: error.to_string(),
+        })?
+        .convert(chain, context)
+}
+
 pub(crate) fn refuse_inline_binding(
     kind: &'static str,
     name: &str,
@@ -354,12 +478,23 @@ pub(crate) fn refuse_inline_binding(
 }
 
 pub(crate) fn parse_hint(hint: Option<String>, context: &str) -> Result<Option<Hint>, ConfigError> {
-    hint.map(Hint::new).transpose().map_err(|HintTooLong { len }| {
-        ConfigError::Registry(LoadError::HintTooLong {
-            context: context.to_string(),
-            len,
-            max: MAX_HINT_CHARS,
-        })
+    hint.map(Hint::new)
+        .transpose()
+        .map_err(|too_long| hint_too_long(too_long, context))
+}
+
+pub(crate) fn parse_context_hint(hint: Option<String>, context: &str) -> Result<Option<ContextHint>, ConfigError> {
+    hint.filter(|hint| !hint.trim().is_empty())
+        .map(ContextHint::new)
+        .transpose()
+        .map_err(|too_long| hint_too_long(too_long, context))
+}
+
+fn hint_too_long(HintTooLong { len, max }: HintTooLong, context: &str) -> ConfigError {
+    ConfigError::Registry(LoadError::HintTooLong {
+        context: context.to_string(),
+        len,
+        max,
     })
 }
 

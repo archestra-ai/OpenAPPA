@@ -3,6 +3,194 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
+/// The same public installer acquires a build, exports it, and restores its
+/// runtime/plugin into a different global profile without Bun or a checkout.
+#[cfg(unix)]
+#[test]
+fn opencode_installs_roundtrips_offline_preserves_settings_and_removes_only_owned_entries() {
+    use appa_package::generation::ArtifactDigest;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    // A build with uncommitted battery changes carries no commit, and the
+    // installer refuses a build it cannot name (build.rs). CI builds a clean
+    // checkout, so there a missing commit fails below instead of skipping.
+    let identity = Command::new(env!("CARGO_BIN_EXE_appa"))
+        .arg("build-info")
+        .output()
+        .unwrap();
+    let identity: serde_json::Value = serde_json::from_slice(&identity.stdout).unwrap();
+    if identity["commit"].is_null() && std::env::var_os("CI").is_none() {
+        eprintln!("skipped: this build has uncommitted battery changes; commit them and rerun to install it");
+        return;
+    }
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    let port = || {
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        socket.local_addr().unwrap().port()
+    };
+    let source_port = port();
+    let target_port = port();
+    let config = |root: &Path| root.join("xdg/appa/opencode/appa.toml");
+    let settings = |root: &Path| root.join("xdg/opencode/opencode.json");
+    let invoke = |root: &Path, port: u16, args: &[&str], restricted: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_appa"));
+        command
+            .args(args)
+            .current_dir(root)
+            .env("HOME", root)
+            .env("XDG_CONFIG_HOME", root.join("xdg"))
+            .env_remove("OPENCODE_CONFIG_DIR")
+            .env_remove("APPA_CONFIG")
+            .env("APPA_OPENCODE_ENDPOINT", format!("http://127.0.0.1:{port}"))
+            .env("NO_COLOR", "1")
+            .stdin(std::process::Stdio::null());
+        if restricted {
+            command.env("PATH", root.join("no-programs"));
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    };
+    // A guard reaps only runtimes these isolated installs start, even if an
+    // assertion fails. The runtime confirms its identity before the pid is used.
+    struct Runtimes(Vec<u32>);
+    impl Drop for Runtimes {
+        fn drop(&mut self) {
+            for pid in &self.0 {
+                unsafe {
+                    libc::kill(*pid as i32, libc::SIGTERM);
+                }
+            }
+        }
+    }
+    let mut runtimes = Runtimes(Vec::new());
+    let get = |port: u16, path: &str| {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response.split_once("\r\n\r\n").unwrap().1.to_owned()
+    };
+    invoke(
+        source.path(),
+        source_port,
+        &["plugin", "install", "opencode", "--json"],
+        false,
+    );
+    let fingerprint = get(source_port, "/binary-fingerprint");
+    runtimes
+        .0
+        .push(fingerprint.split_whitespace().nth(1).unwrap().parse().unwrap());
+    assert!(fingerprint.contains(config(source.path()).to_str().unwrap()));
+    let bundle = source.path().join("appa.tar.gz");
+    invoke(
+        source.path(),
+        source_port,
+        &[
+            "bundle",
+            "--config",
+            config(source.path()).to_str().unwrap(),
+            "--output",
+            bundle.to_str().unwrap(),
+            "--json",
+        ],
+        false,
+    );
+    let digest = ArtifactDigest::of_bytes(&std::fs::read(&bundle).unwrap());
+    let existing = serde_json::json!({"model":"project/model", "plugins":["unrelated-plugin"],
+        "commands":{"mine":{"template":"Keep this"}}, "mcp":{"servers":{"other":{"type":"remote","url":"http://localhost:9999/mcp"},
+            "appa":{"type":"remote","url":format!("http://127.0.0.1:{target_port}/mcp"),"timeout":12345}}}});
+    std::fs::create_dir_all(settings(target.path()).parent().unwrap()).unwrap();
+    std::fs::write(settings(target.path()), existing.to_string()).unwrap();
+    let install = [
+        "plugin",
+        "install",
+        "opencode",
+        "--from",
+        bundle.to_str().unwrap(),
+        "--sha256",
+        digest.hex(),
+        "--json",
+    ];
+    invoke(target.path(), target_port, &install, true);
+    let fingerprint = get(target_port, "/binary-fingerprint");
+    runtimes
+        .0
+        .push(fingerprint.split_whitespace().nth(1).unwrap().parse().unwrap());
+    assert!(fingerprint.contains(config(target.path()).to_str().unwrap()));
+    assert_eq!(get(target_port, "/health").trim(), "ok");
+    let before = std::fs::read(settings(target.path())).unwrap();
+    let mut registered: serde_json::Value = serde_json::from_slice(&before).unwrap();
+    assert_eq!(registered["model"], existing["model"]);
+    assert_eq!(registered["commands"]["mine"], existing["commands"]["mine"]);
+    assert_eq!(
+        registered["mcp"]["servers"]["other"],
+        existing["mcp"]["servers"]["other"]
+    );
+    assert_eq!(registered["mcp"]["servers"]["appa"]["timeout"], 12345);
+    assert_eq!(registered["plugins"].as_array().unwrap().len(), 2);
+    let plugin = Path::new(registered["plugins"][1]["package"].as_str().unwrap());
+    assert!(
+        plugin
+            .canonicalize()
+            .unwrap()
+            .starts_with(target.path().canonicalize().unwrap())
+    );
+    assert!(plugin.join("index.js").is_file());
+    assert!(!plugin.join("node_modules").exists());
+    assert!(
+        registered["commands"]["appa-guide"]["template"]
+            .as_str()
+            .unwrap()
+            .contains("appa opencode setup")
+    );
+    assert!(!target.path().join("opencode.json").exists(), "no project registration");
+    let custom = format!(
+        "{}\n# Operator customization\n",
+        std::fs::read_to_string(config(target.path())).unwrap()
+    );
+    std::fs::write(config(target.path()), &custom).unwrap();
+    invoke(
+        target.path(),
+        target_port,
+        &["plugin", "install", "opencode", "--json"],
+        true,
+    );
+    assert_eq!(std::fs::read(settings(target.path())).unwrap(), before);
+    assert_eq!(std::fs::read_to_string(config(target.path())).unwrap(), custom);
+    // Removal leaves an operator-edited command, unrelated settings, and the
+    // running runtime intact; a second removal is harmless.
+    registered["commands"]["appa-guide"]["template"] = serde_json::json!("Operator command");
+    std::fs::write(settings(target.path()), registered.to_string()).unwrap();
+    for _ in 0..2 {
+        invoke(
+            target.path(),
+            target_port,
+            &["plugin", "remove", "opencode", "--json"],
+            true,
+        );
+    }
+    let removed: serde_json::Value = serde_json::from_slice(&std::fs::read(settings(target.path())).unwrap()).unwrap();
+    assert_eq!(removed["plugins"], serde_json::json!(["unrelated-plugin"]));
+    assert!(removed["mcp"]["servers"].get("appa").is_none());
+    assert_eq!(removed["commands"]["appa-guide"]["template"], "Operator command");
+    assert_eq!(std::fs::read_to_string(config(target.path())).unwrap(), custom);
+    assert_eq!(get(target_port, "/health").trim(), "ok");
+}
+
 fn run(root: &Path, args: &[&str]) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_appa"))
         .args(args)
@@ -151,6 +339,58 @@ fn plugin_removal_reports_completed_recovery_before_an_idle_result() {
         assert!(repeated.status.success());
         let result: serde_json::Value = serde_json::from_slice(&repeated.stdout).unwrap();
         assert_eq!(result["result"]["state"], "unchanged");
+    }
+}
+
+/// A switch interrupted after its config was written leaves a config that
+/// includes a battery the store does not hold yet. Each command that changes
+/// the selection finishes that switch before it loads the config.
+#[test]
+fn selection_commands_finish_an_interrupted_switch_before_loading_the_config() {
+    let commands: [(&[&str], bool); 3] = [
+        (&["battery", "install", "github"], true),
+        (&["battery", "remove", "github"], false),
+        (&["plugin", "install", "kagent"], true),
+    ];
+    for (command, included) in commands {
+        let root = tempfile::tempdir().unwrap();
+        let config = stage(root.path(), Some(&[]), &["github"]);
+        let state = root.path().join("config/.appa/appa.toml");
+        let active = state.join("active.json");
+        let previous: serde_json::Value = serde_json::from_slice(&std::fs::read(&active).unwrap()).unwrap();
+        let mut selection = previous.clone();
+        selection["batteries"] = serde_json::json!(["github"]);
+        let before = std::fs::read(&config).unwrap();
+        let after = [b"include = ['batteries/github/appa.toml']\n".as_slice(), &before].concat();
+        let journal = state.join("transaction.json");
+        std::fs::write(
+            &journal,
+            serde_json::to_vec(&serde_json::json!({
+                "before":before,"after":after,"selection":selection,
+                "activation":"none","previous":previous
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(&config, &after).unwrap();
+        std::fs::remove_dir_all(root.path().join("config/batteries")).unwrap();
+        let args = [command, &["--config", config.to_str().unwrap(), "--json"]].concat();
+        let output = run(root.path(), &args);
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(!journal.exists());
+        let selected: serde_json::Value = serde_json::from_slice(&std::fs::read(&active).unwrap()).unwrap();
+        assert_eq!(
+            selected["batteries"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("github")),
+            included,
+            "{args:?}"
+        );
     }
 }
 
@@ -511,6 +751,35 @@ fn a_kagent_install_includes_no_battery_and_a_battery_install_includes_one() {
     assert_eq!(listed["result"]["packages"][0]["included"], false);
 }
 
+/// A store battery that is a link to a tree elsewhere is listed as not
+/// stored, as the loader does not find it.
+#[cfg(unix)]
+#[test]
+fn a_linked_store_battery_is_listed_as_not_stored() {
+    let source = tempfile::tempdir().unwrap();
+    let config = stage(source.path(), Some(&[]), &["github"]);
+    let config_name = config.to_str().unwrap();
+    let list = || {
+        let output = run(source.path(), &["battery", "list", "--config", config_name, "--json"]);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()["result"]["packages"][0]["stored"].clone()
+    };
+    assert!(
+        run(
+            source.path(),
+            &["plugin", "install", "kagent", "--config", config_name, "--json"]
+        )
+        .status
+        .success()
+    );
+    assert_eq!(list(), true);
+    let stored = config.parent().unwrap().join("batteries/github");
+    let elsewhere = source.path().join("elsewhere");
+    std::fs::rename(&stored, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &stored).unwrap();
+    assert_eq!(list(), false);
+}
+
 #[test]
 fn kagent_requires_explicit_config_and_rejects_inapplicable_runtime_before_writes() {
     let root = tempfile::tempdir().unwrap();
@@ -780,6 +1049,30 @@ fn a_first_install_includes_the_batteries_the_plugin_requires_and_a_reinstall_ke
     );
 }
 
+/// A reinstall that writes the default policy afresh includes the batteries
+/// the plugin requires, though the retained selection already lists them.
+#[test]
+fn a_reinstall_over_a_deleted_config_includes_the_batteries_the_plugin_requires() {
+    let source = tempfile::tempdir().unwrap();
+    let config = stage(source.path(), Some(&["github"]), &["github", "linear"]);
+    let config_name = config.to_str().unwrap();
+    let install = || {
+        let output = run(
+            source.path(),
+            &["plugin", "install", "kagent", "--config", config_name, "--json"],
+        );
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    };
+    install();
+    std::fs::remove_file(&config).unwrap();
+    install();
+
+    let listed = run(source.path(), &["battery", "list", "--config", config_name, "--json"]);
+    let document: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(document["result"]["packages"][0]["name"], "github");
+    assert_eq!(document["result"]["packages"][0]["included"], true);
+}
+
 /// Several batteries install as one operation; a binding names one battery's
 /// namespace, so it is refused with more than one before anything is written.
 #[test]
@@ -849,7 +1142,7 @@ fn a_battery_binds_to_several_servers_with_repeated_server_flags() {
     );
     let bound = |config: &Path| -> toml::Value {
         assert!(appa_runtime::config::Config::load(config).is_ok());
-        toml::from_str::<toml::Value>(&std::fs::read_to_string(config).unwrap()).unwrap()["server_aliases"]["github"]
+        toml::from_str::<toml::Value>(&std::fs::read_to_string(config).unwrap()).unwrap()["aliases"]["mcp"]["github"]
             .clone()
     };
     assert_eq!(bound(&config), toml::Value::Array(vec!["work".into(), "lab".into()]));
@@ -862,7 +1155,12 @@ fn a_battery_binds_to_several_servers_with_repeated_server_flags() {
     let removed = run(root.path(), &["battery", "remove", "github", "--json"]);
     assert!(removed.status.success());
     assert!(std::fs::read_to_string(&config).unwrap().contains(&original));
-    assert!(!std::fs::read_to_string(&config).unwrap().contains("server_aliases"));
+    assert!(
+        toml::from_str::<toml::Value>(&std::fs::read_to_string(&config).unwrap())
+            .unwrap()
+            .get("aliases")
+            .is_none()
+    );
 }
 
 #[test]

@@ -1,10 +1,12 @@
 //! Peer messages between protected Claude Code sessions in one runtime. A send to a socket
-//! address reaches only another protected session's registered address; a send by name is a
-//! public sink. A delivered message enters directly when the label its senders stood behind
+//! address reaches only another protected session's registered address; a send by name is an
+//! internal sink. A delivered message enters directly when the label its senders stood behind
 //! does not narrow the receiver, and is held otherwise, to be read with `read_peer_message`.
 
-mod common;
-use common::{claude_event, claude_hook, last_offer, repo_root};
+use crate::common;
+use common::{
+    RefusingPort, claude_event, claude_hook, including_session_tool_rules, last_offer, missing_fact, repo_root,
+};
 
 use std::path::Path;
 
@@ -18,23 +20,33 @@ const A_ADDRESS: &str = "uds:/tmp/appa-peer/a.sock";
 const B_ADDRESS: &str = "uds:/tmp/appa-peer/b.sock";
 const READ: &str = "mcp__appa__read_peer_message";
 
-/// The shipped default with `extra` rules appended to its tool rules.
+/// The shipped default and the battery's session tool rules, with `extra` rules appended
+/// to the default's tool rules.
 fn config(dir: &Path, extra: &str) -> Config {
     let example = std::fs::read_to_string(repo_root().join("marketplace/plugins/claude-code/default.appa.toml"))
         .expect("the shipped example is readable");
+    config_from(dir, &example, extra)
+}
+
+/// `example` with `extra` rules appended to its tool rules.
+fn config_from(dir: &Path, example: &str, extra: &str) -> Config {
     let deployment = "[policy.deployment]\ncontext_control = true\n";
     let (before, after) = example
         .split_once(deployment)
         .expect("the example carries the context-controlling deployment");
-    let text = format!("{before}{deployment}\n{extra}\n{after}");
+    // The extra rules go ahead of the deployment table, whose keys follow its header.
+    let text = format!("{before}{extra}\n{deployment}{after}");
     let path = dir.join(format!("appa-{}.toml", text.len()));
-    std::fs::write(&path, text).expect("the deployment writes");
+    std::fs::write(&path, including_session_tool_rules(dir, &text)).expect("the deployment writes");
     Config::load(&path).expect("the deployment loads")
 }
 
 /// A Bash result narrows the session to `internal`.
 const INTERNAL_BASH: &str =
     "[[policy.tool]]\nname = \"host/claude-code/Bash\"\ndelta = { audience = [\"internal\"] }\n";
+
+/// A Bash result narrows the session to `self`.
+const SELF_BASH: &str = "[[policy.tool]]\nname = \"host/claude-code/Bash\"\ndelta = { audience = [\"self\"] }\n";
 
 fn open(dir: &Path) -> Runtime {
     Runtime::open(config(dir, INTERNAL_BASH), dir.join("appa.db"), None).expect("the deployment opens")
@@ -69,13 +81,20 @@ async fn start(runtime: &Runtime, session: &str, address: &str, principal: Optio
         title,
         launch: None,
         start: None,
+        settings: Default::default(),
     };
     match principal {
         Some(_) => assert_eq!(hooks::handle(runtime, event).await, HookDecision::Ack),
         None => {
             let wire = WireEvent::from_event(AdapterName::ClaudeCode, &event).expect("the event translates");
             let body = serde_json::to_vec(&wire).expect("the wire event serializes");
-            let (status, answer) = hooks::answer(runtime, &appa_adapter_claude_code::adapter(), &body).await;
+            let (status, answer) = hooks::answer(
+                runtime,
+                &appa_adapter_claude_code::adapter(),
+                appa_runtime_api::PrincipalSource::None,
+                &body,
+            )
+            .await;
             assert_eq!(status, 200, "{answer}");
         }
     }
@@ -273,6 +292,65 @@ async fn a_message_that_would_narrow_the_receiver_is_held_and_read_at_the_sender
     assert_eq!(roots_spelling(dir.path(), "the numbers are 42"), ["cc:a"]);
 }
 
+/// A Bash result narrows the session to `suspicious`.
+const SUSPICIOUS_BASH: &str = "[[policy.tool]]\nname = \"host/claude-code/Bash\"\ndelta = { trust = \"suspicious\" }\n";
+
+#[tokio::test]
+async fn a_status_read_at_an_intermediate_revision_preserves_the_durable_rank() {
+    let dir = tempfile::tempdir().unwrap();
+    let original =
+        std::fs::read_to_string(repo_root().join("marketplace/plugins/claude-code/default.appa.toml")).unwrap();
+    let extended = original.replacen(
+        "version = 2\n",
+        "version = 2\ntrust_chain = ['suspicious', 'reviewed', 'trusted']\n",
+        1,
+    );
+    let reviewed = SUSPICIOUS_BASH.replace("suspicious", "reviewed");
+    let first = || config_from(dir.path(), &extended, &reviewed);
+    let runtime = Runtime::open(first(), dir.path().join("appa.db"), None).unwrap();
+    start(&runtime, "a", A_ADDRESS, None).await;
+    narrowed(&runtime, "a", "a1").await;
+    assert_eq!(label(&runtime, "a").0, "reviewed");
+    runtime
+        .reload(config_from(dir.path(), &original, SUSPICIOUS_BASH))
+        .unwrap();
+    assert_eq!(label(&runtime, "a").0, "suspicious");
+    runtime.reload(first()).unwrap();
+    assert_eq!(label(&runtime, "a").0, "reviewed");
+}
+
+#[tokio::test]
+async fn a_held_message_keeps_its_trust_rank_by_name_when_a_revision_reorders_the_chain() {
+    let dir = tempfile::tempdir().expect("a temp dir is creatable");
+    let runtime = Runtime::open(config(dir.path(), SUSPICIOUS_BASH), dir.path().join("appa.db"), None)
+        .expect("the deployment opens");
+    start(&runtime, "a", A_ADDRESS, None).await;
+    start(&runtime, "b", B_ADDRESS, None).await;
+    narrowed(&runtime, "a", "a1").await;
+    sent(&runtime, "a", B_ADDRESS, "the numbers are 42", "a2").await;
+    assert!(blocked(&prompt(&runtime, "b", &frame("the numbers are 42")).await));
+
+    // The revision adds a rank below every rank the chain had, so each held ordinal now names
+    // the rank below the one it was written at.
+    let example = std::fs::read_to_string(repo_root().join("marketplace/plugins/claude-code/default.appa.toml"))
+        .expect("the shipped example is readable")
+        .replacen(
+            "version = 2\n",
+            "version = 2\ntrust_chain = [\"untrusted\", \"suspicious\", \"trusted\"]\n",
+            1,
+        );
+    assert!(
+        runtime
+            .reload(config_from(dir.path(), &example, SUSPICIOUS_BASH))
+            .expect("the revision publishes")
+            .changed
+    );
+    let notice = context(&prompt(&runtime, "b", "anything new?").await).expect("the next prompt carries the notice");
+    assert!(notice.contains("trust suspicious"), "{notice}");
+    accepted(&runtime, "b", READ, json!({ "id": held_id(&notice) }), "b1").await;
+    assert_eq!(label(&runtime, "b"), ("suspicious".to_string(), "public".to_string()));
+}
+
 #[tokio::test]
 async fn a_notice_rides_the_next_successful_tool_result() {
     let dir = tempfile::tempdir().expect("a temp dir is creatable");
@@ -332,7 +410,7 @@ async fn a_send_whose_recipient_differs_from_to_is_refused() {
 }
 
 #[tokio::test]
-async fn a_send_by_name_is_a_public_sink_and_points_at_the_peers_address() {
+async fn a_send_by_name_is_an_internal_sink_and_points_at_the_peers_address() {
     let dir = tempfile::tempdir().expect("a temp dir is creatable");
     let runtime = pair(dir.path()).await;
     let (decision, reason) = send(&runtime, "a", "peer-b", "hi", "a1").await;
@@ -340,10 +418,94 @@ async fn a_send_by_name_is_a_public_sink_and_points_at_the_peers_address() {
 
     narrowed(&runtime, "a", "a2").await;
     let (decision, reason) = send(&runtime, "a", "peer-b", "hi", "a3").await;
+    assert_eq!(decision, "allow", "{reason}");
+
+    let dir = tempfile::tempdir().expect("a temp dir is creatable");
+    let runtime =
+        Runtime::open(config(dir.path(), SELF_BASH), dir.path().join("appa.db"), None).expect("the deployment opens");
+    start(&runtime, "a", A_ADDRESS, None).await;
+    start(&runtime, "b", B_ADDRESS, None).await;
+    accepted(&runtime, "a", "Bash", json!({ "command": "cat report" }), "a4").await;
+    let (decision, reason) = send(&runtime, "a", "peer-b", "hi", "a5").await;
     assert_eq!(decision, "deny", "{reason}");
     assert!(reason.contains(B_ADDRESS), "the refusal names B's address: {reason}");
-    let (decision, reason) = send(&runtime, "a", B_ADDRESS, "hi", "a4").await;
+    let (decision, reason) = send(&runtime, "a", B_ADDRESS, "hi", "a6").await;
     assert_eq!(decision, "allow", "{reason}");
+}
+
+/// A Bash result narrows the session to one reader, and a send by name reaches a group
+/// whose source never answers: checking the send needs the group's members. A send of the
+/// control message is hard-blocked before that check, so it is denied with the hint.
+const UNANSWERED_GROUP_SEND: &str = r#"
+[[policy.tool]]
+name = "host/claude-code/Bash"
+delta = { audience = ["alice@corp.example"] }
+
+[[policy.tool]]
+name = "host/claude-code/SendMessage(message:hint-control)"
+requires = { attention = ["blocked"] }
+delta = {}
+
+[[policy.tool]]
+name = "host/claude-code/SendMessage"
+requires = { audience = { contains = ["@team:members"] } }
+delta = {}
+
+[externals.audience.team]
+url = "AUDIENCE_URL/audience"
+selectors = [{ template = "members" }]
+"#;
+
+/// A send by name denied on a missing fact keeps the fixed missing-fact feedback: a name a
+/// live peer holds reads the same as one no session holds, so no address reaches the model.
+/// The same name denied on a hard block does point at the peer's address.
+#[tokio::test]
+async fn a_send_by_name_denied_on_a_missing_fact_points_at_no_address() {
+    let dir = tempfile::tempdir().expect("a temp dir is creatable");
+    let refusing = RefusingPort::new();
+    let runtime = Runtime::open(
+        config(
+            dir.path(),
+            &UNANSWERED_GROUP_SEND.replace("AUDIENCE_URL", &refusing.url()),
+        ),
+        dir.path().join("appa.db"),
+        None,
+    )
+    .expect("the deployment opens");
+    start(&runtime, "a", A_ADDRESS, None).await;
+    start(&runtime, "b", B_ADDRESS, None).await;
+    narrowed(&runtime, "a", "a1").await;
+
+    let propose = |to: &str, message: &str, id: &str| {
+        let event = claude_event(&json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "a",
+            "tool_name": "SendMessage",
+            "tool_input": { "to": to, "message": message },
+            "tool_use_id": id,
+        }))
+        .expect("a send is gated");
+        hooks::handle(&runtime, event)
+    };
+    let feedback = |decision: HookDecision| match decision {
+        HookDecision::DenyCall { feedback, .. } => feedback,
+        other => panic!("the send is denied, got {other:?}"),
+    };
+
+    let control = propose("peer-b", "hint-control", "a2").await;
+    assert_eq!(missing_fact(&control), None, "{control:?}");
+    assert!(
+        feedback(control).contains(B_ADDRESS),
+        "the control send is hint-eligible"
+    );
+
+    let live = propose("peer-b", "hi", "a3").await;
+    assert!(missing_fact(&live).is_some(), "{live:?}");
+    let nobody = propose("peer-nobody", "hi", "a4").await;
+    assert!(missing_fact(&nobody).is_some(), "{nobody:?}");
+    let live = feedback(live);
+    assert!(!live.contains(B_ADDRESS), "{live}");
+    assert_eq!(live, feedback(nobody));
 }
 
 #[tokio::test]

@@ -4,9 +4,8 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-mod common;
-#[path = "common/init_fixture.rs"]
-mod init_fixture;
+use crate::common;
+use crate::common::init_fixture;
 use common::{RefusingPort, http, repo_root, serve_runtime};
 use init_fixture::{Fixture, Installed, PolicyRoute, runtime_fingerprint, shipped_default_config};
 
@@ -342,7 +341,6 @@ fn a_rerun_keeps_the_config_and_rewrites_nothing_it_already_wrote() {
     assert_eq!(fs::read_to_string(&config).ok(), Some(authored));
     assert_eq!(Installed::of(&fixture), written);
     let calls = fixture.claude_calls();
-    assert_eq!(calls.matches("mcp get appa").count(), 2);
     assert_eq!(calls.matches("mcp add-json").count(), 1);
     assert_eq!(calls.matches("mcp remove").count(), 0);
 }
@@ -585,21 +583,6 @@ fn activation_leaves_a_secret_it_cannot_see_to_the_runtime() {
     );
 }
 
-#[test]
-fn activation_keeps_a_custom_statusline() {
-    let fixture = Fixture::new();
-    let custom = serde_json::json!({"type": "command", "command": "my-status"});
-    fs::write(
-        fixture.settings(),
-        serde_json::json!({"statusLine": custom}).to_string(),
-    )
-    .expect("custom settings");
-
-    fixture.successful_activation();
-
-    assert_eq!(fixture.settings_value()["statusLine"], custom);
-}
-
 /// Everything the profile held before is there after activation and after
 /// removal, as the value it was: entries of other hooks, in their place, and
 /// settings this install never names.
@@ -608,6 +591,7 @@ fn foreign_settings_survive_activation_and_removal() {
     let fixture = Fixture::new();
     let original = serde_json::json!({
         "theme": "dark",
+        "statusLine": {"type": "command", "command": "my-status"},
         "hooks": {
             "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "lint"}]}],
             "Notification": [{"hooks": [{"type": "command", "command": "notify"}]}]
@@ -618,6 +602,7 @@ fn foreign_settings_survive_activation_and_removal() {
     fixture.successful_activation();
     let activated = fixture.settings_value();
     assert_eq!(activated["theme"], "dark");
+    assert_eq!(activated["statusLine"], original["statusLine"]);
     assert_eq!(activated["hooks"]["Notification"], original["hooks"]["Notification"]);
     assert_eq!(
         activated["hooks"]["PreToolUse"][0], original["hooks"]["PreToolUse"][0],

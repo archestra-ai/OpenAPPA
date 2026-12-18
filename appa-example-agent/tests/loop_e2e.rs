@@ -268,7 +268,10 @@ async fn an_uncarried_output_crosses_as_the_engine_s_account_of_it() {
         "an uncarried body must not reach the model. Got {} bytes",
         shown.len(),
     );
-    assert_eq!(shown, "[appa] the result was not carried; nothing was admitted");
+    assert_eq!(
+        shown,
+        "[appa] the tool ran, but its output is not shown: it is over the 65536-byte limit"
+    );
     assert_eq!(host.calls().len(), 1, "the call ran; only its body did not cross");
 }
 
@@ -277,7 +280,7 @@ version = 2
 
 [[policy.tool]]
 name = "delegate"
-parameters = { type = "object", properties = { task = { type = "string" } } }
+parameters = { type = "object", properties = { task = { type = "string" } }, required = ["task"], additionalProperties = false }
 
 # A neutral delta establishes the output's label. Without one the value
 # is unknown, and the child's return blocks on missing facts rather than
@@ -297,33 +300,132 @@ fn delegating(agent: Agent) -> Agent {
     )
 }
 
-#[tokio::test]
-async fn a_child_runs_its_own_trajectory_and_its_final_message_crosses_back() {
+/// The same child lookup follows each of the three ways to declare its return.
+async fn run_lookup(provider: &Provider) {
     let dir = tempfile::tempdir().expect("a temp dir is creatable");
-    let provider = Provider::default();
     provider
-        .calls("delegate", serde_json::json!({"task": "Look up Alice."}))
-        .declares_the_return()
-        .calls("delegate", serde_json::json!({"task": "Look up Alice."}))
         .calls("read_hr", serde_json::json!({"who": "alice"}))
         .says("Alice Chen is a Staff Engineer.")
         .says("The lookup says: Alice Chen is a Staff Engineer.");
     let host = ToolHost::default();
     host.answers("read_hr", "Alice Chen, Staff Engineer");
-
-    let agent = delegating(agent(runtime(&dir, FORKING, ""), &provider, &host, &["delegate", "read_hr"]).await);
-    let outcome = agent.run(root(), "Find out about Alice.", Default::default()).await;
-
+    let agent = delegating(agent(runtime(&dir, FORKING, ""), provider, &host, &["delegate", "read_hr"]).await);
+    let result = agent.run(root(), "Find out about Alice.", Default::default()).await;
     assert_eq!(
-        outcome,
-        Outcome::Answer("The lookup says: Alice Chen is a Staff Engineer.".to_string()),
+        result,
+        Outcome::Answer("The lookup says: Alice Chen is a Staff Engineer.".to_string())
     );
+    assert_eq!(host.calls().len(), 1, "only the lookup is dispatched to the host");
+}
+
+#[tokio::test]
+async fn an_inline_floor_opens_the_child_in_one_call_and_preserves_the_transcript() {
+    let provider = Provider::default();
+    let arguments = serde_json::json!({"task": "Look up Alice.", "return_label": {}});
+    provider.calls("delegate", arguments.clone());
+    run_lookup(&provider).await;
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 4);
+    let parameters = &requests[0]["tools"][0]["function"]["parameters"];
+    assert_eq!(parameters["required"], serde_json::json!(["task"]));
+    for field in ["return_label", "return_schema", "no_return"] {
+        assert!(parameters["properties"][field].is_object(), "{field}");
+        assert!(
+            requests[0]["tools"][1]["function"]["parameters"]["properties"]
+                .get(field)
+                .is_none()
+        );
+    }
+    assert_eq!(provider.transcript(1).last().unwrap()["content"], "Look up Alice.");
+    assert_eq!(provider.tool_result(3, "call_0"), "Alice Chen is a Staff Engineer.");
+    let parent = provider.transcript(3);
+    let original = &parent[parent.len() - 2]["tool_calls"][0]["function"]["arguments"];
+    assert_eq!(original, &arguments.to_string());
+}
+
+#[tokio::test]
+async fn an_inline_schema_can_be_corrected_and_is_enforced_on_the_childs_return() {
+    let policy = format!(
+        r#"{FORKING}
+[[policy.sanitizer]]
+name = "attest-schema"
+on = ["tool_output"]
+[policy.sanitizer.permits]
+trust = {{ from = "suspicious", to = "trusted" }}
+"#
+    );
+    for (answer, crosses) in [(r#"{"ok":true}"#, true), (r#"{"ok":"extra content"}"#, false)] {
+        let dir = tempfile::tempdir().expect("a temp dir is creatable");
+        let provider = Provider::default();
+        provider
+            .calls(
+                "delegate",
+                serde_json::json!({"task": "Check.", "return_schema": {"type":"string"}}),
+            )
+            .calls(
+                "delegate",
+                serde_json::json!({"task": "Check.", "return_schema": {
+                    "type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]
+                }}),
+            )
+            .says(answer)
+            .says("Done.");
+        let host = ToolHost::default();
+        let agent = delegating(agent(runtime(&dir, &policy, ""), &provider, &host, &["delegate"]).await);
+        assert_eq!(
+            agent.run(root(), "Check.", Default::default()).await,
+            Outcome::Answer("Done.".to_owned())
+        );
+        let refusal = provider.tool_result(1, "call_0");
+        assert!(refusal.contains("string leaf"), "{refusal}");
+        let returned = provider.tool_result(3, "call_1");
+        assert_eq!(returned == answer, crosses, "{returned}");
+        assert!(!returned.contains("extra content"), "{returned}");
+    }
+}
+
+#[tokio::test]
+async fn invalid_inline_arguments_never_open_a_child_or_weaken_the_tool_contract() {
+    let dir = tempfile::tempdir().expect("a temp dir is creatable");
+    let provider = Provider::default();
+    provider
+        .calls_raw("delegate", r#"{"task":"one","task":"two","return_label":{}}"#)
+        .calls_raw("delegate", r#"{"task":"one","no_return":false,"no_return":true}"#)
+        .calls(
+            "delegate",
+            serde_json::json!({"task":"one","return_label":{},"no_return":true}),
+        )
+        .calls(
+            "delegate",
+            serde_json::json!({"task":"one","return_label":{},"extra":true}),
+        )
+        .calls(
+            "delegate",
+            serde_json::json!({"task":"one","return_label":{"unexpected":true}}),
+        )
+        .says("Nothing ran.");
+    let host = ToolHost::default();
+    let agent = delegating(agent(runtime(&dir, FORKING, ""), &provider, &host, &["delegate"]).await);
     assert_eq!(
-        host.calls().len(),
-        1,
-        "the spawn call opens a child; it is not dispatched to the host",
+        agent.run(root(), "Delegate.", Default::default()).await,
+        Outcome::Answer("Nothing ran.".to_owned())
     );
+    for index in 0..5 {
+        assert!(!provider.tool_result(index + 1, &format!("call_{index}")).is_empty());
+    }
+    assert!(host.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_child_runs_its_own_trajectory_and_its_final_message_crosses_back() {
+    let provider = Provider::default();
+    provider
+        .calls("delegate", serde_json::json!({"task": "Look up Alice."}))
+        .declares_the_return()
+        .calls("delegate", serde_json::json!({"task": "Look up Alice."}));
+    run_lookup(&provider).await;
     let child_opening = provider.transcript(3);
+    assert_eq!(provider.requests().len(), 6);
     assert_eq!(
         child_opening.last().expect("the child gets its errand"),
         &serde_json::json!({"role": "user", "content": "Look up Alice."}),
@@ -333,6 +435,48 @@ async fn a_child_runs_its_own_trajectory_and_its_final_message_crosses_back() {
         "Alice Chen is a Staff Engineer.",
         "the parent's spawn call is answered with what crossed the return channel",
     );
+}
+
+#[tokio::test]
+async fn a_return_declared_ahead_releases_the_spawn_at_once() {
+    let provider = Provider::default();
+    provider
+        .calls("execute_remedy_plan", serde_json::json!({"label": {}}))
+        .calls("delegate", serde_json::json!({"task": "Look up Alice."}));
+    run_lookup(&provider).await;
+    let declared = provider.tool_result(1, "call_0");
+    assert_eq!(provider.requests().len(), 5);
+    assert!(
+        declared.starts_with("[appa] Declared."),
+        "the control call that quotes no offer declares: {declared}"
+    );
+    assert_eq!(
+        provider.tool_result(4, "call_1"),
+        "Alice Chen is a Staff Engineer.",
+        "the spawn meets no block and its child's return crosses",
+    );
+}
+
+#[tokio::test]
+async fn a_refused_advance_declaration_can_be_corrected_on_the_spawn() {
+    let provider = Provider::default();
+    provider
+        .calls("execute_remedy_plan", serde_json::json!({"label": {"trust": 1}}))
+        .calls(
+            "execute_remedy_plan",
+            serde_json::json!({"return_schema": {"type": "string"}}),
+        )
+        .calls(
+            "delegate",
+            serde_json::json!({"task": "Look up Alice.", "return_label": {}}),
+        );
+    run_lookup(&provider).await;
+    let malformed = provider.tool_result(1, "call_0");
+    assert!(malformed.contains("invalid type"), "{malformed}");
+    let unavailable = provider.tool_result(2, "call_1");
+    assert!(unavailable.contains("attest-schema"), "{unavailable}");
+    assert!(unavailable.contains("no_return"), "{unavailable}");
+    assert_eq!(provider.tool_result(5, "call_2"), "Alice Chen is a Staff Engineer.");
 }
 
 #[tokio::test]
@@ -376,26 +520,89 @@ async fn a_child_that_says_nothing_returns_no_value() {
 }
 
 #[tokio::test]
-async fn an_empty_string_child_return_is_not_a_void_acknowledgement() {
-    let dir = tempfile::tempdir().expect("a temp dir is creatable");
-    let provider = Provider::default();
-    provider
-        .calls("delegate", serde_json::json!({"task": "Return an empty value."}))
-        .declares_the_return()
-        .calls("delegate", serde_json::json!({"task": "Return an empty value."}))
-        .says("")
-        .says("The empty value crossed.");
-    let host = ToolHost::default();
+async fn an_empty_final_message_returns_nothing() {
+    let mut results = Vec::new();
+    for silent in [true, false] {
+        let dir = tempfile::tempdir().expect("a temp dir is creatable");
+        let provider = Provider::default();
+        let script = provider
+            .calls("delegate", serde_json::json!({"task": "Return nothing."}))
+            .declares_the_return()
+            .calls("delegate", serde_json::json!({"task": "Return nothing."}));
+        match silent {
+            true => script.says_nothing(),
+            false => script.says(""),
+        }
+        .says("Nothing crossed.");
+        let host = ToolHost::default();
 
-    let agent = delegating(agent(runtime(&dir, FORKING, ""), &provider, &host, &["delegate"]).await);
-    let outcome = agent.run(root(), "Delegate it.", Default::default()).await;
+        let agent = delegating(agent(runtime(&dir, FORKING, ""), &provider, &host, &["delegate"]).await);
+        let outcome = agent.run(root(), "Delegate it.", Default::default()).await;
 
-    assert_eq!(outcome, Outcome::Answer("The empty value crossed.".to_string()));
+        assert_eq!(outcome, Outcome::Answer("Nothing crossed.".to_string()));
+        results.push(provider.tool_result(4, "call_2"));
+    }
     assert_eq!(
-        provider.tool_result(4, "call_2"),
-        "",
-        "Some(\"\") remains a value return rather than being rewritten as a void acknowledgement",
+        results[0], results[1],
+        "an empty final message closes the spawn exactly as a silent stop does"
     );
+}
+
+#[tokio::test]
+async fn the_parent_records_the_spawn_result_it_reads() {
+    for child_says in [Some("The answer is forty-two."), Some(""), None] {
+        let dir = tempfile::tempdir().expect("a temp dir is creatable");
+        let provider = Provider::default();
+        let script = provider
+            .calls("delegate", serde_json::json!({"task": "Find the answer."}))
+            .declares_the_return()
+            .calls("delegate", serde_json::json!({"task": "Find the answer."}));
+        match child_says {
+            Some(text) => script.says(text),
+            None => script.says_nothing(),
+        }
+        .says("Done.");
+        let host = ToolHost::default();
+
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let agent =
+            delegating(agent(runtime(&dir, FORKING, ""), &provider, &host, &["delegate"]).await).with_observer(tx);
+        agent.run(root(), "Delegate it.", Default::default()).await;
+        drop(agent);
+        let records = root_records(rx).await;
+
+        let spawn = appa_example_agent::CallId("call_2".to_string());
+        assert_eq!(
+            records
+                .iter()
+                .filter_map(|record| match record {
+                    appa_example_agent::Record::Returned { call, body } if *call == spawn => Some(body.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            vec![provider.tool_result(4, "call_2")],
+            "{child_says:?}: the parent records exactly what its spawn call returned. Recorded: {records:?}",
+        );
+        assert!(
+            !records.iter().any(|record| matches!(
+                record,
+                appa_example_agent::Record::Substituted { call, .. } if *call == spawn
+            )),
+            "{child_says:?}: the spawn's close is not recorded as its output. Recorded: {records:?}",
+        );
+    }
+}
+
+async fn root_records(
+    mut rx: tokio::sync::mpsc::Receiver<appa_example_agent::Recorded>,
+) -> Vec<appa_example_agent::Record> {
+    let mut records = Vec::new();
+    while let Some(recorded) = rx.recv().await {
+        if recorded.trajectory == root() {
+            records.push(recorded.record);
+        }
+    }
+    records
 }
 
 #[tokio::test]
@@ -620,6 +827,7 @@ context_control = true
         .says("Alice Chen, SSN 4821-9930")
         .says("The child ended; I will not repeat its work.");
 
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
     let agent = delegating(
         agent(
             runtime(&dir, policy, &externals),
@@ -632,12 +840,28 @@ context_control = true
     .with_limits(Limits {
         max_inference_rounds: 10,
         ..Limits::default()
-    });
+    })
+    .with_observer(tx);
     let outcome = agent.run(root(), "Delegate the lookup.", Default::default()).await;
+    drop(agent);
+    let records = root_records(rx).await;
 
     assert_eq!(
         outcome,
         Outcome::Answer("The child ended; I will not repeat its work.".to_string())
+    );
+    assert!(
+        records
+            .iter()
+            .any(|record| matches!(record, appa_example_agent::Record::ReturnBlocked { .. })),
+        "the parent records the blocked return. Recorded: {records:?}",
+    );
+    assert!(
+        !records.iter().any(|record| matches!(
+            record,
+            appa_example_agent::Record::Returned { .. } | appa_example_agent::Record::Substituted { .. }
+        )),
+        "and no admitted return or spawn-close output. Recorded: {records:?}",
     );
     let feedback = provider.tool_result(7, "call_2");
     assert!(feedback.contains("its return value was not admitted"));
@@ -1088,7 +1312,7 @@ async fn an_observer_receives_every_record_typed() {
 }
 
 #[tokio::test]
-async fn a_call_its_annotator_cannot_classify_is_refused_and_the_run_goes_on() {
+async fn a_call_its_annotator_cannot_classify_is_denied_and_the_run_goes_on() {
     let dir = tempfile::tempdir().expect("a temp dir is creatable");
     let policy = r#"
 version = 2
@@ -1110,24 +1334,25 @@ name = "send_email"
         .answers("send_email", "sent");
     let annotator_url = format!("{}/annotator", host.clone().serve().await);
     let externals = format!("[externals.annotators.classify]\nurl = \"{annotator_url}\"\n");
-    let decisions = Decisions::recording();
-
     let provider = Provider::default();
     provider
         .calls("read_hr", serde_json::json!({"who": "nobody"}))
         .calls("send_email", serde_json::json!({"to": "alice"}))
         .says("I could not read the record, so I only sent the note.");
 
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
     let agent = agent(
         runtime(&dir, policy, &externals),
         &provider,
         &host,
         &["read_hr", "send_email"],
     )
-    .await;
+    .await
+    .with_observer(tx);
     let outcome = agent
         .run(root(), "Look up nobody and tell Alice.", Default::default())
         .await;
+    drop(agent);
 
     assert_eq!(
         outcome,
@@ -1139,19 +1364,26 @@ name = "send_email"
         vec![serde_json::json!({"tool": "send_email", "arguments": {"to": "alice"}})],
         "the unclassified call never reached the host; the next one ran",
     );
-    let reply = provider.tool_result(1, "call_0");
-    assert!(
-        reply.starts_with(
-            "[appa] this call was refused and did not run: annotator=classify error=non_success status=404"
-        ),
-        "the model reads the runtime's own refusal: {reply}",
+    let mut records = Vec::new();
+    while let Some(recorded) = rx.recv().await {
+        records.push(recorded.record);
+    }
+    let denied: Vec<&str> = records
+        .iter()
+        .filter_map(|record| match record {
+            appa_example_agent::Record::Blocked { tool, .. } => Some(tool.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        denied,
+        vec!["read_hr"],
+        "the denial is a block, never a refusal: {records:?}"
     );
     assert!(
-        decisions
-            .recorded()
+        !records
             .iter()
-            .any(|line| line.starts_with("appa: [agent-test] refused read_hr: annotator=classify")),
-        "the refusal is a decision line of its own: {:?}",
-        decisions.recorded(),
+            .any(|record| matches!(record, appa_example_agent::Record::Refused { .. })),
+        "{records:?}"
     );
 }

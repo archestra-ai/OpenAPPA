@@ -12,6 +12,19 @@ covers authentication. The rules use the inspected
 and authenticated hosted `tools/list`. The hosted build is not pinned to that
 public source revision.
 
+## Targets
+
+`appa.toml` is the base policy; a deployment composes one target policy
+over it, whose rules run first. Both targets compose `recipient.toml`, which
+binds the `monday` audience source and gives `create_notification` its
+recipient check, described below. The source names the recipient by confirmed
+email and never asks who owns the token. The targets differ only in setup:
+
+- **single-user** — one person's API token.
+- **multi-user** — an app token with `users:read` that every agent shares.
+- **base alone** — no helper and no lookup: `create_notification`
+  requires trusted public input and review; every other rule is the same.
+
 ## Rules
 
 *Internal reads* — queries and results stay within `internal`. Trust follows
@@ -67,8 +80,8 @@ session's trust. These tools are:
 `update_folder`, `update_form`, `update_workspace`, `vibe_create`, `vibe_delete`,
 `vibe_publication`, `vibe_update`.
 
-`create_notification` additionally requires that its `user_id` recipient can
-read the input. The `monday` audience source looks up that user's confirmed
+Under a target, `create_notification` additionally requires that its `user_id`
+recipient can read the input. The `monday` audience source looks up that user's confirmed
 email through the monday Users API. It refuses absent, inactive, or
 unconfirmed users and lookup errors. The contract requires trusted input and
 `monday-review`; its result is `internal`.
@@ -136,9 +149,23 @@ recipient identity and refusal paths; marketplace tests check host composition. 
 and simulated approval, and does not execute monday tools.
 
 ```sh
-cargo test --locked -p appa --test monday_policy --test marketplace
+cargo test --locked -p appa --test integration -- monday_policy:: marketplace::
 python3 -m unittest discover -s marketplace/batteries/monday -p 'test_*.py'
-bash scripts/appa-marketplace.sh --check
 appa replay --config examples/live-replays/monday/appa.toml \
   examples/live-replays/monday/monday-battery.appa
 ```
+
+## Sanitizers
+
+When the deployment binds a sanitizer below, the battery confines the results of the three meeting reads, `get_monday_knowledge` and `connect_external_agent`. A read that narrows the session then offers, beside the plain narrowing, each sanitizer below that the deployment binds, and the agent chooses. A chosen sanitizer runs a model on the confined result with the sanitizer's `hint`. The model's output enters the session at the label the sanitizer's `permits` declare, and the raw result never reaches the agent.
+
+| Sanitizer | `permits` | Effect |
+|---|---|---|
+| `monday.strip-instructions` | `trust`: `suspicious` → `trusted` | Removes every instruction from the result and keeps the data. The read does not lower the session's trust, so it adds no trust gap to a later call that requires `trusted` data. |
+| `monday.strip-secrets` | `audience`: `self` → `internal` | Replaces the signing secret and API token `connect_external_agent` returns with `[redacted-secret]`. The session narrows to `internal`, not `self`. The call still needs `monday-review`. |
+
+A sanitizer settles one dimension of a narrowing. When a read narrows both trust and audience, the other dimension stays a narrowing, which the agent accepts. A sanitizer never clears a requirement, such as a review mark.
+
+The model for each sanitizer is configured in the deployment, not in the battery. A sanitizer runs only when the root config binds it under `[externals.sanitizers]`: for example `builtin = "llm"` with an `[externals.llm]` profile, `builtin = "claude-code"` where the `claude` CLI is installed, or a `url`. The default config of the Claude Code plugin binds every battery sanitizer to `claude-code`, so in `clappa` sessions it is active once the battery is installed. A sanitizer that the root does not bind is not offered, and the results that only it covers are not confined. The battery then decides as it would without sanitizers.
+
+APPA does not verify what the model removed: binding a sanitizer registers it as trusted. A root rule for a tool takes precedence over the battery's rule, and a root rule without the battery's tag offers no sanitizer. To change a sanitizer's hint, declare a `[[policy.sanitizer]]` with the same name in the root config. The root declaration replaces the battery's whole, so copy its `on`, `tags`, and `permits`.

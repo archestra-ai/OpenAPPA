@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use appa_package::generation::{ArtifactDigest, Commit, Generation, Platform};
-use appa_package::{Battery, Namespace, PackageKind, PackageName, Role};
+use appa_package::{Battery, BatteryTarget, Namespace, PackageKind, PackageName, Role};
 use clap::Args;
 use serde::Serialize;
 
@@ -57,7 +57,7 @@ pub struct Bundle {
 )]
 pub struct Install {
     /// Host plugin to install. Omitted, the catalog is listed instead.
-    #[arg(value_parser = ["claude-code", "kagent"])]
+    #[arg(value_parser = ["claude-code", "kagent", "opencode"])]
     name: Option<String>,
     /// Kagent agent runtimes to prepare; both on first install, otherwise retained.
     #[arg(long, value_enum)]
@@ -110,7 +110,7 @@ pub struct BatteryRemove {
 )]
 pub struct PluginRemove {
     /// Host plugin whose installer-owned registration is removed.
-    #[arg(value_parser = ["claude-code", "kagent"])]
+    #[arg(value_parser = ["claude-code", "kagent", "opencode"])]
     name: String,
     /// Also stop the runtime and delete the default deployment's data and config directories.
     #[arg(long)]
@@ -119,13 +119,16 @@ pub struct PluginRemove {
     target: Target,
 }
 
-pub fn remove_plugin(args: PluginRemove) -> ExitCode {
+pub fn remove_plugin(mut args: PluginRemove) -> ExitCode {
     begin(&args.target);
     if args.purge {
         return purge_plugin(args);
     }
     let result = (|| {
         let path = plugin_path(&args.target, &args.name)?;
+        if args.name == "opencode" {
+            args.target.config = Some(path.clone());
+        }
         match Installation::inspect(&path) {
             Ok(None) => {
                 return Ok((None, serde_json::json!({"plugin":args.name,"state":"unchanged"})));
@@ -198,6 +201,58 @@ fn purge_plugin(args: PluginRemove) -> ExitCode {
     finish(&args.target, "plugin.purge".into(), result)
 }
 
+/// Opens the installation, finishes an interrupted switch, and validates the
+/// config, all under the installation lock: a switch interrupted after its
+/// config was written can leave an include that only its recovery stocks,
+/// and another install can leave one at any moment before the lock is held.
+/// Only a first setup, with no installation state yet, also validates before
+/// the lock, so an invalid config creates no state.
+fn open_recovered(path: &Path, validate: impl Fn() -> Result<(), InstallError>) -> Result<Installation, InstallError> {
+    if !Installation::state_directory(path)?.exists() {
+        validate()?;
+    }
+    let installation = Installation::open(path)?;
+    installation.recover_config()?;
+    validate()?;
+    Ok(installation)
+}
+
+/// The config a battery change starts from loads. One that includes a
+/// battery the store does not hold as one cannot be changed by a battery
+/// command, which loads it first, so the refusal says how to get past it:
+/// dropping the include by hand is the removal itself when `removing` names
+/// that battery, and otherwise is followed by installing it again, so its
+/// policy comes back.
+fn load_for_battery_change(path: &Path, removing: Option<&PackageName>) -> Result<(), InstallError> {
+    let error = match crate::config::Config::load_local(path, &[]) {
+        Ok(_) => return Ok(()),
+        Err(error) => error,
+    };
+    let missing = match &error {
+        crate::config::ConfigError::Unreadable { path: file, source }
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            let root = std::path::absolute(path)
+                .ok()
+                .and_then(|absolute| std::fs::canonicalize(absolute.parent()?).ok());
+            root.and_then(|root| Path::new(file).strip_prefix(root).ok().map(Path::to_path_buf))
+                .and_then(|relative| crate::batteries::name_from_include(&relative))
+        }
+        _ => None,
+    };
+    let Some(name) = missing else {
+        return Err(invalid(error));
+    };
+    let next = match removing.is_some_and(|removed| removed.as_str() == name) {
+        true => "which drops its policy, then rerun to finish removing it".to_owned(),
+        false => format!("run `appa battery install {name}` to install it again with its policy, then rerun"),
+    };
+    Err(InstallError::Invalid(format!(
+        "{error}: the store holds no battery {name} as a real directory with a real appa.toml; \
+         remove batteries/{name}/appa.toml from `include` by hand, {next}"
+    )))
+}
+
 fn package_name(value: &str) -> Result<PackageName, String> {
     PackageName::parse(value).map_err(|error| error.to_string())
 }
@@ -215,6 +270,7 @@ pub fn install_battery(mut args: BatteryInstall) -> ExitCode {
     let mut seen = std::collections::BTreeSet::new();
     args.names.retain(|name| seen.insert(name.clone()));
     let result = (|| {
+        let battery_target = crate::config::battery_target()?;
         if !args.server.is_empty() && args.names.len() != 1 {
             return Err(InstallError::Invalid(
                 "--server binds one battery's namespace; install that battery on its own".into(),
@@ -231,9 +287,7 @@ pub fn install_battery(mut args: BatteryInstall) -> ExitCode {
                 path.display()
             )));
         }
-        crate::config::Config::load_local(&path, &[]).map_err(invalid)?;
-        let installation = Installation::open(&path)?;
-        installation.recover_config()?;
+        let installation = open_recovered(&path, || load_for_battery_change(&path, None))?;
         let before = super::required_bytes(installation.config_path())?;
         let current = installation.selection()?.ok_or_else(|| {
             InstallError::Invalid(format!(
@@ -266,10 +320,11 @@ pub fn install_battery(mut args: BatteryInstall) -> ExitCode {
             None => (current, String::from_utf8(before.clone()).map_err(invalid)?),
         };
         selection.set_generation(acquired.generation().clone());
+        let order = plugin_battery_order(acquired.marketplace(), &catalog, &selection)?;
         let mut text = text;
         for name in &args.names {
             selection.select(PackageKind::Battery, name);
-            text = edit::add_include(&text, &includes::battery_include(name))?;
+            text = includes::add_battery(&text, name, &order)?;
         }
         if let [server] = args.server.as_slice()
             && batteries[0].namespaces.len() == 1
@@ -282,7 +337,10 @@ pub fn install_battery(mut args: BatteryInstall) -> ExitCode {
         if !args.server.is_empty() {
             let battery = &batteries[0];
             if battery.namespaces.len() != 1 {
-                return Err(InstallError::Invalid("this battery has multiple namespaces; configure server_aliases explicitly in the deployment config".into()));
+                return Err(InstallError::Invalid(
+                    "this battery has multiple namespaces; configure aliases.mcp explicitly in the deployment config"
+                        .into(),
+                ));
             }
             text = edit::bind_servers(&text, battery.namespaces[0].as_str(), &args.server)?;
         }
@@ -290,10 +348,33 @@ pub fn install_battery(mut args: BatteryInstall) -> ExitCode {
         installation.commit_installation(Some(&before), text.as_bytes(), &selection)?;
         let prepared = prepared_directory(&installation)?;
         let mut result = battery_result(&args.names, "installed", prepared);
-        result["setup"] = setup_notices(args.names.iter().zip(&batteries), credential_is_set);
+        result["setup"] = setup_notices(args.names.iter().zip(&batteries), battery_target, credential_is_set);
         Ok((Some(Version::of(selection.generation())), result))
     })();
     finish(&args.target, "battery.install".into(), result)
+}
+
+/// The batteries the selected plugins require, in their manifests' order: the order a
+/// battery's include takes among the others they list.
+fn plugin_battery_order(
+    marketplace: &Path,
+    catalog: &appa_package::Marketplace,
+    selection: &Selection,
+) -> Result<Vec<PackageName>, InstallError> {
+    let mut order = Vec::new();
+    for entry in catalog
+        .packages
+        .iter()
+        .filter(|entry| entry.kind == PackageKind::Plugin && selection.plugins.contains(entry.name.as_str()))
+    {
+        let manifest =
+            appa_package::Package::read(&marketplace.join(entry.path.as_str()).join(appa_package::MANIFEST_FILE))
+                .map_err(invalid)?;
+        if let Role::Plugin(plugin) = manifest.role {
+            order.extend(plugin.batteries().iter().cloned());
+        }
+    }
+    Ok(order)
 }
 
 /// Whether a credential variable holds a value in this command's environment;
@@ -337,22 +418,30 @@ const START_OVER_COMMANDS: [&str; 2] = [
 /// refusal. Batteries with nothing to say are absent.
 fn setup_notices<'a>(
     batteries: impl IntoIterator<Item = (&'a PackageName, &'a Battery)>,
+    target: BatteryTarget,
     is_set: impl Fn(&str) -> bool,
 ) -> serde_json::Value {
     let notices: Vec<serde_json::Value> = batteries
         .into_iter()
-        .filter(|(_, battery)| !battery.credentials.is_empty() || !battery.setup.is_empty())
         .map(|(name, battery)| {
-            let credentials: Vec<serde_json::Value> = battery
-                .credentials
-                .iter()
+            (
+                name,
+                battery,
+                battery.credentials_for(target),
+                battery.setup_steps(target),
+            )
+        })
+        .filter(|(_, _, credentials, setup)| !credentials.is_empty() || !setup.is_empty())
+        .map(|(name, battery, credentials, setup)| {
+            let credentials: Vec<serde_json::Value> = credentials
+                .into_iter()
                 .map(|variable| serde_json::json!({"variable": variable, "set": is_set(variable)}))
                 .collect();
             serde_json::json!({
                 "battery": name.as_str(),
                 "credentials": credentials,
                 "benefit": battery.benefit,
-                "setup": battery.setup,
+                "setup": setup,
             })
         })
         .collect();
@@ -399,9 +488,7 @@ fn render_setup(output: &mut impl Write, style: Style, result: &serde_json::Valu
 pub fn remove_battery(args: BatteryRemove) -> ExitCode {
     let result = (|| {
         let path = args.target.path();
-        crate::config::Config::load_local(&path, &[]).map_err(invalid)?;
-        let installation = Installation::open(&path)?;
-        installation.recover_config()?;
+        let installation = open_recovered(&path, || load_for_battery_change(&path, Some(&args.name)))?;
         let before = super::required_bytes(installation.config_path())?;
         let mut selection = installation
             .selection()?
@@ -620,12 +707,13 @@ fn archive_digest(value: &str) -> Result<ArtifactDigest, String> {
     ArtifactDigest::parse(&format!("sha256:{value}")).map_err(|error| error.to_string())
 }
 
-pub fn install(args: Install) -> ExitCode {
+pub fn install(mut args: Install) -> ExitCode {
     let Some(name) = args.name.clone() else {
         return orient(PackageKind::Plugin, &args.target);
     };
     begin(&args.target);
     let result = (|| {
+        let battery_target = crate::config::battery_target()?;
         if args.runtime.is_some() && name != "kagent" {
             return Err(InstallError::Invalid("--runtime applies only to kagent".into()));
         }
@@ -635,11 +723,13 @@ pub fn install(args: Install) -> ExitCode {
             ));
         }
         let path = plugin_path(&args.target, &name)?;
-        if path.exists() {
-            crate::config::Config::load_local(&path, &[]).map_err(invalid)?;
+        if name == "opencode" {
+            args.target.config = Some(path.clone());
         }
-        let installation = Installation::open(&path)?;
-        installation.recover_config()?;
+        let installation = open_recovered(&path, || match path.exists() {
+            true => crate::config::Config::load_local(&path, &[]).map(drop).map_err(invalid),
+            false => Ok(()),
+        })?;
         let before = super::optional_bytes(installation.config_path())?;
         // Asked before the slow acquisition, so the person is not kept waiting to
         // answer, and before any state changes, so a closed terminal changes nothing.
@@ -651,17 +741,18 @@ pub fn install(args: Install) -> ExitCode {
         let current = installation.selection()?;
         let platform = Platform::current()
             .ok_or_else(|| InstallError::Invalid("this platform has no published runtime binary".into()))?;
-        let claude = name == "claude-code"
-            || current
-                .as_ref()
-                .is_some_and(|selection| selection.plugins.contains("claude-code"));
+        let native = name == "claude-code"
+            || name == "opencode"
+            || current.as_ref().is_some_and(|selection| {
+                selection.plugins.contains("claude-code") || selection.plugins.contains("opencode")
+            });
         let kagent = name == "kagent"
             || current
                 .as_ref()
                 .is_some_and(|selection| selection.plugins.contains("kagent"));
-        let requirements = match (claude, kagent) {
+        let requirements = match (native, kagent) {
             (true, true) => Requirements::Both(platform),
-            (true, false) => Requirements::Claude(platform),
+            (true, false) => Requirements::Native(platform),
             (false, true) => Requirements::Kagent,
             (false, false) => unreachable!("parser requires a supported plugin"),
         };
@@ -669,8 +760,10 @@ pub fn install(args: Install) -> ExitCode {
         installation.retain(&acquired)?;
         let package = PackageName::parse(&name).map_err(invalid)?;
         // A bundle restores its own selection and a reinstall keeps the
-        // person's battery choices; only the plugin's first install brings the
-        // batteries its manifest requires and those whose program is on PATH.
+        // person's battery choices; only the plugin's first install, or one that
+        // writes the default policy afresh, brings the batteries its manifest
+        // requires and those whose program is on PATH.
+        let fresh_config = before.is_none();
         let mut included = Vec::new();
         let catalog = read_catalog(acquired.marketplace())?;
         let entry = catalog
@@ -694,7 +787,7 @@ pub fn install(args: Install) -> ExitCode {
             let first_install = !current
                 .as_ref()
                 .is_some_and(|selection| selection.plugins.contains(&name));
-            if first_install {
+            if first_install || fresh_config {
                 included = plugin.batteries().to_vec();
                 let available = discover::batteries(acquired.marketplace(), &catalog, plugin.host())?;
                 let search = std::env::var_os("PATH").unwrap_or_default();
@@ -736,10 +829,12 @@ pub fn install(args: Install) -> ExitCode {
         }
         selection.set_generation(acquired.generation().clone());
         let mut text = text;
-        included.retain(|battery| !selection.batteries.contains(battery.as_str()));
+        if !fresh_config {
+            included.retain(|battery| !selection.batteries.contains(battery.as_str()));
+        }
         for battery in &included {
             selection.select(PackageKind::Battery, battery);
-            text = edit::add_include(&text, &includes::battery_include(battery))?;
+            text = includes::add_battery(&text, battery, plugin.batteries())?;
         }
         step(Mark::Doing, "verifying artifacts and preparing selected plugins");
         installation.commit_installation(before.as_deref(), text.as_bytes(), &selection)?;
@@ -778,6 +873,7 @@ pub fn install(args: Install) -> ExitCode {
             &included_now,
             &bindings,
             args.target.config.as_deref(),
+            battery_target,
         );
         let mut result = if name == "kagent" {
             let installed = installation
@@ -808,8 +904,9 @@ fn coverage_result(
     servers: &std::collections::BTreeSet<Namespace>,
     available: &[(PackageName, Battery)],
     included: &std::collections::BTreeSet<String>,
-    bindings: &crate::config::ServerBindings,
+    bindings: &crate::config::aliases::NamespaceBindings,
     config: Option<&Path>,
+    target: BatteryTarget,
 ) -> serde_json::Value {
     let coverage = discover::coverage(servers, available, included, bindings);
     // A suggested battery's setup is named beside the command that includes
@@ -824,6 +921,7 @@ fn coverage_result(
                 .find(|(name, _)| name == suggested)
                 .map(|(name, battery)| (name, battery))
         }),
+        target,
         credential_is_set,
     );
     let suggestions: Vec<serde_json::Value> = coverage
@@ -869,7 +967,14 @@ pub(crate) fn render_server_coverage(
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         .unwrap_or_default();
     let (included, bindings) = includes::batteries(&text)?;
-    let result = coverage_result(servers, &available, &included, &bindings, Some(config));
+    let result = coverage_result(
+        servers,
+        &available,
+        &included,
+        &bindings,
+        Some(config),
+        crate::config::battery_target()?,
+    );
     render_coverage(output, style, &result).map_err(|error| super::io("write", Path::new("stdout"), error))
 }
 
@@ -881,13 +986,30 @@ pub(crate) fn render_server_coverage(
 /// rather than one sentence quoting both. Terminal output is not markdown, so
 /// neither is wrapped in backticks.
 fn guide_next(style: Style) -> String {
+    let sandbox = sandbox_note(style, "SafeBash");
     format!(
-        "\n{}\n{}\n\n{}\n{}",
+        "\n{}\n{}\n\n{}\n{}{sandbox}",
         crate::style::lead("Next, start a protected session:"),
         style.commands(&["clappa".to_owned()]),
         crate::style::lead("Then, inside it, check your MCP servers and tune the defaults:"),
         style.commands(&["/appa-guide".to_owned()]),
     )
+}
+
+/// The sandbox runtime `srt` that `tool` runs commands in, made ready now: a line saying it
+/// was installed or what is still missing, or nothing when it was already ready.
+fn sandbox_note(style: Style, tool: &str) -> String {
+    match appa_file_tracker::prepare_sandbox() {
+        Ok(None) => String::new(),
+        Ok(Some(installed)) => format!(
+            "\n\n{}",
+            style.detail(&format!(
+                "Installed Anthropic's sandbox runtime for {tool} at {}",
+                installed.display()
+            ))
+        ),
+        Err(missing) => format!("\n\n{}", style.detail(&missing)),
+    }
 }
 
 /// A release build carries the tag whose generation the marketplace can fetch.
@@ -896,6 +1018,9 @@ pub(crate) fn is_published_build() -> bool {
 }
 
 fn plugin_path(target: &Target, plugin: &str) -> Result<PathBuf, InstallError> {
+    if plugin == "opencode" && target.config.is_none() {
+        return super::opencode::config_path();
+    }
     if plugin == "kagent" && target.config.is_none() {
         return Err(InstallError::Invalid(
             "kagent requires --config <deployment/appa.toml> (or APPA_CONFIG); no cluster is selected automatically"
@@ -1004,26 +1129,33 @@ fn listing(kind: PackageKind, target: &Target) -> Result<(Option<Version>, serde
     let stage =
         tempfile::tempdir().map_err(|error| super::io("stage catalog", Path::new("temporary directory"), error))?;
     let mut fetched = None;
-    let (source, version, marketplace) = match &selection {
-        Some(selection) => (
-            "retained",
-            Some(Version::of(selection.generation())),
-            Installation::retained_marketplace(&path, selection)?,
-        ),
+    let (source, version, marketplace, catalog) = match &selection {
+        Some(selection) => {
+            let marketplace = Installation::retained_marketplace(&path, selection)?;
+            let catalog = read_catalog(&marketplace)?;
+            (
+                "retained",
+                Some(Version::of(selection.generation())),
+                marketplace,
+                catalog,
+            )
+        }
         None if is_published_build() => {
             let acquired = fetched.insert(Acquired::fetch(None, Requirements::Packages)?);
+            let marketplace = acquired.marketplace().to_path_buf();
+            let catalog = read_catalog(&marketplace)?;
             (
                 "published",
                 Some(Version::of(acquired.generation())),
-                acquired.marketplace().to_path_buf(),
+                marketplace,
+                catalog,
             )
         }
         None => match Acquired::build_catalog(stage.path())? {
-            (Some(commit), marketplace) => ("build", Some(Version::build(&commit)), marketplace),
-            (None, marketplace) => ("checkout", None, marketplace),
+            (Some(commit), marketplace, catalog) => ("build", Some(Version::build(&commit)), marketplace, catalog),
+            (None, marketplace, catalog) => ("checkout", None, marketplace, catalog),
         },
     };
-    let catalog = read_catalog(&marketplace)?;
     let packages = catalog
         .packages
         .iter()
@@ -1040,7 +1172,7 @@ fn listing(kind: PackageKind, target: &Target) -> Result<(Option<Version>, serde
                 PackageKind::Battery => serde_json::json!({
                     "name": entry.name.as_str(),
                     "included": included.contains(entry.name.as_str()),
-                    "stored": store.join(entry.name.as_str()).join("appa.toml").is_file(),
+                    "stored": crate::batteries::battery_in(&store, entry.name.as_str()).is_some(),
                     "description": package.description,
                 }),
             })
@@ -1414,7 +1546,15 @@ fn finish(
             // The mark, then what to do next: the install is done being
             // reported, so this is the one moment it is not in the way.
             .and_then(|()| writeln!(output, "\n{}", crate::mascot::happy(style)))
-            .and_then(|()| writeln!(output, "{}\n", guide_next(style)))
+            .and_then(|()| match plugin {
+                "opencode" => writeln!(
+                    output,
+                    "Run `appa opencode setup --config {}` from the project to configure, then start a fresh OpenCode session.{}\n",
+                    shell_word(&receipt.deployment.display().to_string()),
+                    sandbox_note(style, "appa_safebash"),
+                ),
+                _ => writeln!(output, "{}\n", guide_next(style)),
+            })
         }
     } else if let Some(batteries) = receipt.result.as_ref().and_then(|result| result.get("batteries")) {
         (|| {
@@ -1530,7 +1670,8 @@ mod tests {
     #[test]
     fn setup_notices_name_each_credential_the_benefit_and_the_steps() {
         let battery = |credentials: &[&str], benefit: Option<&str>, setup: &[&str]| Battery {
-            policy: appa_package::RelativePath::parse("appa.toml").unwrap(),
+            base: appa_package::RelativePath::parse("appa.toml").unwrap(),
+            targets: appa_package::Targets::Base(appa_package::BatteryTarget::ALL.to_vec()),
             hosts: vec![appa_package::Host::ClaudeCode],
             namespaces: vec![],
             helpers: vec![],
@@ -1557,9 +1698,11 @@ mod tests {
             (&notion, battery(&[], Some("Rules for every Notion tool."), &[])),
         ];
 
-        let setup = setup_notices(batteries.iter().map(|(name, battery)| (*name, battery)), |variable| {
-            variable == "APPA_PROVIDER_LINEAR_TOKEN"
-        });
+        let setup = setup_notices(
+            batteries.iter().map(|(name, battery)| (*name, battery)),
+            BatteryTarget::SingleUser,
+            |variable| variable == "APPA_PROVIDER_LINEAR_TOKEN",
+        );
         assert_eq!(
             setup[0]["setup"],
             serde_json::json!(["Run `gh auth login`.", "Or set a token."])
@@ -1577,6 +1720,39 @@ mod tests {
         assert!(rendered.contains("linear reads APPA_PROVIDER_LINEAR_TOKEN (set in this shell)."));
         assert!(!rendered.contains("otion"));
         assert_eq!(rendered.lines().filter(|line| line.contains("reads")).count(), 2);
+    }
+
+    /// A deployment's notice names its own target's steps.
+    #[test]
+    fn setup_notices_follow_the_deployment_target() {
+        let target_policy = |setup: Option<&str>| appa_package::TargetPolicy {
+            policy: appa_package::RelativePath::parse("target.toml").unwrap(),
+            audiences: vec![],
+            credentials: vec![],
+            readiness: None,
+            setup: setup.map(|step| vec![step.to_owned()]),
+        };
+        let battery = Battery {
+            base: appa_package::RelativePath::parse("appa.toml").unwrap(),
+            targets: appa_package::Targets::Split(appa_package::TargetPolicies {
+                single_user: target_policy(None),
+                multi_user: target_policy(Some("Install the App.")),
+            }),
+            hosts: vec![appa_package::Host::ClaudeCode],
+            namespaces: vec![],
+            helpers: vec![],
+            audiences: vec![],
+            credentials: vec![],
+            benefit: None,
+            setup: vec!["Make a token.".to_owned()],
+            readiness: None,
+            detect: vec![],
+        };
+        let github = PackageName::parse("github").unwrap();
+        let steps = |target| setup_notices([(&github, &battery)], target, |_| false)[0]["setup"].clone();
+
+        assert_eq!(steps(BatteryTarget::MultiUser), serde_json::json!(["Install the App."]));
+        assert_eq!(steps(BatteryTarget::SingleUser), serde_json::json!(["Make a token."]));
     }
 
     /// Every battery without a binding goes in one command, so the person

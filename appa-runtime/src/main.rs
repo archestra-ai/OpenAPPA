@@ -22,7 +22,7 @@ use clap::Parser;
 use sha2::{Digest, Sha256};
 
 use crate::api::{Reloaded, Runtime};
-use crate::config::{Config, InitialFileAudience};
+use crate::config::Config;
 use crate::{hooks, mcp};
 
 #[derive(Parser)]
@@ -36,10 +36,6 @@ struct Args {
 
     #[arg(long, env = "APPA_DB", default_value = "appa.db")]
     db: PathBuf,
-
-    /// Host-installed agentsh backend directory for isolated declared-input processing.
-    #[arg(long, env = "APPA_FILE_PROCESS_BACKEND")]
-    file_process_backend: Option<PathBuf>,
 
     #[arg(long, env = "APPA_MODULES_DIR")]
     modules_dir: Option<PathBuf>,
@@ -100,16 +96,36 @@ enum RuntimeCommand {
         target: crate::runtime_url::RuntimeUrl,
     },
     /// Ask the policy's Annotators about the calls on standard input, without a session.
-    #[command(hide = true)]
+    ///
+    /// Standard input is JSON lines, one call each: `id`, `tool`, `arguments`, and an
+    /// optional `cwd`. Standard output is one JSON line per answer, with its `outcome`.
+    /// No tool runs. See https://openappa.com/contracts#test-an-annotator.
     Annotate {
         /// How many times each call is asked.
-        #[arg(long, default_value_t = 1)]
-        repeat: u32,
+        #[arg(long, default_value = "1")]
+        repeat: std::num::NonZeroU32,
 
         /// How many calls are in flight at once.
-        #[arg(long, default_value_t = 4)]
-        concurrency: usize,
+        #[arg(long, default_value = "4")]
+        concurrency: std::num::NonZeroUsize,
     },
+    /// Ask the policy's sanitizers about the values on standard input, without a session.
+    #[command(hide = true)]
+    Sanitize {
+        /// How many times each value is asked.
+        #[arg(long, default_value = "1")]
+        repeat: std::num::NonZeroU32,
+
+        /// How many values are in flight at once.
+        #[arg(long, default_value = "4")]
+        concurrency: std::num::NonZeroUsize,
+    },
+}
+
+/// A command that asks one kind of the policy's externals about listed inputs, without a session.
+enum Offline {
+    Annotate,
+    Sanitize,
 }
 
 /// `appa runtime ensure`: the start every protected SessionStart performs, run
@@ -225,6 +241,8 @@ struct AppState {
     adapter: appa_runtime_api::Adapter,
     config: PathBuf,
     battery_dirs: Vec<PathBuf>,
+    target: appa_package::BatteryTarget,
+    principal_source: appa_runtime_api::PrincipalSource,
     battery_state: Arc<RwLock<mcp::BatteryState>>,
     reload_gate: Arc<tokio::sync::Mutex<()>>,
     executable: Option<ExecutableAtStart>,
@@ -234,17 +252,9 @@ async fn hook(
     State(state): State<AppState>,
     body: axum::body::Bytes,
 ) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
-    let (status, body) = hooks::answer(&state.runtime, &state.adapter, &body).await;
+    let (status, body) = hooks::answer(&state.runtime, &state.adapter, state.principal_source, &body).await;
     let status = axum::http::StatusCode::from_u16(status).expect("hook answers carry valid status codes");
     (status, axum::Json(body))
-}
-
-async fn file_tools(State(state): State<AppState>) -> Result<axum::Json<crate::api::files::Deployment>, StatusCode> {
-    state
-        .runtime
-        .file_deployment(state.config)
-        .map(axum::Json)
-        .ok_or(StatusCode::NOT_FOUND)
 }
 
 async fn validate_tools(
@@ -306,12 +316,13 @@ async fn batteries(State(state): State<AppState>) -> axum::Json<crate::batteries
     axum::Json(catalog)
 }
 
-/// What `appa ui` reads while this runtime serves: its configuration, the batteries it
-/// includes, and which tokens and programs this process itself can reach. Loopback
-/// management only.
+/// What `appa ui` reads while this runtime serves: its configuration and deployment
+/// target, the batteries it includes, and which tokens and programs this process itself
+/// can reach. Loopback management only.
 async fn prerequisites(State(state): State<AppState>) -> axum::Json<serde_json::Value> {
     axum::Json(serde_json::json!({
         "config": state.config,
+        "target": state.target.as_str(),
         "included": state.runtime.included_batteries(),
         "prerequisites": crate::ui::runtime_prerequisites(&state.config, &state.battery_dirs).unwrap_or_default(),
     }))
@@ -358,7 +369,10 @@ async fn reload(State(state): State<AppState>) -> Result<axum::Json<Reloaded>, (
     // The matcher holds this lock while reading policy metadata. Keep it
     // across the synchronous policy swap so no response can describe the
     // old policy after the new one starts serving.
-    let reloaded = state.runtime.install(prepared);
+    let reloaded = state
+        .runtime
+        .install(prepared)
+        .map_err(|refusal| refused(refusal.to_string()))?;
     *published = battery_state;
     Ok(axum::Json(reloaded))
 }
@@ -425,6 +439,7 @@ async fn report(
         // per-caller boundary: a recent trajectory may belong to another session on this
         // machine, and loopback is the only thing between them.
         selection: crate::yell::Selection::Recent(body.trajectory.map(crate::api::TrajectoryId)),
+        subject: None,
         harness: crate::yell::report::Harness::served(state.adapter.name),
         hostname: None,
     };
@@ -443,10 +458,11 @@ where
     T: Into<OsString> + Clone,
 {
     let args = Args::parse_from(args);
-    let annotating = match args.command {
+    let offline = match args.command {
         Some(RuntimeCommand::Ensure { target, data_dir }) => return ensure(&target, args.config, data_dir),
         Some(RuntimeCommand::Stop { target }) => return stop(&target),
-        Some(RuntimeCommand::Annotate { repeat, concurrency }) => Some((repeat, concurrency)),
+        Some(RuntimeCommand::Annotate { repeat, concurrency }) => Some((Offline::Annotate, repeat, concurrency)),
+        Some(RuntimeCommand::Sanitize { repeat, concurrency }) => Some((Offline::Sanitize, repeat, concurrency)),
         None => None,
     };
     let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
@@ -456,8 +472,8 @@ where
             return ExitCode::FAILURE;
         }
     };
-    match annotating {
-        Some((repeat, concurrency)) => runtime.block_on(annotate(args, repeat, concurrency)),
+    match offline {
+        Some((command, repeat, concurrency)) => runtime.block_on(ask_offline(command, args, repeat, concurrency)),
         None => runtime.block_on(serve(args)),
     }
 }
@@ -472,15 +488,29 @@ fn load_config(config_path: &Path, batteries_dir: &[PathBuf]) -> Result<(Config,
     Ok((config, battery_dirs))
 }
 
-/// `appa runtime annotate`: see [`crate::annotate`].
-async fn annotate(args: Args, repeat: u32, concurrency: usize) -> ExitCode {
+/// `appa runtime annotate` and `appa runtime sanitize`: see [`crate::annotate`] and
+/// [`crate::sanitize`].
+async fn ask_offline(
+    command: Offline,
+    args: Args,
+    repeat: std::num::NonZeroU32,
+    concurrency: std::num::NonZeroUsize,
+) -> ExitCode {
     let config_path = args.config.unwrap_or_else(|| PathBuf::from("appa.toml"));
-    match load_config(&config_path, &args.batteries_dir) {
-        Ok((config, _)) => crate::annotate::run(config, args.modules_dir, repeat, concurrency).await,
+    let config = match load_config(&config_path, &args.batteries_dir) {
+        Ok((config, _)) => config,
         Err(error) => {
-            eprintln!("appa runtime annotate: {error}");
-            ExitCode::FAILURE
+            let name = match command {
+                Offline::Annotate => "annotate",
+                Offline::Sanitize => "sanitize",
+            };
+            eprintln!("appa runtime {name}: {error}");
+            return ExitCode::FAILURE;
         }
+    };
+    match command {
+        Offline::Annotate => crate::annotate::run(config, args.modules_dir, repeat, concurrency).await,
+        Offline::Sanitize => crate::sanitize::run(config, args.modules_dir, repeat, concurrency).await,
     }
 }
 
@@ -505,7 +535,20 @@ async fn serve_inner(args: Args, telemetry_enabled: bool) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let file_tracking = config.file_tracking.clone();
+    let target = match crate::config::battery_target() {
+        Ok(target) => target,
+        Err(error) => {
+            eprintln!("appa runtime: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let principal_source = match crate::config::principal_source() {
+        Ok(source) => source,
+        Err(error) => {
+            eprintln!("appa runtime: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     // A served deployment answers one host, and the adapter is that host: it identifies the
     // canonical identity the policy must name, its inverse spells a recorded name back for
     // the model, and its rule settles which contracts release a spawn.
@@ -522,45 +565,6 @@ async fn serve_inner(args: Args, telemetry_enabled: bool) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let runtime = if let Some(file_tracking) = file_tracking {
-        let configure = || -> Result<Runtime, String> {
-            use appa_engine::label::{ChainAudience, Clause, DeclaredAudience};
-            let audience = match file_tracking.initial_audience {
-                InitialFileAudience::Public => DeclaredAudience::Public,
-                InitialFileAudience::Internal => {
-                    DeclaredAudience::Union(Clause::new([ChainAudience::Internal], [], []).map_err(|e| e.to_string())?)
-                }
-                InitialFileAudience::Self_ => {
-                    DeclaredAudience::Union(Clause::new([ChainAudience::Self_], [], []).map_err(|e| e.to_string())?)
-                }
-            };
-            let initial = runtime
-                .file_initial_label(&file_tracking.initial_trust, audience)
-                .map_err(|error| error.to_string())?;
-            let runtime = runtime
-                .with_file_tracking(initial, config_path.clone())
-                .map_err(|error| error.to_string())?;
-            match args.file_process_backend {
-                Some(backend) => runtime
-                    .with_file_process_backend(backend)
-                    .map_err(|error| error.to_string()),
-                None => Ok(runtime),
-            }
-        };
-        match configure() {
-            Ok(runtime) => runtime,
-            Err(error) => {
-                eprintln!("appa runtime: {error}");
-                return ExitCode::FAILURE;
-            }
-        }
-    } else {
-        if args.file_process_backend.is_some() {
-            eprintln!("appa runtime: --file-process-backend requires [file_tracking] in the configuration");
-            return ExitCode::FAILURE;
-        }
-        runtime
-    };
     let runtime = Arc::new(runtime);
     // Every audience source the policy references answers once before the runtime serves:
     // a source that is down or reports a malformed reader stops the start here.
@@ -575,13 +579,14 @@ async fn serve_inner(args: Args, telemetry_enabled: bool) -> ExitCode {
         config: config_path,
         battery_state: Arc::clone(&battery_state),
         battery_dirs,
+        target,
+        principal_source,
         reload_gate: Arc::new(tokio::sync::Mutex::new(())),
         executable: ExecutableAtStart::of_this_process(),
     };
     let management = axum::Router::new()
         .route("/binary-fingerprint", get(binary_fingerprint))
         .route("/policy-key", get(policy_key))
-        .route("/file-tools", get(file_tools))
         .route("/status", get(status))
         .route("/report", post(report))
         .route("/reload", post(reload))

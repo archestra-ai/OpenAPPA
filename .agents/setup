@@ -9,14 +9,19 @@ else
 fi
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-profile_marker="# OpenAPPA mise environment"
+# amp-headless reads the login profile before it changes into the repository,
+# so a PWD-guarded `mise activate` never fires for agent shells. Shims resolve
+# the versions pinned in mise.toml from whatever directory the tool runs in.
+legacy_profile_marker="# OpenAPPA mise environment"
+if grep -Fqx "$legacy_profile_marker" "$HOME/.bash_profile" 2>/dev/null; then
+  sed -i "/^$legacy_profile_marker\$/,/^fi\$/d" "$HOME/.bash_profile"
+fi
+profile_marker="# OpenAPPA mise shims"
 if ! grep -Fqx "$profile_marker" "$HOME/.bash_profile" 2>/dev/null; then
   cat >> "$HOME/.bash_profile" <<EOF
 
 $profile_marker
-if [[ "\${PWD}" == "$repo_root" || "\${PWD}" == "$repo_root"/* ]]; then
-  eval "\$("$mise_bin" activate bash)"
-fi
+eval "\$("$mise_bin" activate bash --shims)"
 EOF
 fi
 
@@ -29,6 +34,24 @@ $gcp_profile_marker
 export GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES=1
 export GOOGLE_APPLICATION_CREDENTIALS="$gcp_credentials"
 export CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE="$gcp_credentials"
+EOF
+fi
+
+# Every orb size has the same 60 GB disk, and debug info is about a gigabyte
+# of `target/` per feature set. CI drops it the same way. The test profile
+# inherits the dev setting, so `cargo build` and `cargo test` still share their
+# dependencies. A panic message keeps its file and line; only backtraces lose
+# theirs.
+legacy_cargo_profile_marker="# OpenAPPA cargo disk budget"
+if grep -Fqx "$legacy_cargo_profile_marker" "$HOME/.bash_profile" 2>/dev/null; then
+  sed -i "/^$legacy_cargo_profile_marker\$/,+1d" "$HOME/.bash_profile"
+fi
+cargo_profile_marker="# OpenAPPA cargo debug info"
+if ! grep -Fqx "$cargo_profile_marker" "$HOME/.bash_profile" 2>/dev/null; then
+  cat >> "$HOME/.bash_profile" <<EOF
+
+$cargo_profile_marker
+export CARGO_PROFILE_DEV_DEBUG=0
 EOF
 fi
 

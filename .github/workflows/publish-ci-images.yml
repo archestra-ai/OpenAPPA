@@ -1,8 +1,7 @@
 name: Publish CI images
 
-# Rolling tags for appa-public. These are not releases. A new digest is
-# attached to sha-/main/latest on each image-changing push; GAR
-# deletes those prefixes after 30 days and keeps the last ten versions.
+# Rolling tags in ghcr.io/archestra-ai/ci staging. These are not releases. A
+# new digest is attached to sha-/main/latest on each image-changing push.
 
 on:
   push:
@@ -30,14 +29,14 @@ jobs:
       images: ${{ steps.filter.outputs.images }}
     steps:
       - name: Checkout project
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
 
       - name: Detect changed paths
         id: filter
-        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        uses: dorny/paths-filter@v4.0.3
         with:
           filters: |
             images:
@@ -49,6 +48,7 @@ jobs:
               - 'appa-policy/**'
               - 'appa-builtin/**'
               - 'appa-adapter-amp/**'
+              - 'appa-adapter-opencode/**'
               - 'appa-adapter-kagent/**'
               - 'appa-adapter-claude-code/**'
               - 'appa-example-agent/**'
@@ -68,7 +68,6 @@ jobs:
               - 'scripts/appa-gar-cleanup-policies.json'
               - 'scripts/appa-refresh-batteries.py'
               - 'scripts/appa-guide-runtime.py'
-              - '.github/actions/auth-to-gar/**'
               - '.github/workflows/publish-oci-images.yml'
               - '.github/workflows/publish-ci-images.yml'
               - '.github/workflows/release.yml'
@@ -91,7 +90,7 @@ jobs:
       version_label: ${{ steps.resolve.outputs.version_label }}
     steps:
       - name: Checkout project
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 1
@@ -126,9 +125,11 @@ jobs:
     needs: tags
     permissions:
       actions: read # Required to download image digest artifacts.
+      attestations: write # Required to record build provenance for the published images.
       contents: read # Required to check out the source that is published.
-      id-token: write # Required for Workload Identity Federation when pushing images.
-    uses: ./.github/workflows/publish-oci-images.yml
+      id-token: write # Required to sign the build provenance.
+      packages: write # Required to push to the ghcr.io/archestra-ai/ci staging packages.
+    uses: $/.github/workflows/publish-oci-images.yml
     with:
       tags: ${{ needs.tags.outputs.tags }}
       source_commit: ${{ needs.tags.outputs.source_commit }}
@@ -136,4 +137,4 @@ jobs:
       checkout_ref: ${{ needs.tags.outputs.source_commit }}
       immutable: false
     secrets:
-      APPA_GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ secrets.APPA_GCP_WORKLOAD_IDENTITY_PROVIDER }}
+      DOCKERHUB_DHI_TOKEN: ${{ secrets.DOCKERHUB_DHI_TOKEN }}

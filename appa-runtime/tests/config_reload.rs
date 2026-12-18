@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 use common::raw;
 
 use std::sync::Arc;
@@ -93,6 +93,7 @@ async fn start(runtime: &Arc<Runtime>, root: &TrajectoryId) {
             title: None,
             launch: None,
             start: None,
+            settings: Default::default(),
         },
     )
     .await;
@@ -109,6 +110,7 @@ async fn propose_notes(runtime: &Arc<Runtime>, root: &TrajectoryId) -> HookDecis
             spawn: None,
             prompt: None,
             ruling: None,
+            declares: None,
         },
     )
     .await;
@@ -136,11 +138,13 @@ fn allowed(decision: &HookDecision) -> bool {
 /// After a swap removes the declaration, nothing covers `notes`: the refusal is
 /// typed and names the tool.
 fn refused_undeclared(decision: &HookDecision) -> bool {
-    matches!(decision, HookDecision::Refuse { detail } if detail.contains("notes"))
+    matches!(decision, HookDecision::Refuse { detail, .. } if detail.contains("notes"))
 }
 
+/// A reload publishes the deployment's next revision, and every root decides at it: a root
+/// already running follows the new file exactly as a root opened after the swap does.
 #[tokio::test]
-async fn a_running_root_keeps_its_opening_policy_and_a_new_root_binds_the_new_file() {
+async fn a_running_root_and_a_new_root_both_decide_at_the_reloaded_revision() {
     let deployment = Deployment::open(&with_notes()).expect("the fixture opens");
     let before = TrajectoryId("reload:before".to_string());
     start(&deployment.runtime, &before).await;
@@ -152,15 +156,21 @@ async fn a_running_root_keeps_its_opening_policy_and_a_new_root_binds_the_new_fi
     assert!(deployment.reload(&without_notes()).expect("the edit loads"));
 
     assert!(
-        allowed(&propose_notes(&deployment.runtime, &before).await),
-        "a root already running keeps the policy it opened with"
+        refused_undeclared(&propose_notes(&deployment.runtime, &before).await),
+        "a root already running follows the reloaded file"
     );
 
     let after = TrajectoryId("reload:after".to_string());
     start(&deployment.runtime, &after).await;
     assert!(
         refused_undeclared(&propose_notes(&deployment.runtime, &after).await),
-        "a root opened after the swap binds the new file"
+        "a root opened after the swap decides under the new file"
+    );
+
+    assert!(deployment.reload(&with_notes()).expect("the restoring edit loads"));
+    assert!(
+        allowed(&propose_notes(&deployment.runtime, &before).await),
+        "publishing the first file again restores it for every root"
     );
 }
 
@@ -214,9 +224,9 @@ fn declaring(builtin: &str, externals: &str) -> String {
 #[tokio::test]
 async fn a_declared_builtin_the_deployment_cannot_serve_refuses_open_and_reload() {
     let bound: fn(&OpenError) -> bool =
-        |error| matches!(error, OpenError::BoundBuiltinAnnotator(name) if name == "classify");
+        |error| matches!(error, OpenError::BoundBuiltin { kind: "annotator", name } if name == "classify");
     let no_profile: fn(&OpenError) -> bool =
-        |error| matches!(error, OpenError::LlmNotConfigured(name) if name == "classify");
+        |error| matches!(error, OpenError::LlmNotConfigured { kind: "annotator", name } if name == "classify");
     let cases = vec![
         (
             "a builtin annotator that is also bound",

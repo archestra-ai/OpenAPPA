@@ -8,17 +8,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use appa_eventlog::{Backend, LogStore};
-use appa_runtime::api::{OpenError, RemedyOutcome, Runtime};
+use appa_runtime::api::{OpenError, Remedies, RemedyOutcome, Runtime};
 use appa_runtime::config::{Config, HostDefaults, HostedBattery};
 use appa_runtime::hooks;
+#[cfg(feature = "daemon")]
+use appa_runtime::replay;
 use appa_runtime_api::{
     Actor, Adapter, AdapterName, CanonicalTool, HookDecision, HookEvent, IdentifiedTool, ParseRefusal, ProposedCall,
     TrajectoryId,
 };
 
 const ROOT: &str = r#"
-[server_aliases]
-github = ["github_prod"]
+[aliases]
+mcp = { github = ["github_prod"] }
 
 [policy]
 version = 2
@@ -31,7 +33,6 @@ version = 2
 [[policy.tool]]
 name = "mcp/github/get_file_contents"
 delta = { audience = ["internal"] }
-requires = { audience = { within = ["internal"] } }
 "#;
 
 /// The host's control tool as its model sees it.
@@ -81,15 +82,20 @@ fn adapter() -> Adapter {
 }
 
 fn embedded_runtime() -> Runtime {
-    open_under(adapter()).expect("the runtime opens under the host's adapter")
+    open_under(adapter(), None).expect("the runtime opens under the host's adapter")
 }
 
-fn open_under(adapter: Adapter) -> Result<Runtime, OpenError> {
+fn open_under(adapter: Adapter, target: Option<&str>) -> Result<Runtime, OpenError> {
+    open_with_log(adapter, target).map(|(runtime, _)| runtime)
+}
+
+fn open_with_log(adapter: Adapter, target: Option<&str>) -> Result<(Runtime, Arc<LogStore>), OpenError> {
     let config = Config::hosted_composed(
         ROOT,
         &[HostedBattery {
             name: "github",
-            policy: BATTERY,
+            base: BATTERY,
+            target,
             token_env: &[],
         }],
         HostDefaults::new(Duration::from_millis(5000), 65_536),
@@ -97,7 +103,8 @@ fn open_under(adapter: Adapter) -> Result<Runtime, OpenError> {
     )
     .expect("the hosted document composes");
     let store = Arc::new(LogStore::open(Backend::Memory).expect("an in-memory log opens"));
-    Runtime::open_with_store_as(config, store, None, adapter)
+    let runtime = Runtime::open_with_store_as(config, Arc::clone(&store), None, adapter)?;
+    Ok((runtime, store))
 }
 
 /// Every remedy tells the model to call the control tool by the host's spelling, so an
@@ -108,7 +115,10 @@ fn an_adapter_that_spells_no_control_tool_is_refused() {
         spell: |canonical| (!canonical.is_control()).then(|| spell(canonical)).flatten(),
         ..adapter()
     };
-    assert!(matches!(open_under(unspelled), Err(OpenError::UnspelledControlTool)));
+    assert!(matches!(
+        open_under(unspelled, None),
+        Err(OpenError::UnspelledControlTool)
+    ));
 }
 
 /// A call as the host hands it over: identified through the adapter first, the way the wire
@@ -126,6 +136,7 @@ fn call(actor: &Actor, raw: &str) -> HookEvent {
         spawn: identified.spawn,
         prompt: None,
         ruling: None,
+        declares: None,
     }
 }
 
@@ -146,6 +157,7 @@ async fn a_battery_rule_reaches_the_server_the_host_aliased_and_speaks_its_spell
                 title: None,
                 launch: None,
                 start: None,
+                settings: Default::default(),
             }
         )
         .await,
@@ -194,6 +206,7 @@ async fn a_battery_rule_reaches_the_server_the_host_aliased_and_speaks_its_spell
                 spawn: None,
                 prompt: None,
                 ruling: None,
+                declares: None,
             }
         )
         .await,
@@ -213,4 +226,256 @@ async fn a_battery_rule_reaches_the_server_the_host_aliased_and_speaks_its_spell
         ),
         "after the remedy the aliased read runs"
     );
+}
+
+#[tokio::test]
+async fn identified_delivery_retries_replay_denied_calls_released_calls_and_closed_results() {
+    let (runtime, store) = open_with_log(adapter(), None).expect("the host runtime opens");
+    let actor = Actor {
+        root: TrajectoryId("delivery-retry".into()),
+        child: None,
+    };
+    let root = appa_eventlog::TrajectoryId::new(actor.root.0.clone());
+    assert_eq!(
+        hooks::handle(
+            &runtime,
+            HookEvent::SessionStart {
+                root: actor.root.clone(),
+                principal: None,
+                address: None,
+                title: None,
+                launch: None,
+                start: None,
+                settings: Default::default(),
+            }
+        )
+        .await,
+        HookDecision::Ack
+    );
+    let mut proposed = call(&actor, "github_prod.get_file_contents");
+    let HookEvent::ToolCall { call_id, .. } = &mut proposed else {
+        unreachable!()
+    };
+    *call_id = Some("denied".into());
+    let first = hooks::handle_embedded(&runtime, proposed.clone()).await;
+    let HookDecision::DenyCall { offers, .. } = &first.decision else {
+        panic!("the initial narrowing requires acceptance: {:?}", first.decision);
+    };
+    let offer = offers[0].id.clone();
+    let before = store.log(&root).expect("the decided log reads");
+    let repeated = hooks::handle_embedded(&runtime, proposed.clone()).await;
+    assert_eq!(
+        repeated.decision, first.decision,
+        "a delivery retry retains offer identities"
+    );
+    assert_eq!(
+        store.log(&root).unwrap(),
+        before,
+        "a denied delivery retry appends nothing"
+    );
+
+    let plan = serde_json::json!({ "offer_id": offer });
+    assert_eq!(
+        hooks::handle(
+            &runtime,
+            HookEvent::ToolCall {
+                actor: actor.clone(),
+                call_id: None,
+                spawn: None,
+                prompt: None,
+                ruling: None,
+                declares: None,
+                call: ProposedCall {
+                    tool: appa_runtime_api::CONTROL_TOOL.into(),
+                    arguments: serde_json::value::RawValue::from_string(plan.to_string()).unwrap(),
+                    cwd: None,
+                },
+            }
+        )
+        .await,
+        HookDecision::PassControl
+    );
+    let accepted = runtime
+        .execute_embedded_remedy(&actor, serde_json::from_value(plan).unwrap())
+        .await;
+    assert!(!matches!(accepted, RemedyOutcome::Refused { .. }), "{accepted:?}");
+    let HookEvent::ToolCall { call_id, .. } = &mut proposed else {
+        unreachable!()
+    };
+    *call_id = Some("released".into());
+    let released = hooks::handle_embedded(&runtime, proposed.clone()).await;
+    assert!(
+        matches!(released.decision, HookDecision::AllowCall { .. }),
+        "{:?}",
+        released.decision
+    );
+    let before = store.log(&root).unwrap();
+    assert_eq!(
+        hooks::handle_embedded(&runtime, proposed.clone()).await.decision,
+        released.decision
+    );
+    assert_eq!(
+        store.log(&root).unwrap(),
+        before,
+        "a released delivery retry appends nothing"
+    );
+
+    let HookEvent::ToolCall { call, .. } = proposed else {
+        unreachable!()
+    };
+    let result = HookEvent::ToolResult {
+        actor: actor.clone(),
+        call,
+        call_id: Some("released".into()),
+        outcome: appa_runtime_api::ToolOutcome::Success {
+            body: appa_runtime_api::OutcomeBody::Available("original result".into()),
+        },
+    };
+    let finished = hooks::handle_embedded(&runtime, result.clone()).await;
+    assert!(
+        !matches!(finished.decision, HookDecision::Refuse { .. }),
+        "{:?}",
+        finished.decision
+    );
+    let before = store.log(&root).unwrap();
+    assert_eq!(
+        hooks::handle_embedded(&runtime, result.clone()).await.decision,
+        finished.decision
+    );
+    assert_eq!(
+        store.log(&root).unwrap(),
+        before,
+        "a closed-result retry appends nothing"
+    );
+
+    let mut contradiction = result;
+    let HookEvent::ToolResult { outcome, .. } = &mut contradiction else {
+        unreachable!()
+    };
+    *outcome = appa_runtime_api::ToolOutcome::Failure {
+        message: "contradictory report".into(),
+    };
+    let rejected = hooks::handle_embedded(&runtime, contradiction).await.decision;
+    assert!(
+        matches!(
+            rejected,
+            HookDecision::Block { .. } | HookDecision::ReplaceOutput { .. }
+        ),
+        "{rejected:?}"
+    );
+    assert_eq!(
+        store.log(&root).unwrap(),
+        before,
+        "contradictory reports are not new outcomes"
+    );
+}
+
+/// A battery's target policy composes before its base, so its variant of a tool the base
+/// also names is the first match and decides the call.
+#[tokio::test]
+async fn a_target_policy_variant_decides_before_the_base() {
+    const TARGET: &str =
+        "[policy]\nversion = 2\n\n[[policy.tool]]\nname = \"mcp/github/get_file_contents\"\ndelta = {}\n";
+    let actor = Actor {
+        root: TrajectoryId("conversation-1".into()),
+        child: None,
+    };
+    for (target, allowed) in [(None, false), (Some(TARGET), true)] {
+        let runtime = open_under(adapter(), target).expect("the runtime opens");
+        hooks::handle(
+            &runtime,
+            HookEvent::SessionStart {
+                root: actor.root.clone(),
+                principal: None,
+                address: None,
+                title: None,
+                launch: None,
+                start: None,
+                settings: Default::default(),
+            },
+        )
+        .await;
+        let decision = hooks::handle(&runtime, call(&actor, "github_prod.get_file_contents")).await;
+        assert_eq!(
+            matches!(decision, HookDecision::AllowCall { .. }),
+            allowed,
+            "{target:?}: {decision:?}"
+        );
+    }
+}
+
+/// A host replays its traces under its own adapter. Opened for replay, every authority is
+/// answered in process as `appa replay` answers it, so a step that expects `hitl` takes the
+/// offer and the trace goes on. A runtime opened for live calls asks `hitl` itself, which
+/// no person reaches from a replay.
+#[cfg(feature = "daemon")]
+#[tokio::test]
+async fn a_host_replay_takes_an_authority_offer_as_approved() {
+    const SIGNOFF: &str = r#"
+[policy]
+version = 2
+
+[[policy.tool]]
+name = "mcp/ops/wipe"
+requires = { attention = ["signoff"] }
+delta = {}
+
+[[policy.tool]]
+name = "mcp/ops/list"
+delta = {}
+
+[[policy.authority]]
+name = "hitl"
+
+[policy.authority.permits]
+attention = ["signoff"]
+
+[externals.authorities.hitl]
+builtin = "hitl"
+"#;
+    let config = || {
+        Config::hosted(SIGNOFF, HostDefaults::new(Duration::from_millis(5000), 65_536), |_| {
+            None
+        })
+        .expect("the hosted document loads")
+    };
+    let trace = replay::parse(
+        std::path::Path::new("signoff.appa"),
+        "mcp/ops/wipe {}\nexpect authority hitl\n\nmcp/ops/list {}\nexpect allow\n",
+    )
+    .expect("the trace parses");
+
+    let replaying =
+        Runtime::open_in_memory_as(config(), None, adapter(), Remedies::StandIn).expect("the replay deployment opens");
+    let report = &replay::run(&replaying, std::slice::from_ref(&trace)).await[0];
+    assert_eq!(report.verdict(), replay::Verdict::Ok, "{:?}", report.steps);
+    assert_eq!(report.steps.len(), 2);
+
+    let store = Arc::new(LogStore::open(Backend::Memory).expect("an in-memory log opens"));
+    let live = Runtime::open_with_store_as(config(), store, None, adapter()).expect("the runtime opens");
+    let report = &replay::run(&live, std::slice::from_ref(&trace)).await[0];
+    assert!(
+        matches!(&report.steps[0].outcome, replay::StepOutcome::CannotRun(detail) if detail.contains("hitl")),
+        "{:?}",
+        report.steps
+    );
+}
+
+/// The replay deployment refuses an adapter without a control-tool spelling, as a live one does.
+#[test]
+fn a_host_replay_refuses_an_adapter_that_spells_no_control_tool() {
+    let unspelled = Adapter {
+        spell: |canonical| (!canonical.is_control()).then(|| spell(canonical)).flatten(),
+        ..adapter()
+    };
+    let config = Config::hosted(
+        "[policy]\nversion = 2\n",
+        HostDefaults::new(Duration::from_millis(5000), 65_536),
+        |_| None,
+    )
+    .expect("the hosted document loads");
+    assert!(matches!(
+        Runtime::open_in_memory_as(config, None, unspelled, Remedies::StandIn),
+        Err(OpenError::UnspelledControlTool)
+    ));
 }

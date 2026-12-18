@@ -174,6 +174,7 @@ pub enum Harness {
     ClaudeCode,
     Kagent,
     Amp,
+    OpenCode,
     Embedded(HarnessName),
 }
 
@@ -227,6 +228,7 @@ impl Harness {
             AdapterName::ClaudeCode => Harness::ClaudeCode,
             AdapterName::Kagent => Harness::Kagent,
             AdapterName::Amp => Harness::Amp,
+            AdapterName::OpenCode => Harness::OpenCode,
             AdapterName::Embedded => unreachable!("a served runtime is started with a served adapter"),
         }
     }
@@ -236,6 +238,7 @@ impl Harness {
             Harness::ClaudeCode => "claude-code",
             Harness::Kagent => "kagent",
             Harness::Amp => "amp",
+            Harness::OpenCode => "opencode",
             Harness::Embedded(name) => name.as_str(),
         }
     }
@@ -274,6 +277,9 @@ pub(crate) struct ReportRequest {
     pub(crate) author: Author,
     pub(crate) mode: Mode,
     pub(crate) selection: super::Selection,
+    /// Another trajectory the report is about, exported beside the selected one. Only an
+    /// embedding host that authorized the caller to read it names one.
+    pub(crate) subject: Option<appa_runtime_api::TrajectoryId>,
     pub(crate) harness: Harness,
     pub(crate) hostname: Option<String>,
 }
@@ -289,6 +295,10 @@ pub(crate) struct Report {
     build: Build,
     runtime: RuntimeSection,
     trajectory: Diagnostic,
+    /// The trajectory the report is about when it is not the author's own, such as a failed
+    /// session another agent investigated. Numbered from the same token map as `trajectory`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subject: Option<Diagnostic>,
     /// Where the classification inventory has drifted from the engine, for everything above.
     unclassified: Vec<Drift>,
 }
@@ -312,6 +322,7 @@ impl Report {
                 policy: projection.policy,
             },
             projection.trajectory,
+            projection.subject,
             projection.unclassified,
         )
     }
@@ -339,6 +350,7 @@ impl Report {
             Diagnostic::Omitted {
                 omitted_reason: OmittedReason::RuntimeUnavailable,
             },
+            None,
             Vec::new(),
         )
     }
@@ -349,6 +361,7 @@ impl Report {
         message: YellMessage,
         runtime: RuntimeSection,
         trajectory: Diagnostic,
+        subject: Option<Diagnostic>,
         unclassified: Vec<Drift>,
     ) -> Self {
         Self {
@@ -360,6 +373,7 @@ impl Report {
             build: Build::compiled(),
             runtime,
             trajectory,
+            subject,
             unclassified,
         }
     }

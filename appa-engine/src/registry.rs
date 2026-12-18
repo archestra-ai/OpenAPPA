@@ -11,7 +11,7 @@ use crate::contract::{
     AudienceRequirement, DeltaAudience, HistoryRequirement, RecipientSpec, SelectorPlaceholder, ToolAnnotation,
     ToolDeclaration,
 };
-use crate::fact::EffectKind;
+use crate::fact::{EffectKind, EffectSet};
 use crate::label::{
     Audience, AudienceSpelling, ChainAudience, Clause, DeclaredAudience, Evaluation, Expansions, GroupRef,
     MembershipContext, ReaderId, SymbolicAtom, Trust,
@@ -32,40 +32,78 @@ pub(crate) enum ToolMatcher {
 /// policy identity. Non-emptiness is the constructor's invariant, so a matcher that would
 /// match every call vacuously cannot be built — that is what [`ToolMatcher::Bare`] is.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct ArgumentPatterns(BTreeMap<String, Vec<PatternPart>>);
+pub(crate) struct ArgumentPatterns(BTreeMap<String, Pattern>);
 
 impl ArgumentPatterns {
     /// The clause that proves a conjunction holds at least one: a conjunction is built from
     /// it outwards, so the empty state has no constructor at all.
-    fn first(argument: String, pattern: Vec<PatternPart>) -> ArgumentPatterns {
+    fn first(argument: String, pattern: Pattern) -> ArgumentPatterns {
         ArgumentPatterns(BTreeMap::from([(argument, pattern)]))
     }
 
     /// Add a conjunct. `None` when `argument` is already declared: one argument carries one
     /// pattern, so a repeated name is an authoring mistake rather than a second conjunct.
-    fn and(&mut self, argument: String, pattern: Vec<PatternPart>) -> Option<()> {
+    fn and(&mut self, argument: String, pattern: Pattern) -> Option<()> {
         self.0.insert(argument, pattern).is_none().then_some(())
+    }
+
+    pub(crate) fn clauses(&self) -> &BTreeMap<String, Pattern> {
+        &self.0
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+/// One clause's pattern: the alternatives `|` separates, of which a value matches any. The set
+/// is the normal form — alternation is commutative and idempotent, so `a|b`, `b|a` and `a|b|a`
+/// are one pattern and one policy identity. Only the clause parser builds one, and it ends
+/// every clause with an alternative, so a pattern is never empty.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Pattern(BTreeSet<Vec<PatternPart>>);
+
+impl Pattern {
+    pub(crate) fn alternatives(&self) -> &BTreeSet<Vec<PatternPart>> {
+        &self.0
+    }
+
+    fn matches(&self, value: &str) -> bool {
+        self.0.iter().any(|alternative| wildcard_matches(alternative, value))
+    }
+
+    fn scans(&self) -> bool {
+        self.0
+            .iter()
+            .any(|alternative| alternative.contains(&PatternPart::Wildcard))
+    }
+}
+
+/// A pattern with one alternative serializes as that alternative's parts: alternation adds
+/// nothing to the identity of a selector that does not use it.
+impl Serialize for Pattern {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0.first() {
+            Some(sole) if self.0.len() == 1 => sole.serialize(serializer),
+            _ => self.0.serialize(serializer),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub(crate) enum PatternPart {
     Literal(String),
     Wildcard,
 }
 
 impl ToolMatcher {
-    /// Every declared clause must match: the argument is a string whose value matches that
-    /// clause's pattern, or a non-empty array of strings that each match it. A missing
-    /// argument, an empty array, or any other value does not match.
+    /// Every declared clause must match: the argument is a string whose value matches one of
+    /// that clause's alternatives, or a non-empty array of strings that each match one. A
+    /// missing argument, an empty array, or any other value does not match.
     fn matches(&self, arguments: &serde_json::Value) -> bool {
         match self {
             ToolMatcher::Bare => true,
             ToolMatcher::Arguments(ArgumentPatterns(clauses)) => {
-                let string_matches = |pattern: &[PatternPart], value: &serde_json::Value| {
-                    value.as_str().is_some_and(|value| wildcard_matches(pattern, value))
+                let string_matches = |pattern: &Pattern, value: &serde_json::Value| {
+                    value.as_str().is_some_and(|value| pattern.matches(value))
                 };
-                let clause_matches = |(argument, pattern): (&String, &Vec<PatternPart>)| match arguments.get(argument) {
+                let clause_matches = |(argument, pattern): (&String, &Pattern)| match arguments.get(argument) {
                     Some(serde_json::Value::Array(values)) => {
                         !values.is_empty() && values.iter().all(|value| string_matches(pattern, value))
                     }
@@ -78,18 +116,46 @@ impl ToolMatcher {
                 // a long value at all. Argument-name order is the normal form the identity
                 // digest reads, never an evaluation order, and normalizing it is exactly what
                 // takes this choice away from the policy author.
-                let scans = |pattern: &[PatternPart]| pattern.contains(&PatternPart::Wildcard);
                 clauses
                     .iter()
-                    .filter(|(_, pattern)| !scans(pattern))
+                    .filter(|(_, pattern)| !pattern.scans())
                     .all(clause_matches)
-                    && clauses.iter().filter(|(_, pattern)| scans(pattern)).all(clause_matches)
+                    && clauses
+                        .iter()
+                        .filter(|(_, pattern)| pattern.scans())
+                        .all(clause_matches)
             }
         }
     }
+
+    /// The arguments whose pattern puts `*` inside a URL host, as in `https://*.example.com/*`.
+    /// `*` crosses `/`, `?` and `#`, so such a pattern matches any URL that merely contains the
+    /// rest of it.
+    fn url_host_wildcards(&self) -> impl Iterator<Item = &str> {
+        let clauses = match self {
+            ToolMatcher::Bare => None,
+            ToolMatcher::Arguments(ArgumentPatterns(clauses)) => Some(clauses),
+        };
+        clauses
+            .into_iter()
+            .flatten()
+            .filter(|(_, Pattern(alternatives))| {
+                alternatives.iter().any(|alternative| wildcard_in_url_host(alternative))
+            })
+            .map(|(argument, _)| argument.as_str())
+    }
 }
 
-fn wildcard_matches(pattern: &[PatternPart], value: &str) -> bool {
+fn wildcard_in_url_host(pattern: &[PatternPart]) -> bool {
+    pattern.windows(2).any(|pair| match pair {
+        [PatternPart::Literal(literal), PatternPart::Wildcard] => literal
+            .rsplit_once("://")
+            .is_some_and(|(_, authority)| !authority.contains('/')),
+        _ => false,
+    })
+}
+
+pub(crate) fn wildcard_matches(pattern: &[PatternPart], value: &str) -> bool {
     let mut part = 0;
     let mut offset = 0;
     let mut wildcard = None;
@@ -129,9 +195,9 @@ fn push_wildcard(parts: &mut Vec<PatternPart>, literal: &mut String) {
 }
 
 /// One `argument:pattern` clause, read from `chars` up to an unescaped `,` or the selector's
-/// closing `)`. Returns the clause and whether the selector closed here; `None` is a
-/// malformed clause.
-fn parse_clause(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<(String, Vec<PatternPart>, bool)> {
+/// closing `)`; an unescaped `|` separates the pattern's alternatives. Returns the clause and
+/// whether the selector closed here; `None` is a malformed clause.
+fn parse_clause(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<(String, Pattern, bool)> {
     let mut argument = String::new();
     loop {
         match chars.next()? {
@@ -145,25 +211,31 @@ fn parse_clause(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<
     if argument.is_empty() {
         return None;
     }
+    let mut alternatives = BTreeSet::new();
     let mut parts = Vec::new();
     let mut literal = String::new();
+    let mut alternative = |parts: &mut Vec<PatternPart>, literal: &mut String| {
+        if !literal.is_empty() {
+            parts.push(PatternPart::Literal(std::mem::take(literal)));
+        }
+        alternatives.insert(std::mem::take(parts));
+    };
     let closed = loop {
         match chars.next()? {
             '*' => push_wildcard(&mut parts, &mut literal),
             '\\' => match chars.next()? {
-                next @ ('*' | ')' | '\\' | ',') => literal.push(next),
+                next @ ('*' | ')' | '\\' | ',' | '|') => literal.push(next),
                 _ => return None,
             },
+            '|' => alternative(&mut parts, &mut literal),
             ',' => break false,
             ')' if chars.peek().is_none() => break true,
             ')' => return None,
             other => literal.push(other),
         }
     };
-    if !literal.is_empty() {
-        parts.push(PatternPart::Literal(literal));
-    }
-    Some((argument, parts, closed))
+    alternative(&mut parts, &mut literal);
+    Some((argument, Pattern(alternatives), closed))
 }
 
 /// What a `[[tool]]` declaration names once its argument selector is split off: one tool by
@@ -187,7 +259,7 @@ impl ContractName {
 
 /// Split an authored declaration name into the contract it names and the matcher that selects
 /// it: `Tool` alone, or `Tool(argument:pattern[,argument:pattern...])`.
-fn parse_tool_selector(authored: &str) -> Result<(ContractName, ToolMatcher), LoadError> {
+pub(crate) fn parse_tool_selector(authored: &str) -> Result<(ContractName, ToolMatcher), LoadError> {
     let malformed = || LoadError::MalformedToolSelector(authored.to_string());
     if !authored.contains(['(', ')']) {
         return (!authored.is_empty())
@@ -208,6 +280,91 @@ fn parse_tool_selector(authored: &str) -> Result<(ContractName, ToolMatcher), Lo
         closed = next;
     }
     Ok((ContractName::parse(tool), ToolMatcher::Arguments(clauses)))
+}
+
+/// Why an authored name cannot be respelled for another spelling of the same call.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum RespellError {
+    #[error("malformed tool selector {0:?}")]
+    Malformed(String),
+    #[error("argument {0:?} is read but not mapped")]
+    Unmapped(String),
+    #[error("two arguments are mapped onto argument {0:?}")]
+    Collides(String),
+    #[error("{0:?} is not an argument name a selector or placeholder can spell")]
+    Unspellable(String),
+}
+
+/// Whether `name` reads back as one argument name in a selector clause and in a placeholder
+/// segment: non-empty, no delimiter of either grammar, and no leading placeholder mark.
+pub fn is_spellable_argument(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('$')
+        && !name
+            .chars()
+            .any(|c| matches!(c, '(' | ')' | ',' | ':' | '\\' | '/') || c.is_control())
+}
+
+pub(crate) fn respelled_argument(arguments: &BTreeMap<String, String>, argument: &str) -> Result<String, RespellError> {
+    let target = arguments
+        .get(argument)
+        .ok_or_else(|| RespellError::Unmapped(argument.to_string()))?;
+    if !is_spellable_argument(target) {
+        return Err(RespellError::Unspellable(target.clone()));
+    }
+    Ok(target.clone())
+}
+
+/// `authored` for the tool `tool`, each selector argument renamed through `arguments`: the
+/// same matcher over another tool's spelling of one call.
+pub fn respell_declaration(
+    authored: &str,
+    tool: &str,
+    arguments: &BTreeMap<String, String>,
+) -> Result<String, RespellError> {
+    let (_, matcher) = parse_tool_selector(authored).map_err(|_| RespellError::Malformed(authored.to_string()))?;
+    let ToolMatcher::Arguments(ArgumentPatterns(clauses)) = matcher else {
+        return Ok(tool.to_string());
+    };
+    let mut renamed = BTreeMap::new();
+    for (argument, pattern) in clauses {
+        let target = respelled_argument(arguments, &argument)?;
+        if renamed.insert(target.clone(), pattern).is_some() {
+            return Err(RespellError::Collides(target));
+        }
+    }
+    let clauses: Vec<String> = renamed
+        .iter()
+        .map(|(argument, pattern)| format!("{argument}:{}", spell_pattern(pattern)))
+        .collect();
+    Ok(format!("{tool}({})", clauses.join(",")))
+}
+
+fn spell_pattern(Pattern(alternatives): &Pattern) -> String {
+    let spell = |alternative: &Vec<PatternPart>| -> String {
+        alternative
+            .iter()
+            .map(|part| match part {
+                PatternPart::Wildcard => "*".to_string(),
+                PatternPart::Literal(literal) => literal
+                    .chars()
+                    .flat_map(|c| match c {
+                        '*' | ')' | '\\' | ',' | '|' => vec!['\\', c],
+                        c => vec![c],
+                    })
+                    .collect(),
+            })
+            .collect()
+    };
+    alternatives.iter().map(spell).collect::<Vec<_>>().join("|")
+}
+
+/// The arguments of an authored declaration name whose pattern puts `*` inside a URL host. A
+/// malformed selector names none: loading refuses it on its own.
+pub fn url_host_wildcards(authored: &ToolName) -> Vec<String> {
+    parse_tool_selector(authored.as_str())
+        .map(|(_, matcher)| matcher.url_host_wildcards().map(str::to_string).collect())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -272,6 +429,13 @@ impl TrustChain {
 
     pub(crate) fn contains_rank(&self, trust: Trust) -> bool {
         (trust.rank() as usize) < self.ranks.len()
+    }
+
+    /// How a label held under this chain crosses to `arriving`, or `None` when both name the
+    /// same ranks in the same order.
+    pub(crate) fn crossing_to(&self, arriving: &TrustChain) -> Option<crate::label::TrustCrossing> {
+        let arriving: Vec<&str> = arriving.names().collect();
+        crate::label::TrustCrossing::between(self.names(), &arriving)
     }
 }
 
@@ -469,8 +633,8 @@ pub struct AnnotatorDeclaration {
 
 /// One Annotator's compiled mandate: the closed vocabulary a produced annotation may use, with
 /// every omitted bound resolved to the whole policy vocabulary at load. The engine holds the
-/// answer to it at the check and again on replay; the runtime restates it to the Annotator so an
-/// implementation knows the vocabulary before it answers. `public` is always an admissible
+/// answer to it at the check; the runtime restates it to the Annotator so an implementation
+/// knows the vocabulary before it answers. `public` is always an admissible
 /// audience state — the audience vocabulary names what a restricted answer may draw on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AnnotatorMandate {
@@ -513,15 +677,15 @@ impl AnnotatorMandate {
         self.trust.contains(&trust)
     }
 
-    pub(crate) fn permits_clause(&self, clause: &Clause) -> bool {
+    pub fn permits_clause(&self, clause: &Clause) -> bool {
         self.audiences.permits_clause(clause)
     }
 
-    pub(crate) fn permits_mark(&self, mark: &MarkName) -> bool {
+    pub fn permits_mark(&self, mark: &MarkName) -> bool {
         self.marks.contains(mark)
     }
 
-    pub(crate) fn permits_effect(&self, effect: &EffectKind) -> bool {
+    pub fn permits_effect(&self, effect: &EffectKind) -> bool {
         self.effects.contains(effect)
     }
 }
@@ -536,6 +700,10 @@ pub struct RegistryConfig {
     pub annotators: Vec<AnnotatorDeclaration>,
     pub authorities: Vec<Authority>,
     pub sanitizers: Vec<Sanitizer>,
+    /// The recorder each tool declaration names, keyed by the declaration's written name — the
+    /// tool name with its argument selector, or the wildcard's `"*"`. A key that names no
+    /// declaration is a load error. Routing only: a recorder never enters a decision.
+    pub recorders: BTreeMap<String, crate::names::RecorderName>,
     /// The audience side of the policy: registered sources, the chain mappings, the configured
     /// named audiences, and the identity implementation. All of it is policy meaning; how a
     /// deployment reaches a source or the identity implementation never enters.
@@ -577,6 +745,8 @@ pub enum LoadError {
     DuplicateAnnotator(String),
     #[error("tool {tool} names annotator {annotator}, which the policy does not register")]
     UnknownAnnotator { tool: String, annotator: String },
+    #[error("recorder {recorder} is bound to {tool}, which the policy does not declare")]
+    UnknownRecorderTool { tool: String, recorder: String },
     #[error(
         "provider-run tool {0} routes through an Annotator: its result reaches the model inside the inference call, so nothing would consume a per-call annotation"
     )]
@@ -587,6 +757,10 @@ pub enum LoadError {
     DuplicateSanitizer(String),
     #[error("authority {0} has an empty mandate (covers nothing)")]
     EmptyMandate(String),
+    #[error(
+        "authority {authority} excepts tag {tag:?}, which no tool carries or which its own `tags` name — the exception would cover nothing"
+    )]
+    ExceptedTag { authority: String, tag: String },
     #[error("authority {0} permits `blocked`, the reserved mark no authority may attend")]
     ReservedMark(String),
     #[error("trust rank {rank} out of the chain (length {len}) in {context}")]
@@ -635,6 +809,20 @@ pub enum LoadError {
     )]
     ProviderRunPlaceholder { tool: String },
     #[error(
+        "tool {tool} forwards a selector placeholder: `forwards` labels content the call sends whatever its arguments say, so it is written as a literal"
+    )]
+    ForwardsPlaceholder { tool: String },
+    #[error(
+        "tool {tool} names an Annotator and requires `contains` with a placeholder: a floor beside an Annotator names its readers literally"
+    )]
+    AnnotatedRecipientPlaceholder { tool: String },
+    #[error("tool {tool}: on_no_answer requires no attention mark, so an outage would release the call unreviewed")]
+    FallbackWithoutAttention { tool: String },
+    #[error(
+        "tool {tool}: on_no_answer reads a placeholder; a no-answer fallback is static and names its audiences literally"
+    )]
+    FallbackPlaceholder { tool: String },
+    #[error(
         "sanitizer {sanitizer} registers on tool_output but the deployment confines no application point — neither a result point nor, under context control, a child's return"
     )]
     OutputSanitizerUncovered { sanitizer: String },
@@ -674,7 +862,7 @@ pub enum LoadError {
 /// candidates; per catalogue, the confined child-return menu. The bound keeps enumeration total
 /// (no runtime truncation: "every sound alternative" is literal). Deployment configuration
 /// sets it via `[limits] planner_cap`; omitted, the cap is 4096. The bound is a sum as much as
-/// a product: for an annotated tool every audience-narrowing tool in the catalogue counts as a
+/// a product: for an annotated tool every emitting tool in the catalogue counts as a
 /// redispatch candidate, so the default admits a catalogue of a few thousand tools before a
 /// deployment has to raise it. Zero is unrepresentable: every stage's worst case is at least
 /// one, so a zero cap would refuse every registry.
@@ -701,19 +889,111 @@ impl Default for PlannerCap {
 /// intended shape.
 pub const MAX_HINT_CHARS: usize = 512;
 
+/// The longest [`ContextHint`](crate::authority::ContextHint): a context provider's hint or the
+/// deployment's. It describes an environment rather than one component, so it may run longer.
+pub const MAX_CONTEXT_HINT_CHARS: usize = 2048;
+
 /// The remedy components the planner-cap lint counts against: every registered authority and
-/// sanitizer, and the policy's whole mark vocabulary, which is what a catch-all authority attends.
+/// sanitizer, the policy's whole mark vocabulary, which is what a catch-all authority attends,
+/// and each Annotator's resolved mandate, which bounds the priors it may require.
 struct Remedies<'a> {
     authorities: &'a [Authority],
     sanitizers: &'a [Sanitizer],
     attention_marks: &'a BTreeSet<MarkName>,
+    annotators: &'a BTreeMap<AnnotatorName, AnnotatorMandate>,
+}
+
+/// The checkable tools a blocked call may redispatch through, indexed once so the planner-cap lint
+/// does not rescan the catalogue for every declaration.
+#[derive(Default)]
+struct RedispatchCandidates<'a> {
+    annotated: usize,
+    emitting: usize,
+    emitters: BTreeMap<&'a EffectKind, usize>,
+    /// Per kind, every effect set of two or more kinds holding it. Such a candidate is in
+    /// `emitters` once per kind, but a declaration counts it once however many priors it meets.
+    overlapping: BTreeMap<&'a EffectKind, Vec<WideEffectSet>>,
+}
+
+struct WideEffectSet {
+    ordinal: usize,
+    candidates: usize,
+}
+
+impl<'a> RedispatchCandidates<'a> {
+    fn new(tools: &[&'a ToolDeclaration]) -> Self {
+        let mut index = Self::default();
+        let mut wide_sets: BTreeMap<&EffectSet, usize> = BTreeMap::new();
+        for candidate in tools {
+            match candidate {
+                ToolDeclaration::Annotated { .. } => index.annotated += 1,
+                ToolDeclaration::Declared(tool) if tool.emits.is_empty() => {}
+                ToolDeclaration::Declared(tool) => {
+                    index.emitting += 1;
+                    for kind in tool.emits.iter() {
+                        *index.emitters.entry(kind).or_default() += 1;
+                    }
+                    if tool.emits.len() > 1 {
+                        *wide_sets.entry(&tool.emits).or_default() += 1;
+                    }
+                }
+            }
+        }
+        for (ordinal, (set, candidates)) in wide_sets.into_iter().enumerate() {
+            for kind in set.iter() {
+                let sets = index.overlapping.entry(kind).or_default();
+                sets.push(WideEffectSet { ordinal, candidates });
+            }
+        }
+        index
+    }
+
+    fn redispatches(&self, declaration: &ToolDeclaration) -> usize {
+        let tool = match declaration {
+            // What the Annotator may require is unknown at load, so every candidate that emits
+            // at all stays counted.
+            ToolDeclaration::Annotated { .. } => return self.annotated + self.emitting,
+            ToolDeclaration::Declared(tool) => tool,
+        };
+        let priors: BTreeSet<&EffectKind> = tool
+            .requires
+            .history
+            .iter()
+            .filter_map(|requirement| match requirement {
+                HistoryRequirement::Prior(kind) => Some(kind),
+                HistoryRequirement::NoPrior(_) => None,
+            })
+            .collect();
+        let emitted: usize = priors.iter().filter_map(|kind| self.emitters.get(kind)).sum();
+        // An Annotated candidate's emits are unknown at load; the cap is the only bound, so it
+        // stays counted wherever a prior could match it.
+        match priors.len() {
+            0 => 0,
+            1 => self.annotated + emitted,
+            _ => {
+                let mut met: Vec<&WideEffectSet> = priors
+                    .iter()
+                    .filter_map(|prior| self.overlapping.get(prior))
+                    .flatten()
+                    .collect();
+                // Stable: each kind's sets are already in ordinal order, so this merges runs.
+                met.sort_by_key(|set| set.ordinal);
+                let repeated: usize = met
+                    .windows(2)
+                    .filter(|pair| pair[0].ordinal == pair[1].ordinal)
+                    .map(|pair| pair[1].candidates)
+                    .sum();
+                self.annotated + emitted - repeated
+            }
+        }
+    }
 }
 
 fn worst_case_plan_alternatives(
     declaration: &ToolDeclaration,
     confined: bool,
     context_control: bool,
-    tools: &[&ToolDeclaration],
+    candidates: &RedispatchCandidates<'_>,
     remedies: &Remedies<'_>,
     context: &MembershipContext<'_>,
 ) -> u128 {
@@ -724,22 +1004,29 @@ fn worst_case_plan_alternatives(
         authorities,
         sanitizers,
         attention_marks,
+        annotators,
     } = *remedies;
     let tags = declaration.tags();
     let mut count: u128 = 1;
     let mut multiply = |competent: usize| count = count.saturating_mul(competent.max(1) as u128);
     // An Annotator-produced floor or requirement is unknown at load, so its competent-authority
     // count is the mandate-dimension approximation — computed only where one may appear.
+    let covering = |gap: &Gap| {
+        authorities
+            .iter()
+            .filter(|authority| covers_gap(authority, gap, tags, context))
+            .count()
+    };
     let trust_cap_competent = || {
         authorities
             .iter()
-            .filter(|authority| authority.scope.covers(tags) && authority.mandate.trust_ceiling.is_some())
+            .filter(|authority| authority.in_scope(tags) && authority.mandate.trust_ceiling.is_some())
             .count()
     };
     let reader_cap_competent = || {
         authorities
             .iter()
-            .filter(|authority| authority.scope.covers(tags) && authority.mandate.reader_ceiling.is_some())
+            .filter(|authority| authority.in_scope(tags) && authority.mandate.reader_ceiling.is_some())
             .count()
     };
     // A static `includes` is decided at load wherever the derivability calculus settles it.
@@ -750,7 +1037,7 @@ fn worst_case_plan_alternatives(
         authorities
             .iter()
             .filter(|authority| {
-                if authority.mandate.reader_ceiling.is_none() || !authority.scope.covers(tags) {
+                if authority.mandate.reader_ceiling.is_none() || !authority.in_scope(tags) {
                     return false;
                 }
                 let gap = Gap::Includes {
@@ -764,11 +1051,36 @@ fn worst_case_plan_alternatives(
     match declaration {
         // An Annotated declaration's requirements exist only per call: the Annotator may answer
         // any slot its mandate allows, so the lint takes the worst case on every slot at once —
-        // a produced trust floor, a produced `contains`, and any declared mark an authority
-        // covers — under a catch-all, the whole vocabulary but the reserved denial.
-        ToolDeclaration::Annotated { .. } => {
+        // a produced trust floor, a produced `contains`, any declared mark an authority
+        // covers — under a catch-all, the whole vocabulary but the reserved denial — and a
+        // `prior` and a `no_prior` on every effect the Annotator's mandate allows or the route's
+        // `on_no_answer` fallback requires.
+        ToolDeclaration::Annotated {
+            annotator,
+            on_no_answer,
+            ..
+        } => {
             multiply(trust_cap_competent());
             multiply(reader_cap_competent());
+            let mandate = annotators
+                .get(annotator)
+                .expect("an annotated declaration names a registered annotator");
+            // Only an effect some authority waives can add a competent authority.
+            let waived: BTreeSet<&EffectKind> = authorities
+                .iter()
+                .flat_map(|authority| authority.mandate.prior_waivers.iter().chain(&authority.mandate.waivers))
+                .collect();
+            let fallback = on_no_answer
+                .iter()
+                .flat_map(|fallback| &fallback.requires.history)
+                .map(|requirement| match requirement {
+                    HistoryRequirement::Prior(kind) | HistoryRequirement::NoPrior(kind) => kind,
+                });
+            let effects: BTreeSet<&EffectKind> = mandate.effects().chain(fallback).collect();
+            for effect in effects.into_iter().filter(|effect| waived.contains(effect)) {
+                multiply(covering(&Gap::Prior(effect.clone())));
+                multiply(covering(&Gap::NoPrior(effect.clone())));
+            }
             let dynamic_marks: Vec<MarkName> = attention_marks
                 .iter()
                 .filter(|mark| {
@@ -815,24 +1127,19 @@ fn worst_case_plan_alternatives(
                             }
                         }
                     }
-                    AudienceRequirement::Includes(_) | AudienceRequirement::Cap(_) => {}
+                    AudienceRequirement::Includes(_) => {}
                 }
             }
-            let mut seen_no_prior: Vec<&EffectKind> = Vec::new();
+            let mut seen_history: Vec<&HistoryRequirement> = Vec::new();
             for requirement in &tool.requires.history {
-                match requirement {
-                    HistoryRequirement::NoPrior(kind) if !seen_no_prior.contains(&kind) => {
-                        seen_no_prior.push(kind);
-                        let gap = Gap::NoPrior(kind.clone());
-                        multiply(
-                            authorities
-                                .iter()
-                                .filter(|authority| covers_gap(authority, &gap, tags, context))
-                                .count(),
-                        );
-                    }
-                    HistoryRequirement::NoPrior(_) | HistoryRequirement::Prior(_) => {}
+                if seen_history.contains(&requirement) {
+                    continue;
                 }
+                seen_history.push(requirement);
+                multiply(covering(&match requirement {
+                    HistoryRequirement::NoPrior(kind) => Gap::NoPrior(kind.clone()),
+                    HistoryRequirement::Prior(kind) => Gap::Prior(kind.clone()),
+                }));
             }
             let mut seen_marks: Vec<&crate::names::MarkName> = Vec::new();
             for mark in tool.requires.attention_marks() {
@@ -895,43 +1202,7 @@ fn worst_case_plan_alternatives(
         multiply(worst_case_return_options(sanitizers));
     }
 
-    // What the Annotator may require is unknown at load, so every candidate that emits at all,
-    // and every audience-narrowing candidate, stays counted as a redispatch.
-    let (priors, has_cap): (Vec<&EffectKind>, bool) = match declaration {
-        ToolDeclaration::Annotated { .. } => (Vec::new(), true),
-        ToolDeclaration::Declared(tool) => (
-            tool.requires
-                .history
-                .iter()
-                .filter_map(|requirement| match requirement {
-                    HistoryRequirement::Prior(kind) => Some(kind),
-                    HistoryRequirement::NoPrior(_) => None,
-                })
-                .collect(),
-            tool.requires
-                .audience_requirements()
-                .iter()
-                .any(|requirement| matches!(requirement, AudienceRequirement::Cap(DeclaredAudience::Union(_)))),
-        ),
-    };
-    let any_prior = matches!(declaration, ToolDeclaration::Annotated { .. });
-    let redispatches = tools
-        .iter()
-        .filter(|candidate| match candidate {
-            ToolDeclaration::Declared(tool) => {
-                tool.emits.iter().any(|kind| priors.contains(&kind))
-                    || (any_prior && !tool.emits.is_empty())
-                    || (has_cap
-                        && matches!(
-                            tool.delta.audience.as_ref(),
-                            Some(DeltaAudience::Static(DeclaredAudience::Union(_)) | DeltaAudience::Selector(_))
-                        ))
-            }
-            // An Annotated candidate's emits and delta are unknown at load; the cap is the only
-            // bound, so it stays counted wherever a prior or a cap could match it.
-            ToolDeclaration::Annotated { .. } => any_prior || !priors.is_empty() || has_cap,
-        })
-        .count() as u128;
+    let redispatches = candidates.redispatches(declaration) as u128;
     let input_hops = sanitizers
         .iter()
         .filter(|sanitizer| sanitizer.on.input && sanitizer.applies_to(tags))
@@ -966,6 +1237,13 @@ fn worst_case_return_options(sanitizers: &[Sanitizer]) -> usize {
 /// has no matching explicit contract for, and routes each covered call through its annotator.
 pub(crate) const WILDCARD_SPELLING: &str = "*";
 
+/// A selected declaration: a named one by its key in the registry's `tools`, or the wildcard.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SelectedRule {
+    Declared((ToolName, usize)),
+    Wildcard,
+}
+
 /// How the registry classifies a proposed tool name: declared and checkable, declared as
 /// provider-run (never checked), or covered by the wildcard — annotated per call. A name in
 /// none of these classes has no contract at all, and a proposal naming it is refused.
@@ -997,6 +1275,10 @@ pub struct Registry {
     /// tool call without a matching explicit contract resolves to. In no tool-name listing; the
     /// policy identity carries it through the declared configuration.
     wildcard: Option<ToolDeclaration>,
+    /// The recorder each declaration names: by base name and ordinal within `tools`, and the
+    /// wildcard's apart.
+    recorders: BTreeMap<(ToolName, usize), crate::names::RecorderName>,
+    wildcard_recorder: Option<crate::names::RecorderName>,
     annotators: BTreeMap<AnnotatorName, AnnotatorMandate>,
     authorities: Vec<Authority>,
     attention_marks: BTreeSet<MarkName>,
@@ -1102,11 +1384,20 @@ impl Registry {
             }
         }
 
+        let carried_tags: BTreeSet<TagName> = config
+            .tools
+            .iter()
+            .flat_map(|declaration| declaration.tags().iter().cloned())
+            .collect();
         let mut tools: BTreeMap<ToolName, Vec<(ToolMatcher, ToolDeclaration)>> = BTreeMap::new();
         let mut tool_order = Vec::new();
         let mut provider_run: BTreeMap<ToolName, ToolAnnotation> = BTreeMap::new();
         let mut wildcard: Option<ToolDeclaration> = None;
+        let mut unbound_recorders = config.recorders;
+        let mut recorders = BTreeMap::new();
+        let mut wildcard_recorder = None;
         for mut declaration in config.tools {
+            let recorder = unbound_recorders.remove(declaration.name().as_str());
             let (contract, matcher) = parse_tool_selector(declaration.name().as_str())?;
             // An audience argument binding implies its schema: the argument is a required
             // top-level string, so a minted call always carries a value the binding can read.
@@ -1131,9 +1422,11 @@ impl Registry {
                 ContractName::Named(name) => name,
                 ContractName::Wildcard => {
                     Self::admit_wildcard(&declaration, &matcher, &annotator_declarations)?;
+                    check_fallback(&config.trust_chain, &audience, &declaration, &mut direct)?;
                     if wildcard.replace(declaration).is_some() {
                         return Err(LoadError::DuplicateWildcard);
                     }
+                    wildcard_recorder = recorder;
                     continue;
                 }
             };
@@ -1157,16 +1450,27 @@ impl Registry {
                         }
                         None => {}
                     }
+                    check_rank(&config.trust_chain, tool.forwards.trust, || {
+                        format!("tool {} forwards", tool.name.as_str())
+                    })?;
+                    match tool.forwards.audience.as_ref() {
+                        Some(DeltaAudience::Static(declared)) => {
+                            direct.extend(check_declared(&audience, declared, || {
+                                format!("tool {} forwards", tool.name.as_str())
+                            })?);
+                        }
+                        Some(DeltaAudience::Selector(_)) => {
+                            return Err(LoadError::ForwardsPlaceholder {
+                                tool: tool.name.as_str().to_string(),
+                            });
+                        }
+                        None => {}
+                    }
                     for requirement in tool.requires.audience_requirements() {
                         match requirement {
                             AudienceRequirement::Includes(RecipientSpec::Static(recipients)) => {
                                 direct.extend(check_declared(&audience, recipients, || {
                                     format!("tool {} contains", tool.name.as_str())
-                                })?);
-                            }
-                            AudienceRequirement::Cap(cap) => {
-                                direct.extend(check_declared(&audience, cap, || {
-                                    format!("tool {} within", tool.name.as_str())
                                 })?);
                             }
                             AudienceRequirement::Includes(RecipientSpec::Selector(placeholder)) => {
@@ -1178,13 +1482,36 @@ impl Registry {
                         }
                     }
                 }
-                ToolDeclaration::Annotated { name, annotator, .. } => {
+                ToolDeclaration::Annotated {
+                    name,
+                    annotator,
+                    requires,
+                    delta_trust,
+                    ..
+                } => {
                     if !annotator_declarations.contains_key(annotator) {
                         return Err(LoadError::UnknownAnnotator {
                             tool: name.as_str().to_string(),
                             annotator: annotator.as_str().to_string(),
                         });
                     }
+                    check_rank(&config.trust_chain, *delta_trust, || {
+                        format!("tool {} delta", name.as_str())
+                    })?;
+                    check_rank(&config.trust_chain, requires.trust_floor, || {
+                        format!("tool {} trust floor", name.as_str())
+                    })?;
+                    for requirement in &requires.audience {
+                        let AudienceRequirement::Includes(RecipientSpec::Static(recipients)) = requirement else {
+                            return Err(LoadError::AnnotatedRecipientPlaceholder {
+                                tool: name.as_str().to_string(),
+                            });
+                        };
+                        direct.extend(check_declared(&audience, recipients, || {
+                            format!("tool {} contains", name.as_str())
+                        })?);
+                    }
+                    check_fallback(&config.trust_chain, &audience, &declaration, &mut direct)?;
                 }
             }
             if profile.is_provider_run(declaration.name()) {
@@ -1215,8 +1542,17 @@ impl Registry {
                     return Err(LoadError::TooManyToolVariants(declaration.name().as_str().to_string()));
                 }
                 tool_order.push((declaration.name().clone(), variants.len()));
+                if let Some(recorder) = recorder {
+                    recorders.insert((declaration.name().clone(), variants.len()), recorder);
+                }
                 variants.push((matcher, declaration));
             }
+        }
+        if let Some((tool, recorder)) = unbound_recorders.into_iter().next() {
+            return Err(LoadError::UnknownRecorderTool {
+                tool,
+                recorder: recorder.as_str().to_string(),
+            });
         }
 
         let mut seen_authorities = BTreeMap::new();
@@ -1238,6 +1574,17 @@ impl Registry {
             if seen_authorities.insert(authority.name.clone(), ()).is_some() {
                 return Err(LoadError::DuplicateAuthority(authority.name.as_str().to_string()));
             }
+            // An excepted tag no tool carries excepts nothing: a misspelt one would leave the
+            // authority covering the very tools the deployer meant to keep from it.
+            for tag in &authority.except {
+                let excepted = || LoadError::ExceptedTag {
+                    authority: authority.name.as_str().to_string(),
+                    tag: tag.as_str().to_string(),
+                };
+                if authority.scope.tags.contains(tag) || !carried_tags.contains(tag) {
+                    return Err(excepted());
+                }
+            }
         }
 
         // Attention names are a policy vocabulary, not an authority vocabulary. A policy may
@@ -1249,9 +1596,26 @@ impl Registry {
         let attention_marks: BTreeSet<MarkName> = tools
             .values()
             .flatten()
-            .filter_map(|(_, d)| d.declared())
-            .chain(provider_run.values())
-            .flat_map(|tool| tool.requires.attention_marks().iter().cloned())
+            .map(|(_, d)| d)
+            .chain(wildcard.as_ref())
+            .flat_map(|declaration| {
+                declaration
+                    .declared()
+                    .map(|tool| tool.requires.attention_marks())
+                    .or_else(|| {
+                        declaration
+                            .on_no_answer()
+                            .map(|fallback| fallback.requires.attention_marks())
+                    })
+                    .unwrap_or_default()
+                    .iter()
+                    .cloned()
+            })
+            .chain(
+                provider_run
+                    .values()
+                    .flat_map(|tool| tool.requires.attention_marks().iter().cloned()),
+            )
             .chain(
                 config
                     .authorities
@@ -1265,49 +1629,31 @@ impl Registry {
             )
             .collect();
 
-        // The planner-cap lint runs the same cover evaluation planning runs, against the
-        // policy facts alone: the declared `within` assertions and no directory answers.
-        let no_expansions = Expansions::default();
-        let membership_context =
-            MembershipContext::new(audience.within_assertions(), audience.providers(), &no_expansions);
-
-        let sanitizer_list: Vec<Sanitizer> = sanitizers.values().cloned().collect();
-        let checkable_tools: Vec<&ToolDeclaration> = tools
-            .iter()
-            .filter(|(name, _)| !name.is_name_selector())
-            .flat_map(|(_, variants)| variants)
-            .map(|(_, d)| d)
-            .collect();
-        for declaration in tools.values().flatten().map(|(_, d)| d).chain(wildcard.as_ref()) {
-            let count = worst_case_plan_alternatives(
-                declaration,
-                profile.confines_result(declaration.name()),
-                profile.context_control(),
-                &checkable_tools,
-                &Remedies {
-                    authorities: &config.authorities,
-                    sanitizers: &sanitizer_list,
-                    attention_marks: &attention_marks,
-                },
-                &membership_context,
-            );
-            if count > planner_cap.0 {
-                return Err(LoadError::TooManyPlanAlternatives {
-                    tool: declaration.name().as_str().to_string(),
-                    count,
-                    max: planner_cap.0,
-                });
-            }
-        }
-
         // The policy's whole effect vocabulary: every kind a declaration emits or requires, and
         // every kind an annotator's explicit bound names.
         let effect_kinds: BTreeSet<EffectKind> = tools
             .values()
             .flatten()
-            .filter_map(|(_, d)| d.declared())
-            .chain(provider_run.values())
-            .flat_map(|tool| {
+            .map(|(_, d)| d)
+            .chain(wildcard.as_ref())
+            .flat_map(|declaration| {
+                let (emits, history) = match declaration {
+                    ToolDeclaration::Declared(tool) => (&tool.emits, &tool.requires.history),
+                    ToolDeclaration::Annotated {
+                        on_no_answer: Some(fallback),
+                        ..
+                    } => (&fallback.emits, &fallback.requires.history),
+                    ToolDeclaration::Annotated { on_no_answer: None, .. } => return Vec::new(),
+                };
+                emits
+                    .iter()
+                    .cloned()
+                    .chain(history.iter().map(|requirement| match requirement {
+                        HistoryRequirement::Prior(kind) | HistoryRequirement::NoPrior(kind) => kind.clone(),
+                    }))
+                    .collect::<Vec<_>>()
+            })
+            .chain(provider_run.values().flat_map(|tool| {
                 tool.emits
                     .iter()
                     .cloned()
@@ -1315,7 +1661,7 @@ impl Registry {
                         HistoryRequirement::Prior(kind) | HistoryRequirement::NoPrior(kind) => kind.clone(),
                     }))
                     .collect::<Vec<_>>()
-            })
+            }))
             .chain(
                 annotator_declarations
                     .values()
@@ -1340,6 +1686,43 @@ impl Registry {
                 (name, mandate)
             })
             .collect();
+
+        // The planner-cap lint runs the same cover evaluation planning runs, against the
+        // policy facts alone: the declared `within` assertions and no directory answers.
+        let no_expansions = Expansions::default();
+        let membership_context =
+            MembershipContext::new(audience.within_assertions(), audience.providers(), &no_expansions);
+
+        let sanitizer_list: Vec<Sanitizer> = sanitizers.values().cloned().collect();
+        let checkable_tools: Vec<&ToolDeclaration> = tools
+            .iter()
+            .filter(|(name, _)| !name.is_name_selector())
+            .flat_map(|(_, variants)| variants)
+            .map(|(_, d)| d)
+            .collect();
+        let redispatch_candidates = RedispatchCandidates::new(&checkable_tools);
+        for declaration in tools.values().flatten().map(|(_, d)| d).chain(wildcard.as_ref()) {
+            let count = worst_case_plan_alternatives(
+                declaration,
+                profile.confines_result(declaration.name()),
+                profile.context_control(),
+                &redispatch_candidates,
+                &Remedies {
+                    authorities: &config.authorities,
+                    sanitizers: &sanitizer_list,
+                    attention_marks: &attention_marks,
+                    annotators: &annotators,
+                },
+                &membership_context,
+            );
+            if count > planner_cap.0 {
+                return Err(LoadError::TooManyPlanAlternatives {
+                    tool: declaration.name().as_str().to_string(),
+                    count,
+                    max: planner_cap.0,
+                });
+            }
+        }
 
         let audience = audience.with_direct(direct);
         // Exact-only policies retain their existing canonical name order. With
@@ -1371,6 +1754,8 @@ impl Registry {
             mcp_order,
             provider_run,
             wildcard,
+            recorders,
+            wildcard_recorder,
             annotators,
             authorities: config.authorities,
             attention_marks,
@@ -1487,22 +1872,33 @@ impl Registry {
         }
     }
 
-    /// The declaration a persisted call names. The wildcard follows all explicit variants,
-    /// at ordinal zero for an undeclared name. Larger ordinals name no contract.
-    pub(crate) fn keyed_tool(&self, name: &ToolName, id: ToolDeclarationId) -> Option<&ToolDeclaration> {
-        match self.classify(name)? {
-            ToolKind::Declared => self
-                .matching_variants(name.clone())
-                .map(|(_, declaration)| declaration)
-                .chain(self.wildcard.iter())
-                .nth(id.ordinal()),
-            ToolKind::ProviderRun => None,
-            ToolKind::Wildcard => (id.ordinal() == 0).then_some(self.wildcard.as_ref()).flatten(),
-        }
+    /// The declaration this registry selects for a call, by its tool and arguments. A call
+    /// recorded at one policy revision is read at another, whose declarations stand in another
+    /// order: no record carries a selection, so each registry selects afresh.
+    pub fn declaration(&self, call: &crate::value::ResolvedCall) -> Option<&ToolDeclaration> {
+        self.select_tool(call.tool(), call.arguments())
+            .map(|(_, declaration)| declaration)
     }
 
-    pub fn declaration(&self, call: &crate::value::ResolvedCall) -> Option<&ToolDeclaration> {
-        self.keyed_tool(call.tool(), call.declaration_id())
+    /// What this registry's own declaration says a result of `call` carries, beside what the
+    /// call's release pinned: a static declaration's delta for a call that carries no pin, and
+    /// an Annotated declaration's `delta_trust` for a call that carries one. `None` where it
+    /// declares no such call. A pin's produced fields are never read here: they keep the trust
+    /// chain of the revision that pinned them, and the release's terms already carry them.
+    pub(crate) fn declared_output(&self, call: &crate::value::ResolvedCall) -> Option<crate::label::Label> {
+        match (self.declaration(call)?, call.annotation()) {
+            (ToolDeclaration::Declared(_), None) => {
+                self.annotation_of(call).map(|annotation| annotation.output_label())
+            }
+            (ToolDeclaration::Annotated { delta_trust, .. }, Some(_)) => Some(
+                crate::contract::Delta {
+                    trust: *delta_trust,
+                    audience: None,
+                }
+                .output_label(),
+            ),
+            (ToolDeclaration::Declared(_), Some(_)) | (ToolDeclaration::Annotated { .. }, None) => None,
+        }
     }
 
     /// The one annotation this call is judged under: its declaration's static annotation,
@@ -1569,9 +1965,64 @@ impl Registry {
         }
     }
 
-    pub(crate) fn selection_matches(&self, call: &crate::value::ResolvedCall) -> bool {
-        self.select_tool(call.tool(), call.arguments())
-            .is_some_and(|(selected, _)| selected == call.declaration_id())
+    /// The recorder the declaration this registry selects for `call` names, where it names one.
+    pub fn recorder(&self, call: &crate::value::ResolvedCall) -> Option<&crate::names::RecorderName> {
+        match self.selected_rule(call.tool(), call.arguments())? {
+            SelectedRule::Declared(key) => self.recorders.get(&key),
+            SelectedRule::Wildcard => self.wildcard_recorder.as_ref(),
+        }
+    }
+
+    /// The declaration [`Registry::select_tool`] selects, by its key in `tools`.
+    pub(crate) fn selected_rule(&self, name: &ToolName, arguments: &serde_json::Value) -> Option<SelectedRule> {
+        let wildcard = self.wildcard.as_ref().map(|_| SelectedRule::Wildcard);
+        match self.classify(name)? {
+            ToolKind::Declared => self
+                .matching_keys(name.clone())
+                .find(|(matcher, _)| matcher.matches(arguments))
+                .map(|(_, key)| SelectedRule::Declared(key))
+                .or(wildcard),
+            ToolKind::ProviderRun => None,
+            ToolKind::Wildcard => wildcard,
+        }
+    }
+
+    /// Every recorder a declaration names, once each.
+    pub fn recorders(&self) -> BTreeSet<&crate::names::RecorderName> {
+        self.recorders.values().chain(&self.wildcard_recorder).collect()
+    }
+
+    /// [`Registry::matching_variants`] in the same order, each with its key in `tools`.
+    fn matching_keys(&self, name: ToolName) -> impl Iterator<Item = (&ToolMatcher, (ToolName, usize))> {
+        let overlap = name
+            .as_str()
+            .strip_prefix("mcp/")
+            .and_then(|name| name.split_once('/'))
+            .and_then(|(_, leaf)| self.mcp_order.get(leaf));
+        let exact = if overlap.is_none() {
+            self.tools.get_key_value(&name)
+        } else {
+            None
+        };
+        let exact = exact.into_iter().flat_map(|(key, variants)| {
+            variants
+                .iter()
+                .enumerate()
+                .map(move |(ordinal, (matcher, _))| (matcher, (key.clone(), ordinal)))
+        });
+        exact.chain(
+            overlap
+                .into_iter()
+                .flatten()
+                .filter(move |(rule, _)| rule.matches_name(&name))
+                .map(|(rule, ordinal)| (&self.tools[rule][*ordinal].0, (rule.clone(), *ordinal))),
+        )
+    }
+
+    /// The ordinal of the declaration this registry selects for `call`.
+    #[cfg(test)]
+    pub(crate) fn selected(&self, call: &crate::value::ResolvedCall) -> Option<ToolDeclarationId> {
+        self.select_tool(call.tool(), call.arguments()).map(|(id, _)| id)
     }
 
     /// Whether a proposal naming this tool has a checkable declaration: written exactly, or
@@ -1628,6 +2079,12 @@ impl Registry {
 
     pub(crate) fn tool_names(&self) -> impl Iterator<Item = &ToolName> {
         self.tools.keys().filter(|name| !name.is_name_selector())
+    }
+
+    /// The declarations in selection order: any two whose names a call can share are tried in
+    /// this relative order, so a position here ranks a declaration against every rival.
+    pub(crate) fn selection_order(&self) -> &[(ToolName, usize)] {
+        &self.tool_order
     }
 
     /// Every declaration the policy identity hashes over: the ordered contracts and, when
@@ -1737,7 +2194,7 @@ fn audience_arguments(
                     AudienceRequirement::Includes(RecipientSpec::Placeholder(argument)) => {
                         Some((argument.clone(), ArgumentShape::String))
                     }
-                    AudienceRequirement::Includes(_) | AudienceRequirement::Cap(_) => None,
+                    AudienceRequirement::Includes(_) => None,
                 });
             recipients
                 .chain(tool.selector_placeholders().flat_map(selector_arguments))
@@ -1750,6 +2207,68 @@ fn audience_arguments(
             .flat_map(selector_arguments)
             .collect(),
     }
+}
+
+/// A fallback is a static annotation that loads under the declared rules, names only literal
+/// audiences (no call-argument placeholders), and must require at least one attention mark so
+/// an outage never releases a call unreviewed.
+fn check_fallback(
+    chain: &TrustChain,
+    audience: &AudienceRegistry,
+    declaration: &ToolDeclaration,
+    direct: &mut BTreeSet<SelectorSpec>,
+) -> Result<(), LoadError> {
+    let Some(fallback) = declaration.on_no_answer() else {
+        return Ok(());
+    };
+    let tool = declaration.name().as_str();
+    if fallback.requires.attention_marks().is_empty() {
+        return Err(LoadError::FallbackWithoutAttention { tool: tool.to_string() });
+    }
+    for delta in fallback.delta.deltas() {
+        check_rank(chain, delta.trust, || format!("tool {tool} on_no_answer delta"))?;
+        match delta.audience.as_ref() {
+            Some(DeltaAudience::Static(declared)) => {
+                direct.extend(check_declared(audience, declared, || {
+                    format!("tool {tool} on_no_answer delta")
+                })?);
+            }
+            Some(DeltaAudience::Selector(_)) => {
+                return Err(LoadError::FallbackPlaceholder { tool: tool.to_string() });
+            }
+            None => {}
+        }
+    }
+    check_rank(chain, fallback.requires.trust_floor(), || {
+        format!("tool {tool} on_no_answer trust floor")
+    })?;
+    check_rank(chain, fallback.forwards.trust, || {
+        format!("tool {tool} on_no_answer forwards")
+    })?;
+    match fallback.forwards.audience.as_ref() {
+        Some(DeltaAudience::Static(declared)) => {
+            direct.extend(check_declared(audience, declared, || {
+                format!("tool {tool} on_no_answer forwards")
+            })?);
+        }
+        Some(DeltaAudience::Selector(_)) => {
+            return Err(LoadError::FallbackPlaceholder { tool: tool.to_string() });
+        }
+        None => {}
+    }
+    for requirement in fallback.requires.audience_requirements() {
+        match requirement {
+            AudienceRequirement::Includes(RecipientSpec::Static(recipients)) => {
+                direct.extend(check_declared(audience, recipients, || {
+                    format!("tool {tool} on_no_answer contains")
+                })?);
+            }
+            AudienceRequirement::Includes(RecipientSpec::Selector(_) | RecipientSpec::Placeholder(_)) => {
+                return Err(LoadError::FallbackPlaceholder { tool: tool.to_string() });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A selector placeholder resolves at load as far as it can: its provider is registered and
@@ -1932,18 +2451,31 @@ fn configured_audience_vocabulary(
     );
     vocabulary.add_audience(&profile.starting_label().audience);
     for declaration in &config.tools {
-        let Some(tool) = declaration.declared() else {
-            continue;
+        let (deltas, forwards, audience_requirements): (
+            Vec<&crate::contract::Delta>,
+            &crate::contract::Delta,
+            &Vec<AudienceRequirement>,
+        ) = match declaration {
+            ToolDeclaration::Declared(tool) => (vec![&tool.delta], &tool.forwards, &tool.requires.label.audience),
+            ToolDeclaration::Annotated {
+                on_no_answer: Some(fallback),
+                ..
+            } => (
+                fallback.delta.deltas().collect(),
+                &fallback.forwards,
+                &fallback.requires.label.audience,
+            ),
+            ToolDeclaration::Annotated { on_no_answer: None, .. } => continue,
         };
         // A placeholder names no audience until a call does; the omitted bound stays static.
-        if let Some(DeltaAudience::Static(audience)) = &tool.delta.audience {
-            vocabulary.add_declared(audience);
+        for delta in deltas.into_iter().chain(std::iter::once(forwards)) {
+            if let Some(DeltaAudience::Static(audience)) = &delta.audience {
+                vocabulary.add_declared(audience);
+            }
         }
-        for requirement in &tool.requires.label.audience {
+        for requirement in audience_requirements {
             match requirement {
-                AudienceRequirement::Includes(RecipientSpec::Static(audience)) | AudienceRequirement::Cap(audience) => {
-                    vocabulary.add_declared(audience)
-                }
+                AudienceRequirement::Includes(RecipientSpec::Static(audience)) => vocabulary.add_declared(audience),
                 AudienceRequirement::Includes(RecipientSpec::Placeholder(_) | RecipientSpec::Selector(_)) => {}
             }
         }
@@ -1985,6 +2517,7 @@ mod tests {
 
     fn base() -> RegistryConfig {
         RegistryConfig {
+            recorders: Default::default(),
             trust_chain: chain(),
             tools: vec![],
             annotators: vec![],
@@ -2001,6 +2534,7 @@ mod tests {
             tags: vec![],
             delta: Delta::NONE,
             parameters: crate::params::ToolParameters::open(),
+            forwards: Delta::NONE,
             emits: EffectSet::default(),
             requires: Requires::default(),
         }
@@ -2056,11 +2590,15 @@ mod tests {
             description: None,
             parameters: crate::params::ToolParameters::open(),
             annotator: AnnotatorName::new(by),
+            requires: Default::default(),
+            delta_trust: None,
+            on_no_answer: None,
         }
     }
 
     fn attends_authority(name: &str) -> Authority {
         Authority {
+            except: Vec::new(),
             name: AuthorityName::new(name),
             mandate: Mandate {
                 attends: Attends::Named(vec![MarkName::new("signoff")]),
@@ -2095,6 +2633,7 @@ mod tests {
         let mut cfg = base();
         cfg.tools = declared(vec![review, denied]);
         cfg.authorities = vec![Authority {
+            except: Vec::new(),
             name: AuthorityName::new("anyone"),
             mandate: Mandate {
                 attends: Attends::Any,
@@ -2122,6 +2661,7 @@ mod tests {
     fn an_authority_naming_the_reserved_denial_is_refused() {
         let mut cfg = base();
         cfg.authorities = vec![Authority {
+            except: Vec::new(),
             name: AuthorityName::new("overreach"),
             mandate: Mandate {
                 attends: Attends::Named(vec![MarkName::new("signoff"), MarkName::new(MarkName::BLOCKED)]),
@@ -2137,6 +2677,36 @@ mod tests {
         ));
     }
 
+    /// `forwards` labels content the call sends whatever its arguments say: a rank it names is
+    /// a declared rank, and it never reads a placeholder.
+    #[test]
+    fn forwards_is_a_literal_over_the_declared_vocabulary() {
+        let forwarding = |forwards: Delta| {
+            let mut cfg = base();
+            cfg.tools = declared(vec![ToolAnnotation {
+                forwards,
+                ..tool("mail_report")
+            }]);
+            Registry::build_covered(cfg)
+        };
+        assert!(matches!(
+            forwarding(Delta {
+                trust: Some(Trust::new(u8::MAX)),
+                audience: None,
+            }),
+            Err(LoadError::RankOutOfChain { .. })
+        ));
+        let placeholder =
+            crate::contract::SelectorPlaceholder::parse("slack:channel/$channel").expect("a placeholder spelling");
+        assert!(matches!(
+            forwarding(Delta {
+                trust: None,
+                audience: Some(DeltaAudience::Selector(placeholder)),
+            }),
+            Err(LoadError::ForwardsPlaceholder { tool }) if tool == "mail_report"
+        ));
+    }
+
     #[test]
     fn declared_readers_form_a_closed_audience_vocabulary_with_public() {
         let mut classified = tool("classified");
@@ -2146,10 +2716,9 @@ mod tests {
                 "private",
             )]))),
         };
-        classified.requires.label.audience =
-            vec![AudienceRequirement::Cap(DeclaredAudience::restricted([ReaderId::new(
-                "partner",
-            )]))];
+        classified.requires.label.audience = vec![AudienceRequirement::Includes(RecipientSpec::Static(
+            DeclaredAudience::restricted([ReaderId::new("partner")]),
+        ))];
         let mut cfg = base();
         cfg.tools = declared(vec![classified]);
 
@@ -2180,13 +2749,9 @@ mod tests {
         ))];
         includes.tools = declared(vec![includes_tool]);
 
-        let mut cap = base();
-        let mut cap_tool = tool("emit");
-        cap_tool.requires.label.audience = vec![AudienceRequirement::Cap(DeclaredAudience::literal(named.clone()))];
-        cap.tools = declared(vec![cap_tool]);
-
         let mut ceiling = base();
         ceiling.authorities = vec![Authority {
+            except: Vec::new(),
             name: AuthorityName::new("officer"),
             mandate: Mandate {
                 reader_ceiling: Some(DeclaredAudience::literal(named.clone())),
@@ -2220,7 +2785,6 @@ mod tests {
         vec![
             ("tool emit delta", delta),
             ("tool emit contains", includes),
-            ("tool emit within", cap),
             ("authority officer reader ceiling", ceiling),
             ("sanitizer redactor from", transition_from),
             ("sanitizer redactor to", transition_to),
@@ -2291,12 +2855,12 @@ mod tests {
     fn one_reserved_member_spoils_an_otherwise_literal_set() {
         let mut cfg = base();
         let mut spoiled = tool("emit");
-        spoiled.requires.label.audience = vec![AudienceRequirement::Cap(DeclaredAudience::literal(
-            Audience::restricted([
+        spoiled.requires.label.audience = vec![AudienceRequirement::Includes(RecipientSpec::Static(
+            DeclaredAudience::literal(Audience::restricted([
                 ReaderId::new("ap@corp.example"),
                 ReaderId::new("finance"),
                 ReaderId::new("public"),
-            ]),
+            ])),
         ))];
         cfg.tools = declared(vec![spoiled]);
         assert!(matches!(
@@ -2319,6 +2883,7 @@ mod tests {
     fn public_and_the_empty_set_stay_loadable_audiences() {
         let mut public_ceiling = base();
         public_ceiling.authorities = vec![Authority {
+            except: Vec::new(),
             name: AuthorityName::new("officer"),
             mandate: Mandate {
                 reader_ceiling: Some(DeclaredAudience::literal(Audience::public())),
@@ -2329,13 +2894,13 @@ mod tests {
         }];
         assert!(Registry::build_covered(public_ceiling).is_ok());
 
-        let mut empty_cap = base();
-        let mut cap_tool = tool("emit");
-        cap_tool.requires.label.audience = vec![AudienceRequirement::Cap(DeclaredAudience::literal(
-            Audience::restricted([]),
+        let mut empty_contains = base();
+        let mut contains_tool = tool("emit");
+        contains_tool.requires.label.audience = vec![AudienceRequirement::Includes(RecipientSpec::Static(
+            DeclaredAudience::literal(Audience::restricted([])),
         ))];
-        empty_cap.tools = declared(vec![cap_tool]);
-        assert!(Registry::build_covered(empty_cap).is_ok());
+        empty_contains.tools = declared(vec![contains_tool]);
+        assert!(Registry::build_covered(empty_contains).is_ok());
     }
 
     #[test]
@@ -2503,6 +3068,9 @@ mod tests {
         reads.delta.audience = Some(DeltaAudience::Static(DeclaredAudience::restricted([ReaderId::new(
             "insider",
         )])));
+        reads.forwards.audience = Some(DeltaAudience::Static(DeclaredAudience::restricted([ReaderId::new(
+            "courier",
+        )])));
         let mut sends = tool("send");
         sends.requires.label.audience = vec![
             AudienceRequirement::Includes(RecipientSpec::Static(DeclaredAudience::Union(
@@ -2516,9 +3084,12 @@ mod tests {
                 )
                 .unwrap(),
             ))),
-            AudienceRequirement::Cap(DeclaredAudience::restricted([ReaderId::new("partner")])),
+            AudienceRequirement::Includes(RecipientSpec::Static(DeclaredAudience::restricted([ReaderId::new(
+                "partner",
+            )]))),
         ];
         let officer = Authority {
+            except: Vec::new(),
             name: AuthorityName::new("officer"),
             mandate: Mandate {
                 reader_ceiling: Some(DeclaredAudience::restricted([ReaderId::new("auditor")])),
@@ -2576,7 +3147,8 @@ mod tests {
             .annotator_mandate(&AnnotatorName::new("open"))
             .expect("open is registered");
         // The whole chain, every configured named audience (referenced or not), every group
-        // reference and reader a declaration, a bound, a ceiling, or a transition writes.
+        // reference and reader a declaration (its delta, forwards or requirement), a bound, a
+        // ceiling, or a transition writes.
         assert_eq!(
             open.audiences().entries().collect::<Vec<_>>(),
             [
@@ -2586,6 +3158,7 @@ mod tests {
                 "@unreferenced",
                 "@slack:user-group/oncall",
                 "auditor",
+                "courier",
                 "desk",
                 "hr",
                 "insider",
@@ -2716,6 +3289,33 @@ mod tests {
     }
 
     #[test]
+    fn a_wildcard_inside_a_url_host_is_flagged() {
+        let flagged = |name: &str| url_host_wildcards(&ToolName::new(name));
+        for name in [
+            "fetch(url:https://*.github.com/*)",
+            "fetch(url:https://api.*)",
+            "fetch(url:https://github.com*)",
+            "fetch(url:*://*)",
+        ] {
+            assert_eq!(flagged(name), ["url"], "{name}");
+        }
+        for name in [
+            "fetch(url:https://github.com/*)",
+            "fetch(url:https://www.google.com/search?*)",
+            "fetch(url:*)",
+            "read(path:*/.env*)",
+            "fetch",
+        ] {
+            assert!(flagged(name).is_empty(), "{name}");
+        }
+        assert_eq!(
+            flagged("fetch(url:https://github.com/*,mirror:http://*.example/*)"),
+            ["mirror"]
+        );
+        assert_eq!(flagged("fetch(url:https://github.com/*|https://*.example/*)"), ["url"]);
+    }
+
+    #[test]
     fn selector_grammar_and_unicode_wildcards_are_exact() {
         let parsed = |name| parse_tool_selector(name).map(|(_, matcher)| matcher);
         let arguments = |value| serde_json::json!({ "path": value });
@@ -2725,6 +3325,7 @@ mod tests {
             (r"read(path:\*)", "*", "x", false),
             (r"read(path:\))", ")", "x", false),
             (r"read(path:\\)", "\\", "x", false),
+            (r"read(path:a\|b)", "a|b", "a", false),
             ("read(path:a(b:c)", "a(b:c", "x", false),
         ] {
             let matcher = parsed(pattern).expect("the selector is valid");
@@ -2769,6 +3370,50 @@ mod tests {
         let platform = parsed("edit(teams:platform-*)").expect("the selector is valid");
         assert!(platform.matches(&teams(serde_json::json!(["platform-a", "platform-b"]))));
         assert!(!platform.matches(&teams(serde_json::json!(["platform-a", "sales"]))));
+    }
+
+    /// `|` separates alternatives: a string matches when it matches any of them, and a list
+    /// when every entry matches one, not necessarily the same one. The case is PyPI, whose
+    /// installs reach `pypi.org` and `files.pythonhosted.org` in one call.
+    #[test]
+    fn a_value_matches_a_pattern_when_it_matches_any_alternative() {
+        let parsed = |name| parse_tool_selector(name).map(|(_, matcher)| matcher);
+        let hosts = |value: serde_json::Value| serde_json::json!({ "network_hosts": value });
+        let pypi = parsed("bash(network_hosts:pypi.org|files.pythonhosted.org)").expect("the selector is valid");
+        assert!(pypi.matches(&hosts(serde_json::json!("pypi.org"))));
+        assert!(pypi.matches(&hosts(serde_json::json!("files.pythonhosted.org"))));
+        assert!(pypi.matches(&hosts(serde_json::json!(["pypi.org", "files.pythonhosted.org"]))));
+        assert!(pypi.matches(&hosts(serde_json::json!(["files.pythonhosted.org", "pypi.org"]))));
+        assert!(
+            !pypi.matches(&hosts(serde_json::json!(["pypi.org", "evil.example"]))),
+            "one foreign entry takes the list out"
+        );
+        assert!(!pypi.matches(&hosts(serde_json::json!("upload.pypi.org"))));
+        assert!(
+            !pypi.matches(&hosts(serde_json::json!("pypi.org|files.pythonhosted.org"))),
+            "each alternative matches the full value"
+        );
+        assert!(!pypi.matches(&hosts(serde_json::json!([]))));
+
+        // Each alternative carries its own wildcards, and a later clause still conjoins.
+        let wild = parsed("fetch(host:*.golang.org|*.crates.io,port:443)").expect("the selector is valid");
+        assert!(wild.matches(&serde_json::json!({ "host": "proxy.golang.org", "port": "443" })));
+        assert!(wild.matches(&serde_json::json!({ "host": "index.crates.io", "port": "443" })));
+        assert!(!wild.matches(&serde_json::json!({ "host": "crates.io", "port": "443" })));
+        assert!(!wild.matches(&serde_json::json!({ "host": "index.crates.io", "port": "80" })));
+
+        // An empty alternative matches the empty string, as an empty pattern does.
+        let optional = parsed("read(mode:|ro)").expect("an empty alternative is valid");
+        assert!(optional.matches(&serde_json::json!({ "mode": "" })));
+        assert!(optional.matches(&serde_json::json!({ "mode": "ro" })));
+        assert!(!optional.matches(&serde_json::json!({ "mode": "rw" })));
+
+        // Alternation is commutative and idempotent, so these spellings are one matcher, and
+        // a repeated alternative is the pattern without it.
+        assert_eq!(parsed("t(a:x|y)").unwrap(), parsed("t(a:y|x)").unwrap());
+        assert_eq!(parsed("t(a:x|y|x)").unwrap(), parsed("t(a:x|y)").unwrap());
+        assert_eq!(parsed("t(a:x|x)").unwrap(), parsed("t(a:x)").unwrap());
+        assert_ne!(parsed("t(a:x|y)").unwrap(), parsed("t(a:x)").unwrap());
     }
 
     /// The conjunction: a selector may name several arguments, and a call is selected only
@@ -2865,6 +3510,45 @@ mod tests {
     }
 
     #[test]
+    fn a_respelled_selector_matches_the_renamed_arguments_of_the_same_call() {
+        let arguments = BTreeMap::from([("command".to_string(), "cmd".to_string())]);
+        let authored = r"tool/coding/shell(command:*a\*b\)c\\d\,e\|f*|git push*)";
+        let respelled = respell_declaration(authored, "host/codex/exec", &arguments).unwrap();
+        let (name, matcher) = parse_tool_selector(&respelled).unwrap();
+        assert_eq!(name, ContractName::Named(ToolName::new("host/codex/exec")));
+        let value = r"x a*b)c\d,e|f y";
+        assert!(matcher.matches(&serde_json::json!({ "cmd": value })));
+        assert!(matcher.matches(&serde_json::json!({ "cmd": "git push origin" })));
+        assert!(!matcher.matches(&serde_json::json!({ "cmd": "x a*b)c\\d,e" })));
+        assert!(!matcher.matches(&serde_json::json!({ "command": value })));
+        let (_, original) = parse_tool_selector(authored).unwrap();
+        assert!(original.matches(&serde_json::json!({ "command": value })));
+
+        assert_eq!(
+            respell_declaration("tool/coding/shell", "host/codex/exec", &BTreeMap::new()),
+            Ok("host/codex/exec".to_string())
+        );
+        assert_eq!(
+            respell_declaration("tool/coding/shell(path:x)", "host/codex/exec", &arguments),
+            Err(RespellError::Unmapped("path".to_string()))
+        );
+        let collapsing = BTreeMap::from([("a".to_string(), "z".to_string()), ("b".to_string(), "z".to_string())]);
+        assert_eq!(
+            respell_declaration("t(a:x,b:y)", "u", &collapsing),
+            Err(RespellError::Collides("z".to_string()))
+        );
+        assert!(matches!(
+            respell_declaration("t(a:x", "u", &arguments),
+            Err(RespellError::Malformed(_))
+        ));
+        let reshaping = BTreeMap::from([("a".to_string(), "x:prefix".to_string())]);
+        assert_eq!(
+            respell_declaration("t(a:*)", "u", &reshaping),
+            Err(RespellError::Unspellable("x:prefix".to_string()))
+        );
+    }
+
+    #[test]
     fn server_independent_names_match_only_concrete_mcp_tools() {
         let mut cfg = base();
         cfg.tools = declared(vec![tool("mcp/*/read")]);
@@ -2913,9 +3597,8 @@ mod tests {
             let (id, selected) = registry.select_tool(&actual, arguments.value()).unwrap();
             assert_eq!(id.ordinal(), 0);
             assert_eq!(selected.name().as_str(), names[0].split('(').next().unwrap());
-            let call = crate::value::ResolvedCall::new_keyed(actual.clone(), id, arguments);
+            let call = crate::value::ResolvedCall::new(actual.clone(), arguments);
             assert_eq!(registry.declaration(&call), Some(selected));
-            assert!(registry.selection_matches(&call));
             assert_eq!(registry.annotation_of(&call).unwrap().name, actual);
         }
         let mut cfg = base();
@@ -2931,6 +3614,7 @@ mod tests {
     fn refuses_empty_mandate() {
         let mut cfg = base();
         cfg.authorities = vec![Authority {
+            except: Vec::new(),
             name: AuthorityName::new("noop"),
             mandate: Mandate::default(),
             scope: Scope::default(),
@@ -2940,6 +3624,39 @@ mod tests {
             Registry::build_covered(cfg),
             Err(LoadError::EmptyMandate(name)) if name == "noop"
         ));
+    }
+
+    /// An exception that excepts nothing is refused: a misspelt tag would leave the authority
+    /// covering the tools the deployer meant to keep from it.
+    #[test]
+    fn refuses_an_excepted_tag_no_tool_carries_or_the_scope_names() {
+        let excepting = |scope: &[&str], except: &str| {
+            let mut cfg = base();
+            cfg.tools = declared(vec![ToolAnnotation {
+                tags: vec![TagName::new("legacy")],
+                ..tool("send")
+            }]);
+            cfg.authorities = vec![Authority {
+                except: vec![TagName::new(except)],
+                name: AuthorityName::new("rollout"),
+                mandate: Mandate {
+                    trust_ceiling: Some(Trust::new(1)),
+                    ..Mandate::default()
+                },
+                scope: Scope {
+                    tags: scope.iter().map(|tag| TagName::new(*tag)).collect(),
+                },
+                hint: None,
+            }];
+            Registry::build_covered(cfg).map(|_| ())
+        };
+        assert_eq!(excepting(&[], "legacy"), Ok(()));
+        for (scope, except) in [(&[][..], "legasy"), (&["legacy"][..], "legacy")] {
+            assert!(matches!(
+                excepting(scope, except),
+                Err(LoadError::ExceptedTag { authority, tag }) if authority == "rollout" && tag == except
+            ));
+        }
     }
 
     #[test]
@@ -2992,11 +3709,6 @@ mod tests {
 
         let (_, exact) = registry.select_tool(&read, &serde_json::json!({})).unwrap();
         assert!(exact.declared().is_some(), "an exact declaration beats the wildcard");
-        assert!(
-            registry
-                .keyed_tool(&ghost, ToolDeclarationId::new(1).unwrap())
-                .is_none()
-        );
         assert!(registry.tools().all(|tool| tool.name().as_str() != WILDCARD_SPELLING));
         assert!(registry.tool_names().all(|name| name.as_str() != WILDCARD_SPELLING));
         assert!(
@@ -3033,13 +3745,12 @@ mod tests {
                 let (id, selected) = registry.select_tool(&name, arguments.value()).unwrap();
                 assert_eq!(id.ordinal(), 2);
                 assert_eq!(selected.annotator(), Some(&AnnotatorName::new("any")));
-                let call = crate::value::ResolvedCall::new_keyed(name.clone(), id, arguments);
+                let call = crate::value::ResolvedCall::new(name.clone(), arguments);
                 assert_eq!(registry.declaration(&call), Some(selected));
-                assert!(registry.selection_matches(&call));
                 let persisted = serde_json::to_value(&call).unwrap();
+                assert!(persisted.get("declaration").is_none(), "a call stores no selection");
                 let restored: crate::value::ResolvedCall = serde_json::from_value(persisted).unwrap();
                 assert_eq!(registry.declaration(&restored), Some(selected));
-                assert!(registry.selection_matches(&restored));
             }
             for (args, ordinal) in [
                 (serde_json::json!({"command":"git push"}), 0),
@@ -3049,7 +3760,6 @@ mod tests {
                 assert_eq!(id.ordinal(), ordinal);
                 assert!(selected.declared().is_some());
             }
-            assert!(registry.keyed_tool(&name, ToolDeclarationId::new(3).unwrap()).is_none());
         }
     }
 
@@ -3069,7 +3779,6 @@ mod tests {
         assert!(!registry.contains_tool(&literal));
         assert!(!registry.declared(&literal));
         assert!(registry.select_tool(&literal, &serde_json::json!({})).is_none());
-        assert!(registry.keyed_tool(&literal, ToolDeclarationId::default()).is_none());
         assert_eq!(
             registry.classify(&ToolName::new("ghost")),
             Some(ToolKind::Wildcard),
@@ -3104,7 +3813,6 @@ mod tests {
         assert_eq!(registry.classify(&ghost), None);
         assert!(!registry.contains_tool(&ghost));
         assert!(registry.select_tool(&ghost, &serde_json::json!({})).is_none());
-        assert!(registry.keyed_tool(&ghost, ToolDeclarationId::default()).is_none());
     }
 
     #[test]
@@ -3125,6 +3833,9 @@ mod tests {
                 description: None,
                 parameters: crate::params::ToolParameters::open(),
                 annotator: AnnotatorName::new("any"),
+                requires: Default::default(),
+                delta_trust: None,
+                on_no_answer: None,
             }];
             Registry::build_covered(cfg)
         };
@@ -3278,7 +3989,7 @@ mod tests {
             AudienceRequirement::Includes(RecipientSpec::Static(DeclaredAudience::literal(Audience::restricted(
                 [ReaderId::new("finance")],
             )))),
-            AudienceRequirement::Cap(DeclaredAudience::literal(Audience::public())),
+            AudienceRequirement::Includes(RecipientSpec::Static(DeclaredAudience::literal(Audience::public()))),
         ];
         cfg.tools = declared(vec![emitter]);
         assert!(Registry::build_covered(cfg).is_ok());
@@ -3291,6 +4002,7 @@ mod tests {
             ..Requires::default()
         };
         let attester = |name: String| Authority {
+            except: Vec::new(),
             name: AuthorityName::new(name),
             mandate: Mandate {
                 attends: Attends::Named(vec![MarkName::new("m1"), MarkName::new("m2")]),
@@ -3348,6 +4060,7 @@ mod tests {
     fn an_annotated_declaration_takes_the_worst_case_on_every_mandate_dimension() {
         let wide = |n: usize| {
             let officer = |name: String| Authority {
+                except: Vec::new(),
                 name: AuthorityName::new(name),
                 mandate: Mandate {
                     trust_ceiling: Some(Trust::new(1)),
@@ -3371,6 +4084,175 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn the_cap_counts_the_authorities_that_waive_a_required_prior() {
+        let waiving = |n: usize, kind: &str| {
+            let mut deploy = tool("deploy");
+            deploy.requires.history = vec![HistoryRequirement::Prior(EffectKind::new("reviewed"))];
+            let mut cfg = base();
+            cfg.tools = declared(vec![deploy]);
+            cfg.authorities = (0..n)
+                .map(|index| Authority {
+                    except: Vec::new(),
+                    name: AuthorityName::new(format!("a{index}")),
+                    mandate: Mandate {
+                        prior_waivers: vec![EffectKind::new(kind)],
+                        ..Mandate::default()
+                    },
+                    scope: Scope::default(),
+                    hint: None,
+                })
+                .collect();
+            cfg
+        };
+        let cap = || PlannerCap::new(64).expect("nonzero");
+        assert!(Registry::build_covered_with_cap(waiving(64, "reviewed"), cap()).is_ok());
+        assert!(matches!(
+            Registry::build_covered_with_cap(waiving(65, "reviewed"), cap()),
+            Err(LoadError::TooManyPlanAlternatives { count: 65, max: 64, ref tool }) if tool == "deploy"
+        ));
+        assert!(Registry::build_covered_with_cap(waiving(65, "approved"), cap()).is_ok());
+    }
+
+    /// An Annotator may require a prior on any effect its mandate allows, so each such effect
+    /// multiplies the bound by the authorities that waive it; an omitted bound is the whole
+    /// effect vocabulary.
+    #[test]
+    fn the_cap_counts_prior_waivers_for_every_effect_an_annotator_may_require() {
+        let effects = ["e0", "e1"];
+        let count = |bound: Option<&[&str]>, waived: &[&str], authorities: usize| {
+            let mut cfg = base();
+            let mut emitter = tool("emit");
+            emitter.emits = EffectSet::new(effects.map(EffectKind::new)).expect("distinct kinds");
+            cfg.tools = vec![annotated("lookup", "classifier"), ToolDeclaration::Declared(emitter)];
+            cfg.annotators = vec![AnnotatorDeclaration {
+                effects: bound.map(|bound| bound.iter().copied().map(EffectKind::new).collect()),
+                ..annotator("classifier")
+            }];
+            cfg.authorities = (0..authorities)
+                .map(|index| Authority {
+                    except: Vec::new(),
+                    name: AuthorityName::new(format!("a{index}")),
+                    mandate: Mandate {
+                        prior_waivers: waived.iter().copied().map(EffectKind::new).collect(),
+                        ..Mandate::default()
+                    },
+                    scope: Scope::default(),
+                    hint: None,
+                })
+                .collect();
+            // The emitter's own menu fits two; the annotated one never does.
+            match Registry::build_covered_with_cap(cfg, PlannerCap::new(2).expect("nonzero")) {
+                Err(LoadError::TooManyPlanAlternatives { count, ref tool, .. }) if tool == "lookup" => count,
+                other => panic!("the annotated tool exceeds a cap of two, got {other:?}"),
+            }
+        };
+        // The bound is affine in the assignment product (settlements times product, plus the
+        // redispatch candidates), so the waivers show in its growth over the unwaived count.
+        let unwaived = count(Some(&effects), &["unrelated"], 3);
+        let one = count(Some(&effects), &effects[..1], 3) - unwaived;
+        let both = count(Some(&effects), &effects, 3) - unwaived;
+        assert!(one > 0, "three waivers of one required prior multiply the menu");
+        assert_eq!(both, 4 * one, "(3 × 3 − 1) = 4 × (3 − 1)");
+        assert_eq!(count(None, &effects, 3), count(Some(&effects), &effects, 3));
+
+        // A `no_prior` waiver on the same effects is an independent dimension.
+        let mixed = |no_prior_waivers: usize| {
+            let mut cfg = base();
+            cfg.tools = vec![annotated("lookup", "classifier")];
+            cfg.annotators = vec![AnnotatorDeclaration {
+                effects: Some(effects[..1].iter().copied().map(EffectKind::new).collect()),
+                ..annotator("classifier")
+            }];
+            cfg.authorities = (0..3)
+                .map(|index| Authority {
+                    except: Vec::new(),
+                    name: AuthorityName::new(format!("a{index}")),
+                    mandate: Mandate {
+                        prior_waivers: vec![EffectKind::new("e0")],
+                        waivers: match index < no_prior_waivers {
+                            true => vec![EffectKind::new("e0")],
+                            false => Vec::new(),
+                        },
+                        ..Mandate::default()
+                    },
+                    scope: Scope::default(),
+                    hint: None,
+                })
+                .collect();
+            match Registry::build_covered_with_cap(cfg, PlannerCap::new(1).expect("nonzero")) {
+                Err(LoadError::TooManyPlanAlternatives { count, ref tool, .. }) if tool == "lookup" => count,
+                other => panic!("the annotated tool exceeds a cap of one, got {other:?}"),
+            }
+        };
+        assert!(mixed(3) > mixed(1), "no_prior waivers widen the bound");
+        assert_eq!(mixed(3) - mixed(1), 2 * (mixed(2) - mixed(1)));
+
+        // A fallback's required prior outside the Annotator's bound is counted too.
+        let fallback = |waived: &str| {
+            let mut cfg = base();
+            cfg.tools = vec![fallback_route(
+                "lookup",
+                produced_fallback(
+                    Delta::NONE,
+                    EffectSet::new([]).expect("no kinds"),
+                    Requires {
+                        attention: vec![MarkName::new("review")],
+                        history: vec![HistoryRequirement::Prior(EffectKind::new("e1"))],
+                        ..Requires::default()
+                    },
+                ),
+            )];
+            cfg.annotators = vec![AnnotatorDeclaration {
+                effects: Some(effects[..1].iter().copied().map(EffectKind::new).collect()),
+                ..annotator("classifier")
+            }];
+            cfg.authorities = (0..3)
+                .map(|index| Authority {
+                    except: Vec::new(),
+                    name: AuthorityName::new(format!("a{index}")),
+                    mandate: Mandate {
+                        prior_waivers: vec![EffectKind::new(waived)],
+                        ..Mandate::default()
+                    },
+                    scope: Scope::default(),
+                    hint: None,
+                })
+                .collect();
+            match Registry::build_covered_with_cap(cfg, PlannerCap::new(1).expect("nonzero")) {
+                Err(LoadError::TooManyPlanAlternatives { count, ref tool, .. }) if tool == "lookup" => count,
+                other => panic!("the annotated tool exceeds a cap of one, got {other:?}"),
+            }
+        };
+        assert!(
+            fallback("e1") > fallback("unrelated"),
+            "the fallback's prior widens the bound"
+        );
+
+        let mut cfg = base();
+        cfg.tools = vec![annotated("lookup", "classifier")];
+        cfg.annotators = vec![AnnotatorDeclaration {
+            effects: Some(effects.map(EffectKind::new).into()),
+            ..annotator("classifier")
+        }];
+        cfg.authorities = (0..9)
+            .map(|index| Authority {
+                except: Vec::new(),
+                name: AuthorityName::new(format!("a{index}")),
+                mandate: Mandate {
+                    prior_waivers: effects.map(EffectKind::new).to_vec(),
+                    ..Mandate::default()
+                },
+                scope: Scope::default(),
+                hint: None,
+            })
+            .collect();
+        assert!(matches!(
+            Registry::build_covered_with_cap(cfg, PlannerCap::new(64).expect("nonzero")),
+            Err(LoadError::TooManyPlanAlternatives { ref tool, count, .. }) if tool == "lookup" && count >= 81
+        ));
+    }
+
     /// The cap bounds the plans a block can surface, so it must count the authorities
     /// planning would admit. For a wholly literal `contains`, that is decidable here:
     /// an authority capped at readers that exclude the recipient covers nothing.
@@ -3384,6 +4266,7 @@ mod tests {
         ))];
         cfg.tools = declared(vec![emit]);
         let capped_at = |name: &str, ceiling: DeclaredAudience| Authority {
+            except: Vec::new(),
             name: AuthorityName::new(name),
             mandate: Mandate {
                 reader_ceiling: Some(ceiling),
@@ -3574,99 +4457,53 @@ mod tests {
         ));
     }
 
-    fn cap_target_config_with(narrowers: usize, cap: DeclaredAudience) -> RegistryConfig {
-        let mut target = tool("send");
-        target.requires = Requires {
-            label: LabelRequirements {
-                trust_floor: None,
-                audience: vec![AudienceRequirement::Cap(cap)],
-            },
-            ..Requires::default()
+    #[test]
+    fn redispatches_count_each_candidate_once_on_every_small_catalogue() {
+        let kinds = |bits: usize| {
+            (0..3)
+                .filter(move |k| bits & (1 << k) != 0)
+                .map(|k| EffectKind::new(k.to_string()))
         };
-        let mut tools = vec![target];
-        for i in 0..narrowers {
-            let mut narrower = tool(&format!("narrow{i}"));
-            narrower.delta.audience = Some(DeltaAudience::Static(DeclaredAudience::restricted([
-                ReaderId::new("a"),
-                ReaderId::new("c"),
-            ])));
-            tools.push(narrower);
+        let annotated = ToolDeclaration::Annotated {
+            name: ToolName::new("annotated"),
+            tags: vec![],
+            description: None,
+            parameters: crate::params::ToolParameters::open(),
+            annotator: AnnotatorName::new("any"),
+            requires: Default::default(),
+            delta_trust: None,
+            on_no_answer: None,
+        };
+        let emitters: Vec<ToolDeclaration> = (0..8)
+            .map(|bits| {
+                let mut emitter = tool("emitter");
+                emitter.emits = EffectSet::new(kinds(bits)).unwrap();
+                ToolDeclaration::Declared(emitter)
+            })
+            .collect();
+        for chosen in 0..256usize {
+            // Each chosen emitter twice, so a repeated effect set keeps its multiplicity.
+            let masks: Vec<usize> = (0..8).filter(|bits| chosen & (1 << bits) != 0).collect();
+            let doubled = masks.iter().flat_map(|bits| [&emitters[*bits], &emitters[*bits]]);
+            let plain: Vec<&ToolDeclaration> = doubled.collect();
+            let with_annotated: Vec<&ToolDeclaration> = plain.iter().copied().chain([&annotated]).collect();
+            for (tools, extra) in [(&plain, 0), (&with_annotated, 1)] {
+                let index = RedispatchCandidates::new(tools);
+                let emitting = 2 * masks.iter().filter(|bits| **bits != 0).count();
+                assert_eq!(index.redispatches(&annotated), emitting + extra);
+                for priors in 0..8usize {
+                    let mut requiring = tool("requiring");
+                    requiring.requires.history = kinds(priors)
+                        .chain(kinds(priors))
+                        .map(HistoryRequirement::Prior)
+                        .chain(kinds(!priors & 7).map(HistoryRequirement::NoPrior))
+                        .collect();
+                    let met = 2 * masks.iter().filter(|bits| **bits & priors != 0).count();
+                    let expected = if priors == 0 { 0 } else { met + extra };
+                    assert_eq!(index.redispatches(&ToolDeclaration::Declared(requiring)), expected);
+                }
+            }
         }
-        let mut public = tool("public-delta");
-        public.delta.audience = Some(DeltaAudience::Static(DeclaredAudience::literal(Audience::public())));
-        let neutral = tool("neutral");
-        let mut unannotated = tool("unannotated");
-        unannotated.delta = Delta::NONE;
-        tools.extend([public, neutral, unannotated]);
-        let mut cfg = base();
-        cfg.tools = declared(tools);
-        cfg
-    }
-
-    fn cap_target_config(narrowers: usize) -> RegistryConfig {
-        cap_target_config_with(narrowers, DeclaredAudience::restricted([ReaderId::new("a")]))
-    }
-
-    #[test]
-    fn the_bound_counts_only_static_restricted_contributions_for_a_cap() {
-        let cap = PlannerCap::new(4).expect("nonzero");
-        assert!(Registry::build_covered_with_cap(cap_target_config(3), cap).is_ok());
-        assert!(matches!(
-            Registry::build_covered_with_cap(cap_target_config(4), cap),
-            Err(LoadError::TooManyPlanAlternatives { count: 5, max: 4, ref tool }) if tool == "send"
-        ));
-    }
-
-    /// An Annotated candidate's delta is unknown at load; the cap is the only bound, so it stays
-    /// counted as a redispatch wherever a cap could match it.
-    #[test]
-    fn an_annotated_candidate_stays_counted_wherever_a_cap_could_match_it() {
-        let mut cfg = cap_target_config(3);
-        cfg.annotators = vec![annotator("classifier")];
-        cfg.tools.push(annotated("shell", "classifier"));
-        assert!(matches!(
-            Registry::build_covered_with_cap(cfg, PlannerCap::new(4).expect("nonzero")),
-            Err(LoadError::TooManyPlanAlternatives { count: 5, max: 4, ref tool }) if tool == "send"
-        ));
-    }
-
-    #[test]
-    fn a_vacuous_public_cap_arms_no_redispatch_count() {
-        let cap = PlannerCap::new(4).expect("nonzero");
-        assert!(matches!(
-            Registry::build_covered_with_cap(cap_target_config(4), cap),
-            Err(LoadError::TooManyPlanAlternatives { count: 5, max: 4, .. })
-        ));
-        assert!(
-            Registry::build_covered_with_cap(
-                cap_target_config_with(4, DeclaredAudience::literal(Audience::public())),
-                cap
-            )
-            .is_ok()
-        );
-    }
-
-    #[test]
-    fn a_tool_clearing_both_gap_species_counts_once() {
-        let mut target = tool("send");
-        target.requires = Requires {
-            label: LabelRequirements {
-                trust_floor: None,
-                audience: vec![AudienceRequirement::Cap(DeclaredAudience::literal(
-                    Audience::restricted([ReaderId::new("a")]),
-                ))],
-            },
-            history: vec![HistoryRequirement::Prior(EffectKind::new("k"))],
-            ..Requires::default()
-        };
-        let mut fixer = tool("fixer");
-        fixer.emits = EffectSet::new([EffectKind::new("k")]).unwrap();
-        fixer.delta.audience = Some(DeltaAudience::Static(DeclaredAudience::restricted([ReaderId::new(
-            "a",
-        )])));
-        let mut cfg = base();
-        cfg.tools = declared(vec![target, fixer]);
-        assert!(Registry::build_covered_with_cap(cfg, PlannerCap::new(2).expect("nonzero")).is_ok());
     }
 
     #[test]
@@ -3690,6 +4527,7 @@ mod tests {
         bystander.emits = EffectSet::new([EffectKind::new("other")]).unwrap();
         tools.push(bystander);
         let officer = |name: String| Authority {
+            except: Vec::new(),
             name: AuthorityName::new(name),
             mandate: Mandate {
                 trust_ceiling: Some(Trust::new(1)),
@@ -3895,5 +4733,136 @@ mod tests {
         cfg.tools = declared(vec![narrowing]);
         cfg.sanitizers = (0..5).map(output_sanitizer).collect();
         assert!(Registry::build_covered_with_cap(cfg, PlannerCap::new(8).expect("nonzero")).is_ok());
+    }
+
+    fn produced_fallback(delta: Delta, emits: EffectSet, requires: Requires) -> crate::contract::ProducedAnnotation {
+        crate::contract::ProducedAnnotation {
+            evidence: None,
+            delta: delta.into(),
+            forwards: Delta::NONE,
+            emits,
+            requires,
+        }
+    }
+
+    fn fallback_route(name: &str, produced: crate::contract::ProducedAnnotation) -> ToolDeclaration {
+        ToolDeclaration::Annotated {
+            name: ToolName::new(name),
+            tags: vec![],
+            description: None,
+            parameters: crate::params::ToolParameters::open(),
+            annotator: AnnotatorName::new("classifier"),
+            requires: Default::default(),
+            delta_trust: None,
+            on_no_answer: Some(produced),
+        }
+    }
+
+    #[test]
+    fn a_fallback_requires_attention_and_loads_under_the_declared_rules() {
+        let review = || Requires {
+            attention: vec![MarkName::new("review")],
+            ..Requires::default()
+        };
+
+        let mut cfg = base();
+        cfg.annotators = vec![annotator("classifier")];
+        cfg.tools = vec![fallback_route(
+            "shell",
+            produced_fallback(Delta::NONE, EffectSet::default(), Requires::default()),
+        )];
+        assert!(matches!(
+            Registry::build_covered(cfg),
+            Err(LoadError::FallbackWithoutAttention { tool }) if tool == "shell"
+        ));
+
+        let out_of_chain = Delta {
+            trust: Some(Trust::new(9)),
+            audience: None,
+        };
+        let mut cfg = base();
+        cfg.annotators = vec![annotator("classifier")];
+        cfg.tools = vec![fallback_route(
+            "shell",
+            produced_fallback(out_of_chain, EffectSet::default(), review()),
+        )];
+        assert!(matches!(
+            Registry::build_covered(cfg),
+            Err(LoadError::RankOutOfChain { .. })
+        ));
+
+        let with_placeholder = Requires {
+            label: LabelRequirements {
+                trust_floor: None,
+                audience: vec![AudienceRequirement::Includes(RecipientSpec::Placeholder(
+                    "recipient".to_string(),
+                ))],
+            },
+            attention: vec![MarkName::new("review")],
+            ..Requires::default()
+        };
+        let mut cfg = base();
+        cfg.annotators = vec![annotator("classifier")];
+        cfg.tools = vec![fallback_route(
+            "shell",
+            produced_fallback(Delta::NONE, EffectSet::default(), with_placeholder),
+        )];
+        assert!(matches!(
+            Registry::build_covered(cfg),
+            Err(LoadError::FallbackPlaceholder { tool }) if tool == "shell"
+        ));
+    }
+
+    #[test]
+    fn the_wildcard_fallback_loads_under_declared_rules_and_contributes_to_vocabularies() {
+        let out_of_chain = Delta {
+            trust: Some(Trust::new(9)),
+            audience: None,
+        };
+        let mut cfg = base();
+        cfg.annotators = vec![annotator("classifier")];
+        cfg.tools = vec![fallback_route(
+            WILDCARD_SPELLING,
+            produced_fallback(
+                out_of_chain,
+                EffectSet::default(),
+                Requires {
+                    attention: vec![MarkName::new("review")],
+                    ..Requires::default()
+                },
+            ),
+        )];
+        assert!(matches!(
+            Registry::build_covered(cfg),
+            Err(LoadError::RankOutOfChain { .. })
+        ));
+
+        // A wildcard fallback's attention mark, emitted effect, and static audience join the
+        // policy vocabularies so a catch-all annotator mandate includes them.
+        let mut cfg = base();
+        cfg.annotators = vec![annotator("classifier")];
+        cfg.tools = vec![fallback_route(
+            WILDCARD_SPELLING,
+            produced_fallback(
+                Delta {
+                    trust: Some(Trust::new(0)),
+                    audience: Some(DeltaAudience::Static(DeclaredAudience::restricted([ReaderId::new(
+                        "ops",
+                    )]))),
+                },
+                EffectSet::new([EffectKind::new("fallback.used")]).unwrap(),
+                Requires {
+                    attention: vec![MarkName::new("annotator-unavailable")],
+                    ..Requires::default()
+                },
+            ),
+        )];
+        let registry = Registry::build_covered(cfg).expect("a valid wildcard fallback loads");
+        let mandate = registry
+            .annotator_mandate(&AnnotatorName::new("classifier"))
+            .expect("classifier is registered");
+        assert!(mandate.permits_mark(&MarkName::new("annotator-unavailable")));
+        assert!(mandate.permits_effect(&EffectKind::new("fallback.used")));
+        assert!(mandate.audiences().entries().any(|entry| entry == "ops"));
     }
 }

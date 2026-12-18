@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 use common::{offers, raw};
 
 use std::sync::Arc;
@@ -74,6 +74,7 @@ fn as_spoken() -> RemedyArguments {
     RemedyArguments {
         label: Some(LabelSpelling::default()),
         return_schema: None,
+        no_return: false,
     }
 }
 
@@ -106,6 +107,7 @@ async fn deployment(dir: &tempfile::TempDir) -> Arc<Runtime> {
             title: None,
             launch: None,
             start: None,
+            settings: Default::default(),
         },
     )
     .await;
@@ -123,6 +125,7 @@ async fn propose(runtime: &Arc<Runtime>, within: Option<&TrajectoryId>, call: Pr
             spawn: None,
             prompt: None,
             ruling: None,
+            declares: None,
         },
     )
     .await
@@ -166,9 +169,12 @@ async fn open_child(
                 actor: actor(None),
                 call,
                 call_id: None,
-                spawn: Some(appa_runtime_api::SpawnKind::Single),
+                spawn: Some(appa_runtime_api::SpawnKind::Single(
+                    appa_runtime_api::SpawnNaming::Unnamed,
+                )),
                 prompt: None,
                 ruling: None,
+                declares: None,
             },
         )
     };
@@ -179,16 +185,19 @@ async fn open_child(
     let offer = offers
         .iter()
         .find(|offer| {
-            offer.returns.as_ref().map(|offered| match offered {
-                appa_runtime_api::OfferedReturn::AsSpoken => None,
-                appa_runtime_api::OfferedReturn::Sanitized { sanitizer } => Some(sanitizer.as_str()),
-            }) == Some(route)
+            offer.returns.as_ref()
+                == Some(&match route {
+                    None => appa_runtime_api::OfferedReturn::AsSpoken,
+                    Some(sanitizer) => appa_runtime_api::OfferedReturn::Sanitized {
+                        sanitizer: sanitizer.to_string(),
+                    },
+                })
         })
         .expect("the menu offers the requested return route");
     let declared = runtime
         .execute_remedy_with(&acting(), OfferId(offer.id.clone()), arguments)
         .await;
-    let RemedyOutcome::Authorized { call } = declared else {
+    let RemedyOutcome::Authorized { call, .. } = declared else {
         panic!("the declaration approves the spawn, got {declared:?}");
     };
     let released = propose(call).await;
@@ -215,7 +224,7 @@ fn first_offer(feedback: &str) -> OfferId {
 
 fn feedback_of(decision: &HookDecision) -> String {
     match decision {
-        HookDecision::DenyCall { feedback, .. } | HookDecision::Block { reason: feedback } => feedback.clone(),
+        HookDecision::DenyCall { feedback, .. } | HookDecision::Block { reason: feedback, .. } => feedback.clone(),
         other => panic!("expected a refusal carrying feedback, got {other:?}"),
     }
 }
@@ -264,6 +273,68 @@ async fn a_released_call_records_its_label_its_effects_and_what_it_admitted() {
 }
 
 #[tokio::test]
+async fn each_entry_names_the_host_call_its_dispatch_ran_for() {
+    // Two calls to one tool are open at once and report out of order: only the
+    // host's call id tells their entries apart.
+    let dir = tempfile::tempdir().expect("a temp dir is creatable");
+    let runtime = deployment(&dir).await;
+    for id in ["call-a", "call-b"] {
+        let decision = hooks::handle(
+            &runtime,
+            HookEvent::ToolCall {
+                actor: actor(None),
+                call: call("publish"),
+                call_id: Some(id.to_string()),
+                spawn: None,
+                prompt: None,
+                ruling: None,
+                declares: None,
+            },
+        )
+        .await;
+        assert_eq!(decision, HookDecision::AllowCall { spawn: None }, "{id} is released");
+    }
+    for id in ["call-b", "call-a"] {
+        hooks::handle(
+            &runtime,
+            HookEvent::ToolResult {
+                actor: actor(None),
+                call: call("publish"),
+                call_id: Some(id.to_string()),
+                outcome: ToolOutcome::Success {
+                    body: OutcomeBody::Available(format!("posted by {id}")),
+                },
+            },
+        )
+        .await;
+    }
+
+    let entries = runtime.audit(&root()).expect("the audit reads");
+    let named = |kind: fn(&AuditEvent) -> bool| -> Vec<Option<&str>> {
+        entries
+            .iter()
+            .filter(|entry| kind(&entry.event))
+            .map(|entry| entry.call_id.as_deref())
+            .collect()
+    };
+    assert_eq!(
+        named(|event| matches!(event, AuditEvent::Released { .. })),
+        [Some("call-a"), Some("call-b")],
+        "{entries:?}",
+    );
+    assert_eq!(
+        named(|event| matches!(event, AuditEvent::Closed { .. })),
+        [Some("call-b"), Some("call-a")],
+        "each close names the call that reported, not the oldest open one: {entries:?}",
+    );
+    assert_eq!(
+        named(|event| matches!(event, AuditEvent::Admitted { .. })),
+        [Some("call-b"), Some("call-a")],
+        "{entries:?}",
+    );
+}
+
+#[tokio::test]
 async fn a_blocked_call_leaves_no_entry() {
     let dir = tempfile::tempdir().expect("a temp dir is creatable");
     let runtime = deployment(&dir).await;
@@ -300,6 +371,7 @@ async fn an_accepted_narrowing_records_where_the_label_moved() {
         Some(&AuditEvent::Narrowed {
             from: label("internal", "public"),
             to: label("internal", "hr"),
+            initiator: Some(appa_runtime_api::Initiator::Agent),
         }),
         "the acceptance is the first thing recorded: {entries:?}",
     );
@@ -342,6 +414,7 @@ async fn a_branch_records_its_seed_its_own_flows_and_how_its_return_crossed() {
         root: root(),
         child: child(),
         value: Some("Alice Chen, alice@corp.example".to_string()),
+        open_calls: appa_runtime_api::OpenCalls::Abandon,
     };
     let stopped = hooks::handle(&runtime, end).await;
     let HookDecision::ChildReturn { value } = stopped else {
@@ -355,6 +428,7 @@ async fn a_branch_records_its_seed_its_own_flows_and_how_its_return_crossed() {
         root: root(),
         child: child(),
         value: Some(value),
+        open_calls: appa_runtime_api::OpenCalls::Abandon,
     };
     assert_eq!(hooks::handle(&runtime, echoed).await, HookDecision::Ack);
 
@@ -365,6 +439,7 @@ async fn a_branch_records_its_seed_its_own_flows_and_how_its_return_crossed() {
             .find(|entry| matches!(entry.event, AuditEvent::Forked { .. })),
         Some(&AuditEntry {
             trajectory: "audit-test:c1".to_string(),
+            call_id: None,
             event: AuditEvent::Forked {
                 parent: "audit-test".to_string(),
                 seed: label("internal", "public"),
@@ -429,6 +504,7 @@ async fn attest_deployment(dir: &tempfile::TempDir) -> Arc<Runtime> {
             title: None,
             launch: None,
             start: None,
+            settings: Default::default(),
         },
     )
     .await;
@@ -453,6 +529,7 @@ async fn a_child_bound_attest_schema_return_crosses_in_engine() {
             "properties": { "verdict": { "type": "string", "enum": ["allow", "deny"] } },
             "required": ["verdict"],
         })),
+        no_return: false,
     };
     assert!(
         matches!(
@@ -474,6 +551,7 @@ async fn a_child_bound_attest_schema_return_crosses_in_engine() {
         root: root(),
         child: child(),
         value: Some(r#"{"verdict":"allow"}"#.to_string()),
+        open_calls: appa_runtime_api::OpenCalls::Abandon,
     };
     assert_eq!(hooks::handle(&runtime, end).await, HookDecision::Ack);
 

@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 use common::{actor, last_offer, propose, raw, root};
 
 use std::sync::Arc;
@@ -37,7 +37,6 @@ builtin = "redact-email"
 "#;
 
 const RAW_BODY: &str = "mail alice@corp.example today";
-const REDACTED_BODY: &str = "mail [redacted-email] today";
 
 fn read_hr() -> ProposedCall {
     ProposedCall {
@@ -77,9 +76,9 @@ fn feedback_of(decision: &HookDecision) -> String {
     }
 }
 
-async fn narrowed_and_blocked(dir: &tempfile::TempDir) -> (Arc<Runtime>, OfferId) {
+async fn narrowed_and_blocked(dir: &tempfile::TempDir, policy: &str, raw_body: &str) -> (Arc<Runtime>, OfferId) {
     let path = dir.path().join("appa.toml");
-    std::fs::write(&path, POLICY).expect("the fixture writes");
+    std::fs::write(&path, policy).expect("the fixture writes");
     let config = Config::load(&path).expect("the fixture validates");
     let runtime = Arc::new(Runtime::open(config, dir.path().join("appa.db"), None).expect("the deployment opens"));
     assert_eq!(
@@ -92,6 +91,7 @@ async fn narrowed_and_blocked(dir: &tempfile::TempDir) -> (Arc<Runtime>, OfferId
                 title: None,
                 launch: None,
                 start: None,
+                settings: Default::default(),
             }
         )
         .await,
@@ -114,11 +114,12 @@ async fn narrowed_and_blocked(dir: &tempfile::TempDir) -> (Arc<Runtime>, OfferId
         &runtime,
         HookEvent::ToolCall {
             actor: actor(),
-            call: send(RAW_BODY),
+            call: send(raw_body),
             call_id: None,
             spawn: None,
             prompt: None,
             ruling: None,
+            declares: None,
         },
     )
     .await;
@@ -136,12 +137,6 @@ async fn narrowed_and_blocked(dir: &tempfile::TempDir) -> (Arc<Runtime>, OfferId
         sanitizer.description.as_deref(),
         Some("Remove email addresses before sending.")
     );
-    assert!(
-        presentation
-            .feedback
-            .contains("Use sanitizer redactor to rewrite the arguments for send")
-    );
-    assert!(!presentation.feedback.contains("Apply the offered remedy"));
     let hop = OfferId(
         presentation
             .offers
@@ -151,6 +146,24 @@ async fn narrowed_and_blocked(dir: &tempfile::TempDir) -> (Arc<Runtime>, OfferId
             .clone(),
     );
     (runtime, hop)
+}
+
+/// Takes the input sanitizer's hop and returns the `send` body it derived. The body is checked
+/// only against the raw one: what the redactor writes in place of the address is its own choice.
+async fn take_hop(runtime: &Runtime, hop: OfferId) -> String {
+    let RemedyOutcome::Authorized { call, .. } = runtime.execute_remedy(&actor(), hop).await else {
+        panic!("the input sanitizer's hop approves the substituted call");
+    };
+    assert_eq!(call.tool, "send");
+    let arguments = serde_json::from_str::<serde_json::Value>(call.arguments.get()).expect("canonical JSON");
+    let body = arguments["body"]
+        .as_str()
+        .expect("the substituted call carries a body")
+        .to_string();
+    assert_eq!(arguments, serde_json::json!({"body": body}));
+    assert_ne!(body, RAW_BODY, "the sanitizer rewrote the body");
+    assert!(!body.contains("alice@corp.example"), "the address is gone: {body}");
+    body
 }
 
 /// No `send` was released and no effect of one committed: the remedy staged a derivation and
@@ -168,16 +181,9 @@ fn nothing_ran(runtime: &Runtime) -> bool {
 #[tokio::test]
 async fn the_replaced_call_runs_through_the_hooks_and_closes() {
     let dir = tempfile::tempdir().expect("a temp dir is creatable");
-    let (runtime, hop) = narrowed_and_blocked(&dir).await;
+    let (runtime, hop) = narrowed_and_blocked(&dir, POLICY, RAW_BODY).await;
 
-    let RemedyOutcome::Authorized { call } = runtime.execute_remedy(&actor(), hop.clone()).await else {
-        panic!("the input sanitizer's hop approves the substituted call");
-    };
-    assert_eq!(call.tool, "send");
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(call.arguments.get()).expect("canonical JSON"),
-        serde_json::json!({"body": REDACTED_BODY}),
-    );
+    let derived = take_hop(&runtime, hop.clone()).await;
     assert!(
         nothing_ran(&runtime),
         "the remedy stages a derivation and runs nothing: {:?}",
@@ -185,10 +191,10 @@ async fn the_replaced_call_runs_through_the_hooks_and_closes() {
     );
 
     assert_eq!(
-        propose(&runtime, send(REDACTED_BODY)).await,
+        propose(&runtime, send(&derived)).await,
         HookDecision::AllowCall { spawn: None }
     );
-    assert_eq!(report(&runtime, send(REDACTED_BODY), "sent").await, HookDecision::Ack);
+    assert_eq!(report(&runtime, send(&derived), "sent").await, HookDecision::Ack);
 
     assert!(matches!(
         runtime.execute_remedy(&actor(), hop).await,
@@ -224,11 +230,8 @@ async fn the_replaced_call_runs_through_the_hooks_and_closes() {
 #[tokio::test]
 async fn another_call_leaves_the_staged_derivation_alone() {
     let dir = tempfile::tempdir().expect("a temp dir is creatable");
-    let (runtime, hop) = narrowed_and_blocked(&dir).await;
-    assert!(matches!(
-        runtime.execute_remedy(&actor(), hop).await,
-        RemedyOutcome::Authorized { .. }
-    ));
+    let (runtime, hop) = narrowed_and_blocked(&dir, POLICY, RAW_BODY).await;
+    let derived = take_hop(&runtime, hop).await;
     assert!(nothing_ran(&runtime), "the remedy runs nothing of its own");
 
     assert_eq!(
@@ -248,7 +251,7 @@ async fn another_call_leaves_the_staged_derivation_alone() {
         "nothing was abandoned: {entries:?}"
     );
     assert_eq!(
-        propose(&runtime, send(REDACTED_BODY)).await,
+        propose(&runtime, send(&derived)).await,
         HookDecision::AllowCall { spawn: None },
         "the derivation still stands and the proposal takes it"
     );
@@ -257,19 +260,36 @@ async fn another_call_leaves_the_staged_derivation_alone() {
 #[tokio::test]
 async fn the_staged_derivation_survives_a_reopen() {
     let dir = tempfile::tempdir().expect("a temp dir is creatable");
-    let (runtime, hop) = narrowed_and_blocked(&dir).await;
-    assert!(matches!(
-        runtime.execute_remedy(&actor(), hop).await,
-        RemedyOutcome::Authorized { .. }
-    ));
+    let (runtime, hop) = narrowed_and_blocked(&dir, POLICY, RAW_BODY).await;
+    let derived = take_hop(&runtime, hop).await;
     assert!(nothing_ran(&runtime), "the remedy runs nothing of its own");
     drop(runtime);
 
     let config = Config::load(&dir.path().join("appa.toml")).expect("the fixture validates");
     let runtime = Arc::new(Runtime::open(config, dir.path().join("appa.db"), None).expect("the deployment reopens"));
     assert_eq!(
-        propose(&runtime, send(REDACTED_BODY)).await,
+        propose(&runtime, send(&derived)).await,
         HookDecision::AllowCall { spawn: None }
     );
-    assert_eq!(report(&runtime, send(REDACTED_BODY), "sent").await, HookDecision::Ack);
+    assert_eq!(report(&runtime, send(&derived), "sent").await, HookDecision::Ack);
+}
+
+/// The stock secret masker rewrites the arguments as the JSON they are, so a quoted
+/// credential holding an escaped quote leaves a call the engine resolves and runs.
+#[tokio::test]
+async fn a_secret_masked_out_of_the_arguments_leaves_a_call_that_runs() {
+    let dir = tempfile::tempdir().expect("a temp dir is creatable");
+    let policy = POLICY.replace("builtin = \"redact-email\"", "builtin = \"redact-secrets\"");
+    let (runtime, hop) = narrowed_and_blocked(&dir, &policy, r#"export PASSWORD="a\"b" && deploy"#).await;
+    let RemedyOutcome::Authorized { call, .. } = runtime.execute_remedy(&actor(), hop).await else {
+        panic!("the masker's hop approves the substituted call");
+    };
+    let derived = r#"export PASSWORD="[redacted-secret]" && deploy"#;
+    let arguments = serde_json::from_str::<serde_json::Value>(call.arguments.get()).expect("canonical JSON");
+    assert_eq!(arguments, serde_json::json!({"body": derived}));
+    assert_eq!(
+        propose(&runtime, send(derived)).await,
+        HookDecision::AllowCall { spawn: None }
+    );
+    assert_eq!(report(&runtime, send(derived), "sent").await, HookDecision::Ack);
 }
