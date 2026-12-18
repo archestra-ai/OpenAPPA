@@ -81,7 +81,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      issues: write
+      issues: write # Report failures on one issue and close it when the canary recovers.
     steps:
       - name: Open, update or close the canary issue
         env:
