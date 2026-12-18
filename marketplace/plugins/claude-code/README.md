@@ -47,15 +47,19 @@ The plugin cannot prevent that observation by denying the later hook.
 The `file-tracker` battery routes `Read`, `Write` and `Edit` through the
 file-tracker, as both Annotator and recorder, and confines each shell command
 to the files and hosts it declares. The default policy binds the file-tracker
-to `appa file-tracker`, which the runtime executable serves. While the config
-includes the `file-tracker` battery, `clappa` loads a preload into Claude Code
-that adds `input_files`, `output_files` and `network_hosts` to `Bash` and
-confines each call in Claude Code's own sandbox. It first runs the preload's
-self-test; on a Claude Code release it was not checked against, or when a
-check fails, it disables `Bash` and registers the file-tracker's SafeBash,
-which needs Anthropic's sandbox runtime `srt` on `PATH`. Either way it starts
-Claude Code with `PowerShell`, `Monitor`, `Grep` and `NotebookEdit` disabled;
-the battery also blocks those tools at the hook.
+to `appa file-tracker`, which the runtime executable serves.
+
+With this battery, `clappa` runs the Bash preload's self-test at startup.
+If it passes, `clappa` confines each `Bash` call in Claude Code's own sandbox.
+Otherwise it disables `Bash` and registers SafeBash. SafeBash uses Anthropic's
+sandbox runtime `srt` from `PATH` or the copy `appa` installs with npm.
+Either way, `clappa` disables `PowerShell`, `Monitor`, `Grep` and `NotebookEdit`.
+The battery also blocks those tools at the hook.
+
+For either shell, the model can send just `command`. The working directory
+is the only declared input. The output and host lists are empty. To change
+access, supply `input_files`, `output_files` and `network_hosts` together.
+The file-tracker refuses partial declarations.
 
 `appa battery remove file-tracker` turns file tracking off: the `coding`
 battery's rules then decide those tools, the bindings stay idle, and `clappa`

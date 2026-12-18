@@ -37,13 +37,16 @@ OpenAPPA policy ask the person running the session. Add rules in
 
 ## Shell commands
 
-A shell command declares its `input_files`, `output_files` and
-`network_hosts`, and a sandbox confines it to exactly those. Under Claude Code,
-`clappa` adds the three lists to Claude Code's own `Bash` and confines each
-call in Claude Code's sandbox. Where its self-test fails, it serves SafeBash in
-Anthropic's sandbox runtime `srt` instead. Under OpenCode, AppenCode runs
-`appa_safebash` in `srt`, confined by the same answer. A shell call that
-declares no lists is refused.
+A sandbox confines each command to its `input_files`, `output_files` and
+`network_hosts`. If the startup self-test passes, `clappa` confines `Bash`
+in Claude Code's sandbox. Otherwise it serves SafeBash in Anthropic's
+sandbox runtime `srt`.
+
+Under `clappa`, the model can send just `command` to either shell. The
+session's working directory is the only declared input. The output and host
+lists are empty. For other access, supply all three lists. The file-tracker
+refuses partial declarations. OpenCode's `appa_safebash` runs in `srt` and
+requires all three lists.
 
 A call whose hosts are all one package registry's (npm, Yarn, the Go module
 proxy, crates.io, PyPI) runs as a call without hosts. Any other call that

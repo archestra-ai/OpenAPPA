@@ -9,6 +9,7 @@ fn safebash(config: &std::path::Path, arguments: serde_json::Value) -> (String, 
     let mut server = Command::new(env!("CARGO_BIN_EXE_appa"))
         .args(["file-tracker", "mcp", "--config"])
         .arg(config)
+        .env("APPA_GATE", "1")
         .env("PROBE_SERVICE_TOKEN", "environment-secret")
         .env("TMPDIR", scratch_of(config))
         .stdin(Stdio::piped())
@@ -62,6 +63,18 @@ fn installed(program: &str) -> bool {
         eprintln!("skipped: {program} is not installed");
     }
     found
+}
+
+#[test]
+fn the_mcp_server_refuses_a_bare_command_if_claude_code_drops_the_hooks_updated_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("file-tracker.toml");
+    std::fs::write(&config, "").unwrap();
+    let (text, failed) = safebash(&config, serde_json::json!({ "command": "pwd" }));
+    assert!(failed, "{text}");
+    for field in ["input_files", "output_files", "network_hosts"] {
+        assert!(text.contains(field), "{text}");
+    }
 }
 
 #[test]
