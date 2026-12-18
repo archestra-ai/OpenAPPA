@@ -85,7 +85,8 @@ use appa_runtime_api::{
 
 use crate::identity::spawn_kind;
 
-pub(crate) const INLINE_SPAWN_RETURN_FIELDS: [&str; 3] = ["return_label", "return_schema", "no_return"];
+const INLINE_SPAWN_RETURN_FIELDS: [&str; 3] = ["return_label", "return_schema", "no_return"];
+pub(crate) const SAFE_BASH: &str = "mcp__file-tracker__SafeBash";
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct WireEvent {
@@ -194,6 +195,7 @@ impl WireEvent {
             (Some(tool), Some(arguments)) => {
                 let arguments = match tool.as_str() {
                     "AskUserQuestion" => strip_collected_answers(arguments),
+                    SAFE_BASH => safebash_input(arguments, self.cwd.as_deref()),
                     _ if spawn_kind(&tool).is_some() => strip_inline_spawn_return(arguments),
                     _ => arguments,
                 };
@@ -244,6 +246,31 @@ pub(crate) fn text_blocks(content: &serde_json::Value) -> Option<Vec<&str>> {
                 .flatten()
         })
         .collect()
+}
+
+/// The file-tracker sees the call's arguments, not Claude Code's working directory. Expand a
+/// bare command before the check, and on any outcome that echoes the original input. Leave
+/// partial declarations and duplicate keys intact for the usual refusals.
+fn safebash_input(arguments: Box<serde_json::value::RawValue>, cwd: Option<&str>) -> Box<serde_json::value::RawValue> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct CommandOnly {
+        command: String,
+    }
+
+    if let Some(cwd) = cwd.filter(|dir| std::path::Path::new(dir).is_absolute())
+        && arguments.get().starts_with('{')
+        && let Ok(CommandOnly { command }) = serde_json::from_str(arguments.get())
+    {
+        return serde_json::value::to_raw_value(&serde_json::json!({
+            "command": command,
+            "input_files": [cwd],
+            "output_files": [],
+            "network_hosts": [],
+        }))
+        .expect("a command and its working directory serialize");
+    }
+    arguments
 }
 
 pub(crate) fn strip_collected_answers(arguments: Box<serde_json::value::RawValue>) -> Box<serde_json::value::RawValue> {
@@ -561,8 +588,8 @@ mod tests {
     use super::*;
     use crate::fixtures::*;
     use appa_runtime_api::{
-        Actor, HookEvent, OutcomeBody, ParseRefusal, PromptKey, ProposedCall, SpawnKind, SpawnRef, ToolOutcome,
-        TrajectoryId,
+        Actor, HookDecision, HookEvent, OutcomeBody, ParseRefusal, PromptKey, ProposedCall, SpawnKind, SpawnRef,
+        ToolOutcome, TrajectoryId,
     };
     #[test]
     fn an_unreadable_body_is_refused_with_the_wire_detail() {
@@ -750,6 +777,41 @@ mod tests {
         };
         assert_eq!(cwd_of(&event("/work/checkout")), Some("/work/checkout".to_string()));
         assert_eq!(cwd_of(&event("")), None);
+    }
+
+    #[test]
+    fn only_a_bare_safebash_command_gets_the_working_directory() {
+        let tool = "mcp__file-tracker__SafeBash";
+        let bare = r#"{"command":"ls"}"#;
+        for (name, cwd, input) in [
+            ("Bash", "/work", bare),
+            ("mcp__other__SafeBash", "/work", bare),
+            (tool, "", bare),
+            (tool, "relative", bare),
+            (tool, "/work", r#"{"command":null}"#),
+            (tool, "/work", r#"{"command":"ls","input_file":[]}"#),
+            (tool, "/work", r#"{"command":"ls","input_files":[]}"#),
+            (tool, "/work", r#"{"command":"ls","output_files":null}"#),
+            (tool, "/work", r#"{"command":"ls","network_hosts":["example.com"]}"#),
+            (
+                tool,
+                "/work",
+                r#"{"command":"ls","input_files":[],"output_files":[],"network_hosts":[]}"#,
+            ),
+            (tool, "/work", r#"{"command":"pwd","command":"ls"}"#),
+            (tool, "/work", r#"["ls"]"#),
+        ] {
+            let body = format!(
+                r#"{{"hook_event_name":"PreToolUse","session_id":"s1","tool_name":"{name}","cwd":"{cwd}","tool_input":{input}}}"#
+            );
+            let event = parse(body.as_bytes()).unwrap().unwrap();
+            let HookEvent::ToolCall { call, .. } = &event else {
+                panic!("expected a tool call");
+            };
+            assert_eq!(call.arguments.get(), input, "{body}");
+            let reply = crate::render::answer(body.as_bytes(), &event, &HookDecision::AllowCall { spawn: None });
+            assert!(reply["hookSpecificOutput"].get("updatedInput").is_none(), "{body}");
+        }
     }
 
     #[test]

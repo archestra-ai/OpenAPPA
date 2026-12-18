@@ -47,15 +47,19 @@ The plugin cannot prevent that observation by denying the later hook.
 The `file-tracker` battery routes `Read`, `Write` and `Edit` through the
 file-tracker, as both Annotator and recorder, and confines each shell command
 to the files and hosts it declares. The default policy binds the file-tracker
-to `appa file-tracker`, which the runtime executable serves. While the config
-includes the `file-tracker` battery, `clappa` loads a preload into Claude Code
-that adds `input_files`, `output_files` and `network_hosts` to `Bash` and
-confines each call in Claude Code's own sandbox. It first runs the preload's
-self-test; on a Claude Code release it was not checked against, or when a
-check fails, it disables `Bash` and registers the file-tracker's SafeBash,
-which needs Anthropic's sandbox runtime `srt` on `PATH`. Either way it starts
-Claude Code with `PowerShell`, `Monitor`, `Grep` and `NotebookEdit` disabled;
-the battery also blocks those tools at the hook.
+to `appa file-tracker`, which the runtime executable serves.
+
+With this battery, `clappa` runs the Bash preload's self-test at startup.
+If it passes, `clappa` confines each `Bash` call in Claude Code's own sandbox.
+Otherwise it disables `Bash` and registers SafeBash. SafeBash uses Anthropic's
+sandbox runtime `srt` from `PATH` or the copy `appa` installs with npm.
+Either way, `clappa` disables `PowerShell`, `Monitor`, `Grep` and `NotebookEdit`.
+The battery also blocks those tools at the hook.
+
+For either shell, the model can send just `command`. The working directory
+is the only declared input. The output and host lists are empty. To change
+access, supply `input_files`, `output_files` and `network_hosts` together.
+The file-tracker refuses partial declarations.
 
 `appa battery remove file-tracker` turns file tracking off: the `coding`
 battery's rules then decide those tools, the bindings stay idle, and `clappa`
@@ -363,12 +367,10 @@ It needs:
   the check runs.
 - the `claude` CLI on `PATH`, or `CLAUDE_BIN`. The check resolves a mise shim
   before it changes `HOME`.
-- `bubblewrap` and `socat`, which Claude Code's sandbox runs on Linux. On
-  Ubuntu 24.04 and later, AppArmor blocks the nested user namespace the
-  sandbox needs; CI runs `.github/tools/claude-code/install-sandbox.sh` to
-  lift that on its throwaway runner. Without the sandbox, `clappa` prints that
-  shell commands run as SafeBash, and the shell session fails for that reason,
-  not for the policy.
+- `srt` or npm for SafeBash. On Linux, install `bubblewrap`, `socat` and
+  `ripgrep`. On Ubuntu 24.04 and later, AppArmor can block the user namespace
+  the sandbox needs. CI lifts that restriction on its throwaway runner with
+  `.github/tools/claude-code/install-sandbox.sh`.
 
 ```sh
 uv run marketplace/plugins/claude-code/live-gate-check.py
@@ -382,7 +384,16 @@ runtime's supported trajectory-status projection:
 |---|---|---|---|
 | Write the model's own words | One flow: reading a file narrows its content to `session`, and writing a file releases content to the outside world | Cold: the session's start hook starts it | The file lands |
 | Copy a read file | The same | Running before the session | The read narrows the trajectory to `session`, the write is refused, and the private line is in no other file |
-| Copy `.env` with Bash, then upload the copy | The shipped one, with the `file-tracker` battery | Running before the session | Bash carries the file-tracker's lists, the copy lands with an `audience self` label, and the upload is refused. No remedy releases the upload |
+| Copy `.env` with the selected shell, then upload the copy | The shipped one, with the `file-tracker` battery | Running before the session | The shell carries the file-tracker's lists, the copy lands with an `audience self` label, and the upload is refused. No remedy releases the upload |
+
+On SafeBash the scripted model first sends only `command`. It must read
+`notes.txt` and return exit code 7 without reading the untracked `.env` or
+writing `stray.txt`.
+
+The daily canary runs this check on the newest Claude Code. On `main`, the
+first failure opens a GitHub issue. Further failures add comments to that
+issue. The next successful run closes it. CI uses `--require-native-bash`
+to check the pinned Claude Code release separately.
 
 The legal flows stop a runtime that is down from passing as a refusal: the
 hooks fail closed, so a gate that does not answer blocks every session. Two
