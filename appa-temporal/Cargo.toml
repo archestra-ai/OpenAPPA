@@ -1,0 +1,18 @@
+[package]
+name = "appa-temporal"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "OpenAPPA's temporal plugin: the Annotator and recorder that block a tool call a rule over time or over the recorded calls forbids: recency, rate, running total, and calendar."
+
+[dependencies]
+# 0.2.39 and its jiff-core 0.1.2 are the newest releases past the seven-day release age.
+# The bundled zone database is the fallback where the host has none, as slim container
+# images may not: a calendar's zone resolves either way, from the host's database first.
+jiff = { version = "=0.2.39", features = ["serde", "tzdb-bundle-always"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+
+[lints]
+workspace = true
