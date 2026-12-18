@@ -431,7 +431,7 @@ jobs:
       # Each session installs a deployment in a home of its own and launches
       # Claude Code through clappa, under the shipped policy for the shell one.
       - name: Exercise the real harness with deterministic inference
-        run: python3 marketplace/plugins/claude-code/live-gate-check.py
+        run: python3 marketplace/plugins/claude-code/live-gate-check.py --require-native-bash
 
       # clappa gives Claude Code native Bash only where this self-test passes.
       - name: Self-test the Bash preload on the pinned Claude Code
