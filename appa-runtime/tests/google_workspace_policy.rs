@@ -1,6 +1,7 @@
 //! Drive MCP on a shared deployment, with an account check in place of Google OAuth.
 use std::sync::Arc;
 
+use appa_eventlog::{Backend, LogStore};
 use appa_package::BatteryTarget;
 use appa_runtime::api::{AuditEvent, ExternalRole, OpenError, RemedyOutcome, Runtime};
 use appa_runtime::{config::Config, hooks};
@@ -51,24 +52,31 @@ fn the_host_must_bind_the_account_check_only_on_the_shared_target() {
 async fn drive_reads_stay_private_and_no_drive_write_can_be_approved() {
     let url = serve(Router::new().route(
         "/",
-        post(|headers: HeaderMap| async move {
-            assert_eq!(headers["x-appa-principal"], ALICE);
-            Json(json!({ "version": 1, "answer": {
-                "delta": {"audience": ["self"]}, "requires": {"history": [], "attention": []}, "emits": []
-            }}))
-        }),
+        post(
+            |headers: HeaderMap, Json(request): Json<serde_json::Value>| async move {
+                assert_eq!(headers["x-appa-principal"], ALICE);
+                let args = &request["artifact"]["args"];
+                assert!(args["name"].as_str().unwrap().starts_with("mcp/drive_prod/"), "{args}");
+                assert!(args["arguments"].is_object());
+                Json(json!({ "version": 1, "answer": {
+                    "delta": {"audience": ["self"]}, "requires": {"history": [], "attention": []}, "emits": []
+                }}))
+            },
+        ),
     ))
     .await;
     let dir = tempfile::tempdir().unwrap();
     let path = installed(&dir);
     std::fs::write(
         &path,
-        format!("{ROOT}\n[externals.annotators.\"{CHECK}\"]\nurl = \"{url}\"\n"),
+        format!("{ROOT}\n[aliases.mcp]\ngoogle-workspace = [\"drive_prod\"]\n[externals.annotators.\"{CHECK}\"]\nurl = \"{url}\"\n"),
     )
     .unwrap();
     let mut config = Config::load_for_target(&path, &[], BatteryTarget::MultiUser).unwrap();
     assert!(config.enable_consult_principal(ExternalRole::Annotator, CHECK, &url));
-    let runtime = Arc::new(Runtime::open(config, dir.path().join("runtime.db"), None).unwrap());
+    let store = Arc::new(LogStore::open(Backend::Memory).unwrap());
+    let runtime =
+        Arc::new(Runtime::open_with_store_as(config, store, None, appa_adapter_claude_code::adapter()).unwrap());
     let start = HookEvent::SessionStart {
         root: root(),
         principal: Some(ALICE.into()),
@@ -80,7 +88,7 @@ async fn drive_reads_stay_private_and_no_drive_write_can_be_approved() {
     };
     assert_eq!(hooks::handle(&runtime, start).await, HookDecision::Ack);
     let call = |name: &str, args| ProposedCall {
-        tool: format!("mcp/google-workspace/{name}"),
+        tool: format!("mcp/drive_prod/{name}"),
         arguments: raw(args),
         cwd: None,
     };
