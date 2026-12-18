@@ -159,7 +159,7 @@ def answer(call, artifact):
             raise ValueError("the artifact must carry exactly a selector or a member")
 
 
-def check_declaration(request):
+def check_declaration(request, templates):
     """The policy's declared templates against the ones this script serves.
 
     The binding beside this script declares them to the policy, and the
@@ -168,15 +168,15 @@ def check_declaration(request):
     is read; the exit status 2 tells it apart from a provider failure.
     """
     declared = request.get("declaration", {}).get("templates")
-    if declared != SERVED_TEMPLATES:
+    if declared != templates:
         print(
-            f"{SOURCE_NAME} audience source: the policy declares {declared!r}, this script serves {SERVED_TEMPLATES!r}",
+            f"{SOURCE_NAME} audience source: the policy declares {declared!r}, this script serves {templates!r}",
             file=sys.stderr,
         )
         raise SystemExit(2)
 
 
-def main():
+def main(templates, token_var):
     request = json.load(sys.stdin)
 
     if request.get("version") != 1:
@@ -185,19 +185,26 @@ def main():
         raise ValueError("unexpected consult kind")
     if request.get("name") != SOURCE_NAME:
         raise ValueError("unexpected source name")
-    check_declaration(request)
+    check_declaration(request, templates)
+    artifact = request.get("artifact")
+    if "viewer" not in templates and artifact == {"selector": "viewer"}:
+        raise ValueError("the Directory connection has no viewer")
 
-    token = os.environ.get(TOKEN_VAR)
+    token = os.environ.get(token_var)
     if not token:
-        raise RuntimeError(f"{TOKEN_VAR} is not set")
+        raise RuntimeError(f"{token_var} is not set")
 
-    json.dump({"version": 1, "answer": answer(rest_api(token), request.get("artifact"))}, sys.stdout)
+    json.dump({"version": 1, "answer": answer(rest_api(token), artifact)}, sys.stdout)
     sys.stdout.write("\n")
 
 
-if __name__ == "__main__":
+def serve(templates, token_var):
     try:
-        main()
+        main(templates, token_var)
     except Exception as error:
         print(f"google-workspace audience source: {error}", file=sys.stderr)
         raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    serve(SERVED_TEMPLATES, TOKEN_VAR)

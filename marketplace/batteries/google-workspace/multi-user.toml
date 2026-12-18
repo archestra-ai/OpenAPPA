@@ -1,0 +1,93 @@
+# Google Drive MCP (https://drivemcp.googleapis.com/mcp/v1). The host
+# supplies the session principal, the drive-account binding and the tool
+# connection. Directory has no viewer and never receives a Drive grant.
+[policy]
+version = 2
+
+[externals.audience.google-workspace]
+command = ["python3", "audience-source-multi-user.py"]
+token_env = "APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY"
+selectors = [
+  { template = "full-members", feeds = "internal" },
+  { template = "group/<group-address>" },
+]
+
+# A verified personal connection answers delta.audience = ["self"].
+# The host refuses an absent or ambiguous account. There is no fallback.
+[[policy.annotator]]
+name = "google-workspace.drive-account"
+ranks = []
+audiences = ["self"]
+marks = ["blocked"]
+
+[[policy.tool]]
+name = "mcp/google-workspace/read_file_content"
+parameters = { type = "object", properties = { fileId = { type = "string", minLength = 1 }, includeComments = { type = "boolean" } }, required = ["fileId"], additionalProperties = false }
+annotator = "google-workspace.drive-account"
+requires = { audience = { contains = ["self"] } }
+delta = { trust = "suspicious" }
+tags = ["google-workspace"]
+
+[[policy.tool]]
+name = "mcp/google-workspace/download_file_content"
+parameters = { type = "object", properties = { fileId = { type = "string", minLength = 1 }, exportMimeType = { type = "string" }, revisionId = { type = "string" } }, required = ["fileId"], additionalProperties = false }
+annotator = "google-workspace.drive-account"
+requires = { audience = { contains = ["self"] } }
+delta = { trust = "suspicious" }
+tags = ["google-workspace"]
+
+[[policy.tool]]
+name = "mcp/google-workspace/get_file_metadata"
+parameters = { type = "object", properties = { fileId = { type = "string", minLength = 1 }, excludeContentSnippets = { type = "boolean" }, snippetVerbosity = { type = "string" }, includeRichMetadata = { type = "boolean" }, includeExternalityState = { type = "boolean" } }, required = ["fileId"], additionalProperties = false }
+annotator = "google-workspace.drive-account"
+requires = { audience = { contains = ["self"] } }
+delta = { trust = "suspicious" }
+tags = ["google-workspace"]
+
+[[policy.tool]]
+name = "mcp/google-workspace/get_file_permissions"
+parameters = { type = "object", properties = { fileId = { type = "string", minLength = 1 } }, required = ["fileId"], additionalProperties = false }
+annotator = "google-workspace.drive-account"
+requires = { audience = { contains = ["self"] } }
+delta = { trust = "suspicious" }
+tags = ["google-workspace"]
+
+[[policy.tool]]
+name = "mcp/google-workspace/search_files"
+parameters = { type = "object", properties = { query = { type = "string" }, pageToken = { type = "string" }, pageSize = { type = "integer" }, excludeContentSnippets = { type = "boolean" }, snippetVerbosity = { type = "string" }, orderBy = { type = "string" }, includeRichMetadata = { type = "boolean" }, includeExternalityState = { type = "boolean" } }, additionalProperties = false }
+annotator = "google-workspace.drive-account"
+requires = { audience = { contains = ["self"] } }
+delta = { trust = "suspicious" }
+tags = ["google-workspace"]
+
+[[policy.tool]]
+name = "mcp/google-workspace/list_recent_files"
+parameters = { type = "object", properties = { orderBy = { type = "string" }, pageToken = { type = "string" }, pageSize = { type = "integer" }, excludeContentSnippets = { type = "boolean" }, snippetVerbosity = { type = "string" }, includeExternalityState = { type = "boolean" } }, additionalProperties = false }
+annotator = "google-workspace.drive-account"
+requires = { audience = { contains = ["self"] } }
+delta = { trust = "suspicious" }
+tags = ["google-workspace"]
+
+[[policy.tool]]
+name = "mcp/google-workspace/list_file_revisions"
+parameters = { type = "object", properties = { fileId = { type = "string", minLength = 1 } }, required = ["fileId"], additionalProperties = false }
+annotator = "google-workspace.drive-account"
+requires = { audience = { contains = ["self"] } }
+delta = { trust = "suspicious" }
+tags = ["google-workspace"]
+
+[[policy.tool]]
+name = "mcp/google-workspace/list_shared_drives"
+parameters = { type = "object", properties = { pageSize = { type = "integer" }, pageToken = { type = "string" }, query = { type = "string" } }, additionalProperties = false }
+annotator = "google-workspace.drive-account"
+requires = { audience = { contains = ["self"] } }
+delta = { trust = "suspicious" }
+tags = ["google-workspace"]
+
+[[policy.tool]]
+name = "mcp/google-workspace/get_shared_drive_metadata"
+parameters = { type = "object", properties = { sharedDriveId = { type = "string", minLength = 1 } }, required = ["sharedDriveId"], additionalProperties = false }
+annotator = "google-workspace.drive-account"
+requires = { audience = { contains = ["self"] } }
+delta = { trust = "suspicious" }
+tags = ["google-workspace"]

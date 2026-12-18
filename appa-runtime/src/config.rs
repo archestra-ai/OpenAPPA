@@ -81,6 +81,7 @@ use appa_policy::AnnotatorBuiltin;
 use appa_runtime_api::PrincipalSource;
 use serde::Deserialize;
 
+use crate::api::ExternalRole;
 pub use aliases::{AliasFamily, Aliases};
 
 /// Each child-credential variable a battery's helpers read, bound to the key the host's
@@ -772,6 +773,16 @@ pub struct Endpoint {
     pub url: String,
     pub token: Option<EndpointToken>,
     host: EndpointHost,
+    consult_principal: Option<PrincipalBinding>,
+}
+
+/// The host approves one binding. Moving the endpoint to another name or role, or
+/// changing its public `url`, must not move that approval with it.
+#[derive(Debug, Clone)]
+struct PrincipalBinding {
+    role: ExternalRole,
+    name: String,
+    url: String,
 }
 
 /// The bearer token an endpoint names. A deferred one was never asked for: its
@@ -802,11 +813,22 @@ impl Endpoint {
             true => EndpointHost::Remote,
             false => EndpointHost::Loopback,
         };
-        Endpoint { url, token, host }
+        Endpoint {
+            url,
+            token,
+            host,
+            consult_principal: None,
+        }
     }
 
     pub(crate) fn host(&self) -> EndpointHost {
         self.host
+    }
+
+    pub(crate) fn sends_principal(&self, role: ExternalRole, name: &str) -> bool {
+        self.consult_principal
+            .as_ref()
+            .is_some_and(|binding| binding.role == role && binding.name == name && binding.url == self.url)
     }
 }
 
@@ -1657,6 +1679,49 @@ impl Config {
 
     pub fn policy_file(&self) -> &PolicyFile {
         &self.policy
+    }
+
+    /// Send the pinned session principal to this HTTP helper in `X-Appa-Principal`.
+    /// Supply the full URL the host trusts, not a URL read from the policy. Returns `false`
+    /// without changing anything unless this role and name bind that exact URL.
+    ///
+    /// The policy file never carries this permission. A session without a principal sends
+    /// no header. A pinned address that cannot be sent as plain ASCII leaves the consult
+    /// unanswered without sending a request.
+    pub fn enable_consult_principal(&mut self, role: ExternalRole, name: &str, expected_url: &str) -> bool {
+        fn transport(binding: &mut Implementation) -> Option<&mut Transport> {
+            match binding {
+                Implementation::Transport(transport) => Some(transport),
+                Implementation::Builtin(_) => None,
+            }
+        }
+
+        let bindings = &mut self.externals;
+        let binding = match role {
+            ExternalRole::Authority => bindings.authorities.get_mut(name).and_then(transport),
+            ExternalRole::Sanitizer => bindings.sanitizers.get_mut(name).and_then(transport),
+            ExternalRole::Annotator => bindings.annotators.get_mut(name),
+            ExternalRole::ContextProvider => bindings.context.get_mut(name),
+            ExternalRole::AudienceSource => match bindings.audience.get_mut(name) {
+                Some(AudienceBinding {
+                    implementation: AudienceImplementation::Transport(transport),
+                    ..
+                }) => Some(transport),
+                _ => None,
+            },
+        };
+        let Some(Transport::Url(endpoint)) = binding else {
+            return false;
+        };
+        if endpoint.url != expected_url {
+            return false;
+        }
+        endpoint.consult_principal = Some(PrincipalBinding {
+            role,
+            name: name.to_owned(),
+            url: expected_url.to_owned(),
+        });
+        true
     }
 
     /// This configuration with `inventory` embedded in its policy file as `[appa_inventory]`: the

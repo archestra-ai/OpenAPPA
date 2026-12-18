@@ -1,4 +1,5 @@
 use super::*;
+use crate::external::AuthorityReview;
 
 /// What the context providers answered about one call, the providers asked together. A
 /// provider that answers `null` — the call is not its concern — is left out; one that gives
@@ -55,8 +56,8 @@ impl Session {
     pub(super) async fn timed_consult(
         &self,
         consult: &Consult,
-        elicitation: Option<&Elicitation>,
-        ruling: Option<appa_runtime_api::Ruling>,
+        principal: Option<&ReaderId>,
+        reviewer: Option<AuthorityReview<'_>>,
         occasion: Occasion<'_>,
         call: Option<&appa_engine::value::CanonicalDigest>,
     ) -> crate::external::ConsultOutcome {
@@ -67,8 +68,8 @@ impl Session {
         let consulting = async {
             match &self.inner.transcriber {
                 // Boxed: the transport future is large, and every drive awaits it deep in the stack.
-                Some(_) => Box::pin(externals.consult_transcribed(consult, elicitation, ruling)).await,
-                None => (Box::pin(externals.consult(consult, elicitation, ruling)).await, None),
+                Some(_) => Box::pin(externals.consult_transcribed(consult, principal, reviewer)).await,
+                None => (Box::pin(externals.consult(consult, principal, reviewer)).await, None),
             }
         };
         #[cfg(feature = "archestra")]
@@ -138,6 +139,7 @@ impl Session {
     pub(super) async fn consult(
         &self,
         request: ExternalRequest,
+        principal: Option<&ReaderId>,
         elicitation: Option<&Elicitation>,
         ruling: Option<appa_runtime_api::Ruling>,
         occasion: Occasion<'_>,
@@ -156,7 +158,10 @@ impl Session {
                         artifact: artifact.clone(),
                     },
                 };
-                let verdict = match self.timed_consult(&consult, elicitation, ruling, occasion, None).await {
+                let reviewer = ruling
+                    .map(AuthorityReview::Ruled)
+                    .or_else(|| elicitation.map(AuthorityReview::Elicit));
+                let verdict = match self.timed_consult(&consult, principal, reviewer, occasion, None).await {
                     ConsultOutcome::Answer(answer) => AuthorityVerdict::from_wire(&answer),
                     ConsultOutcome::NoAnswer(crate::external::NoAnswerReason::Unreachable) => {
                         AuthorityVerdict::Abstain(Abstention::Unreachable)
@@ -185,7 +190,7 @@ impl Session {
                         artifact: artifact.clone(),
                     },
                 };
-                let derived = match self.timed_consult(&consult, None, None, occasion, None).await {
+                let derived = match self.timed_consult(&consult, principal, None, occasion, None).await {
                     ConsultOutcome::Answer(answer) => SanitizerAnswer::from_wire(&answer)
                         .map(|answer| answer.body)
                         .ok_or(crate::events::NoAnswerClass::Malformed),
@@ -210,7 +215,7 @@ impl Session {
                 let deployment = self.deployment();
                 let consults = deployment.externals.context_consults(context);
                 let context = gather_context(&consults, |consult| {
-                    self.timed_consult(consult, None, None, occasion, Some(call))
+                    self.timed_consult(consult, principal, None, occasion, Some(call))
                 })
                 .await;
                 let declaration = declaration
@@ -227,7 +232,10 @@ impl Session {
                         },
                     },
                 };
-                let answer = match self.timed_consult(&consult, None, None, occasion, Some(call)).await {
+                let answer = match self
+                    .timed_consult(&consult, principal, None, occasion, Some(call))
+                    .await
+                {
                     ConsultOutcome::Answer(answer) => AnnotationAnswer::from_wire(&answer, &declaration)
                         .map_err(crate::external::NoAnswerReason::MalformedAnswer),
                     ConsultOutcome::NoAnswer(reason) => Err(reason),
@@ -267,7 +275,7 @@ impl Session {
                 templates,
             } => {
                 let consult = Consult::audience_selector(provider, selector, templates.clone());
-                let members = match self.timed_consult(&consult, None, None, occasion, None).await {
+                let members = match self.timed_consult(&consult, principal, None, occasion, None).await {
                     ConsultOutcome::Answer(answer) => MembersAnswer::from_wire(&answer)
                         .map(|answer| answer.members.into_iter().map(ReaderId::new).collect())
                         .ok_or(crate::events::NoAnswerClass::Malformed),
@@ -288,7 +296,7 @@ impl Session {
                 // The evidence stays keyed by the member's own provider, whichever entry
                 // answered.
                 let consult = Consult::member_lookup(answering, member, templates.clone());
-                let principal = match self.timed_consult(&consult, None, None, occasion, None).await {
+                let resolved = match self.timed_consult(&consult, principal, None, occasion, None).await {
                     ConsultOutcome::Answer(answer) => LookupAnswer::from_wire(&answer)
                         .map(|answer| answer.principal.map(ReaderId::new))
                         .ok_or(crate::events::NoAnswerClass::Malformed),
@@ -297,7 +305,7 @@ impl Session {
                 ExternalEvidence::MemberLookup {
                     provider: provider.clone(),
                     member: member.clone(),
-                    principal,
+                    principal: resolved,
                 }
             }
         };

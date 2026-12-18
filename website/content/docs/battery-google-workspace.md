@@ -2,18 +2,32 @@
 title: Google Workspace battery
 category: Batteries
 order: 6.65
-description: Rules for the claude.ai Google Drive connector's 11 tools, with audiences from your Google Workspace directory and groups.
+description: Private reads from personal Drive accounts on a shared deployment, or 11 claude.ai Drive tools for a single user.
 sidebar: false
 breadcrumb: Google Workspace
 ---
 
-The Google Workspace battery covers all 11 tools of the claude.ai Google Drive connector and builds audiences from your Workspace directory. Before a write, it asks Drive who reads the target folder or file.
+Use `multi-user` for Google's official Drive MCP server or `single-user` for the claude.ai Drive connector. Both targets use Workspace Directory to resolve people and groups.
+
+## Multi-user: private reads from personal Drive accounts
+
+One installation serves a Workspace. Each member connects their own Drive account. Each request must be allowed to reach `self`. Raw results narrow the trajectory to `self` and `suspicious`, even for shared files.
+
+The base policy blocks all 18 Drive MCP tools. The multi-user target enables nine reads: file content, downloads, metadata, permissions, search, recent files, revisions, shared drives and shared drive metadata. All writes stay blocked. Drive MCP cannot turn off default sharing when it creates or copies a file.
+
+The host pins the authenticated member's primary email as the session principal. Keep sessions private and leave `self` to the principal. The shared Directory connection can read users and group members. It never supplies a viewer. Groups can include guests.
+
+The host must bind the `google-workspace.drive-account` Annotator and run the tool with the same member's verified personal grant. A team or organization grant cannot substitute for it. See the [host setup and answer format](https://github.com/archestra-ai/OpenAPPA/tree/main/marketplace/batteries/google-workspace#host-setup).
+
+## Single-user: the claude.ai Drive connector
+
+The single-user target covers 11 tools. Before a write, the battery asks Drive who reads the target folder or file.
 
 Sharing a file needs `google-workspace-review`. The Claude Code plugin default permits every mark, so the person running the session reviews it; another root config must define an Authority permitting the mark.
 
 [View the battery source](https://github.com/archestra-ai/OpenAPPA/tree/main/marketplace/batteries/google-workspace).
 
-## Tool behavior
+### Tool behavior
 
 - Reads, searches, metadata, and permission lookups return untrusted `self` data. The connector does not report who can see a file, and anyone can share a file with you or comment on one.
 - Creating, copying, and updating files require trusted data that the target's readers may see. A file inherits its folder's sharing, so the `google-workspace.drive-readers` annotator reads the Drive permissions of the target folder or file. A target that only you read requires `self`. A target that only Workspace users, your domain, or all-internal groups read requires `internal`. Any other target requires `public`, for example a folder shared as "Anyone with the link".
@@ -23,7 +37,7 @@ Sharing a file needs `google-workspace-review`. The Claude Code plugin default p
 - Trashing a file requires trusted `internal` data. Every write records `google-workspace.changed`.
 - Sharing a file requires public input and review, and records `google-workspace.sensitive`.
 
-## Sanitizers
+### Sanitizers
 
 When the deployment binds a sanitizer below, the battery confines the results of the six Drive reads. A read that narrows the session then offers, beside the plain narrowing, each sanitizer below that the deployment binds, and the agent chooses. A chosen sanitizer runs a model on the confined result with the sanitizer's `hint`. The model's output enters the session at the label the sanitizer's `permits` declare, and the raw result never reaches the agent.
 
@@ -37,7 +51,7 @@ The model for each sanitizer is configured in the deployment, not in the battery
 
 APPA does not verify what the model removed: binding a sanitizer registers it as trusted. A root rule for a tool takes precedence over the battery's rule, and a root rule without the battery's tag offers no sanitizer. To change a sanitizer's hint, declare a `[[policy.sanitizer]]` with the same name in the root config. The root declaration replaces the battery's whole, so copy its `on`, `tags`, and `permits`.
 
-## Audiences
+### Audiences
 
 The source builds:
 
