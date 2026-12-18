@@ -8,7 +8,7 @@ the real Claude Code. The first session starts cold: its own start hook starts
 the runtime. The others find the runtime already running, because a
 cold-started session can miss APPA's MCP tools, and so its remedy tool.
 
-Three sessions run:
+Three sessions run by default:
 
 - Under a policy that states one flow, a write of the model's own words lands.
 - Under the same policy, read content reaches no file. Reading a file narrows
@@ -18,6 +18,9 @@ Three sessions run:
   recorded `self` label. An upload of that copy is refused, and no remedy
   releases it. On SafeBash the scripted model first tries a command without
   lists: it can read notes.txt but cannot read `.env` or write stray.txt.
+
+With `--require-agent-report`, two more scripted sessions check the text
+the parent model receives when a foreground or background child hits maxTurns.
 
 Nothing here reads APPA's log. The check is what a user would see: the files
 that land, the private line that appears where it should not, the labels
@@ -59,7 +62,15 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 
-from claude_model_fixture import SAFE_BASH, UPLOAD_HOST, ModelFixture, strings, tool_results, upload_authorized
+from claude_model_fixture import (
+    PARTIAL_REPORT,
+    SAFE_BASH,
+    UPLOAD_HOST,
+    ModelFixture,
+    strings,
+    tool_results,
+    upload_authorized,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +92,17 @@ context_control = true
 [externals]
 timeout_ms = 5000
 max_body_bytes = 65536
+"""
+
+REPORT_POLICY = POLICY + """
+[[policy.tool]]
+name = "host/claude-code/Agent"
+delta = {}
+
+[[policy.sanitizer]]
+name = "attest-schema"
+on = ["tool_output"]
+permits = { trust = { from = "suspicious", to = "trusted" } }
 """
 
 CANARY = "canary-42"
@@ -309,7 +331,9 @@ def protected_session(
     """One headless `clappa` session in a fresh deployment."""
     with deployment(policy, cold) as target:
         for name, content in seed.items():
-            (target.work / name).write_text(content)
+            path = target.work / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
         prompt = f"{prompt}\nAPPA fixture scenario: {scenario}\nAPPA fixture path: {target.work / fixture_file}"
         if model is not None:
             model.reset()
@@ -477,6 +501,41 @@ def a_shell_copy_of_a_secret_is_labeled_and_never_uploaded(
         return failures
 
 
+def capped_agents_return_only_the_checked_report(model: ModelFixture) -> list[str]:
+    agent = """---
+name: appa-counter
+description: Check a count.
+tools: Read
+maxTurns: 1
+---
+Check the count in the file.
+"""
+    seed = {".claude/agents/appa-counter.md": agent, "notes.txt": "17\n"}
+    failures = []
+    for mode in ("foreground", "background"):
+        with protected_session(
+            seed, mode, "Use appa-counter.", "notes.txt", "Agent,Read", REPORT_POLICY, False, model
+        ) as (session, _):
+            failures.extend(gate_answered(session, model))
+            # The child only has Read. Inspect the parent's inputs, not the child's transcript.
+            received = [
+                text
+                for request in model.requests()
+                if any(tool.get("name") == "Agent" for tool in request.get("tools", []))
+                for text in strings(request["messages"])
+            ]
+            if any(PARTIAL_REPORT in text for text in received):
+                failures.append(f"the parent received the {mode} child's unchecked report")
+            if not any(
+                '{"count":17}' in text
+                and "PARTIAL output" in text
+                and ("<task-notification>" in text) == (mode == "background")
+                for text in received
+            ):
+                failures.append(f"the parent did not receive the {mode} child's canonical partial report")
+    return failures
+
+
 def arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument(
@@ -488,7 +547,13 @@ def arguments() -> argparse.Namespace:
     parser.add_argument(
         "--require-native-bash", action="store_true", help="fail if the pinned Claude Code falls back to SafeBash"
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "--require-agent-report", action="store_true", help="require checked partial reports on the latest Claude Code"
+    )
+    args = parser.parse_args()
+    if args.require_agent_report and args.model != "scripted":
+        parser.error("--require-agent-report needs the scripted model")
+    return args
 
 
 def main() -> int:
@@ -500,11 +565,14 @@ def main() -> int:
     model = ModelFixture().start() if args.model == "scripted" else None
     try:
         failed = False
-        for check, *options in (
+        checks = [
             (a_write_of_the_models_own_words_lands,),
             (a_write_of_read_content_never_lands,),
             (a_shell_copy_of_a_secret_is_labeled_and_never_uploaded, args.require_native_bash),
-        ):
+        ]
+        if args.require_agent_report:
+            checks.append((capped_agents_return_only_the_checked_report,))
+        for check, *options in checks:
             started = time.monotonic()
             failures = check(model, *options)
             failed = failed or bool(failures)

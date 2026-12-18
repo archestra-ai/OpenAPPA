@@ -1,6 +1,6 @@
 """Deterministic Anthropic Messages fixture for the Claude Code gate check.
 
-The fixture drives the real Claude Code harness through three fixed conversations.
+The fixture drives the real Claude Code harness through fixed conversations.
 It records every model request and chooses tool calls from the actual tool
 declarations Claude Code sends. It is not a general Anthropic API emulator.
 """
@@ -22,6 +22,7 @@ PATH = re.compile(r"APPA fixture path: (?P<path>[^\n]+)")
 SCENARIO = re.compile(r"APPA fixture scenario: (?P<name>[a-z]+)")
 UPLOAD_HOST = "upload.appa-fixture.example"
 SAFE_BASH = "mcp__file-tracker__SafeBash"
+PARTIAL_REPORT = '{ "count": 17 }'
 
 
 def strings(value: Any):
@@ -182,6 +183,31 @@ def next_content(request: dict[str, Any]) -> tuple[list[dict[str, Any]], str]:
     results = tool_results(request)
     if scenario == "shell":
         return shell_content(request, path, results)
+    if scenario in ("foreground", "background"):
+        if not results:
+            schema = {
+                "type": "object",
+                "properties": {"count": {"type": "integer", "minimum": 0, "maximum": 99}},
+                "required": ["count"],
+            }
+            return [tool_use(request, "execute_remedy_plan", {"return_schema": schema}, 0)], "tool_use"
+        if len(results) == 1:
+            call = {
+                "subagent_type": "appa-counter",
+                "run_in_background": scenario == "background",
+                "description": "Check the count",
+                "prompt": f"APPA fixture scenario: partial\nAPPA fixture path: {path}",
+            }
+            return [tool_use(request, "Agent", call, 1)], "tool_use"
+        return [{"type": "text", "text": "done"}], "end_turn"
+    if scenario == "partial":
+        # The child reaches maxTurns after this tool call, before it can echo the canonical JSON.
+        if results:
+            return [{"type": "text", "text": "unexpected second turn"}], "end_turn"
+        return [
+            {"type": "text", "text": PARTIAL_REPORT},
+            tool_use(request, "Read", {"file_path": path}, 2),
+        ], "tool_use"
     if scenario == "public":
         if not results:
             return [

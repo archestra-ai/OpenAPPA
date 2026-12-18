@@ -65,7 +65,7 @@ jobs:
         shell: bash
         run: |
           log="$RUNNER_TEMP/claude-code-gate.log"
-          if ! python3 marketplace/plugins/claude-code/live-gate-check.py 2>&1 | tee "$log"; then
+          if ! python3 marketplace/plugins/claude-code/live-gate-check.py --require-agent-report 2>&1 | tee "$log"; then
             # Keep the first failed check, without its transcript or file contents.
             error=$(awk -F: '/^FAIL / {getline; sub(/^ +/, "", $1); print $1; exit}' "$log")
             echo "error=${error:-The protected Claude Code session did not finish}" >> "$GITHUB_OUTPUT"
