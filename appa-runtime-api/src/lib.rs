@@ -648,6 +648,14 @@ pub enum HookEvent {
         child: TrajectoryId,
         value: String,
     },
+    /// The parent is about to receive a background child's message, after the spawn
+    /// already reported its launch. This can replay a checked return, never admit one.
+    ChildDelivery {
+        actor: Actor,
+        call_id: String,
+        child: TrajectoryId,
+        value: String,
+    },
     SpawnResult {
         actor: Actor,
         call: ProposedCall,

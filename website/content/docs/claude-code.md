@@ -119,8 +119,6 @@ Claude Code can move a running conversation to a new session ID. OpenAPPA ties e
 
 `clappa` disables Claude Code's agent view (`CLAUDE_CODE_DISABLE_AGENT_VIEW=1`). A backgrounded session runs under a daemon that does not carry the protected launch, so OpenAPPA cannot check it.
 
-When OpenAPPA cannot check a subagent's return, it holds the subagent's stop and tells the subagent to reply with one fixed line. That stop ends the subagent, and the parent receives only that line.
-
 :::claude-session-choice:::
 
 Projects configured with `disableAllHooks: true` disable all hooks, preventing `clappa` from enforcing policy in that session.

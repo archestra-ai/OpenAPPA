@@ -117,7 +117,7 @@ fn add(url: &str) -> Result<(), InitError> {
     .map(drop)
 }
 
-fn template(url: &str) -> String {
+pub(crate) fn template(url: &str) -> String {
     format!("{TEMPLATE_PREFIX}{url}{TEMPLATE_SUFFIX}")
 }
 

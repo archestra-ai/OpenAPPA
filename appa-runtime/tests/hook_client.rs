@@ -183,6 +183,19 @@ fn the_hook_client_translates_both_ways_against_a_served_runtime() {
     .expect("the config writes");
     let runtime = serve_runtime(&config, &dir.path().join("appa.db"));
 
+    // A plugin cached for a different project cannot veto this session's prompts.
+    let agents = dir.path().join("plugins/cache/impeccable/impeccable/4.8.2/agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    std::fs::write(agents.join("documenter.md"), "---\nmaxTurns: 30\n---\n").unwrap();
+    let (code, stdout) = finish(
+        client(&runtime.url)
+            .env("CLAUDE_CONFIG_DIR", dir.path())
+            .spawn()
+            .unwrap(),
+        r#"{"hook_event_name":"UserPromptSubmit","session_id":"client-test","prompt":"hello"}"#,
+    );
+    assert_eq!((code, stdout.as_str()), (0, "{}"));
+
     let (code, stdout) = run_client(&runtime.url, PRE_TOOL_USE);
     assert_eq!(code, 0, "{stdout}");
     let answer: serde_json::Value = serde_json::from_str(&stdout).expect("the answer is JSON");

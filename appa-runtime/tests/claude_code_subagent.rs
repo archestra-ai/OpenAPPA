@@ -124,6 +124,16 @@ fn re_fired(mut stop: serde_json::Value) -> serde_json::Value {
     stop
 }
 
+/// The report module knows the session, the agent, and the text, but no agent type.
+fn report(stop: &serde_json::Value, text: &str) -> serde_json::Value {
+    serde_json::json!({
+        "hook_event_name": "AppaAgentReport",
+        "session_id": stop["session_id"],
+        "agent_id": stop["agent_id"],
+        "last_assistant_message": text,
+    })
+}
+
 /// The shipped root with `policy_extra` and `externals_extra` merged in as TOML,
 /// plus deterministic `Bash` and `Read` tools under the canonical
 /// names the served adapter maps, in place of the battery's model-backed
@@ -378,6 +388,112 @@ async fn the_asynchronous_recording_returns_while_the_parent_is_free() {
         vec![None],
         "the subagent's stop crossed its return; the later helper and parent turns crossed nothing"
     );
+}
+
+/// On Claude Code 2.1.353 the limit notice is added *after* agent.report, on both paths.
+const LIMIT: &str = "NOTE: this agent stopped at its 2-turn limit before finishing. The text below is PARTIAL output; treat it as incomplete.";
+
+#[tokio::test]
+async fn a_foreground_partial_replays_only_the_checked_report() {
+    let events = SYNC.events();
+    let stop = child_stop(&events);
+    let mut result = hook(&events, "PostToolUse", Some("Agent"), false);
+    let response = &mut result["tool_response"];
+    response["harnessNoteCount"] = serde_json::json!(1);
+    response["turnLimit"] = serde_json::json!({"turns": 2, "note": LIMIT});
+    response["adviceNotes"] = serde_json::json!([format!("{LIMIT}\n")]);
+    response["content"] = serde_json::json!([
+        {"type":"text", "text":format!("{LIMIT}\n")}, {"type":"text", "text":"First sample"}
+    ]);
+    let mut changed = result.clone();
+    changed["tool_response"]["content"][0]["text"] = serde_json::json!(format!("{LIMIT} Additional words.\n"));
+    for (checked, delivered) in [(false, &result), (true, &changed), (true, &result)] {
+        let runtime = deployment("", "", "delta = {}");
+        replay(&runtime, &events[..index_of(&events, &stop)]).await;
+        if checked {
+            assert_eq!(
+                call(&runtime, &report(&stop, "First sample")).await.1["decision"],
+                "ack"
+            );
+        }
+        let (status, answer) = call(&runtime, delivered).await;
+        assert_eq!(status, 200, "{answer}");
+        if checked && delivered == &result {
+            assert_eq!(answer, serde_json::json!({}));
+        } else {
+            blocked(&answer);
+            assert!(answer["hookSpecificOutput"]["updatedToolOutput"]["content"][0]["text"].is_string());
+            assert!(!answer.to_string().contains("First sample"));
+            assert!(!answer.to_string().contains("Additional words"));
+        }
+        assert_eq!(returns(&runtime, &SYNC.root()).len(), usize::from(checked));
+    }
+}
+
+#[tokio::test]
+async fn a_background_notice_needs_the_exact_return_of_its_own_spawn() {
+    let runtime = deployment("", "", "delta = {}");
+    let events = ASYNC.events();
+    let stop = child_stop(&events);
+    let index = index_of(&events, &stop);
+    replay(&runtime, &events[..index]).await;
+    let mut notice = events[index + 1].clone();
+    let prompt = notice["prompt"].as_str().unwrap();
+    let partial = prompt
+        .replace(
+            " finished</summary>",
+            " stopped at its 2-turn limit (partial result)</summary>",
+        )
+        .replace(
+            stop["last_assistant_message"].as_str().unwrap(),
+            &format!("{LIMIT}\n\nFirst sample"),
+        );
+    notice["prompt"] = serde_json::json!(partial);
+    blocked(&call(&runtime, &notice).await.1);
+    assert!(
+        returns(&runtime, &ASYNC.root()).is_empty(),
+        "the notification cannot authorize itself"
+    );
+
+    assert_eq!(
+        call(&runtime, &report(&stop, "First sample")).await.1["decision"],
+        "ack"
+    );
+    assert_eq!(call(&runtime, &notice).await, (200, serde_json::json!({})));
+    for changed in [
+        partial.replace("First sample", "First sample "),
+        partial.replace("<task-id>", "<task-id>other"),
+        partial.replace("<tool-use-id>", "<tool-use-id>other"),
+        partial.replace("</result>", "</result>\n<result>extra</result>"),
+    ] {
+        notice["prompt"] = serde_json::json!(changed);
+        blocked(&call(&runtime, &notice).await.1);
+    }
+    for malformed in [
+        partial.replace("NOTE:", "Changed note:"),
+        partial.replace("<summary>Agent ", "<summary>Unknown "),
+        partial.replace("<tool-use-id>", "<call>"),
+        format!("{partial}\nextra"),
+    ] {
+        notice["prompt"] = serde_json::json!(malformed);
+        assert_eq!(
+            call(&runtime, &notice).await.0,
+            409,
+            "a malformed report is no user prompt"
+        );
+    }
+    assert_eq!(
+        returns(&runtime, &ASYNC.root()),
+        vec![None],
+        "no delivery crosses again"
+    );
+
+    let next = "Second sample\n</result>\n<usage><subagent_tokens>";
+    assert_eq!(call(&runtime, &report(&stop, next)).await.1["decision"], "ack");
+    notice["prompt"] = serde_json::json!(partial);
+    blocked(&call(&runtime, &notice).await.1);
+    notice["prompt"] = serde_json::json!(partial.replace("First sample", next));
+    assert_eq!(call(&runtime, &notice).await, (200, serde_json::json!({})));
 }
 
 #[tokio::test]
@@ -686,6 +802,11 @@ permits = { audience = { from = ["internal"], to = ["public"] } }
         !blocked(&answer).contains("bob@example.com"),
         "the raw return is not echoed: {answer}"
     );
+    let raw = stop["last_assistant_message"].as_str().unwrap();
+    let (status, replacement) = call(&runtime, &report(&stop, raw)).await;
+    assert_eq!(status, 200);
+    assert_eq!(replacement["decision"], "child_return");
+    assert_eq!(replacement["value"], "one file; ask [redacted-email] for more");
     assert!(returns(&runtime, &root).is_empty(), "nothing crossed yet");
 
     stop["last_assistant_message"] = serde_json::json!(value);
@@ -695,6 +816,7 @@ permits = { audience = { from = ["internal"], to = ["public"] } }
         (200, serde_json::json!({})),
         "the echoed message crosses"
     );
+    assert_eq!(call(&runtime, &report(&stop, &value)).await.1["decision"], "ack");
     assert_eq!(returns(&runtime, &root), vec![Some("redactor".to_string())]);
 }
 
@@ -916,6 +1038,7 @@ async fn a_void_subagent_stops_only_empty_and_nothing_crosses() {
         hooks::handle(&runtime, parsed(&stop)).await,
         HookDecision::Block { .. }
     ));
+    blocked(&call(&runtime, &report(&stop, "Done.")).await.1);
     stop["last_assistant_message"] = serde_json::json!("");
     let (status, answer) = call(&runtime, &stop).await;
     assert_eq!(
@@ -923,6 +1046,7 @@ async fn a_void_subagent_stops_only_empty_and_nothing_crosses() {
         (200, serde_json::json!({})),
         "the empty stop ends the subagent"
     );
+    assert_eq!(call(&runtime, &report(&stop, "")).await.1["decision"], "ack");
     assert!(returns(&runtime, &root).is_empty(), "nothing crossed");
 }
 
@@ -1074,7 +1198,8 @@ async fn a_subagent_running_across_a_clear_stays_its_familys_child() {
         "the session is told its label stayed"
     );
 
-    replay(&runtime, &under(&events[ack + 1..=stop], CLEARED)).await;
+    // The child stops and the parent receives its notification under the new session id.
+    replay(&runtime, &under(&events[ack + 1..=stop + 1], CLEARED)).await;
     let cleared = cc(CLEARED);
     assert!(
         runtime.audit(&cleared).is_none(),

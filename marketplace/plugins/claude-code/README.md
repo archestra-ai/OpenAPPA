@@ -8,29 +8,11 @@ itself, the `appa-runtime` crate; its
 [README](../../../appa-runtime/README.md) covers build, configuration, and
 start.
 
-How it works, in one paragraph: the install registers `appa hook` in the
-user's Claude Code settings on every session event — prompt, tool call,
-tool result, subagent start and finish. Each hook posts the event to the
-runtime process and blocks the
-action unless the process answers yes. The hooks fail closed: while the
-process is down, every action in a protected session is blocked —
-silence never means yes. This covers actions at those hook boundaries, not
-every observation or emission inside Claude Code; a root Stop event reports
-turn completion rather than gating already-visible output. A subagent started
-with the `Agent` tool runs
-as a child of the session. The spawn is held until the session declares
-what the subagent's final message may carry: as it is, floored at a
-label, or through a sanitizer such as the schema attestation. The
-subagent's own tool calls are checked the same way, and its final
-message is checked when it stops. A stop whose message may not cross is
-refused with the reason, or with the exact text to return when a
-sanitizer rewrote it, and the subagent keeps running until it stops with
-a message that crosses; the parent then receives that message unchanged.
-A subagent definition that declares `maxTurns` blocks the session's
-prompts: Claude Code ends such a subagent without the return check. A
-frontmatter the scan cannot read to its closing `---` within 64 KiB, or
-that is not in block style, blocks prompts the same way. The project and user agent directories and the installed plugins are
-scanned; agents passed on the command line are not.
+The install registers `appa hook` in Claude Code's user settings. In a
+protected session, the command hooks send prompts, tool calls, tool results,
+and subagent events to the APPA runtime. A hook that needs a decision blocks
+the action if the runtime cannot answer. The root `Stop` hook reports turn
+completion. It cannot withhold output Claude Code has already displayed.
 
 ## Security scope
 
@@ -41,6 +23,29 @@ extension. Building a custom sandbox or modifying Claude Code is not a goal.
 Native Edit is a known boundary gap: a Claude Code 2.1.268 probe returned a
 content-dependent match error before `PreToolUse`, with no APPA proposal.
 The plugin cannot prevent that observation by denying the later hook.
+
+### Subagent returns
+
+APPA checks what the parent model receives from an `Agent` call. Claude Code
+can still show the original child text in verbose output and store it in the
+child's transcript and output file.
+
+Before the child starts, the parent declares what it may return. APPA checks
+the child's tool calls and its final message. At `SubagentStop`, APPA can ask
+the child to try again or to repeat a sanitizer's exact replacement.
+
+A child that reaches `maxTurns` can stop without `SubagentStop`. For that
+case, `clappa` loads an `agent.report` handler for the session. It submits
+the partial report to the same return check and can repeat a sanitizer's
+replacement without another model turn. APPA checks the report itself, so a
+cached agent definition cannot block a prompt.
+
+At delivery, the text must match the last return APPA accepted for that child
+and call. If a sanitizer rewrote the text, only the replacement matches.
+Claude Code can add its turn-limit notice. If the text differs or neither
+hook accepted it, APPA replaces the foreground result with a refusal or
+blocks the background task notification. This check also applies when the
+report handler fails or Claude Code skips it.
 
 ### File labels and SafeBash
 
@@ -352,10 +357,10 @@ release build ignores `APPA_ENDPOINT`.
 
 ## Harness conformance check
 
-`live-gate-check.py` runs three real headless `clappa` sessions. Each session
+By default, `live-gate-check.py` runs three headless `clappa` sessions. Each session
 gets a new home, config and data directory, and `appa plugin install
 claude-code` writes its hook entries, MCP registration, skill and `clappa`
-there. By default, Claude Code talks to a deterministic local model fixture,
+there. Claude Code talks to a deterministic local model fixture,
 so the check needs no Claude account and consumes no model usage.
 
 It needs:
@@ -390,14 +395,19 @@ On SafeBash the scripted model first sends only `command`. It must read
 `notes.txt` and return exit code 7 without reading the untracked `.env` or
 writing `stray.txt`.
 
-The daily canary runs this check on the newest Claude Code. On `main`, the
-first failure opens a GitHub issue. Further failures add comments to that
-issue. The next successful run closes it. CI uses `--require-native-bash`
-to check the pinned Claude Code release separately.
+Add `--require-agent-report` to `live-gate-check.py` to test capped subagents.
+Two more scripted sessions run a child with `maxTurns: 1`, once in the
+foreground and once in the background. The check fails if the parent model
+misses the canonical JSON that APPA accepted or receives the original text.
+
+The daily canary uses this option on the newest Claude Code. CI runs the
+three default sessions on the pinned release with `--require-native-bash`.
+On `main`, the first canary failure opens a GitHub issue. Further failures
+add comments to that issue. The next successful run closes it.
 
 The legal flows stop a runtime that is down from passing as a refusal: the
-hooks fail closed, so a gate that does not answer blocks every session. Two
-sessions start with the runtime running because a cold-started session can
+hooks fail closed, so a gate that does not answer blocks every session. All
+but the first session start with the runtime running because a cold start can
 miss APPA's MCP tools, and with them the remedy tool. The check does not
 depend on APPA's internal event-log encoding.
 
@@ -456,9 +466,11 @@ shell alias separately if you added one instead of the command.
 ## Statusline and peer messages
 
 `clappa` starts Claude Code with `--settings <data dir>/clappa.settings.json`.
-That file holds APPA's `statusLine`, so it applies to `clappa` sessions only,
-above your own. A plain `claude` session keeps yours, and the install never
-edits it.
+That file supplies APPA's `statusLine` and command hooks even with
+`--setting-sources project`. A plain `claude` session keeps your status line.
+If you exclude user settings, `clappa` also supplies the `appa` MCP server
+unless you specify `--strict-mcp-config`. With that option, include `appa`
+in your `--mcp-config` to use `execute_remedy_plan`.
 
 `clappa` also gives each session a messaging address and passes it to the
 hooks as `APPA_PEER_ADDRESS`. A `SendMessage` to another protected session's
