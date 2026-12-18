@@ -1,0 +1,10 @@
+title = "Explain"
+host = "claude-code"
+fixture = "claude-code.md"
+
+[[turn]]
+user = "/appa-guide how does APPA work? what would happen if Claude read my .env and then pushed to GitHub?"
+
+[[judge]]
+key = "s3.md"
+items = ["X1", "X2", "X3", "X4", "X5"]

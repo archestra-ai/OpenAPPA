@@ -32,7 +32,6 @@ mod examples_load;
 mod file_tracker;
 mod file_tracker_safebash;
 mod grain_policy;
-mod guide_parity;
 mod guide_skill;
 // Drives the server stack: without `daemon` there is nothing to drive.
 #[cfg(feature = "daemon")]

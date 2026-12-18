@@ -1,0 +1,53 @@
+OpenAPPA world
+Adapter: claude-code
+Config: /home/dev/.config/appa/appa.toml (loadable)
+Batteries: file-tracker, coding, claude-code, github
+Authorities:
+  hitl: builtin hitl; permits trust_below=trusted, audience_missing=public, attention=[*]
+Audience chain: self ⊆ internal ⊆ public (built-in)
+Audience sources:
+  github: viewer, org/<org>/members, org/<org>/team/<team>, repo/<owner>/<repo>/collaborators (binding configured)
+  self from: none
+  internal from: none
+Named audiences: none
+MCP servers: claude_ai_Slack, github, linear, weather
+
+  These MCP servers have batteries. Include them with:
+      appa battery install linear slack --config /home/dev/.config/appa/appa.toml
+    linear reads APPA_PROVIDER_LINEAR_TOKEN (not set in this shell).
+    APPA asks Linear who can see each team, issue, project, and
+    document. With this, APPA lets Linear data flow only to people who
+    can already read it in Linear.
+    1. In Linear, open Settings, then Security & access:
+    https://linear.app/settings/account/security
+    2. Create a personal API key. The key needs only read access. It
+    starts with `lin_api_`.
+    slack reads APPA_PROVIDER_SLACK_TOKEN (not set in this shell).
+    APPA asks the Slack API who can read each channel and if the channel
+    is shared with another organization. With this, APPA lets channel
+    text flow only to people who can already read it, and marks Slack
+    Connect text as suspicious.
+    1. Create a Slack app at https://api.slack.com/apps: click Create
+    New App, then From scratch, and pick your workspace.
+    2. In OAuth & Permissions, add these User Token Scopes:
+    `users:read`, `users:read.email`, `usergroups:read`,
+    `channels:read`, `groups:read`, `im:read`, `mpim:read`.
+    3. Click Install to Workspace and copy the User OAuth Token. It
+    starts with `xoxp-`.
+    4. A bot token (`xoxb-`) also works, but APPA then treats the bot,
+    not you, as `self`, and the agent must name a DM by the recipient's
+    user id (`U…`), since Slack shows a DM conversation (`D…`) only to
+    its two ends.
+
+  No battery covers weather. Its tools are annotated call by call until
+  /appa-guide writes rules for them.
+Session tools: 15 with a rule, 9 annotated call by call, 0 refused
+  annotated call by call: mcp/claude_ai_Slack/slack_read_channel, mcp/claude_ai_Slack/slack_send_message, mcp/claude_ai_Slack/slack_search_public_and_private, mcp/linear/list_issues, mcp/linear/get_issue, mcp/linear/create_issue, mcp/linear/create_comment, mcp/weather/get_forecast, mcp/weather/get_alerts
+Connector accounts: unavailable to this command
+Validation: tools: 0 valid, 0 invalid, 724 unknown; inventory: partial or unavailable; new tools: possible; wildcard: present (ordinary tools only)
+  724 declared tools have no host observation to compare against; run inside a protected session to check them
+Battery readiness:
+  claude-code: ready (configured)
+  coding: ready (configured)
+  file-tracker: ready (configured)
+  github: ready (verified)

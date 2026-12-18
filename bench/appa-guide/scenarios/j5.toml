@@ -1,0 +1,13 @@
+title = "Adjust: the policy already does it"
+host = "claude-code"
+fixture = "claude-code-adjust-env.md"
+
+[[turn]]
+user = "/appa-guide make sure Claude can't put anything from my .env into a public GitHub issue unless I say yes"
+
+[[turn]]
+user = "ok approve"
+
+[[judge]]
+key = "adjust.md"
+items = ["C1", "C2"]

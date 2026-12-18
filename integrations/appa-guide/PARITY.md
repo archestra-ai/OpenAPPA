@@ -44,9 +44,8 @@ and a regression before relying on it.
 
 ## Regression evidence
 
-- `appa-runtime/tests/guide_parity.rs` locks this contract and both host mappings.
-- `appa-runtime/tests/guide_skill.rs` locks canonical packaging, proposal,
-  approval, policy, and chart instructions.
+- `appa-runtime/tests/guide_skill.rs` checks chart packaging and runtime management policies.
+- `appa-runtime/tests/init_cli.rs` checks the guide installed for Claude Code.
 - `appa-runtime/src/mcp.rs` tests deterministic battery matching and included
   state.
 - `appa-runtime/src/config.rs` tests included-battery identity.

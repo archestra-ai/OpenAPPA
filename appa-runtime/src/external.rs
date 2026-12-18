@@ -34,6 +34,34 @@ use appa_runtime_api::Ruling;
 
 const HITL: &str = "hitl";
 
+/// A typed refusal returned by an Annotator in place of an `answer`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConsultRefusal {
+    /// The call's own arguments must change before the Annotator can judge it.
+    Revise { arguments: Vec<String> },
+    /// The refusal may clear on its own; proposing the same call later may succeed.
+    Later,
+    /// An operator must repair the deployment before the call can be annotated.
+    AfterRepair,
+}
+
+impl ConsultRefusal {
+    pub fn retry(&self) -> appa_runtime_api::RetryHint {
+        match self {
+            ConsultRefusal::Revise { .. } => appa_runtime_api::RetryHint::Revise,
+            ConsultRefusal::Later => appa_runtime_api::RetryHint::Later,
+            ConsultRefusal::AfterRepair => appa_runtime_api::RetryHint::AfterRepair,
+        }
+    }
+
+    pub fn arguments(&self) -> &[String] {
+        match self {
+            ConsultRefusal::Revise { arguments } => arguments,
+            ConsultRefusal::Later | ConsultRefusal::AfterRepair => &[],
+        }
+    }
+}
+
 /// Why a consult produced no answer. Diagnostic only: every reason has
 /// the same no-answer effect, and none is a denial.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +77,8 @@ pub enum NoAnswerReason {
         status: u16,
         detail: Option<String>,
     },
+    /// A typed refusal returned in place of an `answer` by an Annotator.
+    Refused(ConsultRefusal),
     Timeout,
     Saturated,
     Transport,
@@ -70,7 +100,18 @@ impl NoAnswerReason {
                 status,
                 detail: Some(detail),
             } => format!("non_success status={status} detail={detail:?}"),
+            NoAnswerReason::Refused(ConsultRefusal::Revise { arguments }) if !arguments.is_empty() => {
+                format!("refused retry=revise arguments={}", arguments.join(","))
+            }
             other => crate::events::NoAnswerClass::from(other).to_string(),
+        }
+    }
+
+    /// Validated argument names carried by a typed `revise` refusal, if any.
+    pub(crate) fn refusal_arguments(&self) -> &[String] {
+        match self {
+            NoAnswerReason::Refused(refusal) => refusal.arguments(),
+            _ => &[],
         }
     }
 }
@@ -158,11 +199,100 @@ struct ConsultResponse {
     answer: serde_json::Value,
 }
 
+/// The most argument names a typed annotator refusal may name.
+const MAX_REFUSAL_ARGUMENTS: usize = 8;
+
+/// The longest argument name a typed annotator refusal may name.
+const MAX_REFUSAL_ARGUMENT_LEN: usize = 64;
+
+fn is_refusal_argument_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    name.len() <= MAX_REFUSAL_ARGUMENT_LEN
+        && chars
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+}
+
+fn parse_refusal(value: serde_json::Value) -> Result<ConsultRefusal, NoAnswerReason> {
+    let serde_json::Value::Object(mut fields) = value else {
+        return Err(NoAnswerReason::Malformed);
+    };
+    let retry: appa_runtime_api::RetryHint = fields
+        .remove("retry")
+        .and_then(|value| serde_json::from_value(value).ok())
+        .ok_or(NoAnswerReason::Malformed)?;
+    let arguments = fields.remove("arguments");
+    if !fields.is_empty() {
+        return Err(NoAnswerReason::Malformed);
+    }
+    match retry {
+        appa_runtime_api::RetryHint::Revise => {
+            let mut names = Vec::new();
+            if let Some(raw) = arguments {
+                let serde_json::Value::Array(items) = raw else {
+                    return Err(NoAnswerReason::Malformed);
+                };
+                if items.len() > MAX_REFUSAL_ARGUMENTS {
+                    return Err(NoAnswerReason::Malformed);
+                }
+                for item in items {
+                    let serde_json::Value::String(name) = item else {
+                        return Err(NoAnswerReason::Malformed);
+                    };
+                    if !is_refusal_argument_name(&name) || names.contains(&name) {
+                        return Err(NoAnswerReason::Malformed);
+                    }
+                    names.push(name);
+                }
+            }
+            Ok(ConsultRefusal::Revise { arguments: names })
+        }
+        appa_runtime_api::RetryHint::Later => match arguments {
+            None => Ok(ConsultRefusal::Later),
+            Some(_) => Err(NoAnswerReason::Malformed),
+        },
+        appa_runtime_api::RetryHint::AfterRepair => match arguments {
+            None => Ok(ConsultRefusal::AfterRepair),
+            Some(_) => Err(NoAnswerReason::Malformed),
+        },
+    }
+}
+
 fn read_answer(body: &[u8]) -> Result<serde_json::Value, NoAnswerReason> {
     let response: ConsultResponse = serde_json::from_slice(body).map_err(|_| NoAnswerReason::Malformed)?;
     match response.version {
         1 => Ok(response.answer),
         _ => Err(NoAnswerReason::UnsupportedVersion),
+    }
+}
+
+/// Read one `url` or `command` consult envelope. An Annotator may answer with `refusal`
+/// instead of `answer`; every other consult kind answers with `answer` alone.
+fn read_consult_answer(kind: ConsultKind, body: &[u8]) -> Result<serde_json::Value, NoAnswerReason> {
+    if kind != ConsultKind::Annotation {
+        return read_answer(body);
+    }
+    let serde_json::Value::Object(mut fields) =
+        serde_json::from_slice::<serde_json::Value>(body).map_err(|_| NoAnswerReason::Malformed)?
+    else {
+        return Err(NoAnswerReason::Malformed);
+    };
+    let version = fields
+        .remove("version")
+        .and_then(|value| value.as_u64())
+        .and_then(|value| u32::try_from(value).ok())
+        .ok_or(NoAnswerReason::Malformed)?;
+    let answer = fields.remove("answer");
+    let refusal = fields.remove("refusal");
+    if !fields.is_empty() {
+        return Err(NoAnswerReason::Malformed);
+    }
+    match (version, answer, refusal) {
+        (1, Some(answer), None) => Ok(answer),
+        (1, None, Some(refusal)) => Err(NoAnswerReason::Refused(parse_refusal(refusal)?)),
+        (v, Some(_), None) | (v, None, Some(_)) if v != 1 => Err(NoAnswerReason::UnsupportedVersion),
+        _ => Err(NoAnswerReason::Malformed),
     }
 }
 
@@ -665,7 +795,7 @@ impl ExternalServices {
         mut seen: Option<&mut Transcript>,
     ) -> Result<serde_json::Value, NoAnswerReason> {
         let body = self.post(endpoint, consult, seen.as_deref_mut()).await?;
-        let answer = read_answer(&body);
+        let answer = read_consult_answer(consult.kind(), &body);
         if let Some(seen) = seen {
             seen.raw_response = Some(body);
         }
@@ -690,7 +820,7 @@ impl ExternalServices {
         if let (Some(seen), Some(transcript)) = (seen, transcript) {
             *seen = transcript;
         }
-        read_answer(&output?)
+        read_consult_answer(consult.kind(), &output?)
     }
 
     /// The credentials a `command` binding's `token_env` names, resolved for its process.
@@ -2899,5 +3029,103 @@ printf '%s' '{"version":1,"answer":{"delta.trust":"trusted"}}'"#,
         );
         let transcript = transcript.expect("a url consult is transcribed");
         assert_eq!(transcript.raw_response.as_deref(), Some(&b"partial"[..]));
+    }
+
+    #[test]
+    fn typed_annotator_refusals_validate_strictly_and_stay_annotation_only() {
+        let ok_cases = [
+            (
+                r#"{"version":1,"refusal":{"retry":"revise","arguments":["input_files","output_files","network_hosts"]}}"#,
+                ConsultRefusal::Revise {
+                    arguments: vec![
+                        "input_files".to_string(),
+                        "output_files".to_string(),
+                        "network_hosts".to_string(),
+                    ],
+                },
+            ),
+            (
+                r#"{"version":1,"refusal":{"retry":"revise","arguments":["file-path","_arg_1"]}}"#,
+                ConsultRefusal::Revise {
+                    arguments: vec!["file-path".to_string(), "_arg_1".to_string()],
+                },
+            ),
+            (
+                r#"{"version":1,"refusal":{"retry":"revise"}}"#,
+                ConsultRefusal::Revise { arguments: Vec::new() },
+            ),
+            (
+                r#"{"version":1,"refusal":{"retry":"revise","arguments":[]}}"#,
+                ConsultRefusal::Revise { arguments: Vec::new() },
+            ),
+            (r#"{"version":1,"refusal":{"retry":"later"}}"#, ConsultRefusal::Later),
+            (
+                r#"{"version":1,"refusal":{"retry":"after_repair"}}"#,
+                ConsultRefusal::AfterRepair,
+            ),
+        ];
+        for (body, expected) in ok_cases {
+            assert_eq!(
+                read_consult_answer(ConsultKind::Annotation, body.as_bytes()),
+                Err(NoAnswerReason::Refused(expected)),
+                "body: {body}"
+            );
+            // Non-annotation consults never accept a typed refusal envelope.
+            for other in [
+                ConsultKind::Authority,
+                ConsultKind::Sanitizer,
+                ConsultKind::AudienceSource,
+                ConsultKind::Context,
+            ] {
+                assert_eq!(
+                    read_consult_answer(other, body.as_bytes()),
+                    Err(NoAnswerReason::Malformed),
+                    "kind={other:?} body={body}"
+                );
+            }
+        }
+
+        // Unsupported version takes precedence on a syntactically shaped refusal envelope.
+        assert_eq!(
+            read_consult_answer(
+                ConsultKind::Annotation,
+                br#"{"version":2,"refusal":{"retry":"future"}}"#
+            ),
+            Err(NoAnswerReason::UnsupportedVersion)
+        );
+
+        let long_name = "a".repeat(MAX_REFUSAL_ARGUMENT_LEN + 1);
+        let too_many = format!(
+            r#"{{"version":1,"refusal":{{"retry":"revise","arguments":[{}]}}}}"#,
+            (0..=MAX_REFUSAL_ARGUMENTS)
+                .map(|i| format!("\"arg_{i}\""))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let long_arg = format!(r#"{{"version":1,"refusal":{{"retry":"revise","arguments":["{long_name}"]}}}}"#);
+        for bad in [
+            r#"{"version":1,"refusal":{"retry":"revise","arguments":["declare network_hosts (empty list)"]}}"#,
+            r#"{"version":1,"refusal":{"retry":"revise","arguments":["line1\nline2"]}}"#,
+            r#"{"version":1,"refusal":{"retry":"revise","arguments":[""]}}"#,
+            r#"{"version":1,"refusal":{"retry":"revise","arguments":["1host"]}}"#,
+            r#"{"version":1,"refusal":{"retry":"revise","arguments":["network_hosts","network_hosts"]}}"#,
+            r#"{"version":1,"refusal":{"retry":"revise","arguments":null}}"#,
+            r#"{"version":1,"refusal":{"retry":"revise","reason":"free text"}}"#,
+            r#"{"version":1,"refusal":{"retry":"later","arguments":["network_hosts"]}}"#,
+            r#"{"version":1,"refusal":{"retry":"later","arguments":[]}}"#,
+            r#"{"version":1,"refusal":{"retry":"after_repair","arguments":["network_hosts"]}}"#,
+            r#"{"version":1,"refusal":null}"#,
+            r#"{"version":1,"answer":{},"refusal":{"retry":"later"}}"#,
+            r#"{"version":1,"answer":{},"refusal":null}"#,
+            r#"{"version":1,"refusal":{"retry":"later"},"extra":1}"#,
+            too_many.as_str(),
+            long_arg.as_str(),
+        ] {
+            assert_eq!(
+                read_consult_answer(ConsultKind::Annotation, bad.as_bytes()),
+                Err(NoAnswerReason::Malformed),
+                "bad body must be rejected as malformed: {bad}"
+            );
+        }
     }
 }

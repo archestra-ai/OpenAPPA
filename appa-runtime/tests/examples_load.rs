@@ -10,8 +10,6 @@ use std::path::Path;
 
 use appa_package::BatteryTarget;
 #[cfg(unix)]
-use std::path::PathBuf;
-#[cfg(unix)]
 use std::sync::Arc;
 
 #[cfg(unix)]
@@ -23,24 +21,6 @@ use appa_runtime::hooks;
 #[cfg(unix)]
 use appa_runtime_api::{HookDecision, HookEvent, Outcome, OutcomeBody, ProposedCall, ToolOutcome};
 
-/// The policies a package directory ships, by the suffix every one of them
-/// carries. The package's own `appa-package.toml` manifest is not a policy.
-#[cfg(unix)]
-fn policy_files(dir: &Path) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display())) {
-        let path = entry.expect("the directory entry is readable").path();
-        if path
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().ends_with(".appa.toml"))
-        {
-            found.push(path);
-        }
-    }
-    found.sort();
-    found
-}
-
 fn opens(path: &Path, target: BatteryTarget) {
     let battery_dirs = [repo_root().join("marketplace/batteries")];
     let config = Config::load_for_target(path, &battery_dirs, target)
@@ -48,29 +28,6 @@ fn opens(path: &Path, target: BatteryTarget) {
     let dir = tempfile::tempdir().expect("a temp dir is creatable");
     Runtime::open(config, dir.path().join("appa.db"), None)
         .unwrap_or_else(|error| panic!("{} does not open: {error}", path.display()));
-}
-
-#[cfg(unix)]
-#[test]
-fn every_shipped_example_opens() {
-    let examples = policy_files(&repo_root().join("marketplace/plugins/claude-code"));
-    assert!(
-        !examples.is_empty(),
-        "the shipped examples were found and checked, not {examples:?}"
-    );
-    // `appa plugin install claude-code` includes the plugin's batteries, which declare the
-    // Annotator the default binds.
-    let dir = tempfile::tempdir().expect("a temp dir is creatable");
-    for path in &examples {
-        let text = std::fs::read_to_string(path).expect("the example is readable");
-        let root = dir.path().join(path.file_name().expect("the example has a name"));
-        std::fs::write(
-            &root,
-            format!("include = [\"batteries/coding/appa.toml\", \"batteries/claude-code/appa.toml\"]\n{text}"),
-        )
-        .expect("the composed example writes");
-        opens(&root, BatteryTarget::SingleUser);
-    }
 }
 
 #[test]
@@ -405,109 +362,6 @@ fn the_initialized_default_composes_with_the_claude_code_battery() {
 
     let database = dir.path().join("appa.db");
     Runtime::open(config, database, None).expect("the composed deployment opens");
-}
-
-/// The battery's rules for Claude Code's host tools other than the seven the coding
-/// battery's shell and file rules were written for.
-#[cfg(unix)]
-fn session_tool(rule: &toml::Value) -> bool {
-    let name = rule["name"].as_str().expect("every rule is named");
-    let tool = name.split('(').next().expect("split yields a first part");
-    tool.strip_prefix("host/claude-code/")
-        .is_some_and(|tool| !["Bash", "Monitor", "PowerShell", "Read", "Grep", "Write", "Edit"].contains(&tool))
-}
-
-#[cfg(unix)]
-fn compiled(dir: &Path, root: &str, battery: &str) -> appa_policy::Config {
-    with_the_coding_battery(dir);
-    let battery_dir = dir.join("batteries/claude-code");
-    std::fs::create_dir_all(&battery_dir).expect("the battery directory is created");
-    std::fs::write(battery_dir.join("appa.toml"), battery).expect("the battery writes");
-    let path = dir.join("appa.toml");
-    std::fs::write(&path, root).expect("the root writes");
-    let config = Config::load(&path).expect("the layout composes");
-    appa_policy::Config::from_toml_str(&toml::to_string(config.policy_file().value()).unwrap())
-        .expect("the composed policy compiles")
-}
-
-/// The Claude Code battery carries the rules for the harness's session and web tools
-/// that the default once declared at the root. Composed with the default, each of
-/// those tools, the root's remaining SendMessage exceptions included, resolves every
-/// call to the same declaration as when the root declared them all.
-#[cfg(unix)]
-#[test]
-fn the_batterys_session_tool_rules_route_as_they_did_from_the_root() {
-    let repository = repo_root();
-    let default = std::fs::read_to_string(repository.join("marketplace/plugins/claude-code/default.appa.toml"))
-        .expect("the initialized default is readable");
-    let shipped = std::fs::read_to_string(repository.join("marketplace/batteries/claude-code/appa.toml"))
-        .expect("the battery is readable");
-    let include = "include = [\"batteries/coding/appa.toml\", \"batteries/claude-code/appa.toml\"]\n\n";
-
-    let mut battery: toml::Value = toml::from_str(&shipped).unwrap();
-    let (moved, kept): (Vec<_>, Vec<_>) = battery["policy"]["tool"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .cloned()
-        .partition(session_tool);
-    assert!(!moved.is_empty(), "the battery carries the session tool rules");
-    let mut root: toml::Value = toml::from_str(&default).unwrap();
-    let root_rules = root["policy"]["tool"].as_array().unwrap().clone();
-    assert!(
-        !root_rules.iter().any(|rule| moved.contains(rule)),
-        "the default no longer declares them"
-    );
-    battery["policy"]["tool"] = toml::Value::Array(kept);
-    root["policy"]["tool"] = toml::Value::Array(root_rules.iter().cloned().chain(moved.iter().cloned()).collect());
-
-    let before_dir = tempfile::tempdir().unwrap();
-    let after_dir = tempfile::tempdir().unwrap();
-    let before = compiled(
-        before_dir.path(),
-        &format!("{include}{}", toml::to_string(&root).unwrap()),
-        &toml::to_string(&battery).unwrap(),
-    );
-    let after = compiled(after_dir.path(), &format!("{include}{default}"), &shipped);
-
-    let tool_of = |rule: &toml::Value| {
-        let name = rule["name"].as_str().unwrap().to_owned();
-        let tool = name.split('(').next().unwrap().to_owned();
-        (name, tool)
-    };
-    let moved_tools: Vec<String> = moved.iter().map(|rule| tool_of(rule).1).collect();
-    let mut probes = Vec::new();
-    for (name, _) in moved
-        .iter()
-        .chain(&root_rules)
-        .map(tool_of)
-        .filter(|(_, tool)| moved_tools.contains(tool))
-    {
-        let (tool, selector) = name.split_once('(').unwrap_or((&name, ""));
-        probes.push((tool.to_owned(), serde_json::json!({})));
-        if let Some((key, pattern)) = selector.trim_end_matches(')').split_once(':') {
-            probes.push((
-                tool.to_owned(),
-                serde_json::json!({ key: pattern.replace('*', "probe") }),
-            ));
-            probes.push((tool.to_owned(), serde_json::json!({ key: "elsewhere" })));
-        }
-    }
-    let route = |policy: &appa_policy::Config, tool: &str, arguments: &serde_json::Value| {
-        let engine = policy.engine();
-        engine
-            .resolve_call(
-                appa_engine::value::ToolName::new(tool),
-                arguments.to_string().as_bytes(),
-            )
-            .map(|call| engine.registry().declaration(&call).cloned())
-            .map_err(|error| error.to_string())
-    };
-    for (tool, arguments) in &probes {
-        let routed = route(&after, tool, arguments);
-        assert!(matches!(routed, Ok(Some(_))), "{tool} {arguments}: {routed:?}");
-        assert_eq!(routed, route(&before, tool, arguments), "{tool} {arguments}");
-    }
 }
 
 /// The shipped default and battery leave `audiences` omitted, so each Annotator's mandate

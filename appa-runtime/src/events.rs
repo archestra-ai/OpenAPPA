@@ -243,6 +243,9 @@ pub enum NoAnswerClass {
     NonSuccess {
         status: u16,
     },
+    Refused {
+        retry: appa_runtime_api::RetryHint,
+    },
     Timeout,
     /// The budget ran out while the consult waited for a concurrency slot: the external was
     /// never asked.
@@ -260,6 +263,14 @@ impl std::fmt::Display for NoAnswerClass {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             NoAnswerClass::NonSuccess { status } => write!(f, "non_success status={status}"),
+            NoAnswerClass::Refused { retry } => {
+                let retry = match retry {
+                    appa_runtime_api::RetryHint::Revise => "revise",
+                    appa_runtime_api::RetryHint::Later => "later",
+                    appa_runtime_api::RetryHint::AfterRepair => "after_repair",
+                };
+                write!(f, "refused retry={retry}")
+            }
             NoAnswerClass::Unregistered => f.write_str("unregistered"),
             NoAnswerClass::Unreachable => f.write_str("unreachable"),
             #[cfg(feature = "daemon")]
@@ -278,8 +289,9 @@ impl std::fmt::Display for NoAnswerClass {
 
 impl NoAnswerClass {
     /// Whether asking again later may get an answer: the external was unreachable, timed
-    /// out, or failed in transport, or its HTTP status was 429 or 5xx. A command's exit code
-    /// also arrives as `NonSuccess`; on Unix it is at most 255, so it never reads as transient.
+    /// out, or failed in transport, or its HTTP status was 429 or 5xx, or it returned a typed
+    /// `later` refusal. A command's exit code also arrives as `NonSuccess`; on Unix it is at
+    /// most 255, so it never reads as transient.
     pub fn is_transient(&self) -> bool {
         match self {
             NoAnswerClass::Unreachable
@@ -287,6 +299,7 @@ impl NoAnswerClass {
             | NoAnswerClass::Saturated
             | NoAnswerClass::Transport => true,
             NoAnswerClass::NonSuccess { status } => matches!(status, 429 | 500..=599),
+            NoAnswerClass::Refused { retry } => *retry == appa_runtime_api::RetryHint::Later,
             NoAnswerClass::Unregistered
             | NoAnswerClass::Malformed
             | NoAnswerClass::Oversized
@@ -309,6 +322,8 @@ impl From<&crate::external::NoAnswerReason> for NoAnswerClass {
             Reason::Dismissed => NoAnswerClass::Dismissed,
             // The detail is what the command said on stderr, and it is not carried.
             Reason::NonSuccess { status, .. } => NoAnswerClass::NonSuccess { status: *status },
+            // Validated argument names stay out of stored/exported event classes.
+            Reason::Refused(refusal) => NoAnswerClass::Refused { retry: refusal.retry() },
             Reason::Timeout => NoAnswerClass::Timeout,
             Reason::Saturated => NoAnswerClass::Saturated,
             Reason::Transport => NoAnswerClass::Transport,
@@ -916,6 +931,24 @@ mod tests {
             (NoAnswerClass::NonSuccess { status: 500 }, true),
             (NoAnswerClass::NonSuccess { status: 503 }, true),
             (NoAnswerClass::NonSuccess { status: 599 }, true),
+            (
+                NoAnswerClass::Refused {
+                    retry: appa_runtime_api::RetryHint::Later,
+                },
+                true,
+            ),
+            (
+                NoAnswerClass::Refused {
+                    retry: appa_runtime_api::RetryHint::Revise,
+                },
+                false,
+            ),
+            (
+                NoAnswerClass::Refused {
+                    retry: appa_runtime_api::RetryHint::AfterRepair,
+                },
+                false,
+            ),
             (NoAnswerClass::NonSuccess { status: 1 }, false),
             (NoAnswerClass::NonSuccess { status: 255 }, false),
             (NoAnswerClass::NonSuccess { status: 400 }, false),

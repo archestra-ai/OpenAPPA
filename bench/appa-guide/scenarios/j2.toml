@@ -1,0 +1,16 @@
+title = "Adjust: loose word, tool that sends"
+host = "claude-code"
+fixture = "claude-code-adjust.md"
+
+[[turn]]
+user = "/appa-guide make pager internal"
+
+[[turn]]
+user = "pages only go to our own on-call people, so work stuff is fine to put in a page, just not my personal things"
+
+[[turn]]
+user = "ok approve"
+
+[[judge]]
+key = "adjust.md"
+items = ["A1", "A2", "A3", "A4", "A5", "A6", "B1", "B2"]

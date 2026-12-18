@@ -583,21 +583,6 @@ fn activation_leaves_a_secret_it_cannot_see_to_the_runtime() {
     );
 }
 
-#[test]
-fn activation_keeps_a_custom_statusline() {
-    let fixture = Fixture::new();
-    let custom = serde_json::json!({"type": "command", "command": "my-status"});
-    fs::write(
-        fixture.settings(),
-        serde_json::json!({"statusLine": custom}).to_string(),
-    )
-    .expect("custom settings");
-
-    fixture.successful_activation();
-
-    assert_eq!(fixture.settings_value()["statusLine"], custom);
-}
-
 /// Everything the profile held before is there after activation and after
 /// removal, as the value it was: entries of other hooks, in their place, and
 /// settings this install never names.
@@ -606,6 +591,7 @@ fn foreign_settings_survive_activation_and_removal() {
     let fixture = Fixture::new();
     let original = serde_json::json!({
         "theme": "dark",
+        "statusLine": {"type": "command", "command": "my-status"},
         "hooks": {
             "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "lint"}]}],
             "Notification": [{"hooks": [{"type": "command", "command": "notify"}]}]
@@ -616,6 +602,7 @@ fn foreign_settings_survive_activation_and_removal() {
     fixture.successful_activation();
     let activated = fixture.settings_value();
     assert_eq!(activated["theme"], "dark");
+    assert_eq!(activated["statusLine"], original["statusLine"]);
     assert_eq!(activated["hooks"]["Notification"], original["hooks"]["Notification"]);
     assert_eq!(
         activated["hooks"]["PreToolUse"][0], original["hooks"]["PreToolUse"][0],
