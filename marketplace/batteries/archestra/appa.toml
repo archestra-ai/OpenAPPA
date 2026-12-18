@@ -736,6 +736,18 @@ name = "mcp/archestra/get_identity_provider"
 delta = { audience = ["internal"] }
 
 [[policy.tool]]
+name = "mcp/archestra/list_workload_identity_providers"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/list_federated_credentials"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/list_workload_agents"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
 name = "mcp/archestra/get_organization_settings"
 delta = { audience = ["internal"] }
 
@@ -796,6 +808,21 @@ requires = { trust = "trusted" }
 
 [[policy.tool]]
 name = "mcp/archestra/delete_oauth_client"
+delta = {}
+requires = { trust = "trusted" }
+
+[[policy.tool]]
+name = "mcp/archestra/delete_workload_identity_provider"
+delta = {}
+requires = { trust = "trusted" }
+
+[[policy.tool]]
+name = "mcp/archestra/delete_federated_credential"
+delta = {}
+requires = { trust = "trusted" }
+
+[[policy.tool]]
+name = "mcp/archestra/remove_workload_agent"
 delta = {}
 requires = { trust = "trusted" }
 
@@ -906,6 +933,30 @@ requires = { trust = "trusted", audience = { contains = ["internal"] } }
 
 [[policy.tool]]
 name = "mcp/archestra/update_oauth_client"
+delta = {}
+requires = { trust = "trusted", audience = { contains = ["internal"] } }
+
+# A workload identity provider and the federated credentials that trust it
+# decide which workloads and agents of another platform may sign in as a
+# service account or OAuth client, so a create or edit is a trust decision
+# other members rely on.
+[[policy.tool]]
+name = "mcp/archestra/create_workload_identity_provider"
+delta = {}
+requires = { trust = "trusted", audience = { contains = ["internal"] } }
+
+[[policy.tool]]
+name = "mcp/archestra/update_workload_identity_provider"
+delta = {}
+requires = { trust = "trusted", audience = { contains = ["internal"] } }
+
+[[policy.tool]]
+name = "mcp/archestra/create_federated_credential"
+delta = {}
+requires = { trust = "trusted", audience = { contains = ["internal"] } }
+
+[[policy.tool]]
+name = "mcp/archestra/update_federated_credential"
 delta = {}
 requires = { trust = "trusted", audience = { contains = ["internal"] } }
 

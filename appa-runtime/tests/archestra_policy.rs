@@ -261,6 +261,9 @@ const TABLE: &[Class] = &[
             ("get_oauth_client", r#"{"id": "x"}"#),
             ("list_identity_providers", r#"{"id": "x"}"#),
             ("get_identity_provider", r#"{"id": "x"}"#),
+            ("list_workload_identity_providers", "{}"),
+            ("list_federated_credentials", r#"{"oauthClientId": "x"}"#),
+            ("list_workload_agents", r#"{"oauthClientId": "x", "credentialId": "c"}"#),
             ("get_organization_settings", r#"{"id": "x"}"#),
             ("get_agent_run", r#"{"run_id": "r"}"#),
             ("get_run", r#"{"run_id": "r"}"#),
@@ -330,6 +333,15 @@ const TABLE: &[Class] = &[
             ("delete_llm_model", r#"{"id": "x"}"#),
             ("delete_llm_provider_key", r#"{"id": "x"}"#),
             ("delete_oauth_client", r#"{"id": "x"}"#),
+            ("delete_workload_identity_provider", r#"{"id": "p"}"#),
+            (
+                "delete_federated_credential",
+                r#"{"serviceAccountId": "x", "credentialId": "c"}"#,
+            ),
+            (
+                "remove_workload_agent",
+                r#"{"oauthClientId": "x", "credentialId": "c", "agentId": "a"}"#,
+            ),
             ("remove_members", r#"{"id": "x"}"#),
             ("update_llm_model", r#"{"id": "x"}"#),
             ("update_security_settings", r#"{"id": "x"}"#),
@@ -368,6 +380,19 @@ const TABLE: &[Class] = &[
             ("update_virtual_key", r#"{"id": "x"}"#),
             ("update_llm_provider_key", r#"{"id": "x"}"#),
             ("update_oauth_client", r#"{"id": "x"}"#),
+            (
+                "create_workload_identity_provider",
+                r#"{"provider": {"issuer": "https://agents.example"}}"#,
+            ),
+            ("update_workload_identity_provider", r#"{"id": "p"}"#),
+            (
+                "create_federated_credential",
+                r#"{"oauthClientId": "x", "credential": {"admits": "any_agent"}}"#,
+            ),
+            (
+                "update_federated_credential",
+                r#"{"serviceAccountId": "x", "credentialId": "c"}"#,
+            ),
             ("update_integration_settings", r#"{"id": "x"}"#),
             ("transfer_ownership", r#"{"id": "x"}"#),
             (
