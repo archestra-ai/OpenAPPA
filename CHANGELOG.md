@@ -1,5 +1,104 @@
 # Changelog
 
+## [0.50.0](https://github.com/archestra-ai/OpenAPPA/compare/v0.49.0...v0.50.0) (2026-12-18)
+
+
+### ⚠ BREAKING CHANGES
+
+* **runtime:** `StepOutcome::Mismatch` has a new `reasons` field. Code that constructs it or matches it without `..` must add the field. Read a blocked step's reasons from `reasons` instead of parsing the
+* **runtime:** `StepOutcome::Mismatch` has a new `cause` field. Code that constructs it or matches it without `..` must add the field. Read the cause from `cause` instead of a `cause:` line in `feedback`.
+* Remove Scope::covers_scope, Engine::denial_stands, Fact::retained_body_bytes, Log::denied_call_batch and the Step and LogStore append_holding_embedded_read methods. Use denied_call_position and per-position proposal_block for replay, and Step::append_decided for held reads.
+* **runtime:** admit an embedded peer message by its id ([#1089](https://github.com/archestra-ai/OpenAPPA/issues/1089))
+
+### Features
+
+* **archestra:** rule the channel message tools ([#1098](https://github.com/archestra-ai/OpenAPPA/issues/1098)) ([5ae53b1](https://github.com/archestra-ai/OpenAPPA/commit/5ae53b152dde15a3bf2f0e1be012f352bd0aa8ec))
+* **archestra:** rule the statistics and usage report tools ([#1124](https://github.com/archestra-ai/OpenAPPA/issues/1124)) ([11c3605](https://github.com/archestra-ai/OpenAPPA/commit/11c360576c11d39bef06041c50b72e8c73bc9109))
+* **archestra:** rule the usage report tools ([#1106](https://github.com/archestra-ai/OpenAPPA/issues/1106)) ([2478dcf](https://github.com/archestra-ai/OpenAPPA/commit/2478dcfdc31931548f57243e51afafaaef72747f))
+* **archestra:** rule the workload identity and federated credential tools ([#1137](https://github.com/archestra-ai/OpenAPPA/issues/1137)) ([c0b6d7c](https://github.com/archestra-ai/OpenAPPA/commit/c0b6d7c1af01f040f944dad47fd2d4da12e92f20))
+* **eventlog:** persist body-detached view checkpoints in PostgreSQL ([#1101](https://github.com/archestra-ai/OpenAPPA/issues/1101)) ([580d5ef](https://github.com/archestra-ai/OpenAPPA/commit/580d5ef31d82eb56cdc04f1cde63d380f07c60b8))
+* **example-agent:** declare subagent returns on the spawn call ([#1115](https://github.com/archestra-ai/OpenAPPA/issues/1115)) ([04bc061](https://github.com/archestra-ai/OpenAPPA/commit/04bc061c4f0d74dfa37019bab48ff3140c7023fd))
+* **policy:** warn when a delta audience is public ([#1076](https://github.com/archestra-ai/OpenAPPA/issues/1076)) ([e0e715b](https://github.com/archestra-ai/OpenAPPA/commit/e0e715b5c701edf7d546cdaa0d86ef416e5abda1))
+* **runtime:** accept a narrowing within a declared floor at the block ([#1094](https://github.com/archestra-ai/OpenAPPA/issues/1094)) ([6a3ab28](https://github.com/archestra-ai/OpenAPPA/commit/6a3ab283105bdff34a703a87f26cc067b50b5d52))
+* **runtime:** admit an embedded peer message by its id ([#1089](https://github.com/archestra-ai/OpenAPPA/issues/1089)) ([413578b](https://github.com/archestra-ai/OpenAPPA/commit/413578ba5c713a20c6be88d9be9d6961800c22ce))
+* **runtime:** carry a blocked replay step's reasons as typed data ([#1111](https://github.com/archestra-ai/OpenAPPA/issues/1111)) ([7704be0](https://github.com/archestra-ai/OpenAPPA/commit/7704be06f60eec0685e715ace9edcac3438be281))
+* **runtime:** decide ordinary tool proposals in one batch ([#1096](https://github.com/archestra-ai/OpenAPPA/issues/1096)) ([e2e311e](https://github.com/archestra-ai/OpenAPPA/commit/e2e311ec5aaef264455e8a19a77d9437cbc8c76d))
+* **runtime:** defer fan-out returns, clear ahead declarations, and strip inline spawn fields ([#1092](https://github.com/archestra-ai/OpenAPPA/issues/1092)) ([3f1a84a](https://github.com/archestra-ai/OpenAPPA/commit/3f1a84a6ae50a53ca41c787bfeeddd726667265d))
+* **runtime:** expose the cause of a block with no remedy as typed data ([#1109](https://github.com/archestra-ai/OpenAPPA/issues/1109)) ([17415aa](https://github.com/archestra-ai/OpenAPPA/commit/17415aa1afc528af942c142b6e46436294ad994f))
+* **runtime:** import other sessions' context labels as a logged act ([#1090](https://github.com/archestra-ai/OpenAPPA/issues/1090)) ([2d1e735](https://github.com/archestra-ai/OpenAPPA/commit/2d1e73538f87f80059839e0ff2417a5d3621d520))
+* **runtime:** release parallel single spawns whose children present their bindings ([#1086](https://github.com/archestra-ai/OpenAPPA/issues/1086)) ([2bce36f](https://github.com/archestra-ai/OpenAPPA/commit/2bce36fb373ac5e261f5d8f1b08430e5ba0c829e))
+* **runtime:** render a no-remedy cause into its block reasons ([#1110](https://github.com/archestra-ai/OpenAPPA/issues/1110)) ([bb2f912](https://github.com/archestra-ai/OpenAPPA/commit/bb2f91234b67ac8a96a68cb4161309a1978830fc))
+* **runtime:** show the call and why it needs approval above the fold ([#1130](https://github.com/archestra-ai/OpenAPPA/issues/1130)) ([27bb09d](https://github.com/archestra-ai/OpenAPPA/commit/27bb09d1a91051788192aab49e2b8d6d989de424))
+* **yell:** attach a session the report is about beside the caller's own ([#1091](https://github.com/archestra-ai/OpenAPPA/issues/1091)) ([6777d94](https://github.com/archestra-ai/OpenAPPA/commit/6777d94a4db44ab7afecad02ed49ba1f46583017))
+
+
+### Bug Fixes
+
+* **claude-code:** check subagent returns instead of scanning for maxTurns ([#1140](https://github.com/archestra-ai/OpenAPPA/issues/1140)) ([57f60f6](https://github.com/archestra-ai/OpenAPPA/commit/57f60f6c35d44b54fe2d68778c12becccd0364ed))
+* **claude-code:** give SafeBash read-only defaults and alert on canary failures ([#1138](https://github.com/archestra-ai/OpenAPPA/issues/1138)) ([d816c14](https://github.com/archestra-ai/OpenAPPA/commit/d816c14eb0d380969afbb6b74b372eb5e5c86546))
+* **config:** specify composition laws and keep reached confinements ([#1128](https://github.com/archestra-ai/OpenAPPA/issues/1128)) ([d333460](https://github.com/archestra-ai/OpenAPPA/commit/d3334602a99c833ee6f4fe888ecabc60d1b41bfc))
+* **engine:** an unanswerable sanitizer `from` no longer empties the remedy menu ([#1085](https://github.com/archestra-ai/OpenAPPA/issues/1085)) ([6a9fc50](https://github.com/archestra-ai/OpenAPPA/commit/6a9fc50fb81374ceb394bca59e98dc8bbe36fb8e))
+* **engine:** fail a recipient check over an audience level nothing can answer instead of an unrecorded integrity denial ([#1099](https://github.com/archestra-ai/OpenAPPA/issues/1099)) ([35d1b3a](https://github.com/archestra-ai/OpenAPPA/commit/35d1b3a421d5991f2f535a7fba84c41eb78f8208))
+* **engine:** fail a recipient check whose level no source can answer ([35d1b3a](https://github.com/archestra-ai/OpenAPPA/commit/35d1b3a421d5991f2f535a7fba84c41eb78f8208))
+* **engine:** judge a declaration's currency in the menu where the decision lands ([#1126](https://github.com/archestra-ai/OpenAPPA/issues/1126)) ([3222aa4](https://github.com/archestra-ai/OpenAPPA/commit/3222aa441f8470ec56749fde503f2f05540d5ece))
+* **engine:** refute an unanswerable recipient check at once and block an unconfigured audience argument ([#1127](https://github.com/archestra-ai/OpenAPPA/issues/1127)) ([d732168](https://github.com/archestra-ai/OpenAPPA/commit/d7321687b1ba588dfadf9843279c90dbf007f068))
+* **engine:** replay keeps recorded decisions instead of deciding them again ([#1125](https://github.com/archestra-ai/OpenAPPA/issues/1125)) ([7d1cca4](https://github.com/archestra-ai/OpenAPPA/commit/7d1cca4cc88b996db16887e4b0e01f33e9ca153a))
+* **label-guide:** apply deployer instructions before worked examples ([#1113](https://github.com/archestra-ai/OpenAPPA/issues/1113)) ([1cb18b4](https://github.com/archestra-ai/OpenAPPA/commit/1cb18b4f9e186f8c18e486238b2dc174d2a4f1b0))
+* **runtime:** avoid full history replay on long tool sessions ([#1097](https://github.com/archestra-ai/OpenAPPA/issues/1097)) ([5b40f0e](https://github.com/archestra-ai/OpenAPPA/commit/5b40f0e15c423c074fe010de6c3b1935ed9914f3))
+* **runtime:** check return routes before compiling subagent schemas ([#1114](https://github.com/archestra-ai/OpenAPPA/issues/1114)) ([f30a885](https://github.com/archestra-ai/OpenAPPA/commit/f30a885ca6a03d8c0187c809dcb12fbf45ad0eb8))
+* **runtime:** name missing SafeBash declarations in refusal feedback ([#1135](https://github.com/archestra-ai/OpenAPPA/issues/1135)) ([578b579](https://github.com/archestra-ai/OpenAPPA/commit/578b579a4ce0bcad7c70b40a3cf7c3b7dbd36c02))
+* **runtime:** name the floor a parent should declare when a child is below it ([#1093](https://github.com/archestra-ai/OpenAPPA/issues/1093)) ([a81c903](https://github.com/archestra-ai/OpenAPPA/commit/a81c903cab155baf0fd7ed458ef995a053a42eeb))
+* **runtime:** name the source of a call's missing fact and record it ([#1095](https://github.com/archestra-ai/OpenAPPA/issues/1095)) ([f9f148b](https://github.com/archestra-ai/OpenAPPA/commit/f9f148b8e86d90165da27ccf8dd02fc6fe907e26))
+* **runtime:** say only that policy refused a call when no remedy is offered ([#1105](https://github.com/archestra-ai/OpenAPPA/issues/1105)) ([65e5b04](https://github.com/archestra-ai/OpenAPPA/commit/65e5b048ec6142cb3e4021309b855033643f51dd))
+* **runtime:** stop telling the reviewer about a narrowing the agent accepts ([#1103](https://github.com/archestra-ai/OpenAPPA/issues/1103)) ([14ebba4](https://github.com/archestra-ai/OpenAPPA/commit/14ebba49b62ac670dc66afc026eb5bba6c801741))
+* **safebash:** reach declared loopback and private hosts through the sandbox proxy ([#1129](https://github.com/archestra-ai/OpenAPPA/issues/1129)) ([44ab997](https://github.com/archestra-ai/OpenAPPA/commit/44ab99729d4dee1ca2671be92eb7ed02be84f270)), closes [#1062](https://github.com/archestra-ai/OpenAPPA/issues/1062)
+
+
+### Performance Improvements
+
+* **runtime:** reduce token overhead in block feedback and remedy replies ([#1070](https://github.com/archestra-ai/OpenAPPA/issues/1070)) ([abe5ed4](https://github.com/archestra-ai/OpenAPPA/commit/abe5ed4b4b931556a304e7347bce038d83ff574b))
+
+
+### Documentation
+
+* **contracts:** state the 512-character limit on sanitizer and authority hints ([#1087](https://github.com/archestra-ai/OpenAPPA/issues/1087)) ([45f9aac](https://github.com/archestra-ai/OpenAPPA/commit/45f9aac1abd70300c75aad8938cb710a55f25f22))
+
+
+### Dependencies
+
+* bump archestra-ai/.github from 1.45.5 to 1.46.2 ([#1080](https://github.com/archestra-ai/OpenAPPA/issues/1080)) ([b1a1ac5](https://github.com/archestra-ai/OpenAPPA/commit/b1a1ac5cc5ffa7ac73bb5970e007d6f7a13b55a5))
+* bump archestra-ai/.github from 1.46.2 to 1.50.0 ([#1120](https://github.com/archestra-ai/OpenAPPA/issues/1120)) ([b3b3285](https://github.com/archestra-ai/OpenAPPA/commit/b3b3285b6042e684736692757736602c9c93f6b3))
+* bump archestra-ai/.github/.github/workflows/attest-provenance.yml from 1.45.5 to 1.46.2 ([#1078](https://github.com/archestra-ai/OpenAPPA/issues/1078)) ([5fe7afc](https://github.com/archestra-ai/OpenAPPA/commit/5fe7afc7060027d903a5a75d6e8d55ab74df1c62))
+* bump archestra-ai/.github/.github/workflows/attest-provenance.yml from 1.46.2 to 1.50.0 ([#1122](https://github.com/archestra-ai/OpenAPPA/issues/1122)) ([df968c1](https://github.com/archestra-ai/OpenAPPA/commit/df968c1f5f3cfc35710f03ea90b1529726811047))
+* bump archestra-ai/.github/.github/workflows/release-finalize.yml from 1.45.5 to 1.46.2 ([#1079](https://github.com/archestra-ai/OpenAPPA/issues/1079)) ([588d7cf](https://github.com/archestra-ai/OpenAPPA/commit/588d7cf018c0d980f648b3cb845008dd43cd6882))
+* bump archestra-ai/.github/.github/workflows/release-finalize.yml from 1.46.2 to 1.50.0 ([#1123](https://github.com/archestra-ai/OpenAPPA/issues/1123)) ([cddb55b](https://github.com/archestra-ai/OpenAPPA/commit/cddb55b867bcdb5a67eac18fc0bb0abc39f30306))
+* bump archestra-ai/.github/.github/workflows/release-please.yml from 1.45.5 to 1.46.2 ([#1077](https://github.com/archestra-ai/OpenAPPA/issues/1077)) ([8491555](https://github.com/archestra-ai/OpenAPPA/commit/8491555dd441d077db6dcc1dba11a1d0cfb00cf6))
+* bump archestra-ai/.github/.github/workflows/release-please.yml from 1.46.2 to 1.50.0 ([#1117](https://github.com/archestra-ai/OpenAPPA/issues/1117)) ([4124ded](https://github.com/archestra-ai/OpenAPPA/commit/4124deddae1741500402d1a88558dd2ea92fbdea))
+* bump astral-sh/setup-uv from 10.4.0 to 10.4.2 ([#1121](https://github.com/archestra-ai/OpenAPPA/issues/1121)) ([dac012a](https://github.com/archestra-ai/OpenAPPA/commit/dac012a8701097854e342267be1c7c10d4222d5a))
+* bump jsonschema from 0.63.1 to 0.64.0 ([#1084](https://github.com/archestra-ai/OpenAPPA/issues/1084)) ([26c23b8](https://github.com/archestra-ai/OpenAPPA/commit/26c23b815674addc4cee1a538700fe49cb82f2a6))
+* bump semver from 7.8.5 to 7.8.6 in /website ([#1133](https://github.com/archestra-ai/OpenAPPA/issues/1133)) ([1410df7](https://github.com/archestra-ai/OpenAPPA/commit/1410df764c1a710c7701b1b5e74309c1af6a0e02))
+* bump the bun-dependencies group across 2 directories with 4 updates ([#1081](https://github.com/archestra-ai/OpenAPPA/issues/1081)) ([45e8ba7](https://github.com/archestra-ai/OpenAPPA/commit/45e8ba727e162399f72b0602bcea4c97f5099f8d))
+* bump the bun-dependencies group across 2 directories with 4 updates ([#1119](https://github.com/archestra-ai/OpenAPPA/issues/1119)) ([47484f1](https://github.com/archestra-ai/OpenAPPA/commit/47484f1da44ab8b3d4f822d02bda169080dcb572))
+* bump the go-dependencies group in /integrations/kagent/appa-kagent-adk-go with 3 updates ([#1118](https://github.com/archestra-ai/OpenAPPA/issues/1118)) ([3ba6082](https://github.com/archestra-ai/OpenAPPA/commit/3ba6082b482801bc015d1cc823482c49480e5000))
+* bump windows-sys from 0.61.2 to 0.101.0 ([#1083](https://github.com/archestra-ai/OpenAPPA/issues/1083)) ([02e3603](https://github.com/archestra-ai/OpenAPPA/commit/02e360378ca32249e3ffe9ee315021b363d7dfd9))
+
+
+### Code Refactoring
+
+* remove unused playground components, Rust APIs and benchmark code ([#1104](https://github.com/archestra-ai/OpenAPPA/issues/1104)) ([dafedaf](https://github.com/archestra-ai/OpenAPPA/commit/dafedaf4170041de723594f694061e11f98e99ad))
+
+
+### Miscellaneous Chores
+
+* **bench:** pin nightly canary to DeepSeek V4.1 Flash 1214 ([#1112](https://github.com/archestra-ai/OpenAPPA/issues/1112)) ([10a7a7d](https://github.com/archestra-ai/OpenAPPA/commit/10a7a7d3fa3fbfab1035f9ea4bdb2edd423696b9))
+* **deps:** bump filelock from 4.2.5 to 4.3.0 in /bench/agentthreatbench ([#1073](https://github.com/archestra-ai/OpenAPPA/issues/1073)) ([c9bc283](https://github.com/archestra-ai/OpenAPPA/commit/c9bc283faaa1870ca787d199b9e36e13a259aa43))
+* **deps:** bump filelock in /bench/agentthreatbench ([c9bc283](https://github.com/archestra-ai/OpenAPPA/commit/c9bc283faaa1870ca787d199b9e36e13a259aa43))
+* **deps:** bump npm, node-gyp, busybox, OpenSSL, uv and Python packages in appa-kagent-adk ([#1075](https://github.com/archestra-ai/OpenAPPA/issues/1075)) ([65102dd](https://github.com/archestra-ai/OpenAPPA/commit/65102dd97f5786e6cb44cf651530c6597cc88b71))
+* **deps:** bump OpenSSL to 3.5.10 in appa-runtime and git to 2.56.1 in appa-kagent-adk ([#1108](https://github.com/archestra-ai/OpenAPPA/issues/1108)) ([0527f51](https://github.com/archestra-ai/OpenAPPA/commit/0527f5110f5b09adcda96541a063a1c7a0481d6d))
+* **dev:** run OpenAPPA in the zona VM ([#1036](https://github.com/archestra-ai/OpenAPPA/issues/1036)) ([0e2d408](https://github.com/archestra-ai/OpenAPPA/commit/0e2d408e2205e5f670bedad7e7cfd337f7d85563))
+* **vex:** triage vulnerabilities of v0.49.0 ([#1074](https://github.com/archestra-ai/OpenAPPA/issues/1074)) ([878a060](https://github.com/archestra-ai/OpenAPPA/commit/878a060feaf95b38cdd9cd0e2335ed0b18737f4b))
+* **vex:** triage vulnerabilities of v0.49.0 ([#1107](https://github.com/archestra-ai/OpenAPPA/issues/1107)) ([3775cb7](https://github.com/archestra-ai/OpenAPPA/commit/3775cb7e523592d50c3fe4f3678fe9ed7f9d7b2a))
+
 ## [0.49.0](https://github.com/archestra-ai/OpenAPPA/compare/v0.48.0...v0.49.0) (2026-12-04)
 
 
