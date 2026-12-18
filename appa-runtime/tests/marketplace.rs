@@ -9,7 +9,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use appa_package::{Host, Marketplace, PackageKind, Role, validate_package};
+use appa_package::{Host, Marketplace, PackageEntry, PackageKind, Role, validate_package};
 use appa_runtime::config::Config;
 
 fn repository() -> PathBuf {
@@ -23,9 +23,25 @@ fn marketplace_root() -> PathBuf {
     repository().join("marketplace")
 }
 
-fn manifest() -> Marketplace {
-    let catalog = Marketplace::render(&marketplace_root()).unwrap_or_else(|error| panic!("{error}"));
-    Marketplace::parse(&catalog, Path::new(appa_package::CATALOG_FILE)).expect("a rendered catalog parses")
+// The shipped tree is immutable. Render and validate it once, then compose private copies.
+fn packages() -> &'static [(PackageEntry, Role)] {
+    static PACKAGES: std::sync::LazyLock<Vec<(PackageEntry, Role)>> = std::sync::LazyLock::new(|| {
+        let root = marketplace_root();
+        let catalog = Marketplace::render(&root).expect("the shipped catalog renders");
+        let listed =
+            Marketplace::parse(&catalog, Path::new(appa_package::CATALOG_FILE)).expect("a rendered catalog parses");
+        assert!(listed.packages.iter().any(|entry| entry.kind == PackageKind::Plugin));
+        assert!(listed.packages.iter().any(|entry| entry.kind == PackageKind::Battery));
+        listed
+            .packages
+            .into_iter()
+            .map(|entry| {
+                let package = validate_package(&root.join(entry.path.as_str())).expect("the package validates");
+                (entry, package.role)
+            })
+            .collect()
+    });
+    &PACKAGES
 }
 
 #[test]
@@ -44,23 +60,6 @@ fn kagent_package_images_follow_the_release_registry_and_version() {
     }
 }
 
-/// Every package directory is a package: it parses, its declared paths exist,
-/// its policy names only namespaces it covers, it runs only helpers it ships,
-/// and it is listed under the kind and name its directory spells.
-///
-/// And the packages hold together: a namespace and a credential each have one
-/// owner. A deployment installs several of these side by side into one policy,
-/// so a second package covering the first's namespace would append contracts to
-/// tools the first never declared, and one naming a credential the first's
-/// prefix covers would be handed it at spawn. Rendering the catalog refuses
-/// both, so a version with either cannot be built.
-#[test]
-fn the_catalog_renders_from_every_package_directory() {
-    let listed = manifest();
-    assert!(listed.packages.iter().any(|entry| entry.kind == PackageKind::Plugin));
-    assert!(listed.packages.iter().any(|entry| entry.kind == PackageKind::Battery));
-}
-
 /// A battery that validates is a battery a deployment can include. The two
 /// checks run in different crates and the dependency goes one way — the
 /// validator is a leaf that cannot see the config loader, so it restates the
@@ -71,29 +70,26 @@ fn the_catalog_renders_from_every_package_directory() {
 #[test]
 fn every_battery_composes_into_each_host_it_declares() {
     let root = marketplace_root();
-    let manifest = manifest();
+    let packages = packages();
     // The host's default policy, and the batteries its plugin installs beside it.
     let default_policy = |host: Host| match host {
         // AppenCode is source-distributed, without a marketplace plugin package.
         Host::OpenCode => (repository().join("integrations/opencode/appa.toml"), Vec::new()),
-        _ => manifest
-            .packages
+        _ => packages
             .iter()
-            .find_map(
-                |entry| match validate_package(&root.join(entry.path.as_str())).ok()?.role {
-                    Role::Plugin(adapter) if adapter.host() == host => Some((
-                        root.join(entry.path.as_str()).join(adapter.default_policy().as_str()),
-                        adapter.batteries().iter().map(ToString::to_string).collect(),
-                    )),
-                    _ => None,
-                },
-            )
+            .find_map(|(entry, role)| match role {
+                Role::Plugin(adapter) if adapter.host() == host => Some((
+                    root.join(entry.path.as_str()).join(adapter.default_policy().as_str()),
+                    adapter.batteries().iter().map(ToString::to_string).collect(),
+                )),
+                _ => None,
+            })
             .unwrap_or_else(|| panic!("the marketplace ships no adapter for {host}")),
     };
 
-    for entry in &manifest.packages {
+    for (entry, role) in packages {
         let directory = root.join(entry.path.as_str());
-        let Role::Battery(battery) = validate_package(&directory).expect("the package validates").role else {
+        let Role::Battery(battery) = role else {
             continue;
         };
         for host in &battery.hosts {
@@ -107,10 +103,9 @@ fn every_battery_composes_into_each_host_it_declares() {
                 .iter()
                 .filter(|name| name.as_str() != entry.name.as_str())
             {
-                let plugin_battery = manifest
-                    .packages
+                let (plugin_battery, _) = packages
                     .iter()
-                    .find(|other| other.name.as_str() == name.as_str())
+                    .find(|(other, _)| other.name.as_str() == name.as_str())
                     .expect("the plugin's batteries ship in the marketplace");
                 copy_tree(&root.join(plugin_battery.path.as_str()), &composed.path().join(name));
                 includes.push(format!("\"{name}/appa.toml\""));
@@ -139,14 +134,13 @@ fn every_battery_composes_into_each_host_it_declares() {
 #[test]
 fn every_bound_audience_source_checks_its_declaration_before_its_credential() {
     let root = marketplace_root();
-    // The helper keeps the test's PATH, so its command resolves as the
-    // runtime resolves it, and nothing else: a CLI login lives in variables
-    // or under HOME, not on the PATH.
+    // With HOME unset, a CLI can still resolve the account's real home directory.
+    let home = tempfile::tempdir().unwrap();
     let path = std::env::var_os("PATH").expect("the test runs with a PATH");
     let mut checked = 0;
-    for entry in &manifest().packages {
+    for (entry, role) in packages() {
         let directory = root.join(entry.path.as_str());
-        let Role::Battery(battery) = validate_package(&directory).expect("the package validates").role else {
+        let Role::Battery(battery) = role else {
             continue;
         };
         let installed = tempfile::tempdir().expect("a temp dir is creatable");
@@ -191,6 +185,7 @@ fn every_bound_audience_source_checks_its_declaration_before_its_credential() {
                         .current_dir(installed.path())
                         .env_clear()
                         .env("PATH", &path)
+                        .env("HOME", home.path())
                         .stdin(std::process::Stdio::piped())
                         .stdout(std::process::Stdio::piped())
                         .stderr(std::process::Stdio::piped())

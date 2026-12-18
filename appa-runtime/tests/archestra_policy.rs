@@ -2,10 +2,12 @@
 //! a sharing tool's first-match rules a call selects.
 use crate::common;
 
+use appa_engine::{contract::ToolDeclaration, value::ToolName};
 use appa_runtime::api::{RemedyOutcome, Runtime};
+use appa_runtime::config::{Config, source_registrations_of};
 use appa_runtime_api::{HookDecision, ProposedCall};
 use axum::{Router, routing::post};
-use common::{actor, offer_of, offers, propose, ran, raw, repo_root, serve, session_runtime};
+use common::{actor, loaded_session_runtime, offer_of, offers, propose, ran, raw, repo_root, serve};
 use std::sync::Arc;
 
 fn call(tool: &str, args: serde_json::Value) -> ProposedCall {
@@ -41,7 +43,7 @@ async fn archestra_source() -> String {
 /// The shipped rules, with the battery's own `command` binding swapped for the loopback
 /// source: the helper has its own tests, and a root cannot rebind a battery's provider.
 /// The root adds one read per label a probe needs and one sink per requirement.
-async fn runtime(dir: &tempfile::TempDir) -> Arc<Runtime> {
+async fn config(dir: &tempfile::TempDir) -> Config {
     let shipped = std::fs::read_to_string(repo_root().join("marketplace/batteries/archestra/appa.toml")).unwrap();
     let mut battery: toml_edit::DocumentMut = shipped.parse().unwrap();
     let binding = battery["externals"]["audience"]["archestra"]
@@ -89,7 +91,11 @@ max_body_bytes = 1048576
 "#,
     )
     .unwrap();
-    session_runtime(dir.path(), &path).await
+    Config::load(&path).unwrap()
+}
+
+async fn runtime(dir: &tempfile::TempDir) -> Arc<Runtime> {
+    loaded_session_runtime(dir.path(), config(dir).await).await
 }
 
 /// `read` first narrows the session to its label, then runs.
@@ -148,9 +154,9 @@ enum Needs {
 
 /// The contract a composed policy gives `call`, read from how sessions treat it: a fresh
 /// one, one that read suspicious data, and one narrowed to a single team.
-async fn contract(call: &ProposedCall) -> (Adds, Needs) {
+async fn contract(config: &Config, call: &ProposedCall) -> (Adds, Needs) {
     let dir = tempfile::tempdir().unwrap();
-    let fresh = runtime(&dir).await;
+    let fresh = loaded_session_runtime(dir.path(), config.clone()).await;
     let adds = match propose(&fresh, call.clone()).await {
         HookDecision::AllowCall { .. } => {
             ran(&fresh, call.clone()).await;
@@ -169,12 +175,12 @@ async fn contract(call: &ProposedCall) -> (Adds, Needs) {
     };
 
     let dir = tempfile::tempdir().unwrap();
-    let suspicious = runtime(&dir).await;
+    let suspicious = loaded_session_runtime(dir.path(), config.clone()).await;
     narrowed_by(&suspicious, self::call("read_web", serde_json::json!({}))).await;
     let trusted = !runs_after_remedies(&suspicious, call.clone()).await;
 
     let dir = tempfile::tempdir().unwrap();
-    let team = runtime(&dir).await;
+    let team = loaded_session_runtime(dir.path(), config.clone()).await;
     narrowed_to_team_t1(&team).await;
     let internal = !runs_after_remedies(&team, call.clone()).await;
 
@@ -422,10 +428,34 @@ const ORGANIZATION: &str = r#"{"name": "a", "initialGrantPrincipals": ["organiza
 
 #[tokio::test]
 async fn each_tool_adds_and_requires_what_its_class_declares() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(&dir).await;
+    let battery = std::fs::read_to_string(dir.path().join("batteries/archestra/appa.toml")).unwrap();
+    let policy = appa_policy::Config::from_toml_str_routed(
+        &toml::to_string(config.policy_file().value()).unwrap(),
+        Default::default(),
+        source_registrations_of(&toml::from_str(&battery).unwrap()).unwrap(),
+    )
+    .unwrap();
+    let engine = policy.engine();
+
+    // Resolve every argument set through the real selector. Only the first tool of each
+    // class needs three live sessions to establish what its static annotation does.
     for &Class { adds, needs, calls } in TABLE {
+        let mut expected = None;
         for &(tool, args) in calls {
             let call = archestra(tool, serde_json::from_str(args).unwrap());
-            assert_eq!(contract(&call).await, (adds, needs), "{tool} {args}");
+            let resolved = engine.resolve_call(ToolName::new(&call.tool), args.as_bytes()).unwrap();
+            let Some(ToolDeclaration::Declared(rule)) = engine.registry().declaration(&resolved) else {
+                panic!("{tool} {args} has no static rule");
+            };
+            let semantics = (&rule.delta, &rule.requires, &rule.forwards, &rule.emits, &rule.tags);
+            if let Some(first) = expected {
+                assert_eq!(semantics, first, "{tool} {args}");
+            } else {
+                assert_eq!(contract(&config, &call).await, (adds, needs), "{tool} {args}");
+                expected = Some(semantics);
+            }
         }
     }
 }
