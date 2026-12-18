@@ -7,12 +7,13 @@
 //! | hook | `HookEvent` |
 //! |---|---|
 //! | `SessionStart` | `SessionStart` |
-//! | `UserPromptSubmit` | `Prompt` |
+//! | `UserPromptSubmit` | `ChildDelivery` for a background agent's report, otherwise `Prompt` |
 //! | `PreToolUse` | `ToolCall`; the `Agent` (`Task`) tool is the spawn |
 //! | `PostToolUse` for `Agent` (`Task`) | `SpawnResult`, naming the subagent (`agentId`) and carrying its message (`content`) where the response has them |
 //! | `PostToolUse`, `PostToolUseFailure`, `PermissionDenied` | `ToolResult` (the Q14 outcome mapping) |
 //! | `SubagentStart` | `ChildStart`, naming the family's spawn in flight |
 //! | `SubagentStop` | `ChildEnd` carrying `last_assistant_message` as the return; `TurnEnd` for a helper with an empty `agent_type` |
+//! | `AppaAgentReport` (clappa's `agent.report` handler) | `ChildEnd` for the report, `ChildTurnEnd` for a suppressed report |
 //! | `Stop`, `StopFailure` | `TurnEnd` for the actor that finished |
 //!
 //! Every call and result carries Claude Code's opaque `tool_use_id` as
@@ -32,24 +33,26 @@
 //! it names the family's spawn in flight, and the runtime ties it to the
 //! one prepared fork still open for binding. Its answer carries the
 //! child's return contract as `additionalContext`. The child's
-//! `SubagentStop` is the return channel: its `last_assistant_message` is
+//! `SubagentStop` normally checks the return: its `last_assistant_message` is
 //! the message the parent receives, and the codec reports it as
 //! `ChildEnd` naming the child. A `decision: block` answer there keeps
 //! the subagent running with the reason, and it stops again
 //! (`stop_hook_active: true`), so a return that may not cross holds the
-//! subagent until it returns an admissible message. No hook can
+//! subagent until it returns an admissible message. That hook cannot
 //! substitute what the parent receives, so a return the runtime would
 //! substitute (`ChildReturn`) is rendered as a block carrying the exact
 //! bytes to return: the subagent echoes them, and the next stop crosses.
+//! At `maxTurns` Claude Code can skip the stop. The `agent.report` handler
+//! can submit the actual text and echo a replacement itself. Repeating
+//! an already checked return replays it without a second crossing.
 //! The parent's `Agent` `PostToolUse` is the spawn outcome: in a
 //! top-level session the spawn is asynchronous, the hook fires at launch
 //! with `agentId` and no `content`, and its `SpawnResult` binds the fork
 //! to that child before the dispatch closes, whichever of it and
-//! `SubagentStart` lands first. A synchronous spawn (`claude -p`)
-//! delivers the child's message in `content` after the child's stop, and
-//! the same `SpawnResult` replays the crossing the stop decided; a
-//! message the runtime never checked at a stop is withheld from the
-//! parent. Every post-use hook of the spawn's tool is that spawn's
+//! `SubagentStart` lands first. The later task notification names both
+//! the call and the child. A synchronous spawn delivers the message in
+//! `content` on the `SpawnResult` itself. Both paths must replay the
+//! child's checked return. Every post-use hook of the spawn's tool is that spawn's
 //! result, whatever its response carries: which lifecycle a result runs
 //! is the runtime's identification from the tool, so a response that names
 //! no child and carries no message is the same event with both fields
@@ -87,6 +90,7 @@ use crate::identity::spawn_kind;
 
 const INLINE_SPAWN_RETURN_FIELDS: [&str; 3] = ["return_label", "return_schema", "no_return"];
 pub(crate) const SAFE_BASH: &str = "mcp__file-tracker__SafeBash";
+pub(crate) const AGENT_REPORT: &str = "AppaAgentReport";
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct WireEvent {
@@ -227,13 +231,46 @@ impl WireEvent {
         let value = response
             .get("content")
             .filter(|content| !content.is_null())
-            .map(|content| match text_blocks(content) {
+            .map(|content| match text_blocks(content).as_deref() {
+                // Claude Code prepends a block *after* agent.report. Never discard
+                // arbitrary blocks just because the harness counted them as notes.
+                Some([notice, report]) if is_limit_notice(response, notice) && !report.is_empty() => report.to_string(),
                 Some(texts) => texts.join("\n"),
                 None => content.to_string(),
             })
             .filter(|value| !value.is_empty());
         (child, value)
     }
+}
+
+const CONTINUE: &str = " Send the agent a message (SendMessage) to let it continue from where it stopped.";
+
+/// The only prefix that can be outside the checked report, on either delivery path.
+fn turn_limit(note: &str) -> Option<u64> {
+    let turns = note
+        .strip_suffix(CONTINUE)
+        .unwrap_or(note)
+        .strip_prefix("NOTE: this agent stopped at its ")?
+        .strip_suffix("-turn limit before finishing. The text below is PARTIAL output; treat it as incomplete.")?;
+    let count = turns.parse::<u64>().ok()?;
+    (count > 0 && count.to_string() == turns).then_some(count)
+}
+
+fn is_limit_notice(response: &serde_json::Value, notice: &str) -> bool {
+    let Some(note) = notice.strip_suffix('\n') else {
+        return false;
+    };
+    response["status"] == "completed"
+        && response["harnessNoteCount"] == 1
+        && response["harnessTailCount"] == 0
+        && turn_limit(note).is_some_and(|turns| response["turnLimit"]["turns"] == turns)
+        && response["turnLimit"]["note"] == note
+        && response["adviceNotes"] == serde_json::json!([notice])
+        && response["content"].as_array().is_some_and(|blocks| {
+            blocks
+                .iter()
+                .all(|block| block.as_object().is_some_and(|fields| fields.len() == 2))
+        })
 }
 
 pub(crate) fn text_blocks(content: &serde_json::Value) -> Option<Vec<&str>> {
@@ -383,6 +420,9 @@ pub(crate) fn parse(body: &[u8]) -> Result<Option<HookEvent>, ParseRefusal> {
             settings: Default::default(),
         })),
         "UserPromptSubmit" => match event.prompt.clone() {
+            Some(text) if is_agent_notice(&text) => child_delivery(&event, &text)
+                .map(Some)
+                .ok_or_else(|| malformed("unrecognized background subagent notification; its message is withheld")),
             Some(text) => Ok(Some(HookEvent::Prompt {
                 actor: event.actor(),
                 settles: settled_call(&text),
@@ -498,6 +538,28 @@ pub(crate) fn parse(body: &[u8]) -> Result<Option<HookEvent>, ParseRefusal> {
             actor: event.actor(),
             open_calls: OpenCalls::Abandon,
         })),
+        AGENT_REPORT => {
+            let agent = event
+                .agent()
+                .ok_or_else(|| malformed("agent.report without an agent id"))?;
+            let root = event.root();
+            let child = event.child_id(agent);
+            let open_calls = OpenCalls::Abandon;
+            Ok(Some(match event.last_assistant_message {
+                Some(value) if value.is_empty() => HookEvent::ChildTurnEnd {
+                    root,
+                    child,
+                    open_calls,
+                },
+                Some(value) => HookEvent::ChildEnd {
+                    root,
+                    child,
+                    value: Some(value),
+                    open_calls,
+                },
+                None => return Err(malformed("agent.report without its text")),
+            }))
+        }
         // Without the agent id this would name the root, whose one open
         // dispatch at this point is the `Agent` spawn still in flight.
         "SubagentStop" => match (event.agent(), non_empty(event.agent_type.as_deref())) {
@@ -523,6 +585,76 @@ pub(crate) fn parse(body: &[u8]) -> Result<Option<HookEvent>, ParseRefusal> {
             Ok(None)
         }
     }
+}
+
+/// Other tasks also notify via UserPromptSubmit. A Workflow returns its own result;
+/// the agents it ran did not send that result. Never classify by words inside a result.
+fn is_agent_notice(prompt: &str) -> bool {
+    let Some(notice) = prompt.trim_start().strip_prefix("<task-notification") else {
+        return false;
+    };
+    let (header, result) = match notice.split_once("<result") {
+        Some((header, _)) => (header, true),
+        None => (notice, false),
+    };
+    header.contains("<summary>Agent ")
+        || header.contains("<note>A task-notification fires each time this agent ")
+        || (result && !header.contains("\n<summary>Dynamic workflow \""))
+}
+
+/// Read the complete frame from both ends. Claude Code does not escape the child's
+/// text, so a closing tag inside it must remain part of the bytes the runtime checks.
+fn child_delivery(event: &WireEvent, prompt: &str) -> Option<HookEvent> {
+    let mut lines = prompt.strip_prefix("<task-notification>\n")?.splitn(7, '\n');
+    let mut field = |tag: &str| {
+        let text = lines
+            .next()?
+            .strip_prefix(&format!("<{tag}>"))?
+            .strip_suffix(&format!("</{tag}>"))?;
+        (!text.is_empty() && !text.contains(['<', '>'])).then_some(text)
+    };
+    let agent = field("task-id")?;
+    let call = field("tool-use-id")?;
+    field("output-file")?;
+    if field("status")? != "completed" {
+        return None;
+    }
+    let summary = field("summary")?.strip_prefix("Agent \"")?;
+    let (_, status) = summary.rsplit_once("\" ")?;
+    if field("note")?
+        != "A task-notification fires each time this agent stops with no live background children of its own. \
+                         The user can send it another message and resume it, so the same task-id may notify more than once."
+    {
+        return None;
+    }
+    let (result, usage) = lines
+        .next()?
+        .strip_prefix("<result>")?
+        .strip_suffix("</duration_ms></usage>\n</task-notification>")?
+        .rsplit_once("</result>\n<usage><subagent_tokens>")?;
+    let (tokens, usage) = usage.split_once("</subagent_tokens><tool_uses>")?;
+    let (tools, duration) = usage.split_once("</tool_uses><duration_ms>")?;
+    for counter in [tokens, tools, duration] {
+        counter.parse::<u64>().ok()?;
+    }
+    let value = if status == "finished" {
+        result
+    } else {
+        let (note, text) = result.split_once("\n\n")?;
+        let turns = turn_limit(note)?;
+        let hint = if note.ends_with(CONTINUE) {
+            "; SendMessage to task-id to continue"
+        } else {
+            ""
+        };
+        (status == format!("stopped at its {turns}-turn limit (partial result{hint})")).then_some(text)?
+    };
+    Some(HookEvent::ChildDelivery {
+        actor: event.actor(),
+        call_id: call.to_string(),
+        child: event.child_id(agent),
+        value: value.to_string(),
+    })
 }
 
 /// The call a background task's completion notice reports finished. Claude Code delivers it as a

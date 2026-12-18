@@ -46,9 +46,9 @@ pub(super) enum SpawnPlan {
     Close(EventError),
 }
 
-/// Delivered when a child terminated without completing its return check.
-pub(super) const UNCHECKED_RETURN: &str = "[appa] the subagent ended outside the return check and its message is withheld; \
-                                nothing from it crossed into this session";
+/// The child may have stopped without a check, or the message changed after the check.
+pub(super) const UNCHECKED_RETURN: &str =
+    "[appa] this result does not match the subagent's checked return; its message is withheld";
 
 pub(super) fn outcome_decision(
     decision: EngineDecision,
@@ -279,15 +279,34 @@ impl Session {
         }
     }
 
+    /// A background spawn already closed with its launch receipt. Check the later
+    /// delivery against the same fork and return in one snapshot, without admitting
+    /// the message again or opening a new user turn in the parent.
+    pub(crate) fn matches_child_return(
+        &self,
+        call_id: &str,
+        child: &TrajectoryId,
+        value: &str,
+    ) -> Result<bool, EventError> {
+        self.with_view(|context| {
+            let Some(dispatch) = context.spawn_dispatch(call_id) else {
+                return Ok(false);
+            };
+            let fork = appa_engine::value::ForkId::of(&dispatch);
+            Ok(
+                matches!(context.fork_status(&fork), ForkStatus::Bound(bound) if bound == *child)
+                    && context.latest_return(child).as_deref() == Some(value),
+            )
+        })
+    }
+
     /// The spawn call's own result, keyed on where its fork stands and on
     /// the child the harness names. A prepared fork binds to the named
     /// child here: the harness's acknowledgement can land before the
     /// child's start, and a parallel spawn is told apart by name. A bound
     /// fork's result closes the dispatch; a message it carries either
-    /// repeats the child's latest crossed return, and replays it, or was
-    /// never checked at a stop — the harness delivered content the child
-    /// never returned — and is withheld from the parent with nothing
-    /// admitted.
+    /// repeats the child's latest crossed return and replays it, or is
+    /// withheld from the parent with nothing admitted.
     pub async fn on_spawn_result_identified(
         &self,
         call: ProposedCall,

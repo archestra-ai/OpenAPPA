@@ -9,9 +9,9 @@
 
 use serde::Deserialize;
 
-use appa_runtime_api::{HookDecision, HookEvent, ToolOutcome};
+use appa_runtime_api::{HookDecision, HookEvent, ToolOutcome, WireDecision};
 
-use crate::parse::SAFE_BASH;
+use crate::parse::{AGENT_REPORT, SAFE_BASH};
 use crate::redact::{Replacement, replacement, restated};
 
 pub(crate) fn withheld(reason: &str) -> String {
@@ -42,6 +42,7 @@ const UNSTRUCTURED: &str = "[appa] what crosses to the parent in place of this i
 
 #[derive(Default, Deserialize)]
 struct HostInput<'a> {
+    hook_event_name: Option<String>,
     permission_mode: Option<String>,
     #[serde(borrow)]
     tool_input: Option<&'a serde_json::value::RawValue>,
@@ -51,6 +52,17 @@ struct HostInput<'a> {
 /// or SafeBash with its default lists. In `auto`, a hook `allow` would skip Claude Code's
 /// classifier, so return any updated input without a permission decision.
 pub(crate) fn answer(host: &[u8], event: &HookEvent, decision: &HookDecision) -> serde_json::Value {
+    // Our module can echo a sanitizer's exact bytes itself. Give it the decision directly,
+    // before a SubagentStop would turn the replacement into instructions for the child.
+    if matches!(event, HookEvent::ChildEnd { .. } | HookEvent::ChildTurnEnd { .. })
+        && serde_json::from_slice::<HostInput>(host)
+            .unwrap_or_default()
+            .hook_event_name
+            .as_deref()
+            == Some(AGENT_REPORT)
+    {
+        return serde_json::to_value(WireDecision::of(decision)).expect("a wire decision serializes");
+    }
     let (HookEvent::ToolCall { call, spawn, .. }, HookDecision::AllowCall { .. }) = (event, decision) else {
         return render(event, decision);
     };

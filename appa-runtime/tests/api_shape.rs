@@ -152,6 +152,16 @@ fn the_declared_vocabulary(event: HookEvent, decision: HookDecision, refusal: Pa
         } => {
             let _: String = value;
         }
+        HookEvent::ChildDelivery {
+            actor: _,
+            call_id,
+            child,
+            value,
+        } => {
+            let _: String = call_id;
+            let _: TrajectoryId = child;
+            let _: String = value;
+        }
         HookEvent::SpawnResult {
             actor: _,
             call: _,
