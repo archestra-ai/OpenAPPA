@@ -104,11 +104,8 @@ jobs:
     permissions:
       contents: read
       actions: read # Allow the updater to download its prepared Cargo bundle.
+      id-token: write # The updater mints its App token through workload federation.
     uses: $/.github/workflows/update-archestra.yml
     with:
       release_tag: ${{ needs.finalize.outputs.tag-name }}
       source_commit: ${{ needs.release-source.outputs.source_commit }}
-    # Empty here: the key lives only in the archestra-update environment,
-    # which the called job names and GitHub resolves the name from.
-    secrets:
-      APPA_ARCHESTRA_UPDATER_PRIVATE_KEY: ${{ secrets.APPA_ARCHESTRA_UPDATER_PRIVATE_KEY }}

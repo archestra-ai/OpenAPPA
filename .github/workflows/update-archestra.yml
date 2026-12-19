@@ -17,11 +17,6 @@ on:
       source_commit:
         type: string
         required: true
-    secrets:
-      # Passed by name only: the publish job's archestra-update environment
-      # supplies the value (see that job).
-      APPA_ARCHESTRA_UPDATER_PRIVATE_KEY:
-        required: false
 
 permissions: {}
 
@@ -105,10 +100,12 @@ jobs:
     # Runs even when there is nothing to publish: a hand-adopted newer pin
     # leaves older update PRs open, and the sweep below closes them.
     runs-on: ubuntu-latest
-    # Holds APPA_ARCHESTRA_UPDATER_PRIVATE_KEY; deploys from main only. A
-    # called workflow sees only the secrets its caller passes, so release.yml
-    # passes the key by name; GitHub then resolves it from this job's
-    # environment. A dispatch reads the environment directly.
+    # Holds the App's client ID (APPA_ARCHESTRA_UPDATER_CLIENT_ID); deploys
+    # from main only. The App has no stored key: its workload federation
+    # policies trust this workflow when dispatched on main, and
+    # release-finalize.yml on main when it calls this one (a policy matches
+    # the top-level workflow), so the job trades its OIDC token for the App
+    # token.
     environment:
       name: archestra-update
       deployment: false # A secrets and branch gate; nothing is deployed.
@@ -116,6 +113,7 @@ jobs:
     permissions:
       contents: read
       actions: read # Download the validated bundle from this workflow run.
+      id-token: write # mints the App token through workload federation
     steps:
       # This fresh runner never executes Archestra or release build scripts.
       - name: Checkout updater
@@ -135,10 +133,9 @@ jobs:
 
       - name: Create Archestra-only installation token
         id: app-token
-        uses: archestra-ai/.github/actions/github-app-token@v1.50.0
+        uses: archestra-ai/.github/actions/github-app-token@v1.54.0
         with:
-          app-id: ${{ vars.APPA_ARCHESTRA_UPDATER_APP_ID }}
-          private-key: ${{ secrets.APPA_ARCHESTRA_UPDATER_PRIVATE_KEY }}
+          client-id: ${{ vars.APPA_ARCHESTRA_UPDATER_CLIENT_ID }}
           owner: archestra-ai
           repositories: archestra
           permission-contents: write
