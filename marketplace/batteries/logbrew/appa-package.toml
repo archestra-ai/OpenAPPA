@@ -1,0 +1,16 @@
+schema = 1
+name = "logbrew"
+description = "Rules for the hosted LogBrew MCP server: all 40 listed tools, with internal reads, reviewed writes, and new keys kept with the viewer."
+
+[battery]
+policy = "appa.toml"
+hosts = ["claude-code", "kagent"]
+namespaces = ["logbrew"]
+helpers = []
+benefit = "Rules for all 40 LogBrew tools: APPA keeps error, log, trace, and analytics data internal, asks a person before each write, and keeps a new key with the viewer."
+
+[battery.targets.single-user]
+policy = "appa.toml"
+
+[battery.targets.multi-user]
+policy = "appa.toml"
