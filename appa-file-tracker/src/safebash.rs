@@ -45,15 +45,29 @@ pub const DESCRIPTION: &str = "Runs one shell command in a sandbox. The command 
     proxy variables (such as psql or raw sockets) need a Unix socket in input_files instead.";
 
 pub fn schema() -> Value {
+    // Only Claude Code's protected hook expands a bare command. Execution still requires
+    // the checked lists, even if the harness drops the hook's updated input.
+    let (command, required) = if std::env::var_os("APPA_GATE").is_some_and(|gate| gate == "1") {
+        (
+            "The shell command to run with bash -c. With command alone, input_files defaults to the working \
+             directory and output_files and network_hosts default to []. Otherwise pass all three lists.",
+            json!(["command"]),
+        )
+    } else {
+        (
+            "The shell command to run with bash -c.",
+            json!(["command", "input_files", "output_files", "network_hosts"]),
+        )
+    };
     json!({
         "type": "object",
         "properties": {
-            "command": { "type": "string", "description": "The shell command to run with bash -c." },
+            "command": { "type": "string", "description": command },
             "input_files": { "type": "array", "items": { "type": "string" }, "description": "Absolute paths of the files the command reads." },
             "output_files": { "type": "array", "items": { "type": "string" }, "description": "Absolute paths of the files the command writes." },
             "network_hosts": { "type": "array", "items": { "type": "string" }, "description": "Hosts the command connects to: example.com, *.example.com, or host:port." }
         },
-        "required": ["command", "input_files", "output_files", "network_hosts"]
+        "required": required
     })
 }
 

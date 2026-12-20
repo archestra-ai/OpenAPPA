@@ -331,15 +331,6 @@ pub fn run(target: &RuntimeTarget, turn_end: bool, ensure: Option<&Deployment>) 
         // the output the tool produced does not stay in front of the model.
         Err(failure) => return unanswered(&codec, Unanswered::Unparsed(&host_event), &failure, decides),
     };
-    // A prompt is refused while a subagent definition in reach declares `maxTurns`:
-    // Claude Code ends such a subagent at its cap with no SubagentStop, so its
-    // partial output would reach the parent unchecked.
-    if let HookEvent::Prompt { .. } = &event
-        && let Some(refusal) = crate::agent_scan::refusal()
-    {
-        note(format_args!("{refusal}"));
-        return ExitCode::from(2);
-    }
     // A parsed event that cannot cross the wire is still an event to answer: it is handed
     // to the withholding path rather than dropped, so a result that already ran is taken
     // out of the model's attention instead of staying in front of it.

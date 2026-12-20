@@ -9,9 +9,9 @@
 
 use serde::Deserialize;
 
-use appa_runtime_api::{HookDecision, HookEvent, ToolOutcome};
+use appa_runtime_api::{HookDecision, HookEvent, ToolOutcome, WireDecision};
 
-use crate::parse::INLINE_SPAWN_RETURN_FIELDS;
+use crate::parse::{AGENT_REPORT, SAFE_BASH};
 use crate::redact::{Replacement, replacement, restated};
 
 pub(crate) fn withheld(reason: &str) -> String {
@@ -40,75 +40,51 @@ pub(crate) fn structured_echo(value: &str) -> String {
 const UNSTRUCTURED: &str = "[appa] what crosses to the parent in place of this input is not JSON, so no \
                             StructuredOutput input can carry it; this return cannot cross";
 
-/// Claude Code's permission mode as the hook reports it. In `auto` the classifier gates a
-/// call after the hooks, but a hook `allow` skips it, so a released call answers with no
-/// decision there: the classifier then runs, and can only deny more than APPA does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PermissionMode {
-    Auto,
-    Other,
-}
-
-#[derive(Deserialize)]
-struct HostMode {
-    #[serde(default)]
+#[derive(Default, Deserialize)]
+struct HostInput<'a> {
+    hook_event_name: Option<String>,
     permission_mode: Option<String>,
-    #[serde(default)]
-    tool_input: Option<serde_json::Value>,
+    #[serde(borrow)]
+    tool_input: Option<&'a serde_json::value::RawValue>,
 }
 
-fn permission_mode(host: &[u8]) -> PermissionMode {
-    match serde_json::from_slice::<HostMode>(host)
-        .ok()
-        .and_then(|mode| mode.permission_mode)
-        .as_deref()
-    {
-        Some("auto") => PermissionMode::Auto,
-        _ => PermissionMode::Other,
-    }
-}
-
-fn stripped_spawn_input(host: &[u8], event: &HookEvent) -> Option<serde_json::Value> {
-    let HookEvent::ToolCall {
-        call, spawn: Some(_), ..
-    } = event
-    else {
-        return None;
-    };
-    let parsed = serde_json::from_slice::<HostMode>(host).ok()?;
-    let object = parsed.tool_input?.as_object().cloned()?;
-    if !INLINE_SPAWN_RETURN_FIELDS
-        .iter()
-        .any(|field| object.contains_key(*field))
-    {
-        return None;
-    }
-    serde_json::from_str::<serde_json::Value>(call.arguments.get()).ok()
-}
-
+/// A release must run with the input APPA checked: the spawn without its return declaration,
+/// or SafeBash with its default lists. In `auto`, a hook `allow` would skip Claude Code's
+/// classifier, so return any updated input without a permission decision.
 pub(crate) fn answer(host: &[u8], event: &HookEvent, decision: &HookDecision) -> serde_json::Value {
-    let updated_input = match decision {
-        HookDecision::AllowCall { .. } => stripped_spawn_input(host, event),
-        _ => None,
+    // Our module can echo a sanitizer's exact bytes itself. Give it the decision directly,
+    // before a SubagentStop would turn the replacement into instructions for the child.
+    if matches!(event, HookEvent::ChildEnd { .. } | HookEvent::ChildTurnEnd { .. })
+        && serde_json::from_slice::<HostInput>(host)
+            .unwrap_or_default()
+            .hook_event_name
+            .as_deref()
+            == Some(AGENT_REPORT)
+    {
+        return serde_json::to_value(WireDecision::of(decision)).expect("a wire decision serializes");
+    }
+    let (HookEvent::ToolCall { call, spawn, .. }, HookDecision::AllowCall { .. }) = (event, decision) else {
+        return render(event, decision);
     };
-    match (permission_mode(host), event, decision) {
-        (PermissionMode::Auto, HookEvent::ToolCall { .. }, HookDecision::AllowCall { .. }) => match updated_input {
-            Some(input) => serde_json::json!({
-                "hookSpecificOutput": {
-                    "hookEventName": "PreToolUse",
-                    "updatedInput": input,
-                }
-            }),
-            None => serde_json::json!({}),
-        },
-        _ => {
-            let mut body = render(event, decision);
-            if let Some(input) = updated_input {
-                body["hookSpecificOutput"]["updatedInput"] = input;
-            }
-            body
+    let host = serde_json::from_slice::<HostInput>(host).unwrap_or_default();
+    let changed = (spawn.is_some() || call.tool == SAFE_BASH)
+        && host.tool_input.is_some_and(|input| input.get() != call.arguments.get());
+    let mut body = match host.permission_mode.as_deref() {
+        Some("auto") if !changed => return serde_json::json!({}),
+        Some("auto") => serde_json::json!({"hookSpecificOutput": {"hookEventName": "PreToolUse"}}),
+        _ => render(event, decision),
+    };
+    if changed {
+        let output = &mut body["hookSpecificOutput"];
+        output["updatedInput"] = serde_json::from_str(call.arguments.get()).expect("the adapter serialized this input");
+        if call.tool == SAFE_BASH {
+            output["additionalContext"] = serde_json::json!(
+                "[appa] SafeBash used the default lists: input_files contains the working directory, \
+                 output_files and network_hosts are empty. To change access, specify all three lists."
+            );
         }
     }
+    body
 }
 
 pub(crate) fn render(event: &HookEvent, decision: &HookDecision) -> serde_json::Value {
@@ -945,6 +921,74 @@ mod tests {
             deny(UNSTRUCTURED),
             "a derivation no input can carry is not echoed as one"
         );
+    }
+
+    #[test]
+    fn safebash_runs_with_the_same_defaults_the_runtime_checked() {
+        let cwd = std::env::current_dir().unwrap().join("project with spaces");
+        let mut host = serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "session_id": "s1",
+            "tool_name": "mcp__file-tracker__SafeBash",
+            "cwd": cwd,
+            "tool_input": {"command": "cat \"my notes\""},
+        });
+        let expected = serde_json::json!({
+            "command": "cat \"my notes\"",
+            "input_files": [cwd],
+            "output_files": [],
+            "network_hosts": [],
+        });
+        let codec = crate::codec();
+        let release = HookDecision::AllowCall { spawn: None };
+        for mode in ["default", "auto"] {
+            host["permission_mode"] = mode.into();
+            let bytes = serde_json::to_vec(&host).unwrap();
+            let event = (codec.parse)(&bytes).unwrap().unwrap();
+            let HookEvent::ToolCall { call, .. } = &event else {
+                panic!("expected a tool call");
+            };
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(call.arguments.get()).unwrap(),
+                expected
+            );
+            let reply = (codec.render)(&bytes, &event, &release);
+            let output = &reply["hookSpecificOutput"];
+            assert_eq!(output["updatedInput"], expected);
+            assert_eq!(
+                output["permissionDecision"].as_str(),
+                (mode != "auto").then_some("allow")
+            );
+            assert!(
+                output["additionalContext"]
+                    .as_str()
+                    .unwrap()
+                    .contains("working directory")
+            );
+
+            let denial = HookDecision::DenyCall {
+                feedback: "narrow first".into(),
+                offers: Vec::new(),
+                review: Vec::new(),
+                outcomes: None,
+            };
+            assert_eq!((codec.render)(&bytes, &event, &denial), deny("narrow first"));
+        }
+
+        // The outcome can echo the original call or the hook's updated input.
+        host["hook_event_name"] = "PostToolUse".into();
+        for input in [host["tool_input"].clone(), expected.clone()] {
+            host["tool_input"] = input;
+            let HookEvent::ToolResult { call, .. } =
+                (codec.parse)(&serde_json::to_vec(&host).unwrap()).unwrap().unwrap()
+            else {
+                panic!("expected a tool result");
+            };
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(call.arguments.get()).unwrap(),
+                expected
+            );
+        }
     }
 
     #[test]

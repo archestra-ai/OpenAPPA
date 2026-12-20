@@ -79,7 +79,7 @@ OpenAPPA intercepts Claude Code events through native lifecycle hooks:
 
 - **Lifecycle interception:** The integration hooks into Claude Code's native lifecycle events (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, and subagent events).
 - **Unified tool coverage:** Intercepts both built-in tools (`Read`, `Edit`, `Write`, `WebFetch`) and all external MCP tools transparently.
-- **Files keep their labels:** `Read`, `Write`, and `Edit` go through the [file-tracker](/coding-agents#files-that-keep-their-labels), so a file carries the label of the session that wrote it into later sessions until you [reset it](/coding-agents#resetting-labels). On a Claude Code release `clappa` has tested, it confines Claude Code's own `Bash` in Claude Code's built-in sandbox, one call at a time. On any other release, or when its startup self-test fails, `clappa` replaces `Bash` with [SafeBash](/coding-agents#safebash), which needs `srt`. Both confine each command to the files and hosts it declares ([per harness](/coding-agents#per-harness)). To turn this off, run `appa battery remove file-tracker`; `appa battery install file-tracker` turns it on again ([details](/battery-claude-code)).
+- **Files keep their labels:** `Read`, `Write`, and `Edit` go through the [file-tracker](/coding-agents#files-that-keep-their-labels). A file keeps the label of the session that wrote it until you [reset it](/coding-agents#resetting-labels). If the startup self-test passes, `clappa` confines `Bash` in Claude Code's sandbox. Otherwise it replaces `Bash` with [SafeBash](/coding-agents#safebash). With either shell, `command` alone gives read-only access to the working directory and no network hosts. To turn off file tracking, run `appa battery remove file-tracker`; `appa battery install file-tracker` turns it on again ([details](/battery-claude-code)).
 - **Pre-execution evaluation:** Before any tool runs, `PreToolUse` passes the call to the local APPA runtime, evaluating the flow against the session's accumulated labels (`audience × trust`).
 - **Fail-closed with remedies:** Allowed actions execute immediately. Disallowed flows are blocked before execution; OpenAPPA returns the policy conflict along with actionable remedies (such as sanitizer filters or operator approval). Unanswered hooks fail closed.
 - **Auto mode on top:** In [auto mode](/openappa-vs-auto-mode#running-both), OpenAPPA does not approve a call it allows. Claude Code's classifier still reviews that call and can deny it. A call OpenAPPA blocks stays blocked.
@@ -118,8 +118,6 @@ Claude Code can move a running conversation to a new session ID. OpenAPPA ties e
 | `--resume`, `--continue`, `/compact` | The session ID does not change. The existing root reopens. |
 
 `clappa` disables Claude Code's agent view (`CLAUDE_CODE_DISABLE_AGENT_VIEW=1`). A backgrounded session runs under a daemon that does not carry the protected launch, so OpenAPPA cannot check it.
-
-When OpenAPPA cannot check a subagent's return, it holds the subagent's stop and tells the subagent to reply with one fixed line. That stop ends the subagent, and the parent receives only that line.
 
 :::claude-session-choice:::
 

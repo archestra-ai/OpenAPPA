@@ -310,6 +310,17 @@ fn continued(
             child: id(child),
             value,
         },
+        HookEvent::ChildDelivery {
+            actor: who,
+            call_id,
+            child,
+            value,
+        } => HookEvent::ChildDelivery {
+            actor: actor(who),
+            call_id,
+            child: id(child),
+            value,
+        },
     };
     (event, names_children.into_iter().map(id).collect())
 }
@@ -486,6 +497,7 @@ fn hook_root(event: &HookEvent) -> &TrajectoryId {
         | HookEvent::ToolCall { actor, .. }
         | HookEvent::SpawnResume { actor, .. }
         | HookEvent::ToolResult { actor, .. }
+        | HookEvent::ChildDelivery { actor, .. }
         | HookEvent::SpawnResult { actor, .. } => &actor.root,
     }
 }
@@ -752,6 +764,7 @@ fn hook_shape(event: &HookEvent) -> (crate::events::HookKind, Option<String>) {
         HookEvent::ChildStart { .. } => (HookKind::ChildStart, None),
         HookEvent::ChildEnd { .. } | HookEvent::ChildTurnEnd { .. } => (HookKind::ChildEnd, None),
         HookEvent::ChildReturn { .. } => (HookKind::ChildReturn, None),
+        HookEvent::ChildDelivery { .. } => (HookKind::ChildDelivery, None),
         HookEvent::SpawnResult { call, .. } => (HookKind::SpawnResult, Some(call.tool.clone())),
     }
 }
@@ -884,6 +897,12 @@ async fn dispatch_event(
             open_calls,
         } => dispatcher.child_turn_end(root, child, open_calls).await,
         HookEvent::ChildReturn { root, child, value } => dispatcher.child_return(root, child, value).await,
+        HookEvent::ChildDelivery {
+            actor,
+            call_id,
+            child,
+            value,
+        } => dispatcher.child_delivery(&actor, &call_id, &child, &value),
     }
 }
 
@@ -1258,6 +1277,22 @@ impl Dispatcher<'_> {
             Ok(SpawnResultDecision::Return(decision)) => return_decision(said, decision),
             Ok(SpawnResultDecision::Outcome(decision)) => outcome_decision(decision, self.presentation),
             Err(error) => fold(error, Refusal::Settle),
+        }
+    }
+
+    fn child_delivery(&self, parent: &Actor, call_id: &str, child: &TrajectoryId, value: &str) -> HookDecision {
+        match self
+            .runtime
+            .session(&parent.root, crate::api::acting_trajectory(parent))
+            .and_then(|session| session.matches_child_return(call_id, child, value))
+        {
+            Ok(true) => HookDecision::Ack,
+            Ok(false) => block(
+                "[appa] this notification does not match the subagent's checked return; its message is withheld"
+                    .to_string(),
+                Outcomes::Integrity,
+            ),
+            Err(error) => refuse(error),
         }
     }
 

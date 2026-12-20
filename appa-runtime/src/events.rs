@@ -184,6 +184,7 @@ pub(crate) enum HookKind {
     ChildStart,
     ChildEnd,
     ChildReturn,
+    ChildDelivery,
     SpawnResult,
     /// The body did not parse.
     Unparsable,

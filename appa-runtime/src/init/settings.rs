@@ -185,8 +185,7 @@ pub(super) fn remove_hooks(paths: &DeploymentPaths, binary: &Path) -> Result<(),
     })
 }
 
-/// The settings `clappa` loads for its sessions alone: APPA's status line. The
-/// user's settings stay theirs in every session `clappa` does not start.
+/// The settings `clappa` loads for its sessions alone, even with `--setting-sources project`.
 pub(super) fn clappa_settings_path(paths: &DeploymentPaths) -> PathBuf {
     paths.data_dir.join("clappa.settings.json")
 }
@@ -197,7 +196,14 @@ pub(super) fn install_clappa_settings(
     compensation: &mut Compensation,
 ) -> Result<(), InitError> {
     let path = clappa_settings_path(paths);
+    // Excluding user settings must not also exclude the parent delivery checks.
+    // Claude Code runs identical command entries from both sources only once.
+    let hooks: Map<_, _> = groups(target, portable(target.binary)?)?
+        .into_iter()
+        .map(|(event, group)| (event.to_owned(), Value::Array(vec![group])))
+        .collect();
     let settings = json!({
+        "hooks": hooks,
         "statusLine": {"type": "command", "command": statusline_command(target.binary, target.url)},
     });
     let bytes = serde_json::to_vec_pretty(&settings).expect("a JSON value serializes");
@@ -641,10 +647,8 @@ mod tests {
         assert_eq!(compensation.done.len(), 1, "an unchanged file is not rewritten");
         let written: Value = serde_json::from_slice(&fs::read(clappa_settings_path(&paths)).unwrap()).unwrap();
         assert_eq!(
-            written,
-            json!({
-                "statusLine": {"type": "command", "command": statusline_command(&binary, "http://127.0.0.1:1")},
-            })
+            written["statusLine"],
+            json!({"type": "command", "command": statusline_command(&binary, "http://127.0.0.1:1")})
         );
         assert_eq!(fs::read(path(&paths)).unwrap(), user);
 
@@ -652,6 +656,10 @@ mod tests {
         remove_clappa_settings(&paths).unwrap();
         assert!(!clappa_settings_path(&paths).exists());
         assert_eq!(fs::read(path(&paths)).unwrap(), user);
+
+        install_hooks(&paths, &target, &mut compensation).unwrap();
+        let installed: Value = serde_json::from_slice(&fs::read(path(&paths)).unwrap()).unwrap();
+        assert_eq!(written["hooks"], installed["hooks"]);
     }
 
     #[test]

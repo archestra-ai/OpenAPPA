@@ -64,6 +64,17 @@ pub fn launch(settings: &Path, data_dir: &Path, arguments: &[OsString]) -> ! {
     };
     command.args(shell.arguments(settings));
     command.envs(shell.environment());
+    if needs_runtime_server(arguments) {
+        let url = crate::init::mcp_template(&crate::runtime_url::deployment_url());
+        let config = serde_json::json!({"mcpServers": {(crate::init::RUNTIME_SERVER): {"type": "http", "url": url}}});
+        command.arg(format!("--mcp-config={config}"));
+    }
+    let plugin = report_plugin(&launches).map_err(|error| {
+        eprintln!("clappa: cannot load the subagent report handler: {error}. Unchecked returns will be withheld.");
+    });
+    if let Ok(plugin) = &plugin {
+        command.arg("--plugin-dir").arg(plugin.path());
+    }
     if let Some(messaging) = &messaging {
         command
             .arg(MESSAGING_FLAG)
@@ -83,6 +94,7 @@ pub fn launch(settings: &Path, data_dir: &Path, arguments: &[OsString]) -> ! {
     let mut child = match child {
         Ok(child) => child,
         Err(error) => {
+            drop(plugin);
             cleanup(&session);
             close(messaging.as_ref());
             eprintln!("clappa: cannot start Claude Code: {error}");
@@ -92,6 +104,7 @@ pub fn launch(settings: &Path, data_dir: &Path, arguments: &[OsString]) -> ! {
     #[cfg(unix)]
     signals.child(child.id());
     let status = child.wait();
+    drop(plugin);
     #[cfg(unix)]
     drop(signals);
 
@@ -110,6 +123,44 @@ pub fn launch(settings: &Path, data_dir: &Path, arguments: &[OsString]) -> ! {
     shell.clean();
     close(messaging.as_ref());
     terminate_as(status)
+}
+
+/// Excluding user settings also removes the MCP server the parent uses to declare
+/// returns. Supply just that server unless the caller chose an explicit MCP inventory.
+fn needs_runtime_server(arguments: &[OsString]) -> bool {
+    let mut sources = None;
+    let mut options = arguments.iter().filter_map(|arg| arg.to_str());
+    while let Some(arg) = options.next() {
+        match arg {
+            "--" => break,
+            "--strict-mcp-config" => return false,
+            "--setting-sources" => sources = options.next(),
+            _ if arg.starts_with("--setting-sources=") => sources = arg.strip_prefix("--setting-sources="),
+            _ => {}
+        }
+    }
+    sources.is_some_and(|sources| !sources.split(',').any(|source| source.trim() == "user"))
+}
+
+/// Only this protected launch loads the module. Unlike a command hook, `agent.report`
+/// runs before Claude Code formats either the foreground result or a background notice.
+fn report_plugin(launches: &Path) -> std::io::Result<tempfile::TempDir> {
+    let plugin = tempfile::tempdir_in(launches)?;
+    let root = plugin.path();
+    fs::create_dir(root.join(".claude-plugin"))?;
+    fs::write(
+        root.join(".claude-plugin/plugin.json"),
+        r#"{"name":"appa-agent-report"}"#,
+    )?;
+    let hooks = root.join("hooks");
+    fs::create_dir(&hooks)?;
+    fs::write(hooks.join("hooks.json"), r#"{"modules":["./register.js"]}"#)?;
+    let hook = serde_json::to_string(&(std::env::current_exe()?, "hook"))?;
+    fs::write(
+        hooks.join("register.js"),
+        format!("const hook = {hook};\n{}", include_str!("agent_report.js")),
+    )?;
+    Ok(plugin)
 }
 
 /// The tools a file-tracking session never offers: they run commands, or read or write file
@@ -749,6 +800,25 @@ mod tests {
 
     fn arguments(spelled: &[&str]) -> Vec<OsString> {
         spelled.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn the_launch_supplies_only_a_runtime_server_excluded_by_setting_sources() {
+        for flags in [
+            &["--setting-sources", "project"][..],
+            &["--setting-sources=local,project"],
+            &["--setting-sources", ""],
+        ] {
+            assert!(needs_runtime_server(&arguments(flags)), "{flags:?}");
+        }
+        for flags in [
+            &[][..],
+            &["--setting-sources", "project,user"],
+            &["--setting-sources=project", "--strict-mcp-config"],
+            &["--", "--setting-sources=local"],
+        ] {
+            assert!(!needs_runtime_server(&arguments(flags)), "{flags:?}");
+        }
     }
 
     #[test]

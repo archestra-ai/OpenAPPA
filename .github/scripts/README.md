@@ -112,18 +112,22 @@ Contents and Pull requests write permissions. The pinned GitHub App token action
 revokes it at job completion. No Actions, Workflows, Issues, Administration,
 release publishing, or organization permission is required.
 
-After approving registration and installation, an organization owner uses
-GitHub's secure UI to generate/download the App private key and enter it directly
-as an Actions secret of the **OpenAPPA** `archestra-update` environment. That
-environment admits main only, and only the publishing job names it:
+The App has no stored private key. The publishing job mints its token through
+GitHub's workload federation: it requests an Actions OIDC token
+(`id-token: write`) and trades it for an installation token. The App's
+federation policies (App settings → Credentials → Workload federation; an
+organization owner edits them) trust only:
 
-- Actions repository variable: `APPA_ARCHESTRA_UPDATER_APP_ID` (the registered numeric App ID).
-- Actions environment secret: `APPA_ARCHESTRA_UPDATER_PRIVATE_KEY` in
-  `archestra-update` (the complete PEM key).
+- `openappa-update-archestra`: `.github/workflows/update-archestra.yml` on
+  `main`, for `workflow_dispatch`.
+- `openappa-release-finalize`: `.github/workflows/release-finalize.yml` on
+  `main`, for `schedule` and `workflow_dispatch`. A policy matches the
+  top-level workflow, so the call from release-finalize needs its own policy.
 
-Do not paste the key into chat, source files, logs, or a PR. Do not share the
-secret with other repositories. App IDs are public configuration; private keys
-are credentials. Key generation and secure secret entry are owner handoff steps.
+A run from any other workflow, branch or event, pull requests included, cannot
+mint the token. The App's client ID is the `APPA_ARCHESTRA_UPDATER_CLIENT_ID`
+variable of the `archestra-update` environment, which admits main only and
+which only the publishing job names. Client IDs are public configuration.
 
 ## Retry or backfill
 

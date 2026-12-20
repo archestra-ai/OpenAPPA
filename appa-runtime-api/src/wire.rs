@@ -138,6 +138,7 @@ pub enum EventName {
     ChildEnd,
     ChildTurnEnd,
     ChildReturn,
+    ChildDelivery,
 }
 
 /// One optional field of the flat envelope, as a value the reading
@@ -300,6 +301,13 @@ fn fields_read(name: EventName) -> &'static [Field] {
         EventName::ChildTurnEnd => &[Field::RootId, Field::ChildId, Field::AnsweredCallIds],
         EventName::ChildEnd => &[Field::RootId, Field::ChildId, Field::Value, Field::AnsweredCallIds],
         EventName::ChildReturn => &[Field::RootId, Field::ChildId, Field::Value],
+        EventName::ChildDelivery => &[
+            Field::RootId,
+            Field::ChildId,
+            Field::CallId,
+            Field::SpawnedId,
+            Field::Value,
+        ],
     }
 }
 
@@ -898,6 +906,22 @@ impl WireEvent {
                     ..Self::bare(adapter, EventName::SpawnResult)
                 }
             }
+            HookEvent::ChildDelivery {
+                actor,
+                call_id,
+                child,
+                value,
+            } => {
+                let (root_id, child_id) = ids(actor)?;
+                Self {
+                    root_id: Some(root_id),
+                    child_id,
+                    call_id: Some(call_id.clone()),
+                    spawned_id: Some(child_host_id(&actor.root, child)?),
+                    value: Some(value.clone()),
+                    ..Self::bare(adapter, EventName::ChildDelivery)
+                }
+            }
             HookEvent::ChildStart { root, child, spawn } => {
                 let (root_id, _) = ids(&Actor {
                     root: root.clone(),
@@ -1264,6 +1288,20 @@ impl WireEvent {
                         }),
                     },
                 }
+            }
+            EventName::ChildDelivery => {
+                let actor = actor()?;
+                let id = spawned_id
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| malformed("child_delivery without spawned_id"))?;
+                accepted(HookEvent::ChildDelivery {
+                    child: child_of(&actor.root, &id),
+                    actor,
+                    call_id: call_id
+                        .filter(|id| !id.is_empty())
+                        .ok_or_else(|| malformed("child_delivery without call_id"))?,
+                    value: value.ok_or_else(|| malformed("child_delivery without its value"))?,
+                })
             }
             EventName::ChildStart => {
                 let (root, child) = named_child()?;
