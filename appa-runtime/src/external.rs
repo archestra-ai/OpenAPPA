@@ -83,6 +83,13 @@ pub enum ConsultOutcome {
     NoAnswer(NoAnswerReason),
 }
 
+/// The `hitl` backend spends a ruling the harness obtained through its own review
+/// channel in place of asking through the open remedy request.
+pub(crate) enum AuthorityReview<'a> {
+    Ruled(Ruling),
+    Elicit(&'a Elicitation),
+}
+
 /// The response header a `url` external may describe itself in: kept for a consult
 /// recorder, and read as the reason for a refusal.
 const DIAGNOSTICS_HEADER: &str = "x-appa-diagnostics";
@@ -529,19 +536,15 @@ impl ExternalServices {
         })
     }
 
-    /// One consult of a registered component, dispatched on its configured
-    /// implementation. `elicitation` is the open request that asked for a ruling; it is
-    /// present only for an authority consult raised inside the remedy tool, and only
-    /// the `hitl` backend reads it. `ruling` is a person's answer the harness obtained
-    /// through its own review channel for this execution; the `hitl` backend spends it
-    /// in place of an elicitation.
-    pub async fn consult(
+    /// One consult of a registered component. Only an opted-in HTTP binding receives
+    /// the session principal. Only the `hitl` backend reads `reviewer`.
+    pub(crate) async fn consult(
         &self,
         consult: &Consult,
-        elicitation: Option<&Elicitation>,
-        ruling: Option<Ruling>,
+        principal: Option<&ReaderId>,
+        reviewer: Option<AuthorityReview<'_>>,
     ) -> ConsultOutcome {
-        self.dispatch(consult, elicitation, ruling, None, Recall::Recalled)
+        self.dispatch(consult, principal, reviewer, None, Recall::Recalled)
             .await
     }
 
@@ -558,12 +561,12 @@ impl ExternalServices {
     pub(crate) async fn consult_transcribed(
         &self,
         consult: &Consult,
-        elicitation: Option<&Elicitation>,
-        ruling: Option<Ruling>,
+        principal: Option<&ReaderId>,
+        reviewer: Option<AuthorityReview<'_>>,
     ) -> (ConsultOutcome, Option<Transcript>) {
         let mut transcript = self.backend(consult).and_then(Backend::recorded).map(Transcript::of);
         let outcome = self
-            .dispatch(consult, elicitation, ruling, transcript.as_mut(), Recall::Recalled)
+            .dispatch(consult, principal, reviewer, transcript.as_mut(), Recall::Recalled)
             .await;
         (outcome, transcript)
     }
@@ -577,8 +580,8 @@ impl ExternalServices {
     async fn dispatch(
         &self,
         consult: &Consult,
-        elicitation: Option<&Elicitation>,
-        ruling: Option<Ruling>,
+        principal: Option<&ReaderId>,
+        reviewer: Option<AuthorityReview<'_>>,
         seen: Option<&mut Transcript>,
         recall: Recall,
     ) -> ConsultOutcome {
@@ -589,7 +592,10 @@ impl ExternalServices {
             return ConsultOutcome::NoAnswer(NoAnswerReason::Unregistered);
         };
         let answered = match backend {
-            Backend::Url(endpoint) => self.post_consult(endpoint, consult, seen).await,
+            Backend::Url(endpoint) => {
+                let principal = principal.filter(|_| endpoint.sends_principal(kind.into(), name));
+                self.post_consult(endpoint, consult, principal, seen).await
+            }
             Backend::Command(command) => self.run_command_consult(command, consult, seen).await,
             Backend::Stock(stock) => stock.answer(consult).ok_or(NoAnswerReason::Malformed),
             Backend::Readers(readers) => match &consult.body {
@@ -602,12 +608,12 @@ impl ExternalServices {
                 _ => Err(NoAnswerReason::Unregistered),
             },
             Backend::Module(module) => self.call_module(module, consult, seen).await,
-            Backend::Hitl => match (ruling, elicitation, &consult.body) {
-                (Some(ruling), _, ConsultBody::Authority { .. }) => {
+            Backend::Hitl => match (reviewer, &consult.body) {
+                (Some(AuthorityReview::Ruled(ruling)), ConsultBody::Authority { .. }) => {
                     tracing::debug!(name, ?ruling, "the harness's own reviewer answered this hitl consult");
                     Ok(AuthorityAnswer::to_wire(ruling))
                 }
-                (None, Some(elicitation), ConsultBody::Authority { declaration, artifact }) => {
+                (Some(AuthorityReview::Elicit(elicitation)), ConsultBody::Authority { declaration, artifact }) => {
                     return elicitation.ask(name, declaration, artifact).await;
                 }
                 // No live request to ask through — a `hitl` authority reachable from
@@ -661,9 +667,10 @@ impl ExternalServices {
         &self,
         endpoint: &Endpoint,
         consult: &Consult,
+        principal: Option<&ReaderId>,
         mut seen: Option<&mut Transcript>,
     ) -> Result<serde_json::Value, NoAnswerReason> {
-        let body = self.post(endpoint, consult, seen.as_deref_mut()).await?;
+        let body = self.post(endpoint, consult, principal, seen.as_deref_mut()).await?;
         let answer = read_answer(&body);
         if let Some(seen) = seen {
             seen.raw_response = Some(body);
@@ -781,7 +788,7 @@ impl ExternalServices {
     pub(crate) async fn deliver(&self, recorder: &str, delivery: &serde_json::Value) -> Result<(), NoAnswerReason> {
         let answer = match self.recorders.get(recorder) {
             None => return Err(NoAnswerReason::Unregistered),
-            Some(Transport::Url(endpoint)) => read_answer(&self.post(endpoint, delivery, None).await?),
+            Some(Transport::Url(endpoint)) => read_answer(&self.post(endpoint, delivery, None, None).await?),
             Some(Transport::Command(command)) => {
                 let input = serde_json::to_vec(delivery).map_err(|_| NoAnswerReason::Malformed)?;
                 let deadline = tokio::time::Instant::now() + self.timeout;
@@ -803,6 +810,7 @@ impl ExternalServices {
         &self,
         endpoint: &Endpoint,
         consult: &(impl serde::Serialize + ?Sized),
+        principal: Option<&ReaderId>,
         mut seen: Option<&mut Transcript>,
     ) -> Result<Vec<u8>, NoAnswerReason> {
         let http = match endpoint.host() {
@@ -815,6 +823,17 @@ impl ExternalServices {
             // A deferred configuration never serves; a request without its key is not sent.
             Some(EndpointToken::Deferred) => return Err(NoAnswerReason::Unregistered),
             None => {}
+        }
+        if let Some(principal) = principal {
+            // Send exactly the pinned spelling. Escaping a non-ASCII address could name
+            // a different reader, and omitting the header would lose the caller.
+            let address = principal.as_str();
+            if !address.bytes().all(|byte| byte.is_ascii_graphic()) {
+                return Err(NoAnswerReason::Malformed);
+            }
+            let mut value = reqwest::header::HeaderValue::from_str(address).map_err(|_| NoAnswerReason::Malformed)?;
+            value.set_sensitive(true);
+            builder = builder.header("x-appa-principal", value);
         }
         let mut response = builder.send().await.map_err(classify_transport)?;
         let status = response.status();

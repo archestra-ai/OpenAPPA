@@ -155,9 +155,9 @@ class MemberLookupTests(unittest.TestCase):
 
 
 class EnvelopeTests(unittest.TestCase):
-    def run_script(self, request, env):
+    def run_script(self, request, env, script=SCRIPT):
         return subprocess.run(
-            [sys.executable, str(SCRIPT)],
+            [sys.executable, str(script)],
             input=json.dumps(request),
             capture_output=True,
             text=True,
@@ -189,6 +189,19 @@ class EnvelopeTests(unittest.TestCase):
         result = self.run_script(self.envelope(), {"PATH": "/usr/bin:/bin"})
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN", result.stderr)
+
+    def test_directory_never_becomes_the_viewer_or_falls_back_to_a_personal_token(self):
+        script = SCRIPT.with_name("audience-source-multi-user.py")
+        env = {"APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN": "personal-fixture"}
+        request = self.envelope(declaration={"templates": ["full-members", "group/<group-address>"]})
+        result = self.run_script(request, env, script)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("no viewer", result.stderr)
+        request["artifact"] = {"selector": "full-members"}
+        result = self.run_script(request, env, script)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY", result.stderr)
+        self.assertEqual(self.run_script(self.envelope(), env, script).returncode, 2)
 
     def test_a_foreign_declaration_is_refused_before_the_token_is_read(self):
         declared = self.envelope()["declaration"]["templates"]

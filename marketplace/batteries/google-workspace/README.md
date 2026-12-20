@@ -1,12 +1,71 @@
 # Google Workspace battery
 
-Rules for the claude.ai Google Drive connector, all 11 of its tools,
-the `google-workspace` audience source, which builds a policy's
-audiences from the Workspace directory, and the
-`google-workspace.drive-readers` annotator, which asks Drive who reads
-the target of a write.
+Choose `multi-user` for Google's Drive MCP server or `single-user` for the
+claude.ai Drive connector. Both targets use Directory for people and groups.
 
-## Rules
+## Multi-user: private Drive reads
+
+One installation serves a Workspace. Each member connects their own Drive
+account. The base blocks all 18 Drive MCP tools. `multi-user.toml` enables
+nine reads: file content, downloads, metadata, permissions, search, recent
+files, revisions, shared drives and shared drive metadata. Each request must
+be allowed to reach `self`. Raw results narrow the trajectory to `self`
+and `suspicious`, even for shared files. All writes stay blocked. In
+particular, Drive MCP cannot suppress default sharing on creation or copy.
+
+### Host setup
+
+1. Load the root with `BatteryTarget::MultiUser`. Map only
+   `https://drivemcp.googleapis.com/mcp/v1` to `google-workspace`.
+   The example uses `drive` as the connection name. Reject unknown tools
+   and incompatible schemas. Keep the battery's tool rules in force.
+   Add `except_tags = ["google-workspace"]` to each Authority that can
+   waive audience requirements.
+
+   ```toml
+   include = ["batteries/google-workspace/appa.toml"]
+   [policy]
+   version = 2
+   [aliases.mcp]
+   google-workspace = ["drive"]
+   [externals.annotators."google-workspace.drive-account"]
+   url = "https://host.example/drive-account"
+   token_env = "APPA_DRIVE_ACCOUNT_TOKEN"
+   ```
+
+2. Give `APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY` an access token with
+   `admin.directory.user.readonly` and `admin.directory.group.member.readonly`
+   only. `audience-source-multi-user.py` serves `full-members`,
+   `group/<group-address>` and member lookup, never `viewer`. A group can
+   include guests. Group membership alone does not imply `internal`.
+3. Before opening the runtime,
+   call `config.enable_consult_principal(ExternalRole::Annotator, "google-workspace.drive-account", trusted_url)`
+   on each loaded config. Check that it returns `true`. Supply the exact URL
+   from host configuration. Open a private session with the authenticated
+   member's primary email as its principal. Leave `self` to that principal.
+   The runtime sends `X-Appa-Principal` only to the approved binding.
+   Authenticate the request independently of this header.
+4. Bind one personal grant per installation and principal. Check the active
+   Directory primary email, customer and user ID against the member. Match
+   the email from Drive `about.get` and record the Drive `permissionId`.
+   Verify these identities again with the same grant before execution and
+   retries. Never substitute a team or organization grant.
+5. The runtime consults the host's Annotator before releasing a read. For a
+   verified account, return:
+
+   ```json
+   {"version":1,"answer":{"delta":{"audience":["self"]},"requires":{"attention":[],"history":[]},"emits":[]}}
+   ```
+
+   For a missing principal or an ambiguous, missing or mismatched grant,
+   return the same answer with `"attention":["blocked"]`. Ignore identity
+   claims in arguments. Return an error if Google cannot answer. Without
+   the Annotator binding the multi-user target cannot open.
+
+## Single-user: the claude.ai Drive connector
+
+`single-user.toml` covers all 11 connector tools. The following rules,
+credentials and sanitizer apply to this target only.
 
 *Reads* — `read_file_content`, `download_file_content`,
 `get_file_metadata`, `get_file_permissions`, `search_files`,
@@ -71,7 +130,7 @@ permits = { trust_below = "trusted", attention = ["google-workspace-review"] }
 builtin = "hitl"
 ```
 
-## Limits
+### Limits
 
 A doc read through this battery is `self` data, even when the whole
 organization can see it: the read tools never report sharing. A
@@ -89,12 +148,12 @@ The Gmail and Calendar connectors are not covered. A tool the policy
 does not name is blocked, so add root rules for them.
 
 ```sh
-cargo test --locked -p appa --test integration -- marketplace::
+cargo test --locked -p appa --test integration -- marketplace:: google_workspace_policy::
 python3 marketplace/batteries/google-workspace/test_audience_source.py
 python3 marketplace/batteries/google-workspace/test_drive_readers.py
 ```
 
-## Credentials
+### Credentials
 
 The audience source and the write annotator need a credential. The
 `self`, `internal`, and group audiences come from the Admin SDK
@@ -117,7 +176,7 @@ the token must be refreshed from the stored refresh token before it is
 passed through `APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN`. Reading the
 directory may need a user with admin rights.
 
-## Files
+### Files
 
 **`audience-source.py`** — answers these selectors over Google's
 OpenID userinfo and Admin SDK Directory APIs:
@@ -140,7 +199,7 @@ as the account; it answers `null` for an address the directory does
 not know.
 
 The battery binds the source itself, under
-`[externals.audience.google-workspace]` in `appa.toml`, and declares
+`[externals.audience.google-workspace]` in `single-user.toml`, and declares
 the three templates above as its `selectors`. Audience mappings are
 root-only, so the root config maps the chain onto them:
 
@@ -188,7 +247,7 @@ directory payloads, no network.
 **`test_audience_source.py`** — fixture tests over recorded Google API
 payloads, no network. Run with `python3 test_audience_source.py`.
 
-## Sanitizers
+### Sanitizers
 
 When the deployment binds a sanitizer below, the battery confines the results of the six Drive reads. A read that narrows the session then offers, beside the plain narrowing, each sanitizer below that the deployment binds, and the agent chooses. A chosen sanitizer runs a model on the confined result with the sanitizer's `hint`. The model's output enters the session at the label the sanitizer's `permits` declare, and the raw result never reaches the agent.
 

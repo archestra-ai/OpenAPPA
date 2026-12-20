@@ -31,6 +31,7 @@ mod embedded_peer;
 mod examples_load;
 mod file_tracker;
 mod file_tracker_safebash;
+mod google_workspace_policy;
 mod grain_policy;
 mod guide_parity;
 mod guide_skill;
