@@ -36,16 +36,16 @@ jobs:
   create-releases:
     name: Create releases for merged release PRs
     if: ${{ !inputs.publish_existing_release && !inputs.publish_registry_only && !inputs.publisher_smoke_version }}
-    permissions: {} # The shared workflow writes with the archestra-releaser App token only.
-    uses: archestra-ai/.github/.github/workflows/release-please.yml@4bdcab608c379908ba10ad970a9b4c4ad73be342 # v1.50.0
+    permissions:
+      id-token: write # The shared workflow mints the release App token through workload federation.
+    uses: archestra-ai/.github/.github/workflows/release-please.yml@e4b8b7cb0f96d4bc4b66bf76f0ce2d770402ce9b # v2.0.0
     with:
+      client-id: ${{ vars.ARCHESTRA_OPENAPPA_RELEASER_GITHUB_APP_CLIENT_ID }}
       skip-github-pull-request: true
-      # The archestra-releaser App's key lives only in this environment, which
-      # only main can deploy to.
+      # Archestra OpenAPPA Releaser has no private key: its workload federation
+      # policy trusts this file on main. The environment keeps every other
+      # branch out.
       environment: releaser
-    secrets:
-      APP_ID: ${{ secrets.APP_ID }}
-      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
 
   release-please:
     name: Create or resolve release
@@ -146,16 +146,16 @@ jobs:
     name: Create or update next release PR
     if: ${{ !inputs.publish_existing_release && !inputs.publish_registry_only && !inputs.publisher_smoke_version }}
     needs: release-please
-    permissions: {} # The shared workflow writes with the archestra-releaser App token only.
-    uses: archestra-ai/.github/.github/workflows/release-please.yml@4bdcab608c379908ba10ad970a9b4c4ad73be342 # v1.50.0
+    permissions:
+      id-token: write # The shared workflow mints the release App token through workload federation.
+    uses: archestra-ai/.github/.github/workflows/release-please.yml@e4b8b7cb0f96d4bc4b66bf76f0ce2d770402ce9b # v2.0.0
     with:
+      client-id: ${{ vars.ARCHESTRA_OPENAPPA_RELEASER_GITHUB_APP_CLIENT_ID }}
       skip-github-release: true
-      # The archestra-releaser App's key lives only in this environment, which
-      # only main can deploy to.
+      # Archestra OpenAPPA Releaser has no private key: its workload federation
+      # policy trusts this file on main. The environment keeps every other
+      # branch out.
       environment: releaser
-    secrets:
-      APP_ID: ${{ secrets.APP_ID }}
-      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
 
   sync-release-pr:
     name: Synchronize release PR versions
@@ -163,19 +163,19 @@ jobs:
     needs: release-pr
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # Holds the archestra-releaser App's key; main only.
+    # main only: Archestra OpenAPPA Releaser's federation policies trust no other branch.
     environment:
       name: releaser
-      deployment: false # A secrets and branch gate; nothing is deployed.
+      deployment: false # A branch gate; nothing is deployed.
     permissions:
       contents: read # Required to check out the release PR; the App handles writes.
+      id-token: write # Mints the release App token through workload federation.
     steps:
       - name: Generate release PR push token
         id: release-pr-token
-        uses: archestra-ai/.github/actions/github-app-token@v1.50.0
+        uses: archestra-ai/.github/actions/github-app-token@v1.54.0
         with:
-          app-id: ${{ secrets.APP_ID }}
-          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          client-id: ${{ vars.ARCHESTRA_OPENAPPA_RELEASER_GITHUB_APP_CLIENT_ID }}
           owner: archestra-ai
           repositories: OpenAPPA
           permission-contents: write
@@ -546,9 +546,10 @@ jobs:
       id-token: write # sign the image contents attestations (release-publish.yml)
       attestations: write # store them
       packages: read # pull the staged images to scan them
-    uses: archestra-ai/.github/.github/workflows/release-publish.yml@e8b60bbd2019f5c249e3abd668d5a3937e54a4d8 # v1.47.2
+    uses: archestra-ai/.github/.github/workflows/release-publish.yml@e4b8b7cb0f96d4bc4b66bf76f0ce2d770402ce9b # v2.0.0
     with:
-      # Holds the archestra-releaser App's key; main only.
+      client-id: ${{ vars.ARCHESTRA_OPENAPPA_RELEASER_GITHUB_APP_CLIENT_ID }}
+      # main only: Archestra OpenAPPA Releaser's federation policies trust no other branch.
       environment: releaser
       project: openappa
       version: ${{ needs.release-please.outputs.version }}
@@ -576,8 +577,6 @@ jobs:
         integrations/kagent/demo/Dockerfile
         integrations/kagent/demo/mocks/Dockerfile
     secrets:
-      APP_ID: ${{ secrets.APP_ID }}
-      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
       DHI_TOKEN: ${{ secrets.DOCKERHUB_DHI_TOKEN }}
 
   prepare-release:
@@ -816,15 +815,13 @@ jobs:
       id-token: write # sign the image contents attestations (release-publish.yml)
       attestations: write # store them
       packages: read # pull the staged images to scan them
-    uses: archestra-ai/.github/.github/workflows/release-publish.yml@e8b60bbd2019f5c249e3abd668d5a3937e54a4d8 # v1.47.2
+    uses: archestra-ai/.github/.github/workflows/release-publish.yml@e4b8b7cb0f96d4bc4b66bf76f0ce2d770402ce9b # v2.0.0
     with:
-      # Holds the archestra-releaser App's key; main only.
+      client-id: ${{ vars.ARCHESTRA_OPENAPPA_RELEASER_GITHUB_APP_CLIENT_ID }}
+      # main only: Archestra OpenAPPA Releaser's federation policies trust no other branch.
       environment: releaser
       project: openappa
       version: 0.0.0-smoke.${{ github.run_id }}
       images: ${{ needs.publisher-smoke.outputs.images }}
       chart-artifact: release-charts
       smoke: true
-    secrets:
-      APP_ID: ${{ secrets.APP_ID }}
-      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}

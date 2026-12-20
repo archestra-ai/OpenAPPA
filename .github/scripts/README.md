@@ -3,9 +3,11 @@
 ## Release Please PR authentication
 
 `Release OpenAPPA` creates and updates release PRs, and creates release tags, as
-`archestra-releaser[bot]`, the organization-owned **archestra-releaser** App.
-Its installation includes `archestra-ai/OpenAPPA`. It is the only bypass actor
-on the `v*` tag ruleset.
+`archestra-openappa-releaser[bot]`, the organization-owned **Archestra OpenAPPA
+Releaser** App. It is installed on `archestra-ai/OpenAPPA` and
+`archestra-ai/release-publisher` only, and it is the only App allowed to create
+`v*` tags (the `release-tags` ruleset in `archestra-ai/infra`
+`github/org/rulesets.tf`).
 
 Release Please runs through the organization's shared workflow,
 `archestra-ai/.github/.github/workflows/release-please.yml`, which always
@@ -20,23 +22,16 @@ approval required for PR events generated with `GITHUB_TOKEN`. Checkout does not
 persist credentials, and every token is revoked when its job completes. Asset
 publication keeps its separate credentials.
 
-The App's credentials are secrets of the **`releaser` environment**. Only `main`
-can deploy to it, and admins cannot bypass that rule. Pull request workflows
-therefore cannot read the key. The environment is defined in
-`archestra-ai/infra` (`github/org/environments.tf`).
+The App has **no private key**. Jobs mint its tokens through workload
+federation: the job requests `id-token: write`, and the App's federation
+policies trust only `.github/workflows/release.yml` (push, dispatch) and
+`.github/workflows/release-finalize.yml` (schedule, dispatch) on `main`. A pull
+request run never matches them. The client ID is the repository variable
+`ARCHESTRA_OPENAPPA_RELEASER_GITHUB_APP_CLIENT_ID`. The **`releaser`
+environment** (only `main` can deploy to it; defined in `archestra-ai/infra`
+`github/org/environments.tf`) stays as a branch gate.
 
-| Secret | Value |
-| --- | --- |
-| `APP_ID` | `5655681` |
-| `APP_PRIVATE_KEY` | The complete PEM key for archestra-releaser |
-
-App settings: `https://github.com/organizations/archestra-ai/settings/apps/archestra-releaser`.
-
-An App private key can mint tokens for every repository in its installation;
-the workflow's token restriction does not restrict the key itself. An
-organization owner enters it directly with `gh secret set APP_PRIVATE_KEY --env
-releaser -R archestra-ai/OpenAPPA`. Do not paste private keys into chat, files,
-logs, or PRs.
+App settings: `https://github.com/organizations/archestra-ai/settings/apps/archestra-openappa-releaser`.
 
 ## Runtime update automation
 

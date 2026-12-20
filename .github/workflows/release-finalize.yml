@@ -38,9 +38,11 @@ jobs:
       contents: write # Read draft releases, upload the release files and publish the release.
       actions: write # Read the release run; the sweep dispatches this workflow.
       attestations: read # Verify the published digests' attestations.
-    uses: archestra-ai/.github/.github/workflows/release-finalize.yml@4bdcab608c379908ba10ad970a9b4c4ad73be342 # v1.50.0
+      id-token: write # The shared workflow mints the release App token through workload federation.
+    uses: archestra-ai/.github/.github/workflows/release-finalize.yml@e4b8b7cb0f96d4bc4b66bf76f0ce2d770402ce9b # v2.0.0
     with:
-      # Holds the archestra-releaser App's key; main only.
+      client-id: ${{ vars.ARCHESTRA_OPENAPPA_RELEASER_GITHUB_APP_CLIENT_ID }}
+      # main only: Archestra OpenAPPA Releaser's federation policies trust no other branch.
       environment: releaser
       project: openappa
       release-workflow: .github/workflows/release.yml
@@ -51,9 +53,6 @@ jobs:
         appa-runtime oci://ghcr.io/archestra-ai/charts
         appa-kagent-demo oci://ghcr.io/archestra-ai/charts
       release-artifacts: release-files
-    secrets:
-      APP_ID: ${{ secrets.APP_ID }}
-      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
 
   release-source:
     name: Resolve the release commit
