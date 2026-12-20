@@ -1,13 +1,13 @@
 schema = 1
 name = "google-workspace"
-description = "Rules for the claude.ai Google Drive connector, all 11 of its tools: viewer-only untrusted reads, writes checked against who reads their Drive target, reviewed sharing, plus the google-workspace audience source."
+description = "Google Drive and Workspace Directory. The single-user target covers the claude.ai connector. The multi-user target permits private reads through each member's own Google Drive MCP connection and blocks writes."
 
 [battery]
 policy = "appa.toml"
 hosts = ["claude-code"]
 namespaces = ["google-workspace", "claude_ai_Google_Drive"]
-helpers = ["audience-source.py", "drive-readers.py"]
-benefit = "APPA asks Google Workspace who you are, who the active users are, and who is in each group. With this, APPA checks a call to a named recipient against the real directory, and a Drive write against who reads the folder it lands in."
+helpers = ["audience-source.py", "audience-source-multi-user.py", "drive-readers.py"]
+benefit = "APPA keeps Drive results private to the caller and resolves active accounts and nested groups through Workspace Directory."
 setup = [
   "A Workspace admin creates a Google Cloud project and enables the Admin SDK API, once per organization.",
   "The admin sets the OAuth consent screen to Internal and creates an OAuth client of type Desktop app.",
@@ -21,6 +21,13 @@ setup = [
 [battery.readiness]
 required_executables = ["python3"]
 
-# A shared token cannot see what each person sees, so no multi-user target.
 [battery.targets.single-user]
-policy = "appa.toml"
+policy = "single-user.toml"
+
+[battery.targets.multi-user]
+policy = "multi-user.toml"
+setup = [
+  "Bind APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY to a Directory access token with admin.directory.user.readonly and admin.directory.group.member.readonly. Do not grant it Drive access.",
+  "Connect each member to https://drivemcp.googleapis.com/mcp/v1 with their own Google account. Bind google-workspace.drive-account to the host's account check for the session principal. See the battery README.",
+  "Exclude the google-workspace tag from authorities that can waive audience requirements. Use private sessions and reject unrecognized Drive tools.",
+]

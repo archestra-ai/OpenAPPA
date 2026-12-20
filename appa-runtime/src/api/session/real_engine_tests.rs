@@ -7508,6 +7508,101 @@ async fn a_plan_that_accepts_a_narrowing_is_left_to_the_agent() {
 }
 
 #[tokio::test]
+async fn the_consult_principal_follows_the_session_only_to_the_approved_binding() {
+    use crate::api::ExternalRole::{Annotator, Authority, ContextProvider};
+    use axum::{Json, Router, http::HeaderMap, routing::post};
+
+    let (sent, received) = std::sync::mpsc::channel();
+    let app = Router::new().route(
+        "/helper",
+        post(move |headers: HeaderMap, Json(body): Json<serde_json::Value>| {
+            let answer = match body["kind"].as_str() {
+                Some("context") => r#"{"version":1,"answer":null}"#,
+                Some("annotation") => PERMISSIVE_ANSWER,
+                _ => panic!("unexpected consult: {body}"),
+            };
+            sent.send((headers, body)).unwrap();
+            async move { answer }
+        }),
+    );
+    let url = format!("http://{}/helper", crate::test_support::serve(app).await);
+    // One context provider shares both the Annotator's name and URL. The other changes the query.
+    let binding = format!(
+        "url = \"{url}\"\n\
+         [externals.context.gatekeeper]\nurl = \"{url}\"\n\
+         [externals.context.other]\nurl = \"{url}?other\""
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = annotated(dir.path(), &binding);
+    assert!(!config.enable_consult_principal(Authority, "gatekeeper", &url));
+    assert!(!config.enable_consult_principal(Annotator, "other", &url));
+    assert!(!config.enable_consult_principal(ContextProvider, "other", &url));
+    assert!(config.enable_consult_principal(Annotator, "gatekeeper", &url));
+    let runtime = Runtime::open_in_memory(config, None, crate::api::Remedies::Live).unwrap();
+    let transcriber = Arc::new(Collected::default());
+    let alice = runtime
+        .transcribing(transcriber.clone())
+        .create_session(root(), Some(ReaderId::new("alice@CORP.example")))
+        .unwrap();
+    let bob = runtime
+        .create_session(root_fork_id("second"), Some(ReaderId::new("Bob+tag@corp.example")))
+        .unwrap();
+    let anonymous = runtime.create_session(root_fork_id("third"), None).unwrap();
+    let call = |id| fetch(serde_json::json!({"id": id}));
+    assert_eq!(
+        tokio::join!(runs(&alice, call(1)), runs(&bob, call(2)), runs(&anonymous, call(3))),
+        (true, true, true)
+    );
+
+    let requests: Vec<_> = received.try_iter().collect();
+    assert_eq!(requests.len(), 9);
+    let mut annotations = Vec::new();
+    for (headers, body) in &requests {
+        assert!(!body.to_string().contains("@corp.example"));
+        let principal = headers.get("x-appa-principal").map(|v| v.to_str().unwrap());
+        if body["kind"] == "annotation" {
+            let id = body["artifact"]["args"]["arguments"]["id"].as_u64().unwrap();
+            annotations.push((id, principal));
+        } else {
+            assert_eq!(principal, None, "neither context provider is trusted");
+        }
+    }
+    annotations.sort_unstable();
+    assert_eq!(
+        annotations,
+        [
+            (1, Some("alice@corp.example")),
+            (2, Some("Bob+tag@corp.example")),
+            (3, None)
+        ]
+    );
+    let records = transcriber.taken();
+    assert_eq!(records.len(), 3);
+    assert!(!serde_json::to_string(&records).unwrap().contains("@corp.example"));
+}
+
+#[tokio::test]
+async fn an_unrepresentable_consult_principal_never_sends_the_request() {
+    let (url, seen) = counting_stub(serde_json::json!({})).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = annotated(dir.path(), &format!("url = \"{url}\""));
+    assert!(config.enable_consult_principal(crate::api::ExternalRole::Annotator, "gatekeeper", &url));
+    let runtime = Runtime::open_in_memory(config, None, crate::api::Remedies::Live).unwrap();
+    let session = runtime
+        .create_session(root(), Some(ReaderId::new("josé@corp.example")))
+        .unwrap();
+    let error = session.on_tool_call(bare("fetch"), false).await.unwrap_err();
+    assert_eq!(
+        error.missing_fact(),
+        Some(crate::events::Unobtained::Annotator {
+            name: "gatekeeper".to_string(),
+            class: crate::api::NoAnswerClass::Malformed,
+        })
+    );
+    assert_eq!(seen.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn a_recorded_annotation_carries_its_wire_exchange_and_join_keys() {
     use axum::routing::post;
     let app = axum::Router::new().route(

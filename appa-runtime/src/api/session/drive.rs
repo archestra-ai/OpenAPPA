@@ -884,6 +884,12 @@ impl Session {
                 None => crate::engine::policy_file_key(opened.policy_file()),
             },
         );
+        // The family's opening pins one principal for every trajectory and consult round.
+        let pinned = match opened.facts().first() {
+            Some(appa_engine::fact::Fact::TrajectoryOpened(opening)) => opening.principal.clone(),
+            _ => None,
+        };
+        let principal = pinned.as_ref();
         let mut prefix = Some(opened);
 
         // External answers carry the exact call or group they answered for, and the
@@ -906,9 +912,8 @@ impl Session {
                     let mut consults = Vec::with_capacity(requests.len());
                     for (id, request) in requests {
                         consults.push(async move {
-                            let answer = self
-                                .consult(request, None, ruling, Occasion::Report { call_id: Some(&id) })
-                                .await;
+                            let occasion = Occasion::Report { call_id: Some(&id) };
+                            let answer = self.consult(request, principal, None, ruling, occasion).await;
                             ExternalEvidence::ForProposal {
                                 id,
                                 answer: Box::new(answer),
@@ -929,14 +934,14 @@ impl Session {
                         // Embedded hosts supply the ruling outside an MCP elicitation context.
                         let consults = requests
                             .into_iter()
-                            .map(|request| self.consult(request, None, ruling, occasion));
+                            .map(|request| self.consult(request, principal, None, ruling, occasion));
                         for answered in crate::external::settle_batch(consults).await {
                             evidence.push(answered);
                         }
                     }
                     Some(_) => {
                         for request in requests {
-                            let answered = self.consult(request, elicitation, ruling, occasion).await;
+                            let answered = self.consult(request, principal, elicitation, ruling, occasion).await;
                             evidence.push(answered);
                         }
                     }
