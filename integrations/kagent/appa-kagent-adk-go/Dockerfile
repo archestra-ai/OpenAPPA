@@ -5,7 +5,7 @@
 # name from the python one — the last path segment becomes
 # `golang-adk` — so tag that alias beside appa-kagent-adk.
 # Each FROM and COPY --from pins its base image by digest. The tag beside the digest names the version.
-FROM golang:1.26-bookworm@sha256:dc40a13b61304647ed7e5d581d246b86413dfc29d63c6d018310feb93cd98fc0 AS build
+FROM golang:1.26-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
