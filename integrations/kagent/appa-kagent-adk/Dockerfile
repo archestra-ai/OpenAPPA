@@ -58,7 +58,9 @@ ARG TARGETARCH
 # libssl3 and zlib to exact versions, which apk upgrade keeps, so apk add
 # raises those pins. ca-certificates, npm-12, git and the iconv data git
 # needs are held to releases past the 7-day release cooldown. uv and uvx
-# move to 0.11.26 on the same line.
+# move to 0.11.26 on the same line. The base's sandbox runtime pins
+# brace-expansion 5.0.6; it moves to 5.0.11 on the same major line, with the
+# same balanced-match dependency, checked against the registry's digest.
 USER root
 COPY --from=cpython --chown=python:pythongroup /out/ /python/
 COPY --from=ghcr.io/astral-sh/uv:0.11.26@sha256:3d868e555f8f1dbc324afa005066cd11e1053fc4743b9808ca8025283e65efa5 /uv /uvx /usr/local/bin/
@@ -67,8 +69,18 @@ RUN apk del --no-cache openssl \
       libexpat1 node-gyp \
  && apk add --no-cache 'ca-certificates~20261020' 'ca-certificates-bundle~20261020' \
       'zlib>=1.3.2.1_rc20260601-r0' 'busybox>=1.38.0-r1' 'libcrypto3>=3.6.3-r5' \
-      'libssl3>=3.6.3-r5' 'npm-12=12.2.3-r0' 'git=2.56.1-r4' \
+      'libssl3>=3.6.3-r5' 'npm-12=12.2.3-r5' 'git=2.56.1-r4' \
       'glibc-2.43-iconv-common=2.43-r39' \
+ && curl -fsSL -o /tmp/brace-expansion.tgz \
+      https://registry.npmjs.org/brace-expansion/-/brace-expansion-5.0.11.tgz \
+ && echo '6b08a08e18ba70b4e1f746ddc3af9027d0ad9899b26211088bbd2209b73c468ce7d38170f457902018effc4db61451ae086c756cb27251f07ae31feccd449752  /tmp/brace-expansion.tgz' | sha512sum -c - \
+ && cd /opt/sandbox-runtime/node_modules/brace-expansion \
+ && rm -rf dist LICENSE README.md package.json \
+ && tar -xzf /tmp/brace-expansion.tgz --strip-components=1 --no-same-owner \
+ && rm /tmp/brace-expansion.tgz \
+ && node -e 'const fs = require("fs"), f = "/opt/sandbox-runtime/package-lock.json", l = JSON.parse(fs.readFileSync(f)), e = l.packages["node_modules/brace-expansion"]; Object.assign(e, { version: "5.0.11", resolved: "https://registry.npmjs.org/brace-expansion/-/brace-expansion-5.0.11.tgz", integrity: "sha512-awigjhi6cLTh90bdw6+QJ9CtmJmyYhEIi70iCbc8Rozn04Fw9FeQIBjv/E22FFGuCGx1bLJyUfB64x/szUSXUg==" }); fs.writeFileSync(f, JSON.stringify(l, null, 2) + "\n")' \
+ && node -e 'const expand = require("/opt/sandbox-runtime/node_modules/brace-expansion"); const r = (expand.expand || expand)("a{b,c}"); if (r.join() !== "ab,ac") process.exit(1)' \
+ && cd / \
  && case "${TARGETARCH}" in amd64) arch=x86_64 ;; arm64) arch=aarch64 ;; *) exit 1 ;; esac \
  && ln -sfn "/python/cpython-3.13.18-linux-${arch}-gnu" "/python/cpython-3.13-linux-${arch}-gnu" \
  && rm -rf "/python/cpython-3.13.13-linux-${arch}-gnu" \

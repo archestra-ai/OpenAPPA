@@ -1,6 +1,6 @@
 # The demo tools MCP server: one file over streamable HTTP, canned data.
 # Each FROM and COPY --from pins its base image by digest. The tag beside the digest names the version.
-FROM dhi.io/python:3.13.18-debian13-dev@sha256:02e72cc2c83c22c06fcb4cbe23c54edb339e248bee4774ac640fabac635529a6
+FROM dhi.io/python:3.13.18-debian13-dev@sha256:18f6171c15cd8c20ee977114a210b65d699485d62f5b63961a96b8f8f44bd647
 RUN python -m venv /opt/appa-venv \
     && /opt/appa-venv/bin/pip install --no-cache-dir "mcp>=1.25,<2"
 ENV PATH=/opt/appa-venv/bin:$PATH
