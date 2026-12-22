@@ -12,6 +12,7 @@ use serde_json::json;
 use crate::common::{actor, propose, ran, raw, repo_root, root, serve, unsanitized_offer_of};
 
 const CHECK: &str = "google-workspace.drive-account";
+const READERS: &str = "google-workspace.drive-readers";
 const ALICE: &str = "alice@corp.example";
 const ROOT: &str = r#"
 include = ["google-workspace/appa.toml"]
@@ -45,11 +46,13 @@ fn the_host_must_bind_the_account_check_only_on_the_shared_target() {
         Runtime::open(config, dir.path().join("runtime.db"), None)
     };
     open(BatteryTarget::SingleUser).unwrap();
-    assert!(matches!(open(BatteryTarget::MultiUser), Err(OpenError::UnboundExternal { name, .. }) if name == CHECK));
+    assert!(
+        matches!(open(BatteryTarget::MultiUser), Err(OpenError::UnboundExternal { name, .. }) if name == CHECK || name == READERS)
+    );
 }
 
 #[tokio::test]
-async fn drive_reads_stay_private_and_no_drive_write_can_be_approved() {
+async fn drive_reads_stay_private_and_writes_reach_only_readers_the_session_allows() {
     let url = serve(Router::new().route(
         "/",
         post(
@@ -58,9 +61,24 @@ async fn drive_reads_stay_private_and_no_drive_write_can_be_approved() {
                 let args = &request["artifact"]["args"];
                 assert!(args["name"].as_str().unwrap().starts_with("mcp/drive_prod/"), "{args}");
                 assert!(args["arguments"].is_object());
-                Json(json!({ "version": 1, "answer": {
-                    "delta": {"audience": ["self"]}, "requires": {"history": [], "attention": []}, "emits": []
-                }}))
+                if request["name"] == CHECK {
+                    return Json(json!({ "version": 1, "answer": {
+                        "delta": {"audience": ["self"]}, "requires": {"history": [], "attention": []}, "emits": []
+                    }}));
+                }
+                assert_eq!(request["name"], READERS);
+                // The host's rule: only a target the member alone reads takes untrusted data.
+                let target = args["arguments"]["parentId"].as_str().or(args["arguments"]["fileId"].as_str());
+                let requires = match target.unwrap_or("mine") {
+                    "mine" => json!({"audience": {"contains": ["self"]}, "history": [], "attention": []}),
+                    "team" => json!({"trust": "trusted", "audience": {"contains": ["internal"]}, "history": [], "attention": []}),
+                    _ => json!({"trust": "trusted", "audience": {"contains": "public"}, "history": [], "attention": []}),
+                };
+                let mut answer = json!({"delta": {}, "requires": requires, "emits": ["google-workspace.changed"]});
+                if args["name"].as_str().unwrap().ends_with("/copy_file") {
+                    answer["forwards"] = json!({"audience": ["self"]});
+                }
+                Json(json!({"version": 1, "answer": answer}))
             },
         ),
     ))
@@ -69,11 +87,12 @@ async fn drive_reads_stay_private_and_no_drive_write_can_be_approved() {
     let path = installed(&dir);
     std::fs::write(
         &path,
-        format!("{ROOT}\n[aliases.mcp]\ngoogle-workspace = [\"drive_prod\"]\n[externals.annotators.\"{CHECK}\"]\nurl = \"{url}\"\n"),
+        format!("{ROOT}\n[aliases.mcp]\ngoogle-workspace = [\"drive_prod\"]\n[externals.annotators.\"{CHECK}\"]\nurl = \"{url}\"\n[externals.annotators.\"{READERS}\"]\nurl = \"{url}\"\n"),
     )
     .unwrap();
     let mut config = Config::load_for_target(&path, &[], BatteryTarget::MultiUser).unwrap();
     assert!(config.enable_consult_principal(ExternalRole::Annotator, CHECK, &url));
+    assert!(config.enable_consult_principal(ExternalRole::Annotator, READERS, &url));
     let store = Arc::new(LogStore::open(Backend::Memory).unwrap());
     let runtime =
         Arc::new(Runtime::open_with_store_as(config, store, None, appa_adapter_claude_code::adapter()).unwrap());
@@ -92,22 +111,62 @@ async fn drive_reads_stay_private_and_no_drive_write_can_be_approved() {
         arguments: raw(args),
         cwd: None,
     };
+    let denied = |decision: &HookDecision, outcome: Outcome| matches!(decision, HookDecision::DenyCall { outcomes: Some(o), .. } if o.deciding() == outcome);
+    let writes = |target: &str| {
+        [
+            (
+                "create_file",
+                json!({"title": "T", "textContent": "text", "parentId": target}),
+            ),
+            ("update_file", json!({"fileId": target, "title": "T"})),
+            ("upload_file_revision", json!({"fileId": target, "textContent": "text"})),
+        ]
+    };
     for tool in [
-        "create_file",
-        "copy_file",
         "share_file",
-        "update_file",
         "trash_file",
-        "upload_file_revision",
         "add_comment_reply",
         "resolve_comment_thread",
         "request_access",
     ] {
-        let decision = propose(&runtime, call(tool, json!({"fileId": "F", "parentId": "P"}))).await;
-        assert!(
-            matches!(&decision, HookDecision::DenyCall { outcomes: Some(o), .. } if o.deciding() == Outcome::HardBlock),
-            "{tool}: {decision:?}"
-        );
+        let decision = propose(&runtime, call(tool, json!({"fileId": "mine"}))).await;
+        assert!(denied(&decision, Outcome::HardBlock), "{tool}: {decision:?}");
+    }
+    // An argument that can change who reads the file is not the readers check's to answer.
+    for (tool, args) in [
+        ("update_file", json!({"fileId": "mine", "writersCanShare": true})),
+        (
+            "update_file",
+            json!({"fileId": "mine", "inheritedPermissionsDisabled": false}),
+        ),
+        ("create_file", json!({"title": "T", "parent_id": "outside"})),
+        ("copy_file", json!({"title": "T"})),
+    ] {
+        let decision = propose(&runtime, call(tool, args)).await;
+        assert!(denied(&decision, Outcome::Integrity), "{tool}: {decision:?}");
+    }
+    // Before any read the session is trusted and public, so every target is open,
+    // but a copy still carries its source's private content.
+    for target in ["mine", "team", "outside"] {
+        for (tool, args) in writes(target) {
+            let write = call(tool, args);
+            assert_eq!(
+                propose(&runtime, write.clone()).await,
+                HookDecision::AllowCall { spawn: None },
+                "{tool} to {target}"
+            );
+            ran(&runtime, write).await;
+        }
+    }
+    let copy = |target: &str| call("copy_file", json!({"fileId": "mine", "parentId": target}));
+    assert_eq!(
+        propose(&runtime, copy("mine")).await,
+        HookDecision::AllowCall { spawn: None }
+    );
+    ran(&runtime, copy("mine")).await;
+    for target in ["team", "outside"] {
+        let decision = propose(&runtime, copy(target)).await;
+        assert!(denied(&decision, Outcome::HardBlock), "copy to {target}: {decision:?}");
     }
     let spoof = call("search_files", json!({"principal": ALICE}));
     let decision = propose(&runtime, spoof).await;
@@ -140,6 +199,25 @@ async fn drive_reads_stay_private_and_no_drive_write_can_be_approved() {
         );
         ran(&runtime, read).await;
     }
+    // What the session read may land only where the member alone reads.
+    for (tool, args) in writes("mine") {
+        let write = call(tool, args);
+        assert_eq!(
+            propose(&runtime, write.clone()).await,
+            HookDecision::AllowCall { spawn: None },
+            "{tool}"
+        );
+        ran(&runtime, write).await;
+    }
+    for target in ["team", "outside"] {
+        for (tool, args) in writes(target) {
+            let decision = propose(&runtime, call(tool, args)).await;
+            assert!(
+                denied(&decision, Outcome::HardBlock),
+                "{tool} to {target}: {decision:?}"
+            );
+        }
+    }
     let labels: Vec<_> = runtime
         .audit(&root())
         .unwrap()
@@ -149,5 +227,6 @@ async fn drive_reads_stay_private_and_no_drive_write_can_be_approved() {
             _ => None,
         })
         .collect();
-    assert_eq!(labels, vec![("suspicious".to_string(), "self".to_string()); 9]);
+    let reads = ("suspicious".to_string(), "self".to_string());
+    assert_eq!(labels.iter().filter(|label| **label == reads).count(), 9, "{labels:?}");
 }

@@ -3,15 +3,33 @@
 Choose `multi-user` for Google's Drive MCP server or `single-user` for the
 claude.ai Drive connector. Both targets use Directory for people and groups.
 
-## Multi-user: private Drive reads
+## Multi-user: private Drive reads, checked writes
 
 One installation serves a Workspace. Each member connects their own Drive
 account. The base blocks all 18 Drive MCP tools. `multi-user.toml` enables
 nine reads: file content, downloads, metadata, permissions, search, recent
 files, revisions, shared drives and shared drive metadata. Each request must
 be allowed to reach `self`. Raw results narrow the trajectory to `self`
-and `suspicious`, even for shared files. All writes stay blocked. In
-particular, Drive MCP cannot suppress default sharing on creation or copy.
+and `suspicious`, even for shared files.
+
+Four writes run after the host checks who can read their target:
+`create_file`, `copy_file`, `update_file` and `upload_file_revision`.
+
+| Who can read the target | Requirement |
+|---|---|
+| Only the member, as in their My Drive root | `self` |
+| Active Workspace users, the Workspace's own domain, or groups whose members all are | trusted `internal` data |
+| Anyone else, or readers the grant may not list | trusted `public` data |
+
+After a Drive read, the trajectory can therefore write only to a target the
+member alone reads. That target takes untrusted data, unlike in the
+single-user target: text in a file can still steer such a write, but the
+result reaches nobody else. A copy or a move also forwards the audience that
+already reads the source.
+
+Sharing, access requests, comment replies, resolving comments and trashing
+stay blocked. An argument that can change a file's readers, such as
+`writersCanShare`, refuses the call.
 
 ### Host setup
 
@@ -31,6 +49,9 @@ particular, Drive MCP cannot suppress default sharing on creation or copy.
    [externals.annotators."google-workspace.drive-account"]
    url = "https://host.example/drive-account"
    token_env = "APPA_DRIVE_ACCOUNT_TOKEN"
+   [externals.annotators."google-workspace.drive-readers"]
+   url = "https://host.example/drive-readers"
+   token_env = "APPA_DRIVE_ACCOUNT_TOKEN"
    ```
 
 2. Give `APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY` an access token with
@@ -40,7 +61,8 @@ particular, Drive MCP cannot suppress default sharing on creation or copy.
    include guests. Group membership alone does not imply `internal`.
 3. Before opening the runtime,
    call `config.enable_consult_principal(ExternalRole::Annotator, "google-workspace.drive-account", trusted_url)`
-   on each loaded config. Check that it returns `true`. Supply the exact URL
+   on each loaded config, and once more for `google-workspace.drive-readers`.
+   Check that each returns `true`. Supply the exact URL
    from host configuration. Open a private session with the authenticated
    member's primary email as its principal. Leave `self` to that principal.
    The runtime sends `X-Appa-Principal` only to the approved binding.
@@ -60,7 +82,26 @@ particular, Drive MCP cannot suppress default sharing on creation or copy.
    For a missing principal or an ambiguous, missing or mismatched grant,
    return the same answer with `"attention":["blocked"]`. Ignore identity
    claims in arguments. Return an error if Google cannot answer. Without
-   the Annotator binding the multi-user target cannot open.
+   both Annotator bindings the multi-user target cannot open.
+6. Before a write, answer `google-workspace.drive-readers` from the target's
+   Drive permissions, listed with the same grant, as `drive-readers.py` does
+   for one user. The target is the folder a file is created or copied into,
+   the file being changed, or both for a move. For a target only the member
+   reads, return:
+
+   ```json
+   {"version":1,"answer":{"delta":{},"requires":{"audience":{"contains":["self"]},"attention":[],"history":[]},"emits":["google-workspace.changed"]}}
+   ```
+
+   For any other target, add `"trust":"trusted"` and require `["internal"]`
+   or `"public"`. For a copy or a move, add `forwards` with the audience
+   that reads the source. Block the same grants as in step 5.
+7. List the target's readers again right before the write runs, and refuse it
+   if they grew.
+   Drive MCP cannot turn off a Workspace's default sharing for new files.
+   Run `create_file` and `copy_file` through the Drive API with
+   `ignoreDefaultVisibility=true`. Return only the file's ID and link
+   from a write: the answer's empty `delta` labels nothing else.
 
 ## Single-user: the claude.ai Drive connector
 

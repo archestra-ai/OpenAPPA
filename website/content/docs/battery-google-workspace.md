@@ -2,22 +2,32 @@
 title: Google Workspace battery
 category: Batteries
 order: 6.65
-description: Private reads from personal Drive accounts on a shared deployment, or 11 claude.ai Drive tools for a single user.
+description: Private reads and checked writes with personal Drive accounts on a shared deployment, or 11 claude.ai Drive tools for a single user.
 sidebar: false
 breadcrumb: Google Workspace
 ---
 
 Use `multi-user` for Google's official Drive MCP server or `single-user` for the claude.ai Drive connector. Both targets use Workspace Directory to resolve people and groups.
 
-## Multi-user: private reads from personal Drive accounts
+## Multi-user: private reads and checked writes
 
 One installation serves a Workspace. Each member connects their own Drive account. Each request must be allowed to reach `self`. Raw results narrow the trajectory to `self` and `suspicious`, even for shared files.
 
-The base policy blocks all 18 Drive MCP tools. The multi-user target enables nine reads: file content, downloads, metadata, permissions, search, recent files, revisions, shared drives and shared drive metadata. All writes stay blocked. Drive MCP cannot turn off default sharing when it creates or copies a file.
+The base policy blocks all 18 Drive MCP tools. The multi-user target enables nine reads: file content, downloads, metadata, permissions, search, recent files, revisions, shared drives and shared drive metadata.
+
+Four writes run after the host checks who can read their target: creating, copying and updating a file, and uploading a new revision.
+
+- A target only the member reads takes any data the member may see, including what the trajectory just read from Drive.
+- A target only Workspace users read needs trusted `internal` data.
+- Any other target needs trusted `public` data.
+
+For example, Claude reads a private salary sheet. It can save a summary to a private folder. It cannot save the summary to a folder the company reads.
+
+Text in a file can still steer a write to a private target, but nobody else can read the result. Sharing, access requests, comments and trashing stay blocked.
 
 The host pins the authenticated member's primary email as the session principal. Keep sessions private and leave `self` to the principal. The shared Directory connection can read users and group members. It never supplies a viewer. Groups can include guests.
 
-The host must bind the `google-workspace.drive-account` Annotator and run the tool with the same member's verified personal grant. A team or organization grant cannot substitute for it. See the [host setup and answer format](https://github.com/archestra-ai/OpenAPPA/tree/main/marketplace/batteries/google-workspace#host-setup).
+The host must bind the `google-workspace.drive-account` and `google-workspace.drive-readers` Annotators and run the tool with the same member's verified personal grant. A team or organization grant cannot substitute for it. See the [host setup and answer format](https://github.com/archestra-ai/OpenAPPA/tree/main/marketplace/batteries/google-workspace#host-setup).
 
 ## Single-user: the claude.ai Drive connector
 

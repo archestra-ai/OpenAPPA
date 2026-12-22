@@ -20,6 +20,18 @@ ranks = []
 audiences = ["self"]
 marks = ["blocked"]
 
+# Who can see what a write lands in. The host lists the target's Drive
+# permissions with the member's own grant and answers `self`, `internal` or
+# `public`. Only a target the member alone can see takes untrusted data:
+# nobody else can be reached through it. This is a separate Annotator so a
+# host that implements only the account check cannot release a write.
+[[policy.annotator]]
+name = "google-workspace.drive-readers"
+ranks = ["trusted"]
+audiences = ["self", "internal"]
+marks = ["blocked"]
+effects = ["google-workspace.changed"]
+
 [[policy.tool]]
 name = "mcp/google-workspace/read_file_content"
 parameters = { type = "object", properties = { fileId = { type = "string", minLength = 1 }, includeComments = { type = "boolean" } }, required = ["fileId"], additionalProperties = false }
@@ -90,4 +102,33 @@ parameters = { type = "object", properties = { sharedDriveId = { type = "string"
 annotator = "google-workspace.drive-account"
 requires = { audience = { contains = ["self"] } }
 delta = { trust = "suspicious" }
+tags = ["google-workspace"]
+
+# --- writes: only data the target's readers may see ---
+
+# An argument that can change who reads a file, such as `writersCanShare` or
+# `inheritedPermissionsDisabled`, is not declared here, so it refuses the call.
+
+[[policy.tool]]
+name = "mcp/google-workspace/create_file"
+parameters = { type = "object", properties = { title = { type = "string" }, contentMimeType = { type = "string" }, textContent = { type = "string" }, base64Content = { type = "string" }, parentId = { type = "string", minLength = 1 }, disableConversionToGoogleType = { type = "boolean" } }, required = ["title"], additionalProperties = false }
+annotator = "google-workspace.drive-readers"
+tags = ["google-workspace"]
+
+[[policy.tool]]
+name = "mcp/google-workspace/copy_file"
+parameters = { type = "object", properties = { fileId = { type = "string", minLength = 1 }, title = { type = "string" }, parentId = { type = "string", minLength = 1 } }, required = ["fileId"], additionalProperties = false }
+annotator = "google-workspace.drive-readers"
+tags = ["google-workspace"]
+
+[[policy.tool]]
+name = "mcp/google-workspace/update_file"
+parameters = { type = "object", properties = { fileId = { type = "string", minLength = 1 }, title = { type = "string", minLength = 1 }, description = { type = "string" }, parentId = { type = "string", minLength = 1 }, starred = { type = "boolean" }, etag = { type = "string" } }, required = ["fileId"], additionalProperties = false }
+annotator = "google-workspace.drive-readers"
+tags = ["google-workspace"]
+
+[[policy.tool]]
+name = "mcp/google-workspace/upload_file_revision"
+parameters = { type = "object", properties = { fileId = { type = "string", minLength = 1 }, contentMimeType = { type = "string" }, textContent = { type = "string" }, base64Content = { type = "string" }, etag = { type = "string" } }, required = ["fileId"], additionalProperties = false }
+annotator = "google-workspace.drive-readers"
 tags = ["google-workspace"]
