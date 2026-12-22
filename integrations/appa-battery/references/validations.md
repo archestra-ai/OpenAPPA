@@ -61,11 +61,42 @@ passes the second kind.
 
 ## In an Archestra repository
 
-Archestra runs the files in `traces/` of its policy repository, with the whole policy and not only the
-battery. Offer to copy the battery's validations there, as `traces/<battery>-<name>.appa`. Read the
-root `appa.toml` first. If a person there may approve calls that break a data rule (`trust_below` or
-`audience_missing` in `permits`), a call that the battery blocks can still be approved. In the copy,
-write `expect authority` for it, and not `expect deny`. A call with the mark `blocked` stays `deny`.
+Archestra runs only the files directly in `traces/` of its policy repository, and none in the
+battery's folder. So copy each file that is directly in `validations/` there, as
+`traces/<battery>-<name>.appa`, in the same change that adds the battery. Archestra refuses more than
+32 files in `traces/`: ask the user which to leave out.
+
+Archestra runs them with the whole policy, and not only the battery. Read the root `appa.toml` first.
+If a person there may approve calls that break a data rule (`trust_below` or `audience_missing` in
+`permits`), that person can still approve a call that the battery blocks. In the copy, write
+`expect authority` for it, and not `expect deny`, and say so in the comment. A call with the mark
+`blocked` stays `deny`.
+
+Archestra runs these files after the merge, and its check on the pull request does not. `appa` cannot
+load a root policy with parts that only Archestra has. So prove the copies first, in a temporary folder
+outside the repository. Put a copy of the battery there, and a root config with only the parts that the
+battery needs:
+
+```toml
+include = ["./batteries/taskboard/appa.toml"]
+
+[policy]
+version = 2
+
+# From the repository's root `appa.toml`: each `[[policy.authority]]` with its
+# `[externals.authorities]` entry, and any list that the battery's `lookup` names.
+```
+
+Archestra serves many people, so use that variant:
+
+```sh
+APPA_BATTERY_TARGET=multi-user appa replay --live-remedies=programs \
+  --config <temporary folder>/appa.toml traces/taskboard-*.appa
+```
+
+`got authority ..., want deny` means that a person can approve the call there. Change that line in the
+copy, and never in the battery's own validation. Each file stops at the first line that fails, so run
+the command again until all files pass.
 
 ## Lookups and models
 

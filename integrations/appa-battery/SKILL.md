@@ -27,8 +27,8 @@ You need files and a shell. You do not need Archestra, a running OpenAPPA, or a 
    ask them to revoke it.
 3. **When you do not know, choose the stricter rule and say so.** Write what you could not
    confirm in the README. Never present a guess as a fact.
-4. **Change nothing outside the battery folder without asking.** Do not commit, push, or open
-   a pull request until the user says so.
+4. **Change nothing outside the battery folder without asking.** Only the copies of its validations
+   in step 5 belong to it too. Do not commit, push, or open a pull request until the user says so.
 
 ## Talk to the user
 
@@ -186,6 +186,10 @@ curl -fsSL https://openappa.com/install.sh | sh
 If the user says no, continue without the check, and say clearly that nothing has checked the
 battery.
 
+In an Archestra guardrails repository, also copy the validations to `traces/`: Archestra runs no
+others. Some lines must change in the copy.
+[references/validations.md](references/validations.md) says which, and how to prove the copies.
+
 Then read your rules once more as someone who wants data out of the server. Is there a tool
 that sends what another tool reads? Does a validation prove that this is blocked? Fix the rule,
 and never the validation, unless the validation is wrong.
@@ -202,10 +206,12 @@ Tell the user, in a few lines:
 Then say how to turn it on, and offer to do it:
 
 - **Archestra, with its policy in a Git repository:** the folder goes into `batteries/` of that
-  repository, and the root `appa.toml` includes `"batteries/*/appa.toml"`. If the line is
-  missing, offer to add it. An administrator connects the key in Archestra after the merge. Scripts
-  run inside Archestra's network limits: if the service has a private address, such as `10.0.0.5`,
-  the administrator first allows that address in the default environment's network policy.
+  repository, its validations go into `traces/` as step 5 says, and the root `appa.toml` includes
+  `"batteries/*/appa.toml"`. If the line is missing, offer to add it. If a person there may approve
+  calls that break a data rule, say which blocked calls become approvals, to the user and in the
+  pull request. An administrator connects the key in Archestra after the merge. Scripts run inside
+  Archestra's network limits: if the service has a private address, such as `10.0.0.5`, the
+  administrator first allows that address in the default environment's network policy.
 - **OpenAPPA on its own:** add `"./batteries/<name>/appa.toml"` to `include` in the root config,
   and set the key in the environment of the runtime.
 
@@ -217,7 +223,8 @@ If the battery leaves an approval to a person, the root policy must say who appr
 Read the whole folder first, the README included. Then use the same steps for the part that
 changes. Keep the other rules, names, and comments as they are. Show what will be different:
 "Refunds up to 200 EUR will go through without a person. Today the limit is 100." Say it clearly
-when a change makes a rule looser. Add a validation for the change, and run the check.
+when a change makes a rule looser. Add a validation for the change, and run the check. If the
+battery's validations have copies in `traces/`, change those too.
 
 If the server has new tools, add a rule for each. Never change a battery that OpenAPPA ships:
 the change belongs in the root policy.
