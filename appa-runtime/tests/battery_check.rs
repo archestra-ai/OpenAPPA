@@ -248,3 +248,21 @@ fn a_battery_may_not_cover_the_server_of_one_beside_it() {
     assert_eq!(output.status.code(), Some(1), "{shown}");
     assert_eq!(shown.matches("both cover the namespace `shop`").count(), 2, "{shown}");
 }
+
+/// An approval or a cleaned result that reaches another server's calls is not this battery's to
+/// give, and nothing in the battery's own validations would show it.
+#[test]
+fn a_battery_is_warned_about_what_reaches_other_servers() {
+    let root = tempfile::tempdir().expect("a temp dir");
+    let dir = battery(root.path(), "shop", |dir| {
+        replace(
+            &dir.join("appa.toml"),
+            "attention = [\"shop.refund\"]\n\n[externals",
+            "attention = [\"shop.refund\", \"bank.transfer\"]\ntrust_below = \"trusted\"\n\n[externals",
+        );
+    });
+    let shown = stdout(&check(&[&dir]));
+    assert!(shown.contains("authority `shop.limit` has no tags"), "{shown}");
+    assert!(shown.contains("approves the mark `bank.transfer`"), "{shown}");
+    assert!(!shown.contains("the mark `shop.refund`"), "{shown}");
+}

@@ -1,0 +1,41 @@
+# Tickets battery for one person, asked with their own key.
+
+[policy]
+version = 2
+
+[externals.audience.tickets]
+command = ["python3", "readers.py"]
+token_env = ["APPA_PROVIDER_TICKETS_URL", "APPA_PROVIDER_TICKETS_TOKEN"]
+selectors = [
+  { template = "viewer", feeds = "self" },
+  { template = "full-members", feeds = "internal" },
+  { template = "project/<key>/readers" },
+  { template = "ticket/<id>/readers" },
+]
+
+# Who wrote in a ticket decides its trust, and no fixed rule can know that. This
+# script may answer with `suspicious` and this ticket's readers, and nothing else.
+[[policy.annotator]]
+name = "tickets.ticket-label"
+ranks = ["suspicious"]
+audiences = ["@tickets:ticket/$id/readers"]
+marks = []
+effects = []
+
+[externals.annotators."tickets.ticket-label"]
+command = ["python3", "label_ticket.py"]
+token_env = ["APPA_PROVIDER_TICKETS_URL", "APPA_PROVIDER_TICKETS_TOKEN"]
+
+[[policy.tool]]
+name = "mcp/tickets/get_ticket(id:*)"
+annotator = "tickets.ticket-label"
+
+[[policy.tool]]
+name = "mcp/tickets/list_project_tickets(project:*)"
+delta = { trust = "suspicious", audience = ["@tickets:project/$project/readers"] }
+
+[[policy.tool]]
+name = "mcp/tickets/add_comment(id:*)"
+requires = { trust = "trusted", audience = { contains = ["@tickets:ticket/$id/readers"] } }
+delta = {}
+effects = ["tickets.changed"]

@@ -1,0 +1,19 @@
+# Call judge battery. It covers no server and declares no tool. The root config
+# sends tools to its annotator, for example every tool that no rule names:
+#
+#   [[policy.tool]]
+#   name = "*"
+#   annotator = "call-judge.tool-call"
+
+[policy]
+version = 2
+
+[[policy.annotator]]
+name = "call-judge.tool-call"
+ranks = ["suspicious", "trusted"]
+audiences = ["internal"]
+marks = []
+effects = []
+
+[externals.annotators."call-judge.tool-call"]
+command = ["python3", "judge.py"]

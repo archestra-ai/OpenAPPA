@@ -1,0 +1,85 @@
+//! The `appa-battery` skill teaches with complete batteries. Each must pass the check the skill
+//! tells an agent to run, or the skill teaches what this version refuses.
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+use crate::common::repo_root;
+
+fn skill() -> PathBuf {
+    repo_root().join("integrations/appa-battery")
+}
+
+fn examples() -> Vec<PathBuf> {
+    let mut examples: Vec<PathBuf> = fs::read_dir(skill().join("examples"))
+        .expect("the examples are listed")
+        .map(|entry| entry.expect("an entry").path())
+        .filter(|path| path.is_dir())
+        .collect();
+    examples.sort();
+    examples
+}
+
+#[test]
+fn every_example_passes_the_check_without_a_warning() {
+    let output = Command::new(env!("CARGO_BIN_EXE_appa"))
+        .args(["battery", "check", "--json", "--validations"])
+        .args(examples())
+        .output()
+        .expect("the command runs");
+    let report = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{report}");
+    let report: serde_json::Value = serde_json::from_str(&report).expect("one JSON result");
+    for battery in report["batteries"].as_array().expect("a list of batteries") {
+        assert_eq!(battery["battery"]["warnings"], serde_json::json!([]), "{battery:#}");
+    }
+}
+
+/// `consult.py` is copied into each battery that runs a script. A fix in one copy belongs in all.
+#[test]
+fn every_example_ships_the_same_consult_module() {
+    let copies: Vec<(PathBuf, String)> = examples()
+        .into_iter()
+        .map(|example| example.join("consult.py"))
+        .filter(|path| path.is_file())
+        .map(|path| (path.clone(), fs::read_to_string(&path).expect("the module reads")))
+        .collect();
+    let (first, expected) = copies.first().expect("an example runs a script");
+    for (path, text) in &copies {
+        assert!(text == expected, "{} differs from {}", path.display(), first.display());
+    }
+}
+
+/// The skill names files for the agent to open; a renamed one is a dead end.
+#[test]
+fn every_file_the_skill_names_exists() {
+    let mut named = 0;
+    for document in [
+        "SKILL.md",
+        "references/rules.md",
+        "references/scripts.md",
+        "references/package.md",
+        "references/validations.md",
+    ] {
+        let text = fs::read_to_string(skill().join(document)).expect("the document reads");
+        for quoted in text
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .filter(|quoted| quoted.starts_with("examples/"))
+        {
+            named += 1;
+            assert!(skill().join(quoted).exists(), "{document} names {quoted}");
+        }
+        for link in text.split("](").skip(1).filter_map(|rest| rest.split(')').next()) {
+            let base = skill().join(document);
+            let target = base.parent().expect("a folder").join(link);
+            if !link.starts_with("http") {
+                named += 1;
+                assert!(target.exists(), "{document} links to {link}");
+            }
+        }
+    }
+    assert!(named > 10, "only {named} files are named");
+}

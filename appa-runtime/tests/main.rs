@@ -19,6 +19,8 @@ mod batteries;
 // Drives the `battery check` command, which `daemon` builds.
 #[cfg(feature = "daemon")]
 mod battery_check;
+#[cfg(feature = "daemon")]
+mod battery_skill;
 mod builtin_modules;
 mod claude_code_bash;
 mod claude_code_redaction;

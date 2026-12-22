@@ -1,0 +1,19 @@
+schema = 1
+name = "payments"
+description = "Rules for the Payments MCP server: refunds up to 100 EUR are approved by a script, and larger ones by a person."
+
+[battery]
+policy = "appa.toml"
+hosts = ["claude-code", "kagent", "opencode"]
+namespaces = ["payments"]
+helpers = ["consult.py", "refund_limit.py"]
+benefit = "Refunds up to 100 EUR run without a question. A larger refund, or one asked for by text from outside, needs a person."
+
+[battery.readiness]
+required_executables = ["python3"]
+
+[battery.targets.single-user]
+policy = "appa.toml"
+
+[battery.targets.multi-user]
+policy = "appa.toml"

@@ -1,0 +1,57 @@
+# CRM battery. The scripts read only the result or the call, so they need no
+# credential and one file serves both targets.
+#
+# Every sanitizer here carries the tag `crm`, and so does each tool it may clean.
+# Without a tag, OpenAPPA would offer it on every other server's tools too.
+
+[policy]
+version = 2
+
+[[policy.tool]]
+name = "mcp/crm/list_deals"
+tags = ["crm"]
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/crm/get_deal"
+tags = ["crm"]
+delta = { audience = ["internal"] }
+
+# Everyone with the link reads a published report.
+[[policy.tool]]
+name = "mcp/crm/publish_report"
+tags = ["crm-report"]
+requires = { trust = "trusted", audience = { contains = ["public"] } }
+delta = {}
+
+# --- What cleans a result before the agent reads it ---
+
+[[policy.sanitizer]]
+name = "crm.remove-customers"
+on = ["tool_output"]
+tags = ["crm"]
+
+[policy.sanitizer.permits]
+audience = { from = ["internal"], to = ["public"] }
+
+[externals.sanitizers."crm.remove-customers"]
+command = ["python3", "remove_customers.py"]
+
+# --- What cleans a call before it leaves ---
+
+# OpenAPPA's own rewrite of email addresses: no script and no model.
+[[policy.sanitizer]]
+name = "crm.remove-addresses"
+on = ["tool_input"]
+tags = ["crm-report"]
+
+[policy.sanitizer.permits]
+audience = { from = ["internal"], to = ["public"] }
+
+[externals.sanitizers."crm.remove-addresses"]
+builtin = "redact-email"
+
+# A result is held back until it is cleaned, or until the agent accepts that it
+# stays inside the organization.
+[policy.deployment]
+confined_results = ["mcp/crm/list_deals", "mcp/crm/get_deal"]

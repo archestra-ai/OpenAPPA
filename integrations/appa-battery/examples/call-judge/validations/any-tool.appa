@@ -1,0 +1,7 @@
+# The check sends every tool to the annotator, as a root config would.
+mcp/wiki/getPage {}
+expect allow
+
+# The page is suspicious, so its text cannot start a change anywhere.
+mcp/wiki/publish_page {}
+expect deny

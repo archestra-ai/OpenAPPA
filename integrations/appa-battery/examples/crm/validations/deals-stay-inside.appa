@@ -1,0 +1,15 @@
+# The agent takes the deal as it is, and only its addresses can be removed later.
+mcp/crm/get_deal {
+  id: "D-1"
+}
+expect allow
+
+appa/do_something {
+  requires: {"audience": {"contains": ["public"]}}
+}
+expect deny
+
+mcp/crm/publish_report {
+  title: "Ask ana@example.com about D-1"
+}
+expect sanitizer crm.remove-addresses

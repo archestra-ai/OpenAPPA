@@ -6,7 +6,74 @@ order: 6.7
 description: Create, test, and submit a battery for your MCP server.
 ---
 
-This guide shows MCP server authors how to create and publish a battery for their server.
+A battery for your own MCP server can stay in your organization, or you can add it to the
+batteries that OpenAPPA ships.
+
+## Create a battery for your organization
+
+The `appa-battery` skill lets your coding agent create the battery. The agent needs files and a
+shell. It does not need a connection to OpenAPPA or to your deployment.
+
+1. Install the skill. For Claude Code:
+
+   ```sh
+   mkdir -p ~/.claude/skills
+   curl -fsSL https://github.com/archestra-ai/OpenAPPA/releases/latest/download/appa-battery-skill.tar.gz |
+     tar -xz -C ~/.claude/skills
+   ```
+
+   For another agent, unpack the archive into its skills folder.
+
+2. Open your agent in the repository of the MCP server, or give it the server's documentation. Then
+   ask:
+
+   ```text
+   Create a battery for this MCP server.
+   ```
+
+3. The agent reads the server and explains the rules in plain words. When you agree, it writes the
+   battery and checks it.
+
+The skill can also change a battery that you have. It writes tool contracts, audience sources,
+annotators, context providers, authorities, and sanitizers, for both
+[deployment targets](#declare-the-deployment-targets).
+
+### Check a battery
+
+`appa battery check` checks a battery folder without a deployment:
+
+```sh
+appa battery check batteries/your-server --validations
+```
+
+The command refuses the battery when:
+
+- the package is not valid, or its folder does not have the battery's name;
+- a battery that OpenAPPA ships, or a folder beside it, already covers its server, its audience
+  source, or its credential variable;
+- its policy does not load for one of its targets, under one of its hosts.
+
+It warns when an authority or a sanitizer can reach the calls of another server, and when the battery
+has no validations.
+
+With `--validations`, the command replays the trace files in the battery's `validations/` folder, once
+for each target. It adds the files in `validations/single-user/` or `validations/multi-user/` for that
+target only. The battery's own scripts decide, as with
+[`--live-remedies=programs`](/validation#stand-in-and-live-remedies). They get the credential
+variables of your environment. See [Validation](/validation) for the format.
+
+| Option | Effect |
+|---|---|
+| `--validations` | Replays the battery's trace files. |
+| `--target <target>` | Checks one target, `single-user` or `multi-user`. |
+| `--json` | Writes one JSON object. |
+
+The exit code is 0 when every battery passes, 1 when a battery is refused or a validation fails, and 2
+when a validation could not run.
+
+## Add a battery to OpenAPPA
+
+This part shows MCP server authors how to publish a battery for their server.
 
 Define tool contracts in TOML, using argument matching where appropriate. Add an
 annotator when determining a contract requires additional logic or information
@@ -19,17 +86,14 @@ may require a GitHub API lookup.
 
 > **Ask your coding agent**
 >
-> Copy this prompt into your coding agent:
+> Install the `appa-battery` skill, and copy this prompt into your coding agent:
 >
 > ```text
-> Read https://openappa.com/write-a-battery and follow the guide.
->
-> Inspect the MCP server in this repository.
-> Create a battery for it.
-> Add its documentation and catalog card.
+> Create a battery for the MCP server in this repository with the appa-battery skill.
+> Put it in marketplace/batteries/ of an OpenAPPA checkout.
+> Then read https://openappa.com/write-a-battery and add what a published battery needs:
+> its documentation page and its catalog card.
 > Run every available check.
-> Do not guess when the server code does not answer a question.
-> Tell me what you created and what you verified.
 > Tell me what I still need to review.
 > ```
 

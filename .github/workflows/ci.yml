@@ -163,6 +163,7 @@ jobs:
               - 'examples/**'
               - 'marketplace/batteries/**'
               - 'marketplace/plugins/claude-code/**'
+              - 'integrations/appa-battery/**'
               - 'integrations/appa-guide/**'
               - 'marketplace/plugins/kagent/fixtures/**'
               - 'website/content/docs/contracts.md'
@@ -498,7 +499,7 @@ jobs:
         run: |
           while IFS= read -r dir; do
             python3 -m unittest discover -s "$dir" -p 'test_*.py'
-          done < <(find marketplace -type f -name 'test_*.py' -exec dirname {} + | sort -u)
+          done < <(find marketplace integrations/appa-battery -type f -name 'test_*.py' -exec dirname {} + | sort -u)
 
       # A battery ships a readiness check that reaches its provider with the
       # deployment's credential, so what it reports and what it keeps out of

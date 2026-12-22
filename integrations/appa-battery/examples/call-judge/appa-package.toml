@@ -1,0 +1,21 @@
+schema = 1
+name = "call-judge"
+description = "An annotator for tools that no rule names: it keeps reads inside the organization and holds every other call to public, trusted data."
+
+[battery]
+policy = "appa.toml"
+hosts = ["claude-code", "kagent", "opencode"]
+helpers = ["consult.py", "judge.py"]
+benefit = "A tool that has no rule yet still works for reading, and cannot send your data out."
+setup = [
+  "Send tools to it from your root config with `annotator = \"call-judge.tool-call\"`.",
+]
+
+[battery.readiness]
+required_executables = ["python3"]
+
+[battery.targets.single-user]
+policy = "appa.toml"
+
+[battery.targets.multi-user]
+policy = "appa.toml"

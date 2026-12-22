@@ -1,0 +1,9 @@
+# A model's answer can differ between runs, so this file checks only the fixed
+# rules. `appa runtime annotate` shows what the model answers.
+mcp/warehouse/list_tables {}
+expect allow
+
+appa/do_something {
+  requires: {"audience": {"contains": ["public"]}}
+}
+expect deny

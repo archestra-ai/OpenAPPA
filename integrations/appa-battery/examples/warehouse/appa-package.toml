@@ -1,0 +1,23 @@
+schema = 1
+name = "warehouse"
+description = "Rules for the Warehouse MCP server: a model reads each SQL statement and decides whether it only reads, changes rows, or needs a person."
+
+[battery]
+policy = "appa.toml"
+hosts = ["claude-code", "kagent", "opencode"]
+namespaces = ["warehouse"]
+helpers = ["consult.py", "table_facts.py"]
+benefit = "A model judges each SQL statement before it runs, with the classification of the tables it names. A query runs without a question, and a change to a table's structure needs a person."
+setup = [
+  "In Warehouse, open Admin, then API keys, and create a key with the scope `catalog:read`. It starts with `wh_`.",
+  "Set `APPA_PROVIDER_WAREHOUSE_URL` to the address of your Warehouse, for example `https://warehouse.example.com`.",
+]
+
+[battery.readiness]
+required_executables = ["python3"]
+
+[battery.targets.single-user]
+policy = "appa.toml"
+
+[battery.targets.multi-user]
+policy = "appa.toml"

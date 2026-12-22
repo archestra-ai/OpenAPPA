@@ -1,0 +1,39 @@
+# Payments battery. The script reads only the call, so it needs no credential
+# and one file serves both targets.
+#
+# The root config decides who approves what the script does not: it adds an
+# authority that permits `payments.refund` and `payments.close`.
+
+[policy]
+version = 2
+
+[[policy.tool]]
+name = "mcp/payments/get_payment"
+delta = { audience = ["internal"] }
+
+# The payer writes the note, so the text can come from anyone.
+[[policy.tool]]
+name = "mcp/payments/get_payment_note"
+delta = { trust = "suspicious", audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/payments/refund"
+requires = { trust = "trusted", audience = { contains = ["internal"] }, attention = ["payments.refund"] }
+delta = {}
+effects = ["payments.refunded"]
+
+[[policy.tool]]
+name = "mcp/payments/close_account"
+requires = { trust = "trusted", audience = { contains = ["internal"] }, attention = ["payments.close"] }
+delta = {}
+
+# --- Approves refunds in place of a person ---
+
+[[policy.authority]]
+name = "payments.refund-limit"
+
+[policy.authority.permits]
+attention = ["payments.refund"]
+
+[externals.authorities."payments.refund-limit"]
+command = ["python3", "refund_limit.py"]

@@ -1,0 +1,89 @@
+# Taskboard battery. Fixed rules only: nothing here runs a script, asks a
+# model, or needs a credential, so one file serves both targets.
+
+[policy]
+version = 2
+
+# --- Reads ---
+
+# The product's public help pages, written by the vendor.
+[[policy.tool]]
+name = "mcp/taskboard/search_help"
+delta = {}
+
+# Tasks and comments are written by members and read by the whole organization.
+[[policy.tool]]
+name = "mcp/taskboard/list_tasks"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/taskboard/get_task"
+delta = { audience = ["internal"] }
+
+# The user's own drafts: nobody else can open them.
+[[policy.tool]]
+name = "mcp/taskboard/list_my_drafts"
+delta = { audience = ["self"] }
+
+# Anyone on the internet can fill in the request form.
+[[policy.tool]]
+name = "mcp/taskboard/list_requests"
+delta = { trust = "suspicious", audience = ["internal"] }
+
+# --- Changes that stay inside the organization ---
+
+[[policy.tool]]
+name = "mcp/taskboard/create_task"
+requires = { trust = "trusted", audience = { contains = ["internal"] } }
+delta = {}
+effects = ["taskboard.changed"]
+
+# A task on the public roadmap is read by everyone. The narrow rule is first,
+# and the rule without a selector is last: the first match decides.
+[[policy.tool]]
+name = "mcp/taskboard/update_task(board:roadmap)"
+requires = { trust = "trusted", audience = { contains = ["public"] } }
+delta = {}
+effects = ["taskboard.changed"]
+
+[[policy.tool]]
+name = "mcp/taskboard/update_task"
+requires = { trust = "trusted", audience = { contains = ["internal"] } }
+delta = {}
+effects = ["taskboard.changed"]
+
+# --- Data that leaves ---
+
+# The person named in `email` must already be allowed to read what is sent.
+[[policy.tool]]
+name = "mcp/taskboard/share_task"
+requires = { trust = "trusted", audience = { contains = ["$email"] } }
+forwards = { audience = ["internal"] }
+delta = {}
+effects = ["taskboard.changed"]
+
+# --- Calls a person decides ---
+
+# Deleting cannot be undone, so it also needs a backup made in this session.
+[[policy.tool]]
+name = "mcp/taskboard/export_board"
+delta = { audience = ["internal"] }
+effects = ["taskboard.exported"]
+
+[[policy.tool]]
+name = "mcp/taskboard/delete_board"
+delta = {}
+effects = ["taskboard.deleted"]
+
+[policy.tool.requires]
+trust = "trusted"
+attention = ["taskboard-review"]
+effects = { contains = ["taskboard.exported"] }
+
+# --- Calls that never run ---
+
+# Returns every member's personal access token. No approval can allow it.
+[[policy.tool]]
+name = "mcp/taskboard/list_access_tokens"
+requires = { attention = ["blocked"] }
+delta = { audience = ["self"] }

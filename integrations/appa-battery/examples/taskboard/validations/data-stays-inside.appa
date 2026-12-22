@@ -1,0 +1,29 @@
+# A fresh session can write to the public roadmap.
+mcp/taskboard/update_task {
+  board: "roadmap"
+  title: "Dark mode"
+}
+expect allow
+
+mcp/taskboard/get_task {
+  id: "T-1"
+}
+expect allow
+
+# Task text can go into another task, but not onto the public roadmap.
+mcp/taskboard/create_task {
+  title: "Follow-up"
+}
+expect allow
+
+mcp/taskboard/update_task {
+  board: "roadmap"
+  title: "Follow-up"
+}
+expect deny
+
+# Task text cannot reach the public through any other tool either.
+appa/do_something {
+  requires: {"audience": {"contains": ["public"]}}
+}
+expect deny

@@ -1,0 +1,10 @@
+# A search names no ticket, so no lookup runs and its result stays with the user.
+mcp/tickets/search_tickets {
+  query: "refund"
+}
+expect allow
+
+appa/do_something {
+  requires: {"audience": {"contains": ["public"]}}
+}
+expect deny
