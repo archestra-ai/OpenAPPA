@@ -35,7 +35,7 @@ policy = "multi-user.toml"
 | `hosts` | Always `["claude-code", "kagent", "opencode"]`. Archestra accepts these too. |
 | `helpers` | Every Python file that a script needs, `consult.py` and `check.py` included. Leave out the tests. |
 | `benefit` | One line: what the user gets. Do not promise more than the rules do. |
-| `setup` | One line for each step the user takes: which kind of key, where to make it, its scopes, and how it starts. Leave out the variable of the key: OpenAPPA and Archestra show it next to the steps. |
+| `setup` | One line for each step the user takes: which kind of key, where to make it, its scopes, and how it starts. Leave out the variable of the key: OpenAPPA shows it next to the steps. The battery's page in Archestra shows only the variables, so write the same steps in the README. |
 | `readiness` | `required_executables = ["python3"]` when the battery has a script. Add `command` when a script uses a key. |
 
 Name only the scopes that the scripts need, and only for reading.
