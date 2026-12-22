@@ -90,7 +90,7 @@ OpenAPPA puts the variant in front of `appa.toml`, so its rules decide first. Fr
 - Everything that runs a script goes into both variants: lookups, approvals, labels, facts, and
   cleaning.
 - `appa.toml` still has a rule without a selector for every tool, with the strict answer: `self` for a
-  read, and `public` for a write into a record.
+  read, and `public` for a write that other people read.
 - Do not declare the same name in `appa.toml` and in a variant.
 - A variant's rule without a selector hides all rules for that tool in `appa.toml`. When `appa.toml`
   has rules with selectors for the tool, use a selector in the variant too: `get_ticket(id:*)`.

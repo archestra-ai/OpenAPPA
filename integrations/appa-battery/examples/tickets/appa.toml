@@ -25,3 +25,10 @@ name = "mcp/tickets/add_comment"
 requires = { trust = "trusted", audience = { contains = ["public"] } }
 delta = {}
 effects = ["tickets.changed"]
+
+# A notice is on the start page of every member.
+[[policy.tool]]
+name = "mcp/tickets/post_notice"
+requires = { trust = "trusted", audience = { contains = ["public"] } }
+delta = {}
+effects = ["tickets.changed"]

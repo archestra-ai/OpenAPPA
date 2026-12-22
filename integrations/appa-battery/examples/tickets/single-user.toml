@@ -39,3 +39,10 @@ name = "mcp/tickets/add_comment(id:*)"
 requires = { trust = "trusted", audience = { contains = ["@tickets:ticket/$id/readers"] } }
 delta = {}
 effects = ["tickets.changed"]
+
+# Every member reads a notice. Tickets knows who they are, and `internal` can be fewer.
+[[policy.tool]]
+name = "mcp/tickets/post_notice"
+requires = { trust = "trusted", audience = { contains = ["@tickets:full-members"] } }
+delta = {}
+effects = ["tickets.changed"]

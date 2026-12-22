@@ -39,9 +39,11 @@ After `list_requests`, `create_task` is blocked: an outsider's text could have a
 | Returns what everyone may read, written by the vendor or by nobody | `delta = {}` |
 | Returns what the whole organization may read | `delta = { audience = ["internal"] }` |
 | Returns what only the user may read | `delta = { audience = ["self"] }` |
+| Returns what everyone in the service may read, and a lookup lists them | `delta = { audience = ["@tickets:full-members"] }` |
 | Returns one record, and a lookup finds its readers | `delta = { audience = ["@tickets:ticket/$id/readers"] }` |
 | Returns text that an outsider can write | add `trust = "suspicious"` to `delta` |
 | Writes where the organization reads it | `requires = { trust = "trusted", audience = { contains = ["internal"] } }` |
+| Writes where everyone in the service reads it, and a lookup lists them | `requires = { trust = "trusted", audience = { contains = ["@tickets:full-members"] } }` |
 | Writes where everyone reads it, or sends data to another company | `requires = { trust = "trusted", audience = { contains = ["public"] } }` |
 | Sends to the person in the argument `email` | `requires = { trust = "trusted", audience = { contains = ["$email"] } }` |
 | Writes into one record, and a lookup finds its readers | `requires = { trust = "trusted", audience = { contains = ["@tickets:ticket/$id/readers"] } }` |
@@ -60,6 +62,12 @@ Notes:
   that can be missing, write the rule for `tool(id:*)` first and a stricter rule for `tool` after it.
 - `internal` works without a lookup. To check one person's address against it, the root policy
   must say where the members are listed. Without that, such a call is refused.
+- `internal` holds the people that the root policy names, and more people can use the service. In
+  Archestra it is often the members of the organization there, such as the first team that tries it.
+  A private record that this team can open then counts as `internal`, and could go where everyone in
+  the service reads it. A battery with a lookup uses `full-members` instead, for each read and write
+  that everyone in the service sees. In `appa.toml`, such a write needs `public`. A battery without
+  a lookup uses `internal`, and its README says that everyone who uses the service must be in it.
 - Do not invent readers, groups, or names such as `@company`.
 
 ## Rules for some calls of a tool
@@ -288,8 +296,9 @@ selectors = [
 
 - Name the source after the battery.
 - `viewer` is the owner of the key. Only `single-user.toml` has it.
-- `full-members` is the organization. The root policy chooses whether to use it for `internal`:
-  `[policy.audience]` with `internal = ["tickets:full-members"]`.
+- `full-members` is everyone in the service, without guests. Use it in the rules for what they all
+  see. The root policy chooses whether to use it for `internal` too: `[policy.audience]` with
+  `internal = ["tickets:full-members"]`.
 - The rest is one template for each kind of record. In a rule, `$id` stands for `<id>`.
 - A lookup must be the only entry in its list.
 - When the service knows people only by an id, and the root policy keeps a list of who is who, add

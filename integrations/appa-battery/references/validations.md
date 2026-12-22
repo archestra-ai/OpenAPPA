@@ -102,7 +102,8 @@ the command again until all files pass.
 
 Files in `validations/` run for both variants, and without a key. A call that needs a lookup then
 fails with "cannot run". So test lookups in `test_<battery>.py`, against the stand-in for the service,
-and use calls here that need none.
+and use calls here that need none. No lookup runs while the session holds nothing private, or when the
+rule names the same lookup as everything that the session read.
 
 If the user has a test account and wants more, write files for one variant into
 `validations/single-user/` or `validations/multi-user/`. The user sets the key in their own terminal

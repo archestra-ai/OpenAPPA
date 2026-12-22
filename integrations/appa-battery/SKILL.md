@@ -68,8 +68,8 @@ in the user's root policy: say so, and stop.
 Go through every tool. Leave none out: a tool without a rule is refused or judged without your
 knowledge. For each one, answer these questions from what the tool does:
 
-- **Who may read what it returns?** Only the user, the whole organization, the people who can
-  open that one record, or everyone?
+- **Who may read what it returns?** Only the user, the people who can open that one record,
+  everyone who uses the service, or the public?
 - **Who can write the text it returns?** If anyone outside the organization can, the result is
   suspicious. Think of customers, form answers, emails, web pages, and public comments.
 - **Where does the data in the call go?** Who can read it after the call?

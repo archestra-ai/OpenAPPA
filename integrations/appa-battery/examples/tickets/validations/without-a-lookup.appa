@@ -1,3 +1,9 @@
+# A session that has read nothing can post a notice.
+mcp/tickets/post_notice {
+  text: "The service is down on Friday."
+}
+expect allow
+
 # A search names no ticket, so no lookup runs and its result stays with the user.
 mcp/tickets/search_tickets {
   query: "refund"
@@ -6,5 +12,10 @@ expect allow
 
 appa/do_something {
   requires: {"audience": {"contains": ["public"]}}
+}
+expect deny
+
+mcp/tickets/post_notice {
+  text: "A customer wants a refund."
 }
 expect deny
