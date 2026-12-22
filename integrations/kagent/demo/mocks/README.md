@@ -43,7 +43,8 @@ The runbook id decides the produced contract:
 | anything else | HTTP 404 — no answer; the runtime refuses the call operationally |
 
 `requires` always carries its `history` and `attention` arrays — the
-decoder treats their absence as no answer. The `ops` audience is
+decoder treats their absence as no answer when the mandate declares
+values for them. The `ops` audience is
 answered only when the consult's declaration lists it; a mandate that
 does not admit it gets no answer instead of a malformed one.
 
