@@ -6,6 +6,7 @@
 //! depends on the runtime implementation, so a build script can call it.
 
 pub mod generation;
+pub mod reach;
 pub mod tree;
 
 mod bundled;
