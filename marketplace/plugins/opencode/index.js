@@ -141,9 +141,11 @@ __export(exports_model, {
   VariantID: () => VariantID,
   Variant: () => Variant,
   Type: () => Type,
+  Speed: () => Speed,
   Settings: () => Settings2,
   Ref: () => Ref3,
   ReasoningField: () => ReasoningField,
+  Promotion: () => Promotion,
   Overlays: () => Overlays2,
   Model: () => exports_model,
   MediaInput: () => MediaInput,
@@ -283,7 +285,12 @@ var Status = Schema8.Struct({
   id: exports_credential.ID,
   label: Schema8.String,
   method: Schema8.Literals(["key", "oauth", "external"]),
-  status: optional(Status)
+  status: optional(Status),
+  experimental: optional(Schema8.Struct({
+    identity: optional(Schema8.String).annotate({
+      description: "Experimental: may change without compatibility guarantees. The identity this sign-in belongs to, shared by every provider and MCP server that uses it, so removing it signs all of them out."
+    })
+  }))
 }).annotate({ identifier: "Connection.CredentialInfo" }), EnvInfo = Schema8.Struct({
   type: Schema8.Literal("env"),
   name: Schema8.String,
@@ -546,7 +553,12 @@ var ID5 = Schema12.String.pipe(Schema12.brand("Provider.ID"), Schema12.annotate(
   activation: Activation,
   package: Package,
   compatibility: ProviderCompatibility.pipe(optional),
-  ...Overlays
+  ...Overlays,
+  experimental: Schema12.Struct({
+    identity: Schema12.String.pipe(optional).annotate({
+      description: "Experimental: may change without compatibility guarantees. The configured identity whose token this provider sends, independent of integrationID."
+    })
+  }).pipe(optional)
 }).annotate({ identifier: "Provider.Info" }).pipe(statics(() => ({
   empty: (id) => ({ id, name: id, activation: "auto", package: "" })
 })));
@@ -663,7 +675,14 @@ var Family = Schema15.String.pipe(Schema15.brand("Model.Family")), Type = Schema
   id: VariantID,
   ...Overlays2,
   settings: VariantSettings.pipe(optional)
-}).annotate({ identifier: "Model.Variant" }), Info6 = Schema15.Struct({
+}).annotate({ identifier: "Model.Variant" }), Speed = Schema15.Struct({
+  base: ID6,
+  id: Schema15.String,
+  faster: Schema15.Boolean
+}).annotate({ identifier: "Model.Speed" }), Promotion = Schema15.Struct({
+  factor: Schema15.Finite,
+  until: Schema15.String
+}).annotate({ identifier: "Model.Promotion" }), Info6 = Schema15.Struct({
   id: ID6,
   modelID: ID6,
   providerID: exports_provider.ID,
@@ -676,6 +695,7 @@ var Family = Schema15.String.pipe(Schema15.brand("Model.Family")), Type = Schema
   ...Overlays2,
   capabilities: Capabilities,
   variants: Schema15.Array(Variant),
+  experimental: Schema15.Struct({ speed: Speed.pipe(optional), promotion: Promotion.pipe(optional) }).pipe(optional),
   time: Schema15.Struct({
     released: Schema15.Finite
   }),
