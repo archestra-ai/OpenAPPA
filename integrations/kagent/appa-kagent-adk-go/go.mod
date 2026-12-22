@@ -8,7 +8,7 @@ require (
 	github.com/go-logr/zapr v1.3.0
 	go.uber.org/zap v1.28.0
 	google.golang.org/adk/v2 v2.3.0
-	google.golang.org/genai v1.81.0
+	google.golang.org/genai v1.82.0
 )
 
 require go.opentelemetry.io/otel/log/global v1.48.0 // indirect

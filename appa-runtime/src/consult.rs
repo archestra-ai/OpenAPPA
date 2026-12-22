@@ -10,7 +10,7 @@
 //! The wire is `{"version": 1, "kind", "name", "declaration", "artifact"}` for every
 //! kind. HTTP and command implementations answer `{"version": 1, "answer": <object>}`;
 //! modules and the model builtins produce the `<object>` alone. Every answer object is
-//! read strictly: an unknown key, a missing key, or a wrong type is no answer.
+//! read strictly: an unknown key, a missing required key, or a wrong type is no answer.
 
 use std::collections::BTreeMap;
 
@@ -768,7 +768,8 @@ impl AnnotationAnswer {
     /// `emits`, optionally `forwards` with a delta object's shape and an `evidence` string of
     /// at most 1024 bytes; `delta` is either a delta object or a list of labeled parts
     /// (`{"of": <non-empty string>, "trust"?, "audience"?}`) whose audiences meet to one
-    /// clause; `requires` carries its `history` and `attention` arrays always; every other
+    /// clause; `emits` and the `history` and `attention` of `requires` are arrays that may be
+    /// left out only when the mandate declares no value for them; every other
     /// leaf is optional and means the identity when omitted. A `null` `trust` or `audience`
     /// of `delta` (object or part), `forwards` or `requires` is that leaf omitted, as a
     /// strict-mode schema spells it. Any other `null`, an unknown key, an
@@ -787,6 +788,18 @@ impl AnnotationAnswer {
                 serde_json::Value::Object(fields) => fields.values().all(no_nulls),
                 serde_json::Value::Array(items) => items.iter().all(no_nulls),
                 _ => true,
+            }
+        }
+        // Left out, an array over an empty vocabulary is the only answer it could give. Over
+        // any other vocabulary it is a question the annotator did not answer.
+        fn closed_array(
+            value: Option<serde_json::Value>,
+            vocabulary: &[String],
+        ) -> Result<Vec<serde_json::Value>, String> {
+            match value {
+                Some(serde_json::Value::Array(items)) => Ok(items),
+                None if vocabulary.is_empty() => Ok(Vec::new()),
+                Some(_) | None => Err(invalid_shape()),
             }
         }
         let mut answer = answer.clone();
@@ -809,7 +822,7 @@ impl AnnotationAnswer {
         let delta = top.remove("delta").ok_or_else(invalid_shape)?;
         let forwards = top.remove("forwards");
         let requires = top.remove("requires").ok_or_else(invalid_shape)?;
-        let emits = top.remove("emits").ok_or_else(invalid_shape)?;
+        let emits = closed_array(top.remove("emits"), &declaration.effects)?;
         let evidence = top
             .remove("evidence")
             .map(|evidence| {
@@ -895,11 +908,7 @@ impl AnnotationAnswer {
                 bounded("requires.audience.contains", Some(wire.contains))?
             }
         };
-        let history = requires
-            .remove("history")
-            .ok_or_else(invalid_shape)?
-            .as_array()
-            .ok_or_else(invalid_shape)?
+        let history = closed_array(requires.remove("history"), &declaration.effects)?
             .iter()
             .map(|entry| {
                 let entry = entry.as_object().ok_or_else(invalid_shape)?;
@@ -910,11 +919,7 @@ impl AnnotationAnswer {
                 }
             })
             .collect::<Result<Vec<HistoryEntry>, String>>()?;
-        let attention = requires
-            .remove("attention")
-            .ok_or_else(invalid_shape)?
-            .as_array()
-            .ok_or_else(invalid_shape)?
+        let attention = closed_array(requires.remove("attention"), &declaration.attention_marks)?
             .iter()
             .map(|mark| {
                 mark.as_str()
@@ -929,8 +934,6 @@ impl AnnotationAnswer {
 
         let mut kinds = std::collections::BTreeSet::new();
         let emits = emits
-            .as_array()
-            .ok_or_else(invalid_shape)?
             .iter()
             .map(|kind| {
                 let kind = effect("emits", kind)?;
@@ -1027,8 +1030,9 @@ const SANITIZER_PREAMBLE: &str = "You are a sanitizer registered in an OpenAPPA 
 /// audience leaves.
 const ANNOTATION_ANSWER: &str = concat!(
     "Your answer. Interpret the call before you answer; do not start from a default annotation. Answer ",
-    "only with the schema object, and always with its four fields: `delta`, `forwards`, `requires` and ",
-    "`emits`. Always give `requires.history` and `requires.attention`, even when they are empty. Write ",
+    "only with the schema object, and give every field the schema has and no other. Write `[]` for a list ",
+    "with no entries. `requires.attention` is in the schema only when `attention_marks` has values, and ",
+    "`requires.history` and `emits` only when `effects` has values. Write ",
     "`null` for each audience or trust field in the schema that adds no restriction or requirement. ",
     "For `delta.audience`, `null` means `public`. It preserves all existing restrictions. Use the stricter ",
     "answer when readers are unknown.\n\n",
@@ -1142,19 +1146,6 @@ fn closed_enum(vocabulary: &[String]) -> Option<serde_json::Value> {
     (!vocabulary.is_empty()).then(|| serde_json::json!({"type": "string", "enum": vocabulary}))
 }
 
-/// The items of an array over a closed vocabulary. An array position cannot be left out,
-/// so a vocabulary with no member names one stand-in that no mandate permits and
-/// [`AnnotationAnswer::from_wire`] refuses on every leaf; the empty array is then the only
-/// value that decodes.
-fn array_items(vocabulary: &[String]) -> serde_json::Value {
-    closed_enum(vocabulary).unwrap_or_else(|| {
-        serde_json::json!({
-            "type": "string",
-            "enum": ["__appa_no_such_value__"]
-        })
-    })
-}
-
 /// The schema of one answered audience: the `public` token, or a non-empty array over the
 /// mandate's spellings — offered only when the mandate names one, so a closed mandate's
 /// schema admits `public` alone and nothing the decoder would refuse. One chain word and no
@@ -1184,11 +1175,13 @@ fn nullable(schema: &serde_json::Value) -> serde_json::Value {
 /// required, and an optional `trust` or `audience` is nullable, so an OpenAI-compatible
 /// provider can enforce it as written. One object per field, never one variant per
 /// combination of present keys: a grammar-compiling provider refuses that product as too
-/// large. `trust` is offered only when the mandate names a rank.
+/// large. A field over a closed vocabulary is offered only when the mandate names a value for
+/// it: a constrained decoder must be able to finish whatever the schema lets it start.
 fn annotation_schema(declaration: &AnnotationDeclaration) -> serde_json::Value {
     let trust = closed_enum(&declaration.trust_ranks);
     let audience = dynamic_audience_schema(&declaration.audiences.entries().collect::<Vec<_>>());
-    let effect = array_items(&declaration.effects);
+    let effect = closed_enum(&declaration.effects);
+    let mark = closed_enum(&declaration.attention_marks);
     let object = |pairs: &[(&str, &serde_json::Value)]| {
         serde_json::json!({
             "type": "object",
@@ -1203,32 +1196,39 @@ fn annotation_schema(declaration: &AnnotationDeclaration) -> serde_json::Value {
             "additionalProperties": false
         })
     };
-    let history = serde_json::json!({
-        "type": "array",
-        "items": {"anyOf": [object(&[("contains", &effect)]), object(&[("excludes", &effect)])]}
+    let array = |items: &serde_json::Value| serde_json::json!({"type": "array", "items": items});
+    let history = effect.as_ref().map(|effect| {
+        array(&serde_json::json!({
+            "anyOf": [object(&[("contains", effect)]), object(&[("excludes", effect)])]
+        }))
     });
+    let emits = effect.as_ref().map(array);
+    let attention = mark.as_ref().map(array);
     let trust = trust.as_ref().map(nullable);
     let required_audience = nullable(&object(&[("contains", &audience)]));
     let audience = nullable(&audience);
-    let attention = serde_json::json!({"type": "array", "items": array_items(&declaration.attention_marks)});
-    let ranked = |rest: &[(&str, &serde_json::Value)]| match &trust {
-        Some(trust) => object(&[&[("trust", trust)], rest].concat()),
-        None => object(rest),
+    let offered = |fields: &[(&'static str, Option<&serde_json::Value>)]| {
+        object(
+            &fields
+                .iter()
+                .filter_map(|(key, schema)| schema.map(|schema| (*key, schema)))
+                .collect::<Vec<_>>(),
+        )
     };
-    let delta = ranked(&[("audience", &audience)]);
-    let requires = ranked(&[
-        ("audience", &required_audience),
-        ("history", &history),
-        ("attention", &attention),
+    let delta = offered(&[("trust", trust.as_ref()), ("audience", Some(&audience))]);
+    let requires = offered(&[
+        ("trust", trust.as_ref()),
+        ("audience", Some(&required_audience)),
+        ("history", history.as_ref()),
+        ("attention", attention.as_ref()),
     ]);
-    let emits = serde_json::json!({"type": "array", "items": effect});
     // `forwards` is optional on the wire; strict mode requires every property, so the model
     // always writes one, its leaves `null` when the call sends only its arguments.
-    object(&[
-        ("delta", &delta),
-        ("forwards", &delta),
-        ("requires", &requires),
-        ("emits", &emits),
+    offered(&[
+        ("delta", Some(&delta)),
+        ("forwards", Some(&delta)),
+        ("requires", Some(&requires)),
+        ("emits", emits.as_ref()),
     ])
 }
 
@@ -1840,12 +1840,10 @@ mod tests {
             &closed,
             &with_audience(serde_json::json!("public"))
         ));
-        for rejected in [serde_json::json!([]), serde_json::json!(["__appa_no_such_value__"])] {
-            assert!(
-                !jsonschema::is_valid(&closed, &with_audience(rejected.clone())),
-                "{rejected} is outside a closed mandate's schema"
-            );
-        }
+        assert!(
+            !jsonschema::is_valid(&closed, &with_audience(serde_json::json!([]))),
+            "a closed mandate's schema offers no array"
+        );
     }
 
     /// A provider's hint joins the declaration only for a provider with an entry in this
@@ -2196,28 +2194,14 @@ mod tests {
         );
     }
 
-    /// Every `enum` member list and every property name in a rendered schema, at any depth.
-    fn walk(schema: &serde_json::Value, enums: &mut Vec<Vec<String>>, properties: &mut Vec<String>) {
+    /// Whether every `enum` in a rendered schema, at any depth, names a value.
+    fn enums_are_inhabited(schema: &serde_json::Value) -> bool {
         match schema {
             serde_json::Value::Object(fields) => {
-                for (key, value) in fields {
-                    match (key.as_str(), value) {
-                        ("enum", serde_json::Value::Array(members)) => enums.push(
-                            members
-                                .iter()
-                                .filter_map(|member| member.as_str().map(str::to_string))
-                                .collect(),
-                        ),
-                        ("properties", serde_json::Value::Object(named)) => {
-                            properties.extend(named.keys().cloned());
-                            named.values().for_each(|value| walk(value, enums, properties));
-                        }
-                        _ => walk(value, enums, properties),
-                    }
-                }
+                fields.get("enum") != Some(&serde_json::json!([])) && fields.values().all(enums_are_inhabited)
             }
-            serde_json::Value::Array(items) => items.iter().for_each(|item| walk(item, enums, properties)),
-            _ => {}
+            serde_json::Value::Array(items) => items.iter().all(enums_are_inhabited),
+            _ => true,
         }
     }
 
@@ -2246,84 +2230,88 @@ mod tests {
         answer
     }
 
-    /// A mandate can name no rank, no reader, no mark and no effect kind — the policy loader
-    /// accepts an explicitly empty bound for each. The rendered schema then offers no shape
-    /// that needs a rank, keeps every `enum` inhabited, and every value it admits decodes,
-    /// except the stand-in an empty array vocabulary carries, which no leaf accepts.
+    /// The policy loader accepts an explicitly empty bound for each vocabulary. The schema
+    /// then leaves out the fields over it, and the decoder reads exactly those as empty: a
+    /// field left out over a vocabulary with members is no answer.
     #[test]
-    fn an_empty_mandate_vocabulary_renders_only_shapes_that_decode() {
-        let ranks = ["suspicious".to_string(), "trusted".to_string()];
+    fn a_field_is_offered_and_required_exactly_when_its_vocabulary_has_members() {
         let full = annotation_declaration();
-        let no_ranks = AnnotationDeclaration {
-            trust_ranks: vec![],
-            ..annotation_declaration()
-        };
-        let nothing = AnnotationDeclaration {
-            hint: None,
-            deployment_hint: None,
-            context_hints: std::collections::BTreeMap::new(),
-            inputs: vec![],
-            trust_ranks: vec![],
-            audiences: AudienceVocabulary::default(),
-            attention_marks: vec![],
-            effects: vec![],
-        };
-        for (name, declaration, offers_a_rank, carries_a_stand_in) in [
-            ("full", &full, true, false),
-            ("no ranks", &no_ranks, false, false),
-            ("nothing", &nothing, false, true),
-        ] {
-            let schema = annotation_schema(declaration);
-            let (mut enums, mut properties) = (Vec::new(), Vec::new());
-            walk(&schema, &mut enums, &mut properties);
-            assert!(!enums.is_empty(), "{name}: the walk reached no enum: {schema}");
+        assert!(!full.trust_ranks.is_empty() && !full.effects.is_empty() && !full.attention_marks.is_empty());
+        for (ranks, effects, marks) in (0..8).map(|bits| (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0)) {
+            let kept = |keep: bool, vocabulary: &[String]| if keep { vocabulary.to_vec() } else { vec![] };
+            let declaration = AnnotationDeclaration {
+                trust_ranks: kept(ranks, &full.trust_ranks),
+                effects: kept(effects, &full.effects),
+                attention_marks: kept(marks, &full.attention_marks),
+                ..annotation_declaration()
+            };
+            let case = format!("ranks={ranks} effects={effects} marks={marks}");
+            let schema = annotation_schema(&declaration);
+            assert!(enums_are_inhabited(&schema), "{case}: {schema}");
+
+            let explicit = neutral(serde_json::json!({}));
+            let identity = AnnotationAnswer::from_wire(&explicit, &declaration);
+            assert!(identity.is_ok(), "{case}: explicit empty lists always decode");
+
+            let mut minimal = strict(explicit.clone());
+            for field in ["delta", "forwards", "requires"] {
+                if !ranks {
+                    without(&mut minimal[field], "trust");
+                }
+            }
+            if !effects {
+                without(&mut minimal, "emits");
+                without(&mut minimal["requires"], "history");
+            }
+            if !marks {
+                without(&mut minimal["requires"], "attention");
+            }
             assert!(
-                enums.iter().all(|members| !members.is_empty()),
-                "{name}: an empty enum is a schema no validator accepts: {schema}"
+                jsonschema::is_valid(&schema, &minimal),
+                "{case}: {minimal} against {schema}"
             );
-            assert_eq!(
-                properties.iter().any(|property| property == "trust"),
-                offers_a_rank,
-                "{name}: a shape needing a rank is offered exactly when the mandate names one: {schema}"
-            );
-            let stand_ins: Vec<&String> = enums
-                .iter()
-                .flatten()
-                .filter(|member| !ranks.contains(member) && !full_vocabulary(&full).contains(member))
-                .collect();
-            assert_eq!(
-                !stand_ins.is_empty(),
-                carries_a_stand_in,
-                "{name}: a stand-in appears exactly for an empty array vocabulary: {schema}"
-            );
-            for stand_in in stand_ins {
-                for (leaf, answer) in [
-                    (
-                        "delta.audience",
-                        neutral(serde_json::json!({"delta": {"audience": [stand_in]}})),
-                    ),
-                    (
-                        "requires.attention",
-                        neutral(serde_json::json!({"attention": [stand_in]})),
-                    ),
-                    (
-                        "requires.history",
-                        neutral(serde_json::json!({"history": [{"contains": stand_in}]})),
-                    ),
-                    ("emits", neutral(serde_json::json!({"emits": [stand_in]}))),
+            assert_eq!(AnnotationAnswer::from_wire(&minimal, &declaration), identity, "{case}");
+
+            for (parent, key, has_members, item) in [
+                ("", "/emits", effects, serde_json::json!("undeclared")),
+                (
+                    "/requires",
+                    "/history",
+                    effects,
+                    serde_json::json!({"contains": "undeclared"}),
+                ),
+                ("/requires", "/attention", marks, serde_json::json!("undeclared")),
+            ] {
+                let path = format!("{parent}{key}");
+                let mut absent = explicit.clone();
+                without(absent.pointer_mut(parent).expect("the parent object"), &key[1..]);
+                assert_eq!(
+                    AnnotationAnswer::from_wire(&absent, &declaration).is_err(),
+                    has_members,
+                    "{case}: {path} left out"
+                );
+                for refused in [
+                    serde_json::json!([item]),
+                    serde_json::Value::Null,
+                    serde_json::json!({}),
                 ] {
+                    let mut answer = explicit.clone();
+                    *answer.pointer_mut(&path).expect("the neutral answer has every list") = refused;
                     assert!(
-                        AnnotationAnswer::from_wire(&answer, declaration).is_err(),
-                        "{name}: the stand-in is admitted at {leaf}"
+                        AnnotationAnswer::from_wire(&answer, &declaration).is_err(),
+                        "{case}: {answer}"
                     );
                 }
             }
-            assert_eq!(
-                AnnotationAnswer::from_wire(&neutral(serde_json::json!({})), declaration).map(|answer| answer.emits),
-                Ok(vec![]),
-                "{name}: the neutral annotation decodes"
-            );
         }
+    }
+
+    fn without(object: &mut serde_json::Value, key: &str) {
+        object
+            .as_object_mut()
+            .expect("an object")
+            .remove(key)
+            .expect("the key was present");
     }
 
     #[test]
@@ -2410,14 +2398,5 @@ mod tests {
                 Err(invalid_shape())
             );
         }
-    }
-
-    fn full_vocabulary(declaration: &AnnotationDeclaration) -> Vec<String> {
-        ["public".to_string()]
-            .into_iter()
-            .chain(declaration.audiences.entries())
-            .chain(declaration.attention_marks.iter().cloned())
-            .chain(declaration.effects.iter().cloned())
-            .collect()
     }
 }
