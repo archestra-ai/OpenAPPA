@@ -5853,6 +5853,33 @@ fn remedy_instruction(
     instruction
 }
 
+/// The authorities a plan asks, each once.
+fn approvers(plan: &ExecutableRemedyPlan) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for ruling in &plan.required {
+        let name = terminal_safe(ruling.authority.as_str());
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// Do two of the offered plans ask different authorities? Their lines read the same otherwise,
+/// and an agent cannot tell a script that answers at once from a person.
+fn offers_a_choice_of_approver(planned: &PlannedBlock, offers: &[(OfferId, PlanId)]) -> bool {
+    let mut asked = planned.plans.iter().filter_map(|plan| match plan {
+        RemedyPlan::Executable(plan)
+            if !plan.required.is_empty() && offers.iter().any(|(_, offered)| *offered == plan.id) =>
+        {
+            Some(approvers(plan))
+        }
+        _ => None,
+    });
+    let first = asked.next();
+    asked.any(|names| Some(&names) != first.as_ref())
+}
+
 struct RemedyRenderContext<'a> {
     registry: &'a Registry,
     target: &'a str,
@@ -5900,12 +5927,13 @@ fn remedy_lines(
     // control tool, the redispatch through the tool itself. Each is spelled the way this
     // deployment's harness dispatches it, not by the identity the runtime keys facts on.
     let control = control_spelling(naming, context.presentation);
+    let names_approver = offers_a_choice_of_approver(planned, offers);
     planned
         .plans
         .iter()
         .filter_map(|plan| match plan {
             RemedyPlan::Executable(plan) => offers.iter().find(|(_, offered)| *offered == plan.id).map(|(id, _)| {
-                remedy_instruction(
+                let mut instruction = remedy_instruction(
                     plan,
                     id,
                     spelling,
@@ -5913,7 +5941,11 @@ fn remedy_lines(
                     context.registry,
                     context.target,
                     context.presentation.include_display_plan,
-                )
+                );
+                if names_approver && !plan.required.is_empty() {
+                    instruction.push_str(&format!("\n    This one asks {}.", approvers(plan).join(" and ")));
+                }
+                instruction
             }),
             RemedyPlan::Redispatch(redispatch) => Some(format!(
                 "  - Run {} first; it clears: {}.",
@@ -7695,6 +7727,66 @@ mod tests {
     /// The remedy lines are the wire format of every scripted model that stands in for an LLM
     /// (`remedy_lines` names them). A rewording may change any `<action>`; it may not change
     /// the lines around it.
+    #[test]
+    fn offers_name_their_approver_when_different_approvers_can_take_the_call() {
+        let asks = |id: u32, authority: &str| {
+            RemedyPlan::Executable(ExecutableRemedyPlan {
+                id: PlanId::new(id),
+                steps: vec![RemedyStep::Authorize(appa_engine::names::AuthorityName::new(authority))],
+                required: vec![appa_engine::plan::RequiredRuling {
+                    authority: appa_engine::names::AuthorityName::new(authority),
+                    covers: Vec::new(),
+                }],
+            })
+        };
+        let lines = |plans: Vec<RemedyPlan>| {
+            let planned = PlannedBlock {
+                unanswerable: Vec::new(),
+                raw: RawBlock {
+                    requirement_gaps: vec![],
+                    narrowing: None,
+                },
+                plans,
+                fork_advice: None,
+                narrowing_impact: None,
+            };
+            let policy = appa_policy::Config::from_toml_str("version = 2").expect("the policy compiles");
+            let presentation = EmbeddedPresentationOptions::default();
+            remedy_lines(
+                &planned,
+                &[
+                    (OfferId("0123456789abcdef".to_string()), PlanId::new(1)),
+                    (OfferId("fedcba9876543210".to_string()), PlanId::new(2)),
+                ],
+                &super::ReturnSpelling::of(
+                    policy.engine().registry().trust_chain(),
+                    &ReturnBounds {
+                        label: appa_engine::label::Label::top(),
+                        lowest: Trust::new(0),
+                        lowest_self: None,
+                    },
+                ),
+                policy.engine().registry().trust_chain(),
+                ToolNaming::AsAuthored,
+                super::RemedyRenderContext {
+                    registry: policy.engine().registry(),
+                    target: "refund",
+                    presentation: &presentation,
+                },
+            )
+        };
+
+        let both = lines(vec![asks(1, "human-approval"), asks(2, "payments.refund-limit")]);
+        assert!(both[0].ends_with("\n    This one asks human-approval."), "{both:?}");
+        assert!(
+            both[1].ends_with("\n    This one asks payments.refund-limit."),
+            "{both:?}"
+        );
+
+        let one = lines(vec![asks(1, "human-approval")]);
+        assert!(!one[0].contains("This one asks"), "{one:?}");
+    }
+
     #[test]
     fn the_remedy_lines_are_a_contract_that_scripted_models_parse() {
         use appa_engine::check::Narrowing;
