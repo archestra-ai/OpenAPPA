@@ -152,18 +152,9 @@ impl LlmBackend {
             LlmClient::Ollama(client) => run(client.native_completion(&self.model), prompt, max_tokens),
         }
         .await
-        .or_else(|error| match error {
-            // The strict decoder of the consult's kind is the one judge of an answer, as for
-            // every other transport. The schema is narrower than it: an explicit `[]` for a
-            // field the schema left out still decodes.
-            PromptError::OutputSchemaMismatch { output, .. } => {
-                tracing::debug!("the llm answer missed the schema; the decoder judges it");
-                Ok(output)
-            }
-            error => {
-                tracing::debug!(%error, "the llm consult failed");
-                Err(no_answer(error))
-            }
+        .map_err(|error| {
+            tracing::debug!(%error, "the llm consult failed");
+            no_answer(error, self.max_body_bytes)
         })
     }
 }
@@ -196,7 +187,7 @@ fn run(
 
 /// A provider's non-success status is a non-success, however rig carried it; a
 /// response rig could not read is malformed; everything else is a transport failure.
-fn no_answer(error: PromptError) -> NoAnswerReason {
+fn no_answer(error: PromptError, max_body_bytes: usize) -> NoAnswerReason {
     if let Some(status) = error.provider_response_status() {
         return NoAnswerReason::NonSuccess {
             status: status.as_u16(),
@@ -204,6 +195,10 @@ fn no_answer(error: PromptError) -> NoAnswerReason {
         };
     }
     match error {
+        // Rig validates native output before returning it. Preserve the byte cap
+        // and classify a schema refusal as malformed, never a retryable transport error.
+        PromptError::OutputSchemaMismatch { output, .. } if output.len() > max_body_bytes => NoAnswerReason::Oversized,
+        PromptError::OutputSchemaMismatch { .. } => NoAnswerReason::Malformed,
         PromptError::Provider(ProviderError::Json(_) | ProviderError::Response(_)) => NoAnswerReason::Malformed,
         PromptError::Report(report) if matches!(report.kind, ErrorKind::Json | ErrorKind::Response) => {
             NoAnswerReason::Malformed
@@ -224,7 +219,6 @@ mod tests {
     use axum::routing::post;
 
     use super::*;
-    use crate::consult::AuthorityAnswer;
     use crate::model::{MAX_ATTEMPTS, MIN_ATTEMPT, RETRY_BACKOFF};
 
     #[derive(Clone)]
@@ -583,23 +577,15 @@ mod tests {
         );
         assert_eq!(stub.requests()[0].1["max_tokens"], 48, "a token is at least a byte");
 
-        stub.answering(StubAnswer::Text("not json".to_string()));
-        let before = stub.requests().len();
-        assert_eq!(
-            backend.consult(&prompt(), "judge", None).await,
-            Err(NoAnswerReason::Malformed)
-        );
-        assert_eq!(stub.requests().len(), before + 1, "invalid output is not transient");
-
-        // JSON outside the schema reaches the decoder, which refuses it.
-        stub.answering(StubAnswer::Text(r#"{"ruling":"unknown"}"#.to_string()));
-        let before = stub.requests().len();
-        let answer = backend
-            .consult(&prompt(), "judge", None)
-            .await
-            .expect("the transport judges no answer");
-        assert_eq!(AuthorityAnswer::from_wire(&answer), None);
-        assert_eq!(stub.requests().len(), before + 1, "invalid output is not transient");
+        for text in ["not json", r#"{"ruling":"unknown"}"#] {
+            stub.answering(StubAnswer::Text(text.to_string()));
+            let before = stub.requests().len();
+            assert_eq!(
+                backend.consult(&prompt(), "judge", None).await,
+                Err(NoAnswerReason::Malformed)
+            );
+            assert_eq!(stub.requests().len(), before + 1, "invalid output is not transient");
+        }
 
         let text = format!("{{\"ruling\":\"approve\",\"reason\":\"{}\"}}", "é".repeat(12));
         assert!(text.chars().count() < 48 && text.len() > 48);

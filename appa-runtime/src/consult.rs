@@ -2194,28 +2194,14 @@ mod tests {
         );
     }
 
-    /// Every `enum` member list and every property name in a rendered schema, at any depth.
-    fn walk(schema: &serde_json::Value, enums: &mut Vec<Vec<String>>, properties: &mut Vec<String>) {
+    /// Whether every `enum` in a rendered schema, at any depth, names a value.
+    fn enums_are_inhabited(schema: &serde_json::Value) -> bool {
         match schema {
             serde_json::Value::Object(fields) => {
-                for (key, value) in fields {
-                    match (key.as_str(), value) {
-                        ("enum", serde_json::Value::Array(members)) => enums.push(
-                            members
-                                .iter()
-                                .filter_map(|member| member.as_str().map(str::to_string))
-                                .collect(),
-                        ),
-                        ("properties", serde_json::Value::Object(named)) => {
-                            properties.extend(named.keys().cloned());
-                            named.values().for_each(|value| walk(value, enums, properties));
-                        }
-                        _ => walk(value, enums, properties),
-                    }
-                }
+                fields.get("enum") != Some(&serde_json::json!([])) && fields.values().all(enums_are_inhabited)
             }
-            serde_json::Value::Array(items) => items.iter().for_each(|item| walk(item, enums, properties)),
-            _ => {}
+            serde_json::Value::Array(items) => items.iter().all(enums_are_inhabited),
+            _ => true,
         }
     }
 
@@ -2261,9 +2247,7 @@ mod tests {
             };
             let case = format!("ranks={ranks} effects={effects} marks={marks}");
             let schema = annotation_schema(&declaration);
-            let (mut enums, mut properties) = (Vec::new(), Vec::new());
-            walk(&schema, &mut enums, &mut properties);
-            assert!(enums.iter().all(|members| !members.is_empty()), "{case}: {schema}");
+            assert!(enums_are_inhabited(&schema), "{case}: {schema}");
 
             let explicit = neutral(serde_json::json!({}));
             let identity = AnnotationAnswer::from_wire(&explicit, &declaration);
