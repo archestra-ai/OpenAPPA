@@ -74,8 +74,8 @@ class Api:
         url = f"{self.url}{path}"
         if query:
             url = f"{url}?{urllib.parse.urlencode(query)}"
-        request = urllib.request.Request(url, headers={"Authorization": f"Bearer {self.token}"})
         try:
+            request = urllib.request.Request(url, headers={"Authorization": f"Bearer {self.token}"})
             with self.opener.open(request, timeout=remaining_seconds()) as response:
                 return json.loads(response.read(MAX_RESPONSE_BYTES))
         except urllib.error.HTTPError as error:

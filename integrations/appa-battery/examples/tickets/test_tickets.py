@@ -59,8 +59,9 @@ class ScriptTest(unittest.TestCase):
         cls.server.shutdown()
         cls.server.server_close()
 
-    def run_script(self, script, request=None, key="service"):
-        env = {"PATH": os.environ["PATH"], "APPA_PROVIDER_TICKETS_URL": f"http://127.0.0.1:{self.server.server_port}"}
+    def run_script(self, script, request=None, key="service", url=None):
+        url = url or f"http://127.0.0.1:{self.server.server_port}"
+        env = {"PATH": os.environ["PATH"], "APPA_PROVIDER_TICKETS_URL": url}
         if key:
             env["APPA_PROVIDER_TICKETS_TOKEN"] = key
         return subprocess.run(
@@ -148,8 +149,8 @@ class Label(ScriptTest):
 
 
 class Check(ScriptTest):
-    def status(self, script, key):
-        done = self.run_script(script, key=key)
+    def status(self, script, key, url=None):
+        done = self.run_script(script, key=key, url=url)
         self.assertEqual(done.returncode, 0, done.stderr)
         return json.loads(done.stdout)["reason"]
 
@@ -157,6 +158,7 @@ class Check(ScriptTest):
         self.assertEqual(self.status("check.py", "personal"), "verified")
         self.assertEqual(self.status("check.py", None), "missing_credential")
         self.assertEqual(self.status("check.py", "wrong"), "invalid_credential")
+        self.assertEqual(self.status("check.py", "personal", url="tickets.example.com"), "provider_unavailable")
         self.assertEqual(self.status("check-multi-user.py", "service"), "verified")
         self.assertEqual(self.status("check-multi-user.py", "personal"), "invalid_credential")
 
