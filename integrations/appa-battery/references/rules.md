@@ -295,6 +295,10 @@ selectors = [
 - When the service knows people only by an id, and the root policy keeps a list of who is who, add
   `lookup = "people"`. The user then writes `[externals.audience.people]` with
   `readers = { "tickets:17" = "ana@example.com" }` in the root policy.
+- In Archestra, the variant works only after an administrator connects its keys. Until then the root
+  policy cannot use what the variant declares: an `[externals.audience.people]` list,
+  `tickets:full-members`, or an annotator. Put the battery in one pull request, and the root lines
+  that use it in a second one, after the keys are connected.
 - Use it for the tools that name one record. A search names none, so it keeps the strict rule.
 
 These bindings go into `single-user.toml` and `multi-user.toml`, and never into `appa.toml`. See
