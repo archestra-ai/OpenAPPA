@@ -69,6 +69,12 @@ class SelectorTests(unittest.TestCase):
             {"members": ["alice@corp.com", "bob@corp.com"]},
         )
 
+    def test_a_workspace_without_active_users_is_no_answer(self):
+        page = {"users": [{"primaryEmail": "gone@corp.com", "suspended": True}]}
+        call = fixture_api([(f"{DIRECTORY}/users", {"customer": "my_customer", "maxResults": 500}, page)])
+        with self.assertRaises(RuntimeError):
+            AUDIENCE_SOURCE.answer(call, {"selector": "full-members"})
+
     def test_a_group_expands_nested_groups_and_keeps_outside_members_as_listed(self):
         finance_url = f"{DIRECTORY}/groups/finance%40corp.com/members"
         leads_url = f"{DIRECTORY}/groups/leads%40corp.com/members"

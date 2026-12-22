@@ -2,28 +2,48 @@
 title: Google Workspace battery
 category: Batteries
 order: 6.65
-description: Private reads and checked writes with personal Drive accounts on a shared deployment, or 11 claude.ai Drive tools for a single user.
+description: Checked reads and writes with personal Drive accounts on a shared deployment, or 11 claude.ai Drive tools for a single user.
 sidebar: false
 breadcrumb: Google Workspace
 ---
 
 Use `multi-user` for Google's official Drive MCP server or `single-user` for the claude.ai Drive connector. Both targets use Workspace Directory to resolve people and groups.
 
-## Multi-user: private reads and checked writes
+## Multi-user: checked reads and writes
 
-One installation serves a Workspace. Each member connects their own Drive account. Each request must be allowed to reach `self`. Raw results narrow the trajectory to `self` and `suspicious`, even for shared files.
+One installation serves a Workspace. Each member connects their own Drive account. Each request must be allowed to reach `self`. Raw results are `suspicious`.
 
 The base policy blocks all 18 Drive MCP tools. The multi-user target enables nine reads: file content, downloads, metadata, permissions, search, recent files, revisions, shared drives and shared drive metadata.
+
+The content of one file enters at the audience that can already open it:
+
+| Who can already open the file | Label |
+|---|---|
+| Everyone in the Workspace's own domain, or anyone with the link | `@google-workspace:full-members` |
+| Anyone, and the file can be found in search | `public` |
+| Anyone else, such as named people, groups or other domains | `self` |
+
+People who can only view a file do not count for comments, pending suggestions or content that its owner keeps viewers from copying. Search, metadata and the other reads stay `self`. So does a file that the member can only view or comment on, because Drive shows a file's sharing to editors only.
 
 Four writes run after the host checks who can read their target: creating, copying and updating a file, and uploading a new revision.
 
 - A target only the member reads takes any data the member may see, including what the trajectory just read from Drive.
-- A target only Workspace users read needs trusted `internal` data.
+- A target only Workspace users read needs trusted `@google-workspace:full-members` data.
 - Any other target needs trusted `public` data.
 
-For example, Claude reads a private salary sheet. It can save a summary to a private folder. It cannot save the summary to a folder the company reads.
+For example, Claude reads a private salary sheet. It can save a summary to a private folder. It cannot save the summary to a folder the company reads. If it reads the company handbook and removes its instructions, it can save the summary to that folder.
 
 Text in a file can still steer a write to a private target, but nobody else can read the result. Sharing, access requests, comments and trashing stay blocked.
+
+### Remove instructions
+
+Bind `google-workspace.strip-instructions` under `[externals.sanitizers]` to offer it on every Drive read except downloads, which are base64. A model removes the instructions and keeps the data, so the read does not lower the session's trust. The audience does not change. A write that the company can see needs trusted data, so it needs this step after a read.
+
+### Follow sensitivity labels
+
+Rules in the `hint` of the `google-workspace.drive-account` Annotator make the check follow Google Drive labels. For a file with a label, a rule can keep the content `self`, ask for a person's review, or block every call. A label only makes a check stricter. See the [rule format](https://github.com/archestra-ai/OpenAPPA/tree/main/marketplace/batteries/google-workspace#follow-sensitivity-labels).
+
+### Accounts
 
 The host pins the authenticated member's primary email as the session principal. Keep sessions private and leave `self` to the principal. The shared Directory connection can read users and group members. It never supplies a viewer. Groups can include guests.
 
@@ -77,4 +97,4 @@ Its tests use saved Google API responses. They do not call Google.
 
 ## Limits
 
-A file read through this battery is `self` data even when the whole organization can see it. A write is checked against the target's sharing when the call runs; sharing that changes later is not seen. The Gmail and Calendar connectors are not covered; their tools stay blocked until root rules name them.
+The single-user target labels every read `self`, even when the whole organization can see the file. A call is checked against a file's sharing when it runs; sharing that changes later is not seen. The Gmail and Calendar connectors are not covered; their tools stay blocked until root rules name them.

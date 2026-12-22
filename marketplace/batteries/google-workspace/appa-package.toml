@@ -1,13 +1,13 @@
 schema = 1
 name = "google-workspace"
-description = "Google Drive and Workspace Directory. The single-user target covers the claude.ai connector. The multi-user target permits private reads and checked writes through each member's own Google Drive MCP connection."
+description = "Google Drive and Workspace Directory. The single-user target covers the claude.ai connector. The multi-user target checks reads and writes against who can open the file, through each member's own Google Drive MCP connection."
 
 [battery]
 policy = "appa.toml"
 hosts = ["claude-code"]
 namespaces = ["google-workspace", "claude_ai_Google_Drive"]
 helpers = ["audience-source.py", "audience-source-multi-user.py", "drive-readers.py"]
-benefit = "APPA keeps Drive results private to the caller and resolves active accounts and nested groups through Workspace Directory."
+benefit = "APPA keeps Drive results with the people who can already open them and resolves active accounts and nested groups through Workspace Directory."
 setup = [
   "A Workspace admin creates a Google Cloud project and enables the Admin SDK API, once per organization.",
   "The admin sets the OAuth consent screen to Internal and creates an OAuth client of type Desktop app.",
