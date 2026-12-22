@@ -16,6 +16,9 @@ mod archestra_policy;
 mod audience;
 mod audit_read;
 mod batteries;
+// Drives the `battery check` command, which `daemon` builds.
+#[cfg(feature = "daemon")]
+mod battery_check;
 mod builtin_modules;
 mod claude_code_bash;
 mod claude_code_redaction;

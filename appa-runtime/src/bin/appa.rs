@@ -250,6 +250,8 @@ enum PackageCommand {
     Install(appa_runtime::installation::cli::BatteryInstall),
     /// Remove only unchanged installer-owned battery configuration.
     Remove(appa_runtime::installation::cli::BatteryRemove),
+    /// Check a battery folder you wrote: its package, its policy for each target, and its validations.
+    Check(appa_runtime::battery_check::Check),
 }
 
 #[derive(Subcommand)]
@@ -365,6 +367,9 @@ fn main() -> ExitCode {
         Command::Battery {
             command: PackageCommand::Remove(args),
         } => appa_runtime::installation::cli::remove_battery(args),
+        Command::Battery {
+            command: PackageCommand::Check(args),
+        } => appa_runtime::battery_check::run(args),
         Command::Bundle(args) => appa_runtime::installation::cli::bundle(args),
         Command::Hook {
             target,

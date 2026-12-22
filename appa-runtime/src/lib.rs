@@ -4,6 +4,8 @@
 mod annotate;
 pub mod api;
 pub mod batteries;
+#[cfg(feature = "daemon")]
+pub mod battery_check;
 pub mod config;
 mod credentials;
 pub mod describe;

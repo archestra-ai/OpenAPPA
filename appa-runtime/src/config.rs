@@ -1394,6 +1394,17 @@ impl Config {
         )
     }
 
+    /// [`Config::load_for_target`] without the keys its bindings name: for a check of a policy
+    /// that nothing will serve.
+    #[cfg(feature = "daemon")]
+    pub(crate) fn load_without_keys(
+        path: &Path,
+        battery_dirs: &[PathBuf],
+        target: BatteryTarget,
+    ) -> Result<Config, ConfigError> {
+        Self::load_with_keys(path, battery_dirs, target, KeySource::Deferred)
+    }
+
     /// Standalone configuration only: embedding hosts keep their existing environment interface.
     #[cfg(feature = "daemon")]
     pub(crate) fn load_local(path: &Path, battery_dirs: &[PathBuf]) -> Result<Config, ConfigError> {
