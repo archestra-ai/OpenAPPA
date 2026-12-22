@@ -59,6 +59,14 @@ Write one file for each promise that you made to the user, with both sides of it
 A file with only `expect allow`, or only `expect deny`, proves little: a battery that blocks everything
 passes the second kind.
 
+## In an Archestra repository
+
+Archestra runs the files in `traces/` of its policy repository, with the whole policy and not only the
+battery. Offer to copy the battery's validations there, as `traces/<battery>-<name>.appa`. Read the
+root `appa.toml` first. If a person there may approve calls that break a data rule (`trust_below` or
+`audience_missing` in `permits`), a call that the battery blocks can still be approved. In the copy,
+write `expect authority` for it, and not `expect deny`. A call with the mark `blocked` stays `deny`.
+
 ## Lookups and models
 
 Files in `validations/` run for both variants, and without a key. A call that needs a lookup then

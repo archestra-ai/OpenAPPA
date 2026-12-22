@@ -238,8 +238,8 @@ A **sanitizer** changes the data, so that it may go further than the original. I
 a filter. OpenAPPA offers it when a rule stops the call, or when a result would change what the
 session may do. The agent can also take the original result, and then the session is held to it. In a
 session that has read nothing private, a call goes out as it is, with any password in its text.
-Never tell the user that every call is cleaned. If something must never go out, write a
-[script that stops the call](#stop-a-call-by-what-is-in-it).
+Never tell the user that every call is cleaned. If something must never go out, let a script
+stop the call: see "Stop a call by what is in it" above.
 
 ```toml
 [[policy.sanitizer]]
