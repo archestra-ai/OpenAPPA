@@ -776,7 +776,9 @@ impl AnnotationAnswer {
     /// written-audience grammar, or any value outside the declared mandate vocabulary is no
     /// answer — whatever transport produced it: the mandate is closed, so a directory-derived
     /// reader has no place in an annotation. The refusal is its detail: a value outside the
-    /// mandate is named by [`outside_mandate`], any other refusal is a shape error.
+    /// mandate is named by [`outside_mandate`], any other refusal is a shape error. The one
+    /// exception is an empty array vocabulary's stand-in (see [`array_items`]): an `emits`
+    /// kind, `attention` mark or `history` entry that names it is read as left out.
     pub fn from_wire(
         answer: &serde_json::Value,
         declaration: &AnnotationDeclaration,
@@ -901,12 +903,19 @@ impl AnnotationAnswer {
             .as_array()
             .ok_or_else(invalid_shape)?
             .iter()
-            .map(|entry| {
-                let entry = entry.as_object().ok_or_else(invalid_shape)?;
+            .filter_map(|entry| {
+                let Some(entry) = entry.as_object() else {
+                    return Some(Err(invalid_shape()));
+                };
                 match (entry.len(), entry.get("contains"), entry.get("excludes")) {
-                    (1, Some(kind), None) => Ok(HistoryEntry::Contains(effect("requires.history", kind)?)),
-                    (1, None, Some(kind)) => Ok(HistoryEntry::Excludes(effect("requires.history", kind)?)),
-                    _ => Err(invalid_shape()),
+                    (1, Some(kind), None) | (1, None, Some(kind))
+                        if stand_in("requires.history", &declaration.effects, kind) =>
+                    {
+                        None
+                    }
+                    (1, Some(kind), None) => Some(effect("requires.history", kind).map(HistoryEntry::Contains)),
+                    (1, None, Some(kind)) => Some(effect("requires.history", kind).map(HistoryEntry::Excludes)),
+                    _ => Some(Err(invalid_shape())),
                 }
             })
             .collect::<Result<Vec<HistoryEntry>, String>>()?;
@@ -916,6 +925,7 @@ impl AnnotationAnswer {
             .as_array()
             .ok_or_else(invalid_shape)?
             .iter()
+            .filter(|mark| !stand_in("requires.attention", &declaration.attention_marks, mark))
             .map(|mark| {
                 mark.as_str()
                     .filter(|mark| declaration.attention_marks.iter().any(|allowed| allowed == mark))
@@ -932,6 +942,7 @@ impl AnnotationAnswer {
             .as_array()
             .ok_or_else(invalid_shape)?
             .iter()
+            .filter(|kind| !stand_in("emits", &declaration.effects, kind))
             .map(|kind| {
                 let kind = effect("emits", kind)?;
                 kinds.insert(kind.clone()).then_some(kind).ok_or_else(invalid_shape)
@@ -1142,17 +1153,30 @@ fn closed_enum(vocabulary: &[String]) -> Option<serde_json::Value> {
     (!vocabulary.is_empty()).then(|| serde_json::json!({"type": "string", "enum": vocabulary}))
 }
 
+/// The one member of an empty array vocabulary's schema `enum`.
+const NO_SUCH_VALUE: &str = "__appa_no_such_value__";
+
 /// The items of an array over a closed vocabulary. An array position cannot be left out,
-/// so a vocabulary with no member names one stand-in that no mandate permits and
-/// [`AnnotationAnswer::from_wire`] refuses on every leaf; the empty array is then the only
-/// value that decodes.
+/// so a vocabulary with no member names one stand-in, [`NO_SUCH_VALUE`]. A constrained
+/// decoder that opens an item can write nothing else, so [`AnnotationAnswer::from_wire`]
+/// reads it as no item where its vocabulary is empty, and refuses it everywhere else.
 fn array_items(vocabulary: &[String]) -> serde_json::Value {
     closed_enum(vocabulary).unwrap_or_else(|| {
         serde_json::json!({
             "type": "string",
-            "enum": ["__appa_no_such_value__"]
+            "enum": [NO_SUCH_VALUE]
         })
     })
+}
+
+/// Whether `value` is the stand-in of an empty `vocabulary`: no value could have been chosen
+/// there, so the item carries no information and is read as left out.
+fn stand_in(field: &str, vocabulary: &[String], value: &serde_json::Value) -> bool {
+    let no_item = vocabulary.is_empty() && value.as_str() == Some(NO_SUCH_VALUE);
+    if no_item {
+        tracing::debug!(field, "an empty vocabulary's stand-in read as no item");
+    }
+    no_item
 }
 
 /// The schema of one answered audience: the `public` token, or a non-empty array over the
@@ -2248,8 +2272,8 @@ mod tests {
 
     /// A mandate can name no rank, no reader, no mark and no effect kind — the policy loader
     /// accepts an explicitly empty bound for each. The rendered schema then offers no shape
-    /// that needs a rank, keeps every `enum` inhabited, and every value it admits decodes,
-    /// except the stand-in an empty array vocabulary carries, which no leaf accepts.
+    /// that needs a rank, keeps every `enum` inhabited, and every value it admits decodes:
+    /// the stand-in an empty array vocabulary carries decodes as no item.
     #[test]
     fn an_empty_mandate_vocabulary_renders_only_shapes_that_decode() {
         let ranks = ["suspicious".to_string(), "trusted".to_string()];
@@ -2297,24 +2321,38 @@ mod tests {
                 "{name}: a stand-in appears exactly for an empty array vocabulary: {schema}"
             );
             for stand_in in stand_ins {
+                assert!(
+                    AnnotationAnswer::from_wire(
+                        &neutral(serde_json::json!({"delta": {"audience": [stand_in]}})),
+                        declaration
+                    )
+                    .is_err(),
+                    "{name}: the stand-in is admitted at delta.audience, which never offers it"
+                );
                 for (leaf, answer) in [
-                    (
-                        "delta.audience",
-                        neutral(serde_json::json!({"delta": {"audience": [stand_in]}})),
-                    ),
                     (
                         "requires.attention",
                         neutral(serde_json::json!({"attention": [stand_in]})),
                     ),
                     (
                         "requires.history",
-                        neutral(serde_json::json!({"history": [{"contains": stand_in}]})),
+                        neutral(serde_json::json!({"history": [{"contains": stand_in}, {"excludes": stand_in}]})),
                     ),
-                    ("emits", neutral(serde_json::json!({"emits": [stand_in]}))),
+                    ("emits", neutral(serde_json::json!({"emits": [stand_in, stand_in]}))),
                 ] {
+                    // The strict form a constrained decoder writes: every key present.
+                    let mut answer = answer;
+                    answer["delta"]["audience"] = serde_json::Value::Null;
+                    answer["forwards"]["audience"] = serde_json::Value::Null;
+                    answer["requires"]["audience"] = serde_json::Value::Null;
                     assert!(
-                        AnnotationAnswer::from_wire(&answer, declaration).is_err(),
-                        "{name}: the stand-in is admitted at {leaf}"
+                        jsonschema::is_valid(&schema, &answer),
+                        "{name}: {leaf} answer fits the schema"
+                    );
+                    assert_eq!(
+                        AnnotationAnswer::from_wire(&answer, declaration),
+                        AnnotationAnswer::from_wire(&neutral(serde_json::json!({})), declaration),
+                        "{name}: the stand-in at {leaf} of an empty vocabulary is no item"
                     );
                 }
             }
@@ -2322,6 +2360,32 @@ mod tests {
                 AnnotationAnswer::from_wire(&neutral(serde_json::json!({})), declaration).map(|answer| answer.emits),
                 Ok(vec![]),
                 "{name}: the neutral annotation decodes"
+            );
+        }
+    }
+
+    /// The stand-in is no item only where its vocabulary is empty: beside a declared effect
+    /// kind or attention mark it is a value outside the mandate.
+    #[test]
+    fn the_stand_in_is_refused_where_its_vocabulary_has_members() {
+        let declaration = annotation_declaration();
+        for (leaf, answer) in [
+            (
+                "requires.attention",
+                neutral(serde_json::json!({"attention": ["__appa_no_such_value__"]})),
+            ),
+            (
+                "requires.history",
+                neutral(serde_json::json!({"history": [{"contains": "__appa_no_such_value__"}]})),
+            ),
+            (
+                "emits",
+                neutral(serde_json::json!({"emits": ["__appa_no_such_value__"]})),
+            ),
+        ] {
+            assert!(
+                AnnotationAnswer::from_wire(&answer, &declaration).is_err(),
+                "the stand-in is admitted at {leaf}"
             );
         }
     }
