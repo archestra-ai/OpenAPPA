@@ -91,6 +91,7 @@ answer the question:
 | The model needs facts that are not in the call | A script that adds facts | `examples/warehouse` |
 | A clear rule can approve in place of a person, such as an amount | A script that approves | `examples/payments` |
 | A result is useful outside once some fields are gone | Something that cleans results or calls | `examples/crm` |
+| Something must never be in a call, such as a key | A script that labels the call and stops it | `examples/call-judge` |
 | The battery judges tools of any server and has no server of its own | An annotator alone | `examples/call-judge` |
 
 Do not require an approval for a call only because it changes something. Data that everyone in
@@ -202,7 +203,9 @@ Then say how to turn it on, and offer to do it:
 
 - **Archestra, with its policy in a Git repository:** the folder goes into `batteries/` of that
   repository, and the root `appa.toml` includes `"batteries/*/appa.toml"`. If the line is
-  missing, offer to add it. An administrator connects the key in Archestra after the merge.
+  missing, offer to add it. An administrator connects the key in Archestra after the merge. Scripts
+  run inside Archestra's network limits: if the service has a private address, such as `10.0.0.5`,
+  the administrator first allows that address in the default environment's network policy.
 - **OpenAPPA on its own:** add `"./batteries/<name>/appa.toml"` to `include` in the root config,
   and set the key in the environment of the runtime.
 

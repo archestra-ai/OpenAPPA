@@ -126,6 +126,8 @@ attention = ["payments.refund"]
 command = ["python3", "refund_limit.py"]
 ```
 
+- When a script and a person can approve the same call, the agent sees both names and picks one. Use a
+  name that says what the script decides, such as `payments.refund-limit`.
 - When the script says no, the call stays blocked. If the root policy lets a person approve the same
   mark, the agent can still ask that person.
 - `permits` can also name `trust_below = "trusted"`, `audience_missing = ["internal"]`,
@@ -191,7 +193,31 @@ delta = { trust = "suspicious" }
   real id and must answer with exactly that text.
 - An empty list allows nothing: `audiences = []` allows only `public`.
 
-**Facts for the model or script.** A context provider adds what the call does not say:
+### Stop a call by what is in it
+
+To stop a call that holds a key, a customer's name, or anything else that a script can find, let a
+script label the call. List `blocked` in `marks`, and answer with it when the script finds one:
+
+```toml
+[[policy.annotator]]
+name = "taskboard.post"
+ranks = ["trusted"]
+audiences = []
+marks = ["blocked"]
+effects = []
+
+[[policy.tool]]
+name = "mcp/taskboard/post_update"
+annotator = "taskboard.post"
+requires = { trust = "trusted", audience = { contains = ["public"] } }
+```
+
+Nobody can approve a call with the mark `blocked`. Use a mark of the battery instead if a person may
+let the call through. A script finds only the patterns that it knows, so say which ones they are.
+
+### Facts for the model or script
+
+A context provider adds what the call does not say:
 
 ```toml
 [externals.context.warehouse]
@@ -208,7 +234,12 @@ and tell the user to send tools to it from the root policy with `annotator = "ca
 
 ## Clean a result or a call
 
-A **sanitizer** changes the data, so that it may go further than the original:
+A **sanitizer** changes the data, so that it may go further than the original. It is an offer and not
+a filter. OpenAPPA offers it when a rule stops the call, or when a result would change what the
+session may do. The agent can also take the original result, and then the session is held to it. In a
+session that has read nothing private, a call goes out as it is, with any password in its text.
+Never tell the user that every call is cleaned. If something must never go out, write a
+[script that stops the call](#stop-a-call-by-what-is-in-it).
 
 ```toml
 [[policy.sanitizer]]
