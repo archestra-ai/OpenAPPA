@@ -586,6 +586,10 @@ pub enum Remedies {
     /// authority approves, and every sanitizer returns the body unchanged. Nothing leaves
     /// the process and nobody is asked.
     StandIn,
+    /// The programs the configuration binds answer — a `command`, a `url`, a module — and the
+    /// stand-in answers the rest: a person, a model, a stock builtin, or an authority nothing
+    /// binds. Nobody is asked, no model is paid, and a battery's own script rules for itself.
+    Programs,
     /// The parties the configuration binds answer, exactly as a served deployment consults
     /// them. A `hitl` authority has nobody to ask and abstains.
     Live,
@@ -1247,17 +1251,19 @@ impl Deployment {
         crate::engine::policy_file_key(self.config.policy_file().bytes())
     }
 
-    /// Under [`Remedies::StandIn`], answer every authority and sanitizer the policy declares
-    /// in process: approve, and the body unchanged. `appa replay`'s deployment only.
+    /// Answer the authorities and sanitizers `remedies` keeps from their bound parties in
+    /// process: approve, and the body unchanged. An in-memory deployment only.
     fn answer_remedies(&mut self, remedies: Remedies) {
-        match remedies {
+        let spares_programs = match remedies {
             Remedies::Live => return,
-            Remedies::StandIn => {}
-        }
+            Remedies::Programs => true,
+            Remedies::StandIn => false,
+        };
         let registry = self.resident.registry();
         Arc::get_mut(&mut self.externals)
             .expect("a deployment stands in for its remedies before anything shares its externals")
             .stand_in_for_remedies(
+                spares_programs,
                 registry
                     .authorities()
                     .iter()
@@ -2508,6 +2514,22 @@ impl Runtime {
         let mut prepared = Prepared::new(config, modules, ToolNaming::AsAuthored)?;
         prepared.deployment.answer_remedies(remedies);
         prepared.assemble(Backend::Memory)
+    }
+
+    /// Which of the parties an offer involves the stand-in answers for here.
+    pub(crate) fn stood_in(&self, offer: &OfferKind) -> Vec<String> {
+        let externals = &self.inner.deployment().externals;
+        let stood_in = |kind, name: &String| externals.stands_in(kind, name).then(|| name.clone());
+        match offer {
+            OfferKind::Accept | OfferKind::Withhold => Vec::new(),
+            OfferKind::Authority { names } => names
+                .iter()
+                .filter_map(|name| stood_in(crate::consult::ConsultKind::Authority, name))
+                .collect(),
+            OfferKind::Sanitizer { name } => stood_in(crate::consult::ConsultKind::Sanitizer, name)
+                .into_iter()
+                .collect(),
+        }
     }
 
     /// [`Runtime::open_in_memory`] for a host that names tools through an adapter of its

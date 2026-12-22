@@ -318,12 +318,18 @@ enum Backend {
     Readers(BTreeMap<ReaderId, ReaderId>),
     /// `appa replay`'s stand-in for the parties a remedy consults: every authority
     /// approves, every sanitizer returns the body unchanged. No configuration can name it;
-    /// only `Runtime::open_in_memory` under `Remedies::StandIn` installs it, over whatever
-    /// the deployment bound.
+    /// only `Runtime::open_in_memory` installs it, over what its `Remedies` keeps from
+    /// answering.
     StandIn,
 }
 
 impl Backend {
+    /// Whether the deployment's own program answers, rather than a person, a model, or the
+    /// runtime itself.
+    fn is_program(&self) -> bool {
+        matches!(self, Backend::Url(_) | Backend::Command(_) | Backend::Module(_))
+    }
+
     /// The transport a consult record names, for a backend that leaves the process, asks a
     /// person, or is a stock approving authority. The other in-process answers — a stock
     /// sanitizer, an inline roster, the stand-in — are not recorded.
@@ -780,6 +786,7 @@ impl ExternalServices {
     /// approve, and the body unchanged. Binding or not, each name is covered.
     pub(crate) fn stand_in_for_remedies(
         &mut self,
+        spares_programs: bool,
         authorities: impl IntoIterator<Item = String>,
         sanitizers: impl IntoIterator<Item = String>,
     ) {
@@ -789,9 +796,20 @@ impl ExternalServices {
         ] {
             let table = self.backends.entry(kind).or_default();
             for name in names {
+                if spares_programs && table.get(&name).is_some_and(Backend::is_program) {
+                    continue;
+                }
                 table.insert(name, Backend::StandIn);
             }
         }
+    }
+
+    /// Whether the stand-in answers `name` in place of a bound party.
+    pub(crate) fn stands_in(&self, kind: ConsultKind, name: &str) -> bool {
+        matches!(
+            self.backends.get(&kind).and_then(|table| table.get(name)),
+            Some(Backend::StandIn)
+        )
     }
 
     async fn post_consult(
@@ -2933,7 +2951,7 @@ printf '%s' '{"version":1,"answer":{"delta.trust":"trusted"}}'"#,
             .sanitizers
             .insert("pii".to_string(), Implementation::Builtin("redact-email".to_string()));
         let mut services = services_over(config);
-        services.stand_in_for_remedies(["auto".to_string()], []);
+        services.stand_in_for_remedies(false, ["auto".to_string()], []);
         let (stock, transcript) = services
             .consult_transcribed(&sanitizer_consult("pii", "mail bob@corp.example now"), None, None)
             .await;

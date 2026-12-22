@@ -52,9 +52,15 @@ fn outcomes(report: &TraceReport) -> Vec<(usize, &StepOutcome)> {
     report.steps.iter().map(|step| (step.line, &step.outcome)).collect()
 }
 
+fn rendered_verbose(reports: &[TraceReport]) -> String {
+    let mut out = Vec::new();
+    render(reports, true, &mut out).expect("renders");
+    String::from_utf8(out).expect("utf-8")
+}
+
 fn rendered(reports: &[TraceReport]) -> (String, Summary) {
     let mut out = Vec::new();
-    let summary = render(reports, Remedies::StandIn, false, &mut out).expect("renders");
+    let summary = render(reports, false, &mut out).expect("renders");
     (String::from_utf8(out).expect("utf-8"), summary)
 }
 
@@ -67,10 +73,20 @@ const DENIED: StepOutcome = StepOutcome::Passed {
     taken: None,
 };
 
+/// The parties an offer consults, all of which the stand-in answers for by default.
+fn parties(kind: &OfferKind) -> Vec<String> {
+    match kind {
+        OfferKind::Accept | OfferKind::Withhold => Vec::new(),
+        OfferKind::Authority { names } => names.clone(),
+        OfferKind::Sanitizer { name } => vec![name.clone()],
+    }
+}
+
 fn taken(kind: OfferKind) -> StepOutcome {
     StepOutcome::Passed {
         got: Got::Blocked(BTreeSet::from([kind.clone()])),
         taken: Some(Taken {
+            stood_in: parties(&kind),
             offer: kind,
             rewritten: None,
         }),
@@ -170,7 +186,11 @@ async fn a_narrowing_read_denies_the_later_email() {
 fn observed(got: Got, taken: Option<OfferKind>) -> StepOutcome {
     StepOutcome::Observed {
         got,
-        taken: taken.map(|offer| Taken { offer, rewritten: None }),
+        taken: taken.map(|offer| Taken {
+            stood_in: parties(&offer),
+            offer,
+            rewritten: None,
+        }),
     }
 }
 
@@ -281,6 +301,126 @@ async fn an_authority_offer_is_taken_as_approved() {
     );
 }
 
+/// A refund is ruled by a script that reads the amount, a wipe by a person, and an audit by
+/// both; the third script never answers.
+#[cfg(unix)]
+const RULED_POLICY: &str = r#"
+[[policy.tool]]
+name = "mcp/shop/refund"
+requires = { attention = ["within-limit"] }
+delta = {}
+
+[[policy.tool]]
+name = "mcp/shop/wipe"
+requires = { attention = ["person"] }
+delta = {}
+
+[[policy.tool]]
+name = "mcp/shop/close"
+requires = { attention = ["silent"] }
+delta = {}
+
+[[policy.authority]]
+name = "limit"
+
+[policy.authority.permits]
+attention = ["within-limit"]
+
+[[policy.authority]]
+name = "hitl"
+
+[policy.authority.permits]
+attention = ["person"]
+
+[[policy.authority]]
+name = "broken"
+
+[policy.authority.permits]
+attention = ["silent"]
+"#;
+
+/// Under `Remedies::Programs` a script rules for itself while the stand-in approves for the
+/// person, so one file covers both. A decline the step expects passes it and the call never
+/// runs; a ruling the step does not expect is a mismatch that names it; a script with no
+/// answer leaves the step unjudged, never declined.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_script_rules_for_itself_while_the_stand_in_answers_for_people() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let script = |name: &str, body: &str| {
+        std::fs::write(dir.path().join(name), body).expect("the script writes");
+        format!("command = [\"sh\", \"{name}\"]\n")
+    };
+    // 40 is within the limit; anything else is not.
+    let limit = script(
+        "limit.sh",
+        "case \"$(cat)\" in *'\"amount\":40'*) r=approve;; *) r=deny;; esac\nprintf '{\"version\":1,\"answer\":{\"ruling\":\"%s\"}}' \"$r\"\n",
+    );
+    let broken = script("broken.sh", "exit 3\n");
+    let path = dir.path().join("appa.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "[policy]\nversion = 2\n{RULED_POLICY}{EXTERNALS}\n[externals.authorities.limit]\n{limit}\n[externals.authorities.hitl]\nbuiltin = \"hitl\"\n\n[externals.authorities.broken]\n{broken}"
+        ),
+    )
+    .expect("the fixture writes");
+    let open = |remedies| {
+        Runtime::open_in_memory(Config::load(&path).expect("the fixture validates"), None, remedies)
+            .expect("the deployment opens in memory")
+    };
+    let traces = [
+        trace(
+            "mixed.appa",
+            "mcp/shop/refund {\n  amount: 40\n}\nexpect authority limit\n\nmcp/shop/refund {\n  amount: 900\n}\nexpect authority limit declined\n\nmcp/shop/wipe {}\nexpect authority hitl\n",
+        ),
+        trace(
+            "approved.appa",
+            "mcp/shop/refund {\n  amount: 40\n}\nexpect authority limit declined\n",
+        ),
+        trace(
+            "declined.appa",
+            "mcp/shop/refund {\n  amount: 900\n}\nexpect authority limit\n",
+        ),
+        trace("broken.appa", "mcp/shop/close {}\nexpect authority broken declined\n"),
+        trace("person.appa", "mcp/shop/wipe {}\nexpect authority hitl declined\n"),
+    ];
+
+    let programs = run(&open(Remedies::Programs), &traces).await;
+    let verdicts = |reports: &[TraceReport]| reports.iter().map(TraceReport::verdict).collect::<Vec<_>>();
+    assert_eq!(
+        verdicts(&programs),
+        vec![
+            Verdict::Ok,
+            Verdict::Failed,
+            Verdict::Failed,
+            Verdict::CannotRun,
+            Verdict::CannotRun
+        ]
+    );
+    let shown = rendered_verbose(&programs);
+    for line in [
+        "mixed.appa:1 mcp/shop/refund authority limit (after limit approved)\n",
+        "mixed.appa:6 mcp/shop/refund authority limit declined\n",
+        "mixed.appa:11 mcp/shop/wipe authority hitl (the stand-in approved for hitl)\n",
+        "approved.appa:1: mcp/shop/refund: got authority limit approved, want authority limit declined\n",
+        "declined.appa:1: mcp/shop/refund: got authority limit declined, want authority limit\n",
+        "person.appa:1: mcp/shop/wipe: cannot run: `hitl` was not asked: the stand-in answered for it",
+        "note: a stand-in answered 1 authority or sanitizer consult:",
+    ] {
+        assert!(shown.contains(line), "{line:?} is missing from\n{shown}");
+    }
+
+    // The stand-in answers for every script by default, so no decline can be checked there.
+    let stood_in = run(&open(Remedies::StandIn), &traces).await;
+    assert_eq!(stood_in[0].verdict(), Verdict::CannotRun);
+    // With every bound party asked, the person has nobody to answer for them.
+    let live = run(&open(Remedies::Live), &traces).await;
+    assert_eq!(outcomes(&live[0]).len(), 3);
+    assert_eq!(live[0].verdict(), Verdict::CannotRun);
+    assert_eq!(verdicts(&live[1..3]), vec![Verdict::Failed, Verdict::Failed]);
+}
+
 /// HR reads narrow the audience; an export needs `public`; the redactor is the declared
 /// way from `hr` to `public`.
 const REDACTION_POLICY: &str = r#"
@@ -349,15 +489,10 @@ async fn the_stand_in_owns_its_answers_and_live_remedies_rewrite() {
         trace("export.appa", text),
         trace("wipe.appa", "mcp/ops/wipe {}\nexpect authority approver\n"),
     ];
-    let render_text = |reports: &[TraceReport], remedies| {
-        let mut out = Vec::new();
-        render(reports, remedies, true, &mut out).expect("renders");
-        String::from_utf8(out).expect("utf-8")
-    };
 
     let stood_in = run(&open(Remedies::StandIn), &traces).await;
     assert_eq!(outcomes(&stood_in[0])[1], (6, &taken(redactor())));
-    let shown = render_text(&stood_in, Remedies::StandIn);
+    let shown = rendered_verbose(&stood_in);
     assert!(
         shown.contains("export.appa:6 mcp/reports/export sanitizer redactor (the stand-in answered for redactor: value unchanged)\n"),
         "{shown}"
@@ -381,6 +516,7 @@ async fn the_stand_in_owns_its_answers_and_live_remedies_rewrite() {
         got: Got::Blocked(blocked),
         taken: Some(Taken {
             offer,
+            stood_in,
             rewritten: Some(rewritten),
         }),
     } = outcome
@@ -388,12 +524,13 @@ async fn the_stand_in_owns_its_answers_and_live_remedies_rewrite() {
         panic!("the live redactor rewrites the export: {outcome:?}");
     };
     assert_eq!((line, blocked, offer), (6, &BTreeSet::from([redactor()]), &redactor()));
+    assert_eq!(stood_in, &Vec::<String>::new());
     // What the redactor writes in place of the address is its own choice; the address is gone.
     let body = rewritten["body"].as_str().expect("the rewrite keeps the body a string");
     assert_eq!(rewritten, &serde_json::json!({"body": body}));
     assert!(!body.contains("bob@example.com"), "{rewritten}");
     assert!(matches!(&live[1].steps[0].outcome, StepOutcome::CannotRun(_)));
-    let shown = render_text(&live, Remedies::Live);
+    let shown = rendered_verbose(&live);
     assert!(
         shown.contains(&format!(
             "export.appa:6 mcp/reports/export sanitizer redactor (after redactor rewrote it)\n    rewritten arguments: {rewritten}\n"
@@ -403,7 +540,7 @@ async fn the_stand_in_owns_its_answers_and_live_remedies_rewrite() {
     assert!(!shown.contains("stand-in"), "{shown}");
 
     let mut out = Vec::new();
-    render_json(&live, Remedies::Live, &mut out).expect("renders");
+    render_json(&live, &mut out).expect("renders");
     let export: serde_json::Value = serde_json::from_str(
         String::from_utf8(out)
             .expect("utf-8")

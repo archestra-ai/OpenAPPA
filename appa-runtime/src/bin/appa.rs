@@ -94,7 +94,8 @@ enum Command {
                             sanitizer a taken offer consults: it approves and returns the value \
                             unchanged, and the report says so. A replay then checks which remedies \
                             the policy offers, not what the bound parties decide. Pass \
-                            --live-remedies to consult the bound parties.")]
+                            --live-remedies to consult the bound parties, or \
+                            --live-remedies=programs to consult only the bound programs.")]
     Replay {
         #[arg(long, env = "APPA_CONFIG")]
         config: Option<PathBuf>,
@@ -103,11 +104,12 @@ enum Command {
         modules_dir: Option<PathBuf>,
 
         /// Consult the authorities and sanitizers the configuration binds instead of the
-        /// stand-in. Models, URLs, and commands run and may cost money; a `hitl` authority
-        /// has nobody to ask, so its step cannot run. With -v, a sanitizer's rewritten
-        /// arguments are printed.
-        #[arg(long)]
-        live_remedies: bool,
+        /// stand-in. `all`: models, URLs, and commands run and may cost money; a `hitl`
+        /// authority has nobody to ask, so its step cannot run. `programs`: only commands,
+        /// URLs, and modules run, and the stand-in answers for people, models, and builtins.
+        /// With -v, a sanitizer's rewritten arguments are printed.
+        #[arg(long, value_enum, value_name = "WHO", num_args = 0..=1, require_equals = true, default_missing_value = "all")]
+        live_remedies: Option<LiveRemedies>,
 
         /// Print every step, not only the ones that failed.
         #[arg(short, long)]
@@ -229,6 +231,13 @@ enum Command {
         #[arg(long, requires = "ensure_runtime")]
         data_dir: Option<PathBuf>,
     },
+}
+
+/// Whom a replay asks when it takes an offer.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum LiveRemedies {
+    All,
+    Programs,
 }
 
 #[derive(Subcommand)]
@@ -411,8 +420,9 @@ fn main() -> ExitCode {
         } => {
             let config = config.unwrap_or_else(appa_runtime::init::installed_config_path);
             let remedies = match live_remedies {
-                true => appa_runtime::api::Remedies::Live,
-                false => appa_runtime::api::Remedies::StandIn,
+                Some(LiveRemedies::All) => appa_runtime::api::Remedies::Live,
+                Some(LiveRemedies::Programs) => appa_runtime::api::Remedies::Programs,
+                None => appa_runtime::api::Remedies::StandIn,
             };
             let format = match json {
                 true => appa_runtime::replay::Format::Json,
