@@ -291,6 +291,10 @@ APPA does not verify what the model removed: binding a sanitizer registers it as
   that changes later.
 - If Google stops listing a file's readers to the person during a session, the
   file's audience is that person only.
+- In a deployment for many people, the Google account that a person connects
+  counts as that person, also when it is not their work account. An agent can
+  then save private work data there. To allow only work accounts, set your
+  Google sign-in app to *Internal*.
 - A search narrows the session to `self`, unless the agent uses
   `google-workspace.one-file`.
 - A copy or a change of a file returns its title and a part of its text. The

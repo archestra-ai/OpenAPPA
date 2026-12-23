@@ -107,6 +107,7 @@ APPA does not verify what the model removed: binding a sanitizer registers it as
 - An agent can test whether the person has a file with a given title.
 - For a file that anyone with the link can open, the ID is enough to open the file. After `google-workspace.one-file`, the agent can write that ID where other people read.
 - In a company account, an agent can save private data to an existing private file, but not to a new file. Google can open each new file to the whole company. If your company keeps new files private, write `new files: private` in the `hint` of the battery's Annotators.
+- In a deployment for many people, the Google account that a person connects counts as that person, also when it is not their work account. An agent can then save private work data there. To allow only work accounts, set your Google sign-in app to *Internal*.
 - Sharing that changes after a check does not affect that check.
 
 [View the battery source](https://github.com/archestra-ai/OpenAPPA/tree/main/marketplace/batteries/google-workspace).
