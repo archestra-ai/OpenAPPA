@@ -52,8 +52,8 @@ effects = ["google-workspace.changed"]
 # or `public`. As for a write into a file, only a target the member alone can
 # see takes untrusted data: nobody else can be reached through it. A copy or a
 # move is the exception for the text it carries, which the session never sees:
-# a session that reads the copy gets it as `suspicious`. The account check
-# answers for no write, so a host that implements only that one releases none.
+# a session that reads the copy gets it as `suspicious`. The target opens only
+# when the host binds all four Annotators.
 [[policy.annotator]]
 name = "google-workspace.drive-readers"
 ranks = ["trusted"]

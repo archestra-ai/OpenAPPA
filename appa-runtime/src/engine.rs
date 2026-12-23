@@ -6274,7 +6274,14 @@ fn plain_reasons(planned: &PlannedBlock, registry: &Registry) -> Vec<String> {
             Gap::NoPrior(_) => "An earlier action in this session rules this one out.",
         });
     }
-    if reasons.is_empty() && planned.raw.narrowing.is_some() {
+    let below_floor = matches!(
+        planned.fork_advice,
+        Some(ForkAdvice::Narrowing {
+            standing: FloorStanding::Below { .. },
+            ..
+        })
+    );
+    if below_floor || (reasons.is_empty() && planned.raw.narrowing.is_some()) {
         reasons.push("Its result would put limits on this session that this session cannot accept.");
     }
     let mut seen = std::collections::BTreeSet::new();
@@ -8422,7 +8429,13 @@ mod tests {
         narrowing: Option<appa_engine::check::Narrowing>,
         unanswerable: Vec<appa_engine::label::ChainAudience>,
     ) -> super::RenderedBlock {
-        block_with_no_remedy_under("version = 2", gaps, narrowing, unanswerable)
+        block_with_no_remedy_under(
+            "version = 2",
+            gaps,
+            narrowing,
+            unanswerable,
+            super::ForkAdvice::SameLabel,
+        )
     }
 
     fn block_with_no_remedy_under(
@@ -8430,6 +8443,7 @@ mod tests {
         gaps: Vec<Gap>,
         narrowing: Option<appa_engine::check::Narrowing>,
         unanswerable: Vec<appa_engine::label::ChainAudience>,
+        fork_advice: super::ForkAdvice,
     ) -> super::RenderedBlock {
         let policy = appa_policy::Config::from_toml_str(policy).expect("the policy compiles");
         let planned = PlannedBlock {
@@ -8439,7 +8453,7 @@ mod tests {
                 narrowing,
             },
             plans: vec![],
-            fork_advice: Some(super::ForkAdvice::SameLabel),
+            fork_advice: Some(fork_advice),
             narrowing_impact: None,
         };
         block_feedback(
@@ -8551,15 +8565,51 @@ mod tests {
         assert!(!limits.text.contains("alice"), "{}", limits.text);
     }
 
+    const REVIEWED: &str =
+        "version = 2\n[[authority]]\nname = \"reviewer\"\n[authority.permits]\nattention = [\"signoff\"]\n";
+
+    /// Only the parent's floor keeps this child from the call: the reviewer could approve it. A
+    /// narrowing that the session can accept is no reason, as after a person denied the call.
+    #[test]
+    fn a_result_below_the_parents_floor_is_a_reason_beside_a_missing_approval() {
+        use super::{FloorStanding, ForkAdvice};
+        use appa_engine::label::Label;
+        let approval = "This action needs an approval that it does not have.";
+        for (standing, expected) in [
+            (
+                FloorStanding::Below { redeclare: None },
+                vec![
+                    approval,
+                    "Its result would put limits on this session that this session cannot accept.",
+                ],
+            ),
+            (FloorStanding::Within, vec![approval]),
+            (FloorStanding::Unbound, vec![approval]),
+        ] {
+            let narrowing = appa_engine::check::Narrowing {
+                from: Label::new(Trust::new(1), Audience::public()),
+                to: Label::new(Trust::new(1), restricted(&["alice@corp.example"])),
+            };
+            let advice = ForkAdvice::Narrowing {
+                standing,
+                sanitized_return: false,
+                preserving_output: false,
+            };
+            let gaps = vec![Gap::Attention(MarkName::new("signoff"))];
+            let block = block_with_no_remedy_under(REVIEWED, gaps, Some(narrowing), vec![], advice);
+            assert_eq!(block.display.reasons, expected);
+        }
+    }
+
     /// One gap without a remedy leaves the block without a plan, so the others can still have
     /// one: no sentence says that nobody can approve, or that no tool can go first.
     #[test]
     fn a_reason_does_not_rule_out_what_only_another_gap_prevents() {
-        let policy =
-            "version = 2\n[[authority]]\nname = \"reviewer\"\n[authority.permits]\nattention = [\"signoff\"]\n";
         let reasons = |mark: &str, others: Vec<Gap>| {
             let gaps = [vec![Gap::Attention(MarkName::new(mark))], others].concat();
-            block_with_no_remedy_under(policy, gaps, None, vec![]).display.reasons
+            block_with_no_remedy_under(REVIEWED, gaps, None, vec![], super::ForkAdvice::SameLabel)
+                .display
+                .reasons
         };
         let public = || Gap::Includes {
             recipients: DeclaredAudience::Public,
