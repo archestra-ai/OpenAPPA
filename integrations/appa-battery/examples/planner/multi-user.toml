@@ -1,0 +1,23 @@
+# Planner battery for many people, with one company key that acts for each of them.
+# `principal = true` gives the script the person's address and no key of theirs.
+# Planner then shows only what that person may see. If nobody knows who the person
+# is, the script does not run and the call stops.
+
+[policy]
+version = 2
+
+[externals.audience.planner]
+command = ["python3", "readers.py"]
+principal = true
+token_env = ["APPA_PROVIDER_PLANNER_URL", "APPA_PROVIDER_PLANNER_COMPANY_KEY"]
+selectors = [{ template = "event/<id>/readers" }]
+
+[[policy.tool]]
+name = "mcp/planner/get_event(id:*)"
+delta = { trust = "suspicious", audience = ["@planner:event/$id/readers"] }
+
+[[policy.tool]]
+name = "mcp/planner/update_event(id:*)"
+requires = { trust = "trusted", audience = { contains = ["@planner:event/$id/readers"] } }
+delta = {}
+effects = ["planner.changed"]

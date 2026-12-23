@@ -99,6 +99,8 @@ answer the question:
 |---|---|---|
 | Always | Fixed rules | `examples/taskboard` |
 | Readers differ from record to record, and the service has an API that lists them | A reader lookup | `examples/tickets` |
+| People use the service with a personal account too, such as Gmail | The same lookup, which treats that account as the person | `examples/files` |
+| One company key can ask as each person, so nobody connects a key of their own | The same lookup, which names the person to the service | `examples/planner` |
 | Who wrote a record decides if it is suspicious, and the service can tell | A script that labels the call | `examples/tickets` |
 | One tool does many things, such as run any SQL or shell command | A model that judges the call | `examples/warehouse` |
 | The model needs facts that are not in the call | A script that adds facts | `examples/warehouse` |

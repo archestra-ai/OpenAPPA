@@ -1,0 +1,22 @@
+# Files battery for many people, each with their own key. The deployment says who
+# the person is, so there is no `viewer`. A person's Files account can be a
+# personal one with another address: `account.py` treats it as that person.
+
+[policy]
+version = 2
+
+[externals.audience.files]
+command = ["python3", "readers.py"]
+principal_token_env = "APPA_PROVIDER_FILES_TOKEN"
+token_env = "APPA_PROVIDER_FILES_URL"
+selectors = [{ template = "file/<id>/readers" }]
+
+[[policy.tool]]
+name = "mcp/files/get_file(id:*)"
+delta = { trust = "suspicious", audience = ["@files:file/$id/readers"] }
+
+[[policy.tool]]
+name = "mcp/files/update_file(id:*)"
+requires = { trust = "trusted", audience = { contains = ["@files:file/$id/readers"] } }
+delta = {}
+effects = ["files.changed"]
