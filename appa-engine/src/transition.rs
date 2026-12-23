@@ -1076,7 +1076,9 @@ pub enum TransitionRefusal {
     DanglingRemedy,
     #[error("a sanitizer settled a result the log never admitted")]
     UnadmittedDerivation,
-    #[error("a staged confined result's dispatch closes only with the admission that takes its candidate")]
+    #[error(
+        "a staged confined result's dispatch closes only with the admission that takes its candidate, or abandoned"
+    )]
     StagedClose,
     /// A record moved policy state its decision never declared. Replay would then reach
     /// a different basis than the decision stamped onto its own offers.
@@ -1623,7 +1625,7 @@ impl<'a> Sequence<'a> {
         dispatch: &DispatchId,
         outcome: &CloseOutcome,
     ) -> Result<(), TransitionRefusal> {
-        self.closing_act(dispatch)?;
+        self.closing_act(dispatch, outcome)?;
         let release = self.open_pinned_release(trajectory, dispatch)?;
         let views = self.projection.view(trajectory);
         let checkpointed = views.is_succeeded(dispatch);
@@ -1636,7 +1638,9 @@ impl<'a> Sequence<'a> {
             {
                 Err(TransitionRefusal::ForgedEvidence)
             }
-            (CloseOutcome::SuccessAbandoned, checkpointed) if !checkpointed || !views.awaits_derivation(dispatch) => {
+            (CloseOutcome::SuccessAbandoned, checkpointed)
+                if !checkpointed || views.bound_sanitizer(dispatch).is_none() =>
+            {
                 Err(TransitionRefusal::ForgedEvidence)
             }
             (CloseOutcome::Success { effects }, true) if effects != &EffectSet::default() => {
@@ -2209,12 +2213,15 @@ impl<'a> Sequence<'a> {
         })
     }
 
-    fn closing_act(&self, dispatch: &DispatchId) -> Result<(), TransitionRefusal> {
+    /// An abandoned close needs no acceptance: only a success admits a value, so nothing of the
+    /// staged candidate crosses with it or after it.
+    fn closing_act(&self, dispatch: &DispatchId, outcome: &CloseOutcome) -> Result<(), TransitionRefusal> {
         let subject = crate::basis::SubjectKey::ConfinedResult(dispatch.clone());
         if matches!(
             self.projection.view(dispatch.trajectory()).candidate(&subject),
             Some(DerivedCandidate::Result { residual: Some(_), .. })
         ) && !self.candidate_accepted.contains_key(dispatch)
+            && !matches!(outcome, CloseOutcome::SuccessAbandoned)
         {
             return Err(TransitionRefusal::StagedClose);
         }

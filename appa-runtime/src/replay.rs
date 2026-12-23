@@ -540,7 +540,8 @@ pub enum StepOutcome {
         want: Expect,
         /// The agent's text for a block, exactly as the model would read it.
         feedback: Option<String>,
-        /// Why a block no remedy lifts was refused, which `feedback` does not name.
+        /// Why a block no remedy lifts was refused, in the policy's terms. `feedback` gives only
+        /// a plain sentence.
         cause: Option<NoRemedy>,
         /// Why the call was blocked, for the policy author; empty when it was not blocked. For
         /// a block with a remedy, exactly the lines `feedback` lists under "Why:"; for a block
@@ -786,7 +787,7 @@ async fn propose(runtime: &Runtime, actor: &Actor, call: ProposedCall) -> Propos
         .collect();
     match decision {
         HookDecision::AllowCall { .. } => Proposed::Allowed(call),
-        // The text names no cause; the policy author reads it from the recorded block.
+        // The text gives a plain sentence; the policy author reads the cause from the recorded block.
         HookDecision::DenyCall {
             feedback,
             offers,

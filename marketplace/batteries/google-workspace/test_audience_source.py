@@ -69,6 +69,12 @@ class SelectorTests(unittest.TestCase):
             {"members": ["alice@corp.com", "bob@corp.com"]},
         )
 
+    def test_a_workspace_without_active_users_is_no_answer(self):
+        page = {"users": [{"primaryEmail": "gone@corp.com", "suspended": True}]}
+        call = fixture_api([(f"{DIRECTORY}/users", {"customer": "my_customer", "maxResults": 500}, page)])
+        with self.assertRaises(RuntimeError):
+            AUDIENCE_SOURCE.answer(call, {"selector": "full-members"})
+
     def test_a_group_expands_nested_groups_and_keeps_outside_members_as_listed(self):
         finance_url = f"{DIRECTORY}/groups/finance%40corp.com/members"
         leads_url = f"{DIRECTORY}/groups/leads%40corp.com/members"
@@ -193,7 +199,9 @@ class EnvelopeTests(unittest.TestCase):
     def test_directory_never_becomes_the_viewer_or_falls_back_to_a_personal_token(self):
         script = SCRIPT.with_name("audience-source-multi-user.py")
         env = {"APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN": "personal-fixture"}
-        request = self.envelope(declaration={"templates": ["full-members", "group/<group-address>"]})
+        request = self.envelope(
+            declaration={"templates": ["full-members", "group/<group-address>", "file/<file-id>"]}
+        )
         result = self.run_script(request, env, script)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("no viewer", result.stderr)
@@ -201,6 +209,12 @@ class EnvelopeTests(unittest.TestCase):
         result = self.run_script(request, env, script)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY", result.stderr)
+        # The Directory credential opens no Drive, so only a host can list a file's readers.
+        env["APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY"] = "directory-fixture"
+        request["artifact"] = {"selector": "file/F"}
+        result = self.run_script(request, env, script)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("names no collection", result.stderr)
         self.assertEqual(self.run_script(self.envelope(), env, script).returncode, 2)
 
     def test_a_foreign_declaration_is_refused_before_the_token_is_read(self):

@@ -649,6 +649,41 @@ async fn a_launched_start_naming_a_line_variant_is_refused_and_records_nothing()
     assert_eq!(settings_of(&runtime, &root()), accepting());
 }
 
+/// A sanitized result that only waits for the agent to accept it is neither running nor owed: a
+/// clear starts a session of its own beside it, whether its offer still stands or went stale.
+#[tokio::test]
+async fn a_clear_does_not_wait_for_a_result_nobody_accepted() {
+    // The agent is asked before a result narrows its session.
+    let asking = || SessionSettings {
+        auto_apply: AutoApply::RulingsOnly,
+        line_variant: None,
+    };
+    for accepted in [false, true] {
+        let dir = tempfile::tempdir().expect("a temp dir is creatable");
+        let url = stub(serde_json::json!({"body": "scrubbed"})).await;
+        let runtime =
+            Runtime::open(partly_cleared_config(&url), dir.path().join("appa.db"), None).expect("the deployment opens");
+        launched(&runtime, &root(), StartKind::Startup, asking()).await;
+        let session = runtime.session(&root(), &root()).expect("the root reopens");
+        let staged = [
+            stage_identified(&runtime, &session, "one").await,
+            stage_identified(&runtime, &session, "two").await,
+        ];
+        if accepted {
+            quote_offer(&runtime, &staged[0]).await;
+        }
+        assert!(!runtime.open_dispatches(&root(), &root()).is_empty());
+
+        let cleared = TrajectoryId("cc:cleared".to_string());
+        assert_eq!(
+            launched(&runtime, &cleared, StartKind::Clear, asking()).await,
+            HookDecision::Ack
+        );
+        assert_eq!(runtime.alias_of(&cleared).expect("the alias reads"), None);
+        assert!(runtime.inner.store.has_root(&cleared).expect("the store reads"));
+    }
+}
+
 /// A host id recorded as a family's alias is that family's: a typed start under it continues
 /// the family and is held to its pin, and neither a session nor a root fork opens a root of
 /// its own there.

@@ -22,6 +22,9 @@ impl Engine {
             return Err(TransitionError::StaleOffer);
         }
         if let crate::basis::SubjectKey::ConfinedResult(dispatch) = &recorded.subject {
+            if !views.is_open(dispatch) {
+                return Err(TransitionError::StaleOffer);
+            }
             let dispatch = dispatch.clone();
             return self.decide_confined(view, &views, execution, &recorded, &dispatch, act);
         }

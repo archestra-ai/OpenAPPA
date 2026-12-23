@@ -648,6 +648,8 @@ impl Engine {
             },
             // No stage stands on a return: it crosses at the child's stop or is refused there.
             crate::basis::SubjectKey::Return(_) => Ok(stale()),
+            // A result dropped with its dispatch has no candidate left to cross.
+            crate::basis::SubjectKey::ConfinedResult(dispatch) if !views.is_open(dispatch) => Ok(stale()),
             crate::basis::SubjectKey::ConfinedResult(dispatch) => match recorded.plan.hop() {
                 Some(sanitizer) => {
                     let DerivedCandidate::Result { value, .. } =

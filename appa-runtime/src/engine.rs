@@ -5115,11 +5115,15 @@ fn offer_id(offer: &EngineOfferId) -> OfferId {
 fn offer_standing_of(consult: OfferConsult) -> crate::api::OfferStanding {
     use crate::api::{OfferKind, OfferStanding};
     OfferStanding::Live(match consult {
-        // Only a call can be proposed again; a stale result, return, or approval has nothing
-        // left for a re-proposal to revive.
+        // Only a call that has not run can be proposed again as it was. A stale result's call
+        // ran, so its answer leaves running it again to the agent; a stale return or approval has
+        // nothing left for a re-proposal to revive.
         OfferConsult::Stale {
             subject: appa_engine::basis::SubjectKey::Call { .. },
         } => return OfferStanding::Stale,
+        OfferConsult::Stale {
+            subject: appa_engine::basis::SubjectKey::ConfinedResult(_),
+        } => return OfferStanding::StaleResult,
         OfferConsult::Stale { .. } | OfferConsult::Replay(_) => return OfferStanding::Ended,
         OfferConsult::Accept { sanitizer: None } => OfferKind::Accept,
         OfferConsult::Withhold => OfferKind::Withhold,
@@ -6225,9 +6229,73 @@ const DENIED_BY_A_PERSON: &str = "[appa] A person denied this call. The denial i
      authority is asked and the call does not run. Tell the user that it was denied.";
 
 /// The body of a block no action of the agent's can lift.
-pub(crate) const NO_REMEDY_FEEDBACK: &str = "Policy does not allow this call in this session, and there is no way to unblock \
-     it here. Do not retry it or try to work around it. Tell the user this action was blocked by policy, and continue \
-     with any permitted work.";
+fn no_remedy_feedback(reasons: &[String]) -> String {
+    let refusal = "Policy does not allow this call in this session, and there is no way to unblock it here.";
+    if reasons.is_empty() {
+        return format!(
+            "{refusal} Do not retry it or try to work around it. Tell the user this action was blocked by policy, and \
+             continue with any permitted work."
+        );
+    }
+    format!(
+        "{refusal}\n\nReason: {}\n\nDo not retry it or try to work around it. Tell the user this action was blocked by \
+         policy, give them this reason, and continue with any permitted work.",
+        reasons.join(" ")
+    )
+}
+
+/// Why nothing lifts a block, for the user the agent reports to. An agent that can act on none
+/// of the terms [`cause_reasons`] uses reads them as a malfunction. Each sentence is fixed: it
+/// names no reader, group, mark or effect, because the model must not learn those from a block.
+/// Of several gaps only one needs to be without a remedy, so a sentence rules out an approval or
+/// an earlier action only where that is known.
+fn plain_reasons(planned: &PlannedBlock, registry: &Registry) -> Vec<String> {
+    use appa_engine::check::Gap;
+    if planned.raw.is_hard() {
+        return vec!["A policy rule forbids this action or its target.".to_string()];
+    }
+    let unanswerable = !planned.unanswerable.is_empty();
+    let mut reasons = Vec::new();
+    if unanswerable {
+        reasons.push("The policy cannot check who may see the data, because a list of members is not set up.");
+    }
+    for gap in &planned.raw.requirement_gaps {
+        reasons.push(match gap {
+            // Without the members, nobody knows whether the readers may see it.
+            Gap::Includes { .. } if unanswerable => continue,
+            Gap::Includes { .. } => "This action could show data from this session to people who may not see it.",
+            Gap::TrustFloor { .. } => "This session has read content that is not trusted enough for this action.",
+            Gap::Attention(mark) if is_attended(mark, registry) => {
+                "This action needs an approval that it does not have."
+            }
+            Gap::Attention(_) => "This action needs an approval that nobody can give here.",
+            Gap::Prior(_) if planned.raw.requirement_gaps.len() > 1 => "Another action must come first.",
+            Gap::Prior(_) => "Another action must come first, and no available tool can do it.",
+            Gap::NoPrior(_) => "An earlier action in this session rules this one out.",
+        });
+    }
+    let below_floor = matches!(
+        planned.fork_advice,
+        Some(ForkAdvice::Narrowing {
+            standing: FloorStanding::Below { .. },
+            ..
+        })
+    );
+    if below_floor || (reasons.is_empty() && planned.raw.narrowing.is_some()) {
+        reasons.push("Its result would put limits on this session that this session cannot accept.");
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    reasons.retain(|reason| seen.insert(*reason));
+    reasons.into_iter().map(str::to_string).collect()
+}
+
+/// Whether some authority can give the approval that this mark asks for.
+fn is_attended(mark: &appa_engine::names::MarkName, registry: &Registry) -> bool {
+    registry
+        .authorities()
+        .iter()
+        .any(|authority| authority.mandate.attends.covers(mark))
+}
 
 struct RenderedBlock {
     text: String,
@@ -6266,10 +6334,7 @@ pub(crate) fn cause_reasons(
         )
     });
     let fresh_review_available = gaps.iter().any(|gap| match gap {
-        appa_engine::check::Gap::Attention(mark) => registry
-            .authorities()
-            .iter()
-            .any(|authority| authority.mandate.attends.covers(mark)),
+        appa_engine::check::Gap::Attention(mark) => is_attended(mark, registry),
         _ => false,
     });
     let public_expansion_reviewable = registry.authorities().iter().any(|authority| {
@@ -6406,11 +6471,11 @@ fn block_feedback(
     // Name the call the way the model spelled it, never its arguments.
     let mut lines = Vec::new();
     if no_continuation {
-        // An empty plan list proves no action of the agent's lifts the block, so it gets no reasons.
-        reasons.clear();
+        // An empty plan list proves no action of the agent's lifts the block.
+        reasons = plain_reasons(planned, registry);
         lines.push(format!("[appa] Blocked: {} cannot run.", terminal_safe(target)));
         lines.push(String::new());
-        lines.push(NO_REMEDY_FEEDBACK.to_string());
+        lines.push(no_remedy_feedback(&reasons));
     } else {
         lines.push(format!("[appa] Blocked: {} cannot run yet.", terminal_safe(target)));
         lines.push(String::new());
@@ -6814,15 +6879,23 @@ mod tests {
             }),
             OfferStanding::Stale
         );
+        assert_eq!(
+            stale(SubjectKey::ConfinedResult(DispatchId::new(
+                trajectory.clone(),
+                call.digest(),
+                1
+            ))),
+            OfferStanding::StaleResult,
+            "its call has already run"
+        );
         for subject in [
-            SubjectKey::ConfinedResult(DispatchId::new(trajectory.clone(), call.digest(), 1)),
             SubjectKey::Return(ChildReturnId::new(trajectory.clone(), 1)),
             SubjectKey::Approval(EngineOfferId::from_hex(&"07".repeat(32)).expect("a 32-byte hex id parses")),
         ] {
             assert_eq!(
                 stale(subject.clone()),
                 OfferStanding::Ended,
-                "{subject:?} has already run"
+                "{subject:?} leaves nothing to propose again"
             );
         }
     }
@@ -8351,21 +8424,39 @@ mod tests {
         )
     }
 
-    /// A block nothing the agent does can lift names no reason, to the agent or a person watching.
-    #[test]
-    fn a_block_with_no_remedy_names_no_reason() {
-        let policy = appa_policy::Config::from_toml_str("version = 2").expect("the policy compiles");
+    fn block_with_no_remedy(
+        gaps: Vec<Gap>,
+        narrowing: Option<appa_engine::check::Narrowing>,
+        unanswerable: Vec<appa_engine::label::ChainAudience>,
+    ) -> super::RenderedBlock {
+        block_with_no_remedy_under(
+            "version = 2",
+            gaps,
+            narrowing,
+            unanswerable,
+            super::ForkAdvice::SameLabel,
+        )
+    }
+
+    fn block_with_no_remedy_under(
+        policy: &str,
+        gaps: Vec<Gap>,
+        narrowing: Option<appa_engine::check::Narrowing>,
+        unanswerable: Vec<appa_engine::label::ChainAudience>,
+        fork_advice: super::ForkAdvice,
+    ) -> super::RenderedBlock {
+        let policy = appa_policy::Config::from_toml_str(policy).expect("the policy compiles");
         let planned = PlannedBlock {
-            unanswerable: vec![appa_engine::label::ChainAudience::Internal],
+            unanswerable,
             raw: RawBlock {
-                requirement_gaps: vec![Gap::Attention(MarkName::new("blocked"))],
-                narrowing: None,
+                requirement_gaps: gaps,
+                narrowing,
             },
             plans: vec![],
-            fork_advice: Some(super::ForkAdvice::SameLabel),
+            fork_advice: Some(fork_advice),
             narrowing_impact: None,
         };
-        let rendered = block_feedback(
+        block_feedback(
             &planned,
             &[],
             policy.engine().registry(),
@@ -8379,19 +8470,171 @@ mod tests {
             None,
             &EmbeddedPresentationOptions::default(),
             PriorGuidance::default(),
+        )
+    }
+
+    #[test]
+    fn a_block_with_no_remedy_gives_its_reason_to_the_agent_and_a_person_watching() {
+        let rendered = block_with_no_remedy(
+            vec![Gap::Includes {
+                recipients: DeclaredAudience::Public,
+            }],
+            None,
+            vec![],
         );
         assert_eq!(
             rendered.text,
             "[appa] Blocked: deploy cannot run.\n\nPolicy does not allow this call in this session, and there is no way \
-             to unblock it here. Do not retry it or try to work around it. Tell the user this action was blocked by \
-             policy, and continue with any permitted work."
+             to unblock it here.\n\nReason: This action could show data from this session to people who may not see \
+             it.\n\nDo not retry it or try to work around it. Tell the user this action was blocked by policy, give \
+             them this reason, and continue with any permitted work."
         );
         assert_eq!(
             rendered.display,
             super::RemedyDisplay {
-                reasons: Vec::new(),
+                reasons: vec![
+                    "This action could show data from this session to people who may not see it.".to_string()
+                ],
                 plans: Vec::new()
             }
+        );
+    }
+
+    #[test]
+    fn a_block_with_no_remedy_and_no_cause_gives_no_reason() {
+        let rendered = block_with_no_remedy(vec![], None, vec![]);
+        assert!(!rendered.text.contains("Reason:"), "{}", rendered.text);
+        assert!(rendered.display.reasons.is_empty());
+    }
+
+    /// Every gap kind has its own sentence, and none carries a name the policy or an annotator gave.
+    #[test]
+    fn the_reason_of_a_block_with_no_remedy_names_nothing_from_the_policy() {
+        use appa_engine::label::{ChainAudience, Label};
+        let readers = || DeclaredAudience::restricted([ReaderId::new("alice@corp.example")]);
+        let gaps = vec![
+            Gap::Attention(MarkName::new("signoff")),
+            Gap::TrustFloor {
+                required: Trust::new(1),
+                actual: Trust::new(0),
+            },
+            Gap::Includes { recipients: readers() },
+            Gap::Prior(EffectKind::new("logged")),
+            Gap::NoPrior(EffectKind::new("sent")),
+        ];
+        let all = block_with_no_remedy(gaps.clone(), None, vec![]);
+        let distinct = all.display.reasons.iter().collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(distinct.len(), gaps.len(), "{:?}", all.display.reasons);
+        for name in ["alice", "signoff", "logged", "sent.", "trusted ->", "audience"] {
+            assert!(!all.text.contains(name), "{name}: {}", all.text);
+        }
+
+        // The same kind of gap twice is one reason.
+        let twice = block_with_no_remedy(vec![Gap::Includes { recipients: readers() }; 2], None, vec![]);
+        assert_eq!(twice.display.reasons.len(), 1);
+
+        // `blocked` alone decides: what else is missing would not change the answer.
+        let mut hard = gaps;
+        hard.push(Gap::Attention(MarkName::new("blocked")));
+        assert_eq!(
+            block_with_no_remedy(hard, None, vec![ChainAudience::Internal])
+                .display
+                .reasons,
+            ["A policy rule forbids this action or its target."]
+        );
+
+        // An audience nothing answers is not a statement about who the readers are.
+        let unknown = block_with_no_remedy(
+            vec![Gap::Includes { recipients: readers() }],
+            None,
+            vec![ChainAudience::Internal],
+        );
+        assert_eq!(unknown.display.reasons.len(), 1);
+        assert!(
+            unknown.text.contains("a list of members is not set up"),
+            "{}",
+            unknown.text
+        );
+
+        let narrowing = appa_engine::check::Narrowing {
+            from: Label::new(Trust::new(1), Audience::public()),
+            to: Label::new(Trust::new(0), restricted(&["alice@corp.example"])),
+        };
+        let limits = block_with_no_remedy(vec![], Some(narrowing), vec![]);
+        assert_eq!(limits.display.reasons.len(), 1);
+        assert!(!limits.text.contains("alice"), "{}", limits.text);
+    }
+
+    const REVIEWED: &str =
+        "version = 2\n[[authority]]\nname = \"reviewer\"\n[authority.permits]\nattention = [\"signoff\"]\n";
+
+    /// Only the parent's floor keeps this child from the call: the reviewer could approve it. A
+    /// narrowing that the session can accept is no reason, as after a person denied the call.
+    #[test]
+    fn a_result_below_the_parents_floor_is_a_reason_beside_a_missing_approval() {
+        use super::{FloorStanding, ForkAdvice};
+        use appa_engine::label::Label;
+        let approval = "This action needs an approval that it does not have.";
+        for (standing, expected) in [
+            (
+                FloorStanding::Below { redeclare: None },
+                vec![
+                    approval,
+                    "Its result would put limits on this session that this session cannot accept.",
+                ],
+            ),
+            (FloorStanding::Within, vec![approval]),
+            (FloorStanding::Unbound, vec![approval]),
+        ] {
+            let narrowing = appa_engine::check::Narrowing {
+                from: Label::new(Trust::new(1), Audience::public()),
+                to: Label::new(Trust::new(1), restricted(&["alice@corp.example"])),
+            };
+            let advice = ForkAdvice::Narrowing {
+                standing,
+                sanitized_return: false,
+                preserving_output: false,
+            };
+            let gaps = vec![Gap::Attention(MarkName::new("signoff"))];
+            let block = block_with_no_remedy_under(REVIEWED, gaps, Some(narrowing), vec![], advice);
+            assert_eq!(block.display.reasons, expected);
+        }
+    }
+
+    /// One gap without a remedy leaves the block without a plan, so the others can still have
+    /// one: no sentence says that nobody can approve, or that no tool can go first.
+    #[test]
+    fn a_reason_does_not_rule_out_what_only_another_gap_prevents() {
+        let reasons = |mark: &str, others: Vec<Gap>| {
+            let gaps = [vec![Gap::Attention(MarkName::new(mark))], others].concat();
+            block_with_no_remedy_under(REVIEWED, gaps, None, vec![], super::ForkAdvice::SameLabel)
+                .display
+                .reasons
+        };
+        let public = || Gap::Includes {
+            recipients: DeclaredAudience::Public,
+        };
+        let prior = || Gap::Prior(EffectKind::new("logged"));
+        assert_eq!(
+            reasons("signoff", vec![public(), prior()]),
+            [
+                "This action needs an approval that it does not have.",
+                "This action could show data from this session to people who may not see it.",
+                "Another action must come first.",
+            ]
+        );
+        // A person denied the call: the reviewer exists, and is not asked again.
+        assert_eq!(
+            reasons("signoff", vec![]),
+            ["This action needs an approval that it does not have."]
+        );
+        assert_eq!(
+            reasons("audit", vec![public()])[0],
+            "This action needs an approval that nobody can give here."
+        );
+        assert_eq!(
+            block_with_no_remedy(vec![prior()], None, vec![]).display.reasons,
+            ["Another action must come first, and no available tool can do it."]
         );
     }
 

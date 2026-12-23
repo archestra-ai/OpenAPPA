@@ -95,7 +95,11 @@ def viewer_members(call):
 
 def full_members(call):
     users = paginated(call, f"{DIRECTORY_ROOT}/users", "users", customer="my_customer", maxResults=500)
-    return [user["primaryEmail"] for user in users if not user.get("suspended") and not user.get("archived")]
+    members = [user["primaryEmail"] for user in users if not user.get("suspended") and not user.get("archived")]
+    # No readers would pass every check on who may see a company file.
+    if not members:
+        raise RuntimeError("the Directory lists no active user")
+    return members
 
 
 def group_members(call, address):

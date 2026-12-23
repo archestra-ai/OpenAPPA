@@ -4007,6 +4007,249 @@ async fn a_partly_cleared_derivation_is_staged_with_its_own_remedies() {
     );
 }
 
+/// The offer to accept the staged result a turn left waiting, as its presentation quotes it.
+fn staged_offer(decision: ToolResultDecision) -> OfferId {
+    let ToolResultDecision::Replace {
+        presentation: Some(presentation),
+        ..
+    } = decision
+    else {
+        panic!("the staged derivation is replaced, not kept: {decision:?}");
+    };
+    OfferId(
+        presentation
+            .offers
+            .first()
+            .expect("the stage offers its acceptance")
+            .id
+            .clone(),
+    )
+}
+
+/// The root's agent calls the control tool with `offer`: the hook vouches for it, then it runs.
+async fn quote_offer(runtime: &Runtime, offer: &OfferId) -> crate::api::RemedyOutcome {
+    use appa_runtime_api::{CONTROL_TOOL, HookDecision, HookEvent};
+    let actor = crate::api::Actor {
+        root: root(),
+        child: None,
+    };
+    let arguments = serde_json::json!({ "offer_id": offer.0 });
+    let gate = crate::hooks::handle(
+        runtime,
+        HookEvent::ToolCall {
+            actor: actor.clone(),
+            call: ProposedCall {
+                tool: CONTROL_TOOL.to_string(),
+                arguments: raw(arguments.clone()),
+                cwd: None,
+            },
+            call_id: None,
+            spawn: None,
+            prompt: None,
+            ruling: None,
+            declares: None,
+        },
+    )
+    .await;
+    assert_eq!(gate, HookDecision::PassControl);
+    runtime
+        .execute_embedded_remedy(&actor, serde_json::from_value(arguments).expect("the arguments parse"))
+        .await
+}
+
+/// Run `leak` for `q` as the root, each call identified, until its sanitized result waits for
+/// acceptance. Answers with the offer to accept it.
+async fn stage_identified(runtime: &Runtime, session: &Session, q: &str) -> OfferId {
+    let call = ProposedCall {
+        arguments: raw(serde_json::json!({ "q": q })),
+        ..leak()
+    };
+    let before = runtime.minted_offers(&root(), &root());
+    assert!(matches!(
+        session
+            .on_tool_call_identified(call.clone(), Some(format!("toolu-{q}")), None, None)
+            .await,
+        Ok(ToolCallDecision::Deny { .. })
+    ));
+    let sanitize = runtime
+        .minted_offers(&root(), &root())
+        .into_iter()
+        .find(|offer| {
+            !before.contains(offer)
+                && matches!(
+                    runtime.offer_kind(&root(), offer),
+                    Some(crate::api::OfferKind::Sanitizer { .. })
+                )
+        })
+        .expect("the block surfaced a sanitize offer");
+    assert!(matches!(
+        quote_offer(runtime, &sanitize).await,
+        crate::api::RemedyOutcome::Authorized { .. }
+    ));
+    let again = || Some(format!("toolu-{q}-again"));
+    assert!(matches!(
+        session.on_tool_call_identified(call.clone(), again(), None, None).await,
+        Ok(ToolCallDecision::Allow { .. })
+    ));
+    staged_offer(
+        session
+            .on_tool_result_identified(
+                call,
+                again(),
+                ToolOutcome::Success {
+                    body: OutcomeBody::Available("raw with pii".to_string()),
+                },
+            )
+            .await
+            .expect("the outcome is delivered"),
+    )
+}
+
+/// The turn ends for the root, and the user prompts again.
+async fn next_turn(runtime: &Runtime) {
+    use appa_runtime_api::{HookDecision, HookEvent, OpenCalls};
+    let actor = crate::api::Actor {
+        root: root(),
+        child: None,
+    };
+    let end = HookEvent::TurnEnd {
+        actor: actor.clone(),
+        open_calls: OpenCalls::Abandon,
+    };
+    assert_eq!(crate::hooks::handle(runtime, end).await, HookDecision::Ack);
+    let prompt = HookEvent::Prompt {
+        actor,
+        text: "go ahead".to_string(),
+        settles: None,
+        peer: None,
+        title: None,
+    };
+    crate::hooks::handle(runtime, prompt).await;
+}
+
+/// The agent asked the user before it accepted a staged result, and its turn ended. The result
+/// owes no outcome, so it still waits: the next turn accepts it without running the tool again,
+/// and other calls go on beside it.
+#[tokio::test]
+async fn a_staged_result_waits_for_the_users_answer_in_the_next_turn() {
+    let dir = tempfile::tempdir().expect("a temp dir is creatable");
+    let url = stub(serde_json::json!({"body": "scrubbed"})).await;
+    let runtime =
+        Runtime::open(partly_cleared_config(&url), dir.path().join("appa.db"), None).expect("the deployment opens");
+    let session = runtime.create_session(root(), None).expect("a fresh id opens");
+    let staged = stage_identified(&runtime, &session, "one").await;
+
+    next_turn(&runtime).await;
+    assert!(matches!(
+        session
+            .on_tool_call_identified(leak(), Some("toolu-other".to_string()), None, None)
+            .await,
+        Ok(ToolCallDecision::Deny { ref offers, .. }) if !offers.is_empty()
+    ));
+    next_turn(&runtime).await;
+
+    let accepted = quote_offer(&runtime, &staged).await;
+    assert!(
+        matches!(&accepted, crate::api::RemedyOutcome::Returned { value } if value.contains("scrubbed")),
+        "{accepted:?}"
+    );
+    assert!(runtime.open_dispatches(&root(), &root()).is_empty());
+}
+
+/// Two results wait for acceptance at once. Accepting one moves the session's label, so the
+/// other's offer was made for a session that is no longer this one, and says how to go on.
+#[tokio::test]
+async fn accepting_one_staged_result_leaves_the_other_with_a_stale_offer() {
+    let dir = tempfile::tempdir().expect("a temp dir is creatable");
+    let url = stub(serde_json::json!({"body": "scrubbed"})).await;
+    let runtime =
+        Runtime::open(partly_cleared_config(&url), dir.path().join("appa.db"), None).expect("the deployment opens");
+    let session = runtime.create_session(root(), None).expect("a fresh id opens");
+    let staged = [
+        stage_identified(&runtime, &session, "one").await,
+        stage_identified(&runtime, &session, "two").await,
+    ];
+
+    assert!(matches!(
+        quote_offer(&runtime, &staged[0]).await,
+        crate::api::RemedyOutcome::Returned { .. }
+    ));
+    let stale = crate::api::RemedyOutcome::Refused {
+        reason: crate::api::RemedyRefusal::StaleResult,
+    };
+    assert_eq!(quote_offer(&runtime, &staged[1]).await, stale);
+
+    // Nobody can accept it anymore, so the turn end drops it, and the answer stays the same.
+    assert_eq!(runtime.open_dispatches(&root(), &root()).len(), 1);
+    next_turn(&runtime).await;
+    assert!(runtime.open_dispatches(&root(), &root()).is_empty());
+    assert_eq!(quote_offer(&runtime, &staged[1]).await, stale);
+}
+
+/// A host that does not identify its calls runs one at a time, so a staged result left open
+/// would refuse its next call. The turn end drops it instead: its offer is answered with what
+/// the agent can still do, and the call proposed again is checked anew.
+#[tokio::test]
+async fn an_unidentified_staged_result_is_dropped_at_the_turn_end() {
+    let dir = tempfile::tempdir().expect("a temp dir is creatable");
+    let url = stub(serde_json::json!({"body": "scrubbed"})).await;
+    let runtime =
+        Runtime::open(partly_cleared_config(&url), dir.path().join("appa.db"), None).expect("the deployment opens");
+    let mut session = runtime.create_session(root(), None).expect("a fresh id opens");
+    assert!(matches!(
+        session.on_tool_call(leak(), false).await,
+        Ok(ToolCallDecision::Deny { .. })
+    ));
+    let staged = staged_offer(run_sanitize_offer(&runtime, &mut session).await);
+    next_turn(&runtime).await;
+    assert!(runtime.open_dispatches(&root(), &root()).is_empty());
+    assert_eq!(
+        quote_offer(&runtime, &staged).await,
+        crate::api::RemedyOutcome::Refused {
+            reason: crate::api::RemedyRefusal::StaleResult
+        }
+    );
+
+    assert!(
+        matches!(
+            session.on_tool_call(leak(), false).await,
+            Ok(ToolCallDecision::Deny { ref offers, .. }) if !offers.is_empty()
+        ),
+        "the call is checked anew, with plans of its own"
+    );
+}
+
+/// A child that stops with a staged result it never accepted still returns: the result is
+/// dropped as the turn end drops it.
+#[tokio::test]
+async fn a_child_ends_over_a_staged_result_it_never_accepted() {
+    let dir = tempfile::tempdir().expect("a temp dir is creatable");
+    let url = stub(serde_json::json!({"body": "scrubbed"})).await;
+    let text = format!(
+        "[policy]\n{}\ncontext_control = true\n\n[[policy.tool]]\nname = \"fetch\"\n\n[externals]\ntimeout_ms = 2000\nmax_body_bytes = 65536\n[externals.sanitizers.scrub]\nurl = \"{url}\"\n",
+        PARTLY_CLEARED.trim_end()
+    );
+    let runtime = Runtime::open(config_from(&text), dir.path().join("appa.db"), None).expect("the deployment opens");
+    let mut session = runtime.create_session(root(), None).expect("a fresh id opens");
+    let child_id = TrajectoryId("cc:child".to_string());
+    let child = open_child(&mut session, fetch(serde_json::json!({})), child_id.clone()).await;
+    assert!(matches!(
+        child.on_tool_call(leak(), false).await,
+        Ok(ToolCallDecision::Deny { .. })
+    ));
+    assert!(matches!(
+        sanitized_result(&runtime, &child, &child_id).await,
+        ToolResultDecision::Replace { .. }
+    ));
+    assert_eq!(runtime.open_dispatches(&root(), &child_id).len(), 1);
+
+    child
+        .on_child_end(Some("nothing to report".to_string()))
+        .await
+        .expect("the child's stop is decided");
+    assert!(runtime.open_dispatches(&root(), &child_id).is_empty());
+}
+
 /// The sanitize offer a block on `trajectory` surfaced, taken and the call run to its result.
 async fn sanitized_result(runtime: &Runtime, session: &Session, trajectory: &TrajectoryId) -> ToolResultDecision {
     let quoted = runtime

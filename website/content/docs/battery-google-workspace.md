@@ -2,22 +2,56 @@
 title: Google Workspace battery
 category: Batteries
 order: 6.65
-description: Private reads from personal Drive accounts on a shared deployment, or 11 claude.ai Drive tools for a single user.
+description: Checked reads and writes with personal Drive accounts on a shared deployment, or 11 claude.ai Drive tools for a single user.
 sidebar: false
 breadcrumb: Google Workspace
 ---
 
 Use `multi-user` for Google's official Drive MCP server or `single-user` for the claude.ai Drive connector. Both targets use Workspace Directory to resolve people and groups.
 
-## Multi-user: private reads from personal Drive accounts
+## Multi-user: checked reads and writes
 
-One installation serves a Workspace. Each member connects their own Drive account. Each request must be allowed to reach `self`. Raw results narrow the trajectory to `self` and `suspicious`, even for shared files.
+One installation serves a Workspace. Each member connects their own Drive account. Each request must be allowed to reach `self`. Raw results are `suspicious`.
 
-The base policy blocks all 18 Drive MCP tools. The multi-user target enables nine reads: file content, downloads, metadata, permissions, search, recent files, revisions, shared drives and shared drive metadata. All writes stay blocked. Drive MCP cannot turn off default sharing when it creates or copies a file.
+The base policy blocks all 18 Drive MCP tools. The multi-user target enables nine reads: file content, downloads, metadata, permissions, search, recent files, revisions, shared drives and shared drive metadata.
+
+The content of one file enters at the audience that can already open it:
+
+| Who can already open the file | Label |
+|---|---|
+| Only the member | `self` |
+| Named people, groups or other domains, or anyone with the link | `@google-workspace:file/<file-id>`, which names exactly those people |
+| Everyone in the Workspace's own domain | `@google-workspace:full-members` |
+| Anyone, and the file can be found in search | `public` |
+
+People who can only view a file do not count for comments, pending suggestions or content that its owner keeps viewers from copying. Search, metadata and the other reads stay `self`. So does a file that the member can only view or comment on, because Drive shows a file's sharing to editors only.
+
+A search that only looks up one file by its name returns the file's ID and nothing else, so it does not narrow the session.
+
+Four writes run after the host checks who can read their target: creating, copying and updating a file, and uploading a new revision.
+
+- A target only the member reads takes any data the member may see, including what the trajectory just read from Drive.
+- A target only Workspace users read needs trusted `@google-workspace:full-members` data.
+- A change to a file shared with other people needs trusted `@google-workspace:file/<file-id>` data: what each of them may already see.
+- Any other target needs trusted `public` data.
+
+For example, Claude reads a private launch plan. It can save a summary to a private folder. It cannot add the launch date to a file shared with a partner. If it only finds and reads the partner's file, and removes its instructions, it can change that file.
+
+Text in a file can still steer a write to a private target, but nobody else can read the result. A copy or a move carries the text of its source as it is, instructions included. The session never sees that text, and a session that reads the copy gets it as `suspicious`. Sharing, access requests, comments and trashing stay blocked.
+
+### Remove instructions
+
+Bind `google-workspace.strip-instructions` under `[externals.sanitizers]` to offer it on every Drive read except downloads, which are base64. A model removes the instructions and keeps the data, so the read does not lower the session's trust. The audience does not change. A write that the company can see needs trusted data, so it needs this step after a read.
+
+### Follow sensitivity labels
+
+Rules in the `hint` of the battery's four Annotators make the checks follow Google Drive labels. Give all four the same `hint`, because each one checks other tools. For a file with a label, a rule can keep the content `self`, ask for a person's review, or block every call. A label only makes a check stricter. See the [rule format](https://github.com/archestra-ai/OpenAPPA/tree/main/marketplace/batteries/google-workspace#follow-sensitivity-labels).
+
+### Accounts
 
 The host pins the authenticated member's primary email as the session principal. Keep sessions private and leave `self` to the principal. The shared Directory connection can read users and group members. It never supplies a viewer. Groups can include guests.
 
-The host must bind the `google-workspace.drive-account` Annotator and run the tool with the same member's verified personal grant. A team or organization grant cannot substitute for it. See the [host setup and answer format](https://github.com/archestra-ai/OpenAPPA/tree/main/marketplace/batteries/google-workspace#host-setup).
+The host must bind the battery's four Annotators and run the tool with the same member's verified personal grant. To name the readers of a file, it must also answer the `google-workspace` audience source with that grant. A team or organization grant cannot substitute for it. See the [host setup and answer format](https://github.com/archestra-ai/OpenAPPA/tree/main/marketplace/batteries/google-workspace#host-setup).
 
 ## Single-user: the claude.ai Drive connector
 
@@ -67,4 +101,4 @@ Its tests use saved Google API responses. They do not call Google.
 
 ## Limits
 
-A file read through this battery is `self` data even when the whole organization can see it. A write is checked against the target's sharing when the call runs; sharing that changes later is not seen. The Gmail and Calendar connectors are not covered; their tools stay blocked until root rules name them.
+The single-user target labels every read `self`, even when the whole organization can see the file. A call is checked against a file's sharing when it runs; sharing that changes later is not seen. The Gmail and Calendar connectors are not covered; their tools stay blocked until root rules name them.
