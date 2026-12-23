@@ -128,4 +128,6 @@ script as OpenAPPA does, against a small stand-in for the service. Test at least
   refused; a shared key that acts for people never asks without one;
 - a record open by link has the link as a reader, and only a record that anyone can find is `public`;
 - for an approval: the limit itself, just above it, a wrong type, and a second broken rule;
-- for cleaning: a new field that nobody listed is gone.
+- for cleaning: a new field that nobody listed is gone;
+- for cleaning a list for more readers: no id or address of a record that is open by link is left, and none
+  where the service does not say. Look for them in the whole answer, also after two cleanings in either order.

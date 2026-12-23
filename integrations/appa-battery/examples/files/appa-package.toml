@@ -6,7 +6,7 @@ description = "Rules for the Files MCP server: a file's text goes only to the pe
 policy = "appa.toml"
 hosts = ["claude-code", "kagent", "opencode"]
 namespaces = ["files"]
-helpers = ["account.py", "check.py", "consult.py", "label_file.py", "readers.py"]
+helpers = ["account.py", "check.py", "clean_list.py", "consult.py", "label_file.py", "readers.py"]
 benefit = "OpenAPPA asks Files who each file is shared with, with the account of the person who asks, so its text goes only to those people."
 
 [battery.readiness]

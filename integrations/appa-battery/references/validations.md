@@ -36,6 +36,11 @@ If a script and a person can approve the same call, write the call with `decline
 stop there. The battery does not know the person, so only the copy in `traces/` can show the person's
 approval. "In an Archestra repository" below says how.
 
+A validation runs with empty results, so it shows that the cleaning is offered, and not what is left. Prove
+that in `test_<battery>.py`, with a real answer of the service. If the result is both suspicious and
+private, one cleaning settles only one of them. The file must then end at that line: a further call
+fails with "already outstanding".
+
 Your scripts that approve or clean run for real. A stand-in approves in place of a person or a model,
 and it never declines. If a script runs out of time, it is asked once more; if it still gives no answer, the line fails with "cannot run".
 

@@ -275,6 +275,12 @@ confined_results = ["mcp/crm/list_deals"]
 - List each tool whose results it cleans in `confined_results`. OpenAPPA then holds the result back
   until it is clean. A battery can list only its own tools there. If no listed tool has the
   sanitizer's tag, OpenAPPA refuses the battery with "the deployment confines no application point".
+- **With two variants,** `appa.toml` cannot run a script. So put the sanitizer and `confined_results` into
+  the file of each variant, and repeat there the rule of each tool that it cleans: `confined_results` can
+  name only a tool of the same file.
+- **Suspicious and private at once:** one sanitizer changes only one of the two. Add one for each, and one
+  script can serve both. The agent then uses one after the other, in either order, and the second gets what
+  the first left. So each keeps the fields that the other decides by. `examples/files` does this.
 - **A script** keeps what is known to be safe, and drops the rest. Do not list what to remove.
 - **Ready-made:** `builtin = "redact-email"` or `builtin = "redact-secrets"` in place of `command`.
   They remove addresses or keys, and nothing else. Names and amounts stay, so do not let them turn
@@ -346,7 +352,8 @@ Three more things to look at:
 
 - **An id can be the link.** Whoever has the id of such a record, or its address, can often open it. So
   an id is as private as the record. A script that cleans results for more readers drops the ids and
-  addresses of records that are open by link, and of those where it cannot tell.
+  addresses of records that are open by link, and of those where it cannot tell. `clean_list.py` in
+  `examples/files` does this, and its tests show what to prove.
 - **A link of a folder** opens what is in the folder too. If the service says which folder a link comes from,
   use the id of that folder for the link reader of everything in it. Text can then go from one
   file of the folder into the next. If the service does not say, use the id of the record. That is only
