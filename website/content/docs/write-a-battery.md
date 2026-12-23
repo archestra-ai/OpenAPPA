@@ -53,8 +53,8 @@ The command refuses the battery when:
   source, or its credential variable;
 - its policy does not load for one of its targets, under one of its hosts.
 
-It warns when an authority or a sanitizer can reach the calls of another server, and when the battery
-has no validations.
+It warns when an authority or a sanitizer can reach the calls of another server, when no validation
+runs for a target, and when `validations/` holds something that does not run.
 
 With `--validations`, the command replays the trace files in the battery's `validations/` folder, once
 for each target. It adds the files in `validations/single-user/` or `validations/multi-user/` for that

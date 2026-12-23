@@ -29,6 +29,8 @@ delta = {}
 
 # --- Approves refunds in place of a person ---
 
+# The limit is for one refund. Several small refunds in a row all pass.
+
 [[policy.authority]]
 name = "payments.refund-limit"
 

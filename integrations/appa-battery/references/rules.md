@@ -276,6 +276,8 @@ confined_results = ["mcp/crm/list_deals"]
   sanitizer's tag, OpenAPPA refuses the battery with "the deployment confines no application point".
 - **A script** keeps what is known to be safe, and drops the rest. Do not list what to remove.
 - **Ready-made:** `builtin = "redact-email"` or `builtin = "redact-secrets"` in place of `command`.
+  They remove addresses or keys, and nothing else. Names and amounts stay, so do not let them turn
+  internal text public. Use a script that keeps only what is safe.
 - **A model:** write the `hint` (512 characters or less) and bind nothing. The root policy names the
   model, and until then the sanitizer is not offered. Tell the user.
 - OpenAPPA believes the result is clean. Calling suspicious text trusted, or internal text public, is

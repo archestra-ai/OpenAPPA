@@ -1,7 +1,7 @@
 # CRM battery. The scripts read only the result or the call, so they need no
 # credential and one file serves both targets.
 #
-# Every sanitizer here carries the tag `crm`, and so does each tool it may clean.
+# Every sanitizer here carries a tag, and so does each tool it may clean.
 # Without a tag, OpenAPPA would offer it on every other server's tools too.
 
 [policy]
@@ -39,17 +39,18 @@ command = ["python3", "remove_customers.py"]
 
 # --- What cleans a call before it leaves ---
 
-# OpenAPPA's own rewrite of email addresses: no script and no model.
+# After the agent read a deal as it is, any text in its report can name the
+# customer. So the script keeps the figures and drops every text.
 [[policy.sanitizer]]
-name = "crm.remove-addresses"
+name = "crm.figures-only"
 on = ["tool_input"]
 tags = ["crm-report"]
 
 [policy.sanitizer.permits]
 audience = { from = ["internal"], to = ["public"] }
 
-[externals.sanitizers."crm.remove-addresses"]
-builtin = "redact-email"
+[externals.sanitizers."crm.figures-only"]
+command = ["python3", "report_figures.py"]
 
 # A result is held back until it is cleaned, or until the agent accepts that it
 # stays inside the organization.

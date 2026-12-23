@@ -3,6 +3,10 @@
 OpenAPPA asks every context provider about every call that an annotator labels, in the whole
 deployment. So this script answers `null` for another server's call before it does any work.
 It reports facts and no labels: the model decides.
+
+The pattern finds plain names only. It misses a quoted name, the second table after a comma, and
+more. So the script never says that its list is complete. The model reads the statement itself, and
+treats a table that is not listed as unknown.
 """
 
 import re
@@ -26,7 +30,7 @@ def answer(request):
             facts[table] = service.get(f"/api/tables/{segment(table, 'the table')}")["classification"]
         except NotFound:
             facts[table] = "unknown table"
-    return {"tables": facts, "all_tables_listed": len(tables) <= MAX_TABLES}
+    return {"tables": facts}
 
 
 if __name__ == "__main__":

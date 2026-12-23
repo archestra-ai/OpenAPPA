@@ -1,4 +1,4 @@
-# The agent takes the deal as it is, and only its addresses can be removed later.
+# The agent takes the deal as it is, so only the figures of a report can go out.
 mcp/crm/get_deal {
   id: "D-1"
 }
@@ -10,6 +10,7 @@ appa/do_something {
 expect deny
 
 mcp/crm/publish_report {
-  title: "Ask ana@example.com about D-1"
+  title: "The deal of Example Customer"
+  rows: [{"country": "DE", "stage": "won", "deals": 1, "note": "Ask ana@example.com"}]
 }
-expect sanitizer crm.remove-addresses
+expect sanitizer crm.figures-only

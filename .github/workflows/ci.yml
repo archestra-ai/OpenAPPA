@@ -234,6 +234,7 @@ jobs:
               - 'bench/publish/**'
             marketplace:
               - 'marketplace/**'
+              - 'integrations/appa-battery/**'
               - 'appa-package/**'
               - 'appa-runtime-api/**'
               - 'scripts/lint_batteries.py'

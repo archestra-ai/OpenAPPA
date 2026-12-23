@@ -81,14 +81,17 @@ return {
   missing value are all possible. The agent writes the arguments, so never trust a text such as
   `"approved_by": "Ana"`.
 - `reason` goes to the agent. Say what would be approved.
+- A limit holds for one call. Several small calls in a row all pass, so tell the user.
 - To decide with facts from the service, such as the total of an order, ask the service. Do not take
   them from the arguments.
 
 ### Cleaning
 
-- `body` is text or JSON, as the tool returned it. For `tool_input`, it is the object with the
-  arguments, and `declaration.on` says which of the two it is.
+- `body` is text, and `declaration.on` says what it holds: the result of the tool, or for
+  `tool_input` the arguments as one JSON object. Read JSON with `json.loads`, and answer with text too.
 - Return the same shape. Keep a list of the fields that are safe, and drop every other field.
+- The agent writes the arguments of a call, so a name can be in any of its fields. For
+  `tool_input`, also check each value: a number in a range, or a word from a fixed list.
 - Return an empty body unchanged: validations run with empty results.
 
 ## Rules for every script

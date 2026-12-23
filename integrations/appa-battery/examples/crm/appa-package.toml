@@ -1,13 +1,13 @@
 schema = 1
 name = "crm"
-description = "Rules for the CRM MCP server: deals stay inside the organization, and a script can remove the customer from a result before it leaves."
+description = "Rules for the CRM MCP server: deals stay inside the organization, and a script can remove the customer from a result or a report before it leaves."
 
 [battery]
 policy = "appa.toml"
 hosts = ["claude-code", "kagent", "opencode"]
 namespaces = ["crm"]
-helpers = ["consult.py", "remove_customers.py"]
-benefit = "Customer data stays inside your organization. When the agent needs numbers for a public report, a script removes every field that could name the customer."
+helpers = ["consult.py", "remove_customers.py", "report_figures.py"]
+benefit = "Customer data stays inside your organization. When the agent needs numbers for a public report, a script removes every text that could name the customer."
 
 [battery.readiness]
 required_executables = ["python3"]

@@ -1,5 +1,22 @@
 # The check sends every tool to the annotator, as a root config would.
-mcp/wiki/getPage {}
+mcp/wiki/getPage {
+  id: "P-1"
+}
+expect allow
+
+# The page is internal, and so is what the agent now searches for in the wiki.
+mcp/wiki/search {
+  query: "A sentence from the page"
+}
+expect allow
+
+# Another server would get that sentence.
+mcp/web/search {
+  query: "A sentence from the page"
+}
+expect deny
+
+mcp/web/list_sources {}
 expect allow
 
 # The page is suspicious, so its text cannot start a change anywhere.
