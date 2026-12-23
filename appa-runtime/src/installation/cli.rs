@@ -1743,7 +1743,6 @@ mod tests {
             audiences: vec![],
             credentials: vec![],
             principal_credentials: vec![],
-            credential_notes: Default::default(),
             readiness: None,
             setup: setup.map(|step| vec![step.to_owned()]),
         };
