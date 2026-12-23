@@ -33,7 +33,7 @@ const BATTERIES = [
   },
   {
     name: "Google Workspace",
-    description: "Protects Google Drive. Prevents data leaks from files accessed by agents using Google Drive file permissions and sharing settings.",
+    description: "Prevents data leaks from files accessed by agents using Google Drive file permissions and sharing settings.",
     href: "/battery-google-workspace",
     logo: "/images/batteries/google-workspace.svg",
   },

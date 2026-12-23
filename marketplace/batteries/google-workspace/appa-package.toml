@@ -1,6 +1,6 @@
 schema = 1
 name = "google-workspace"
-description = "Protects Google Drive. Prevents data leaks from files accessed by agents using Google Drive file permissions and sharing settings."
+description = "Prevents data leaks from files accessed by agents using Google Drive file permissions and sharing settings."
 
 [battery]
 policy = "appa.toml"

@@ -2,7 +2,7 @@
 title: Google Workspace battery
 category: Batteries
 order: 6.65
-description: Protects Google Drive. Prevents data leaks from files accessed by agents using Google Drive file permissions and sharing settings.
+description: Prevents data leaks from files accessed by agents using Google Drive file permissions and sharing settings.
 sidebar: false
 breadcrumb: Google Workspace
 ---
