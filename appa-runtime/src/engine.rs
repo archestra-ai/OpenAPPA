@@ -527,6 +527,8 @@ pub enum Presentation {
         feedback: String,
         /// The authorities that just denied a plan for the call.
         denied_by: Vec<String>,
+        /// The call as an input sanitizer rewrote it: the offers and reviews are for it.
+        rewritten: Option<crate::api::ExactCall>,
         /// Why the value or the call is held back.
         outcomes: Outcomes,
         offers: Vec<OfferedRemedy>,
@@ -2921,8 +2923,10 @@ impl RuntimeEngine {
                 feedback: "[appa] the state changed and this offer no longer applies; re-propose the call".to_string(),
             }),
             FollowUp::Offer(OfferFollowUp::Denied { block } | OfferFollowUp::Substituted { block }) => {
+                let rewritten = !views.offer_matches_original_proposal(&engine_offer, &block.call);
                 Next::PresentToModel(self.offer_block_delivery(
                     &block,
+                    rewritten,
                     &views,
                     &self.return_bounds(&views),
                     presentation,
@@ -3081,6 +3085,7 @@ impl RuntimeEngine {
     fn offer_block_delivery(
         &self,
         block: &CoreBlocked,
+        rewritten: bool,
         views: &Views,
         bounds: &ReturnBounds,
         presentation: &EmbeddedPresentationOptions,
@@ -3109,6 +3114,10 @@ impl RuntimeEngine {
                 .iter()
                 .map(|authority| authority.as_str().to_string())
                 .collect(),
+            rewritten: rewritten.then(|| crate::api::ExactCall {
+                tool: block.call.tool().as_str().to_string(),
+                bytes: block.call.canonical_arguments().canonical_bytes().to_vec(),
+            }),
             outcomes,
             offers,
             review,
@@ -3493,6 +3502,7 @@ impl RuntimeEngine {
         Presentation::Blocked {
             feedback,
             denied_by: Vec::new(),
+            rewritten: None,
             outcomes: route_outcomes(
                 staged
                     .iter()
@@ -4989,6 +4999,7 @@ fn blocked_without_offers(feedback: String, outcomes: Outcomes) -> Presentation 
     Presentation::Blocked {
         feedback,
         denied_by: Vec::new(),
+        rewritten: None,
         outcomes,
         offers: Vec::new(),
         review: Vec::new(),

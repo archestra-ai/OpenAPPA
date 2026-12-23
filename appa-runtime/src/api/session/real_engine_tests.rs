@@ -2154,7 +2154,11 @@ async fn a_denial_names_the_authority_that_denied_the_plan() {
         .await
         .expect("the block is delivered");
     let offer = surfaced_offer(&runtime);
-    let RemedyDecision::Declined { presentation, .. } = session
+    let RemedyDecision::Declined {
+        presentation,
+        rewritten,
+        ..
+    } = session
         .on_remedy(offer, RemedyArguments::default(), None, None)
         .await
         .expect("the denial is delivered")
@@ -2166,6 +2170,7 @@ async fn a_denial_names_the_authority_that_denied_the_plan() {
         .split_once('\n')
         .expect("the call's block follows the denial");
     assert_eq!(lead, "[appa] authority approver denied this plan.");
+    assert_eq!(rewritten, None, "the call is as it was proposed");
     let Ok(ToolCallDecision::Deny { feedback, .. }) = session.on_tool_call(wire(500), false).await else {
         panic!("the call stays blocked after the denial");
     };
@@ -2541,6 +2546,7 @@ async fn a_persons_denial_counts_beside_a_scripts() {
     let RemedyDecision::Declined {
         presentation,
         denied_by,
+        rewritten: None,
     } = session
         .on_remedy(
             with_first,
@@ -3462,18 +3468,26 @@ async fn a_hop_that_leaves_a_gap_chains_into_an_approval_of_the_replaced_call() 
     let mut session = runtime.create_session(root(), None).expect("a fresh id opens");
     let hop = narrowed_and_blocked(&runtime, &mut session).await;
 
-    assert!(matches!(
-        session.on_remedy(hop, RemedyArguments::default(), None, None).await,
-        Ok(RemedyDecision::Declined { .. }),
-    ));
+    let Ok(RemedyDecision::Declined { rewritten, .. }) =
+        session.on_remedy(hop, RemedyArguments::default(), None, None).await
+    else {
+        panic!("the rewritten call still needs an approval");
+    };
     assert!(runtime.open_dispatches(&root(), &root()).is_empty());
     let approval = latest_offer(&runtime);
-    let replaced = substituted_send(
-        &session
-            .on_remedy(approval, RemedyArguments::default(), None, None)
-            .await
-            .expect("the approval executes"),
+    let approved = session
+        .on_remedy(approval, RemedyArguments::default(), None, None)
+        .await
+        .expect("the approval executes");
+    let RemedyDecision::Authorized { call, .. } = &approved else {
+        panic!("the approval authorizes the call: {approved:?}");
+    };
+    assert_eq!(
+        rewritten.as_ref(),
+        Some(call),
+        "the block names the call that the approval releases"
     );
+    let replaced = substituted_send(&approved);
     assert!(matches!(
         session.on_tool_call(send(RAW_BODY), false).await,
         Ok(ToolCallDecision::Deny { .. }),
@@ -3485,6 +3499,33 @@ async fn a_hop_that_leaves_a_gap_chains_into_an_approval_of_the_replaced_call() 
             .expect("the approved call releases"),
         ToolCallDecision::Allow { spawn: None, .. }
     ));
+}
+
+/// The offers after a denial are for the rewritten call as well.
+#[tokio::test]
+async fn a_denial_of_a_rewritten_call_names_that_call() {
+    let dir = tempfile::tempdir().expect("a temp dir is creatable");
+    let url = stub(serde_json::json!({"ruling": "deny"})).await;
+    let runtime = Runtime::open(
+        substituting_config(SUBSTITUTED_ATTENDED_SEND, Some(&url)),
+        dir.path().join("appa.db"),
+        None,
+    )
+    .expect("the deployment opens");
+    let mut session = runtime.create_session(root(), None).expect("a fresh id opens");
+    let hop = narrowed_and_blocked(&runtime, &mut session).await;
+    let rewritten = declined_call(&session, hop).await;
+    assert!(rewritten.is_some());
+    let denied = declined_call(&session, latest_offer(&runtime)).await;
+    assert_eq!(denied, rewritten, "the denial is of the rewritten call");
+}
+
+/// The rewritten call that a declined remedy names.
+async fn declined_call(session: &Session, offer: OfferId) -> Option<ExactCall> {
+    match session.on_remedy(offer, RemedyArguments::default(), None, None).await {
+        Ok(RemedyDecision::Declined { rewritten, .. }) => rewritten,
+        other => panic!("the remedy releases nothing: {other:?}"),
+    }
 }
 
 const SANITIZED_CHILD: &str = r#"
