@@ -41,5 +41,4 @@ setup = [
   "Share files or folders with the service account's address as Editor. The key checks only those files.",
   "In a company, a Google administrator can instead give the service account domain-wide delegation with the drive.readonly scope. The key then checks everyone's files, and you do not share files with it.",
   "To recognize colleagues, also delegate the admin.directory.user.readonly and admin.directory.group.member.readonly scopes, and add an administrator's address to the JSON key as `subject`. Without this, colleagues count as outsiders.",
-  "Add `except_tags = [\"google-workspace\"]` to each authority in your policy that can waive audience requirements. Otherwise it can approve sharing that the battery blocks.",
 ]
