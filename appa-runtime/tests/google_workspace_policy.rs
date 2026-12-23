@@ -24,8 +24,8 @@ const ALICE: &str = "alice@corp.example";
 const COMPANY: &str = "@google-workspace:full-members";
 const STRIP: &str = "google-workspace.strip-instructions";
 const ONE_FILE: &str = "google-workspace.one-file";
-/// What an agent reads before it accepts a search that closes shared files.
-const FIND_FIRST: &str = "For the agent: to change a file others can open, first search title = 'Full title' and use one-file if offered; after private content you cannot write to it.";
+/// What an agent reads before it accepts a result that closes shared files.
+const KEEP_OPEN: &str = "For the agent: if you accept lower trust instead of using this, you can no longer write to a file others can open. To find one, search title = 'Full title' with one-file; for claude_ai_Google_Drive, ask for its link.";
 const RULES: &str = "label L1/C1: self";
 const ROOT: &str = r#"
 include = ["google-workspace/appa.toml"]
@@ -627,10 +627,7 @@ async fn the_content_of_a_file_can_go_back_to_its_readers_only() {
             } else {
                 if let HookDecision::DenyCall { feedback, .. } = propose(&runtime, step.clone()).await {
                     assert!(!feedback.contains(ONE_FILE), "{case}: {feedback}");
-                    // What the agent reads before it accepts says how to find the file instead.
-                    if step.tool.ends_with("/search_files") {
-                        assert!(feedback.contains(FIND_FIRST), "{case}: {feedback}");
-                    }
+                    assert!(feedback.contains(KEEP_OPEN), "{case}: {feedback}");
                 }
                 clean(&runtime, step).await;
             }
@@ -817,9 +814,14 @@ async fn one_person_writes_back_to_the_readers_of_what_they_read() {
             let HookDecision::DenyCall { feedback, .. } = propose(&runtime, search).await else {
                 panic!("{server}: a search asks how to go on")
             };
-            assert!(feedback.contains(FIND_FIRST), "{server}: {feedback}");
+            assert!(feedback.contains(KEEP_OPEN), "{server}: {feedback}");
             assert!(!feedback.contains(ONE_FILE), "{server}: {feedback}");
-            clean(&runtime, call("read_file_content", json!({"fileId": read}))).await;
+            let content = call("read_file_content", json!({"fileId": read}));
+            let HookDecision::DenyCall { feedback, .. } = propose(&runtime, content.clone()).await else {
+                panic!("{server}: a read asks how to go on")
+            };
+            assert!(feedback.contains(KEEP_OPEN), "{server}: {feedback}");
+            clean(&runtime, content).await;
             let write = call("update_file", json!({"fileId": target, "title": "T"}));
             let decision = propose(&runtime, write).await;
             assert_eq!(
