@@ -134,8 +134,11 @@ attention = ["payments.refund"]
 command = ["python3", "refund_limit.py"]
 ```
 
-- When a script and a person can approve the same call, the agent sees both names and picks one. Use a
-  name that says what the script decides, such as `payments.refund-limit`.
+- When a script and a person can approve the same call, the agent sees both names and picks one.
+  OpenAPPA puts the authority that permits fewer marks first. Let the script permit only its own mark.
+  Then it comes before a person who permits `"*"` or more marks than the script. If both permit the
+  same marks, the order of the policy decides. Use a name that says what the script decides, such as
+  `payments.refund-limit`.
 - When the script says no, the call stays blocked. If the root policy lets a person approve the same
   mark, the agent can still ask that person.
 - `permits` can also name `trust_below = "trusted"`, `audience_missing = ["internal"]`,

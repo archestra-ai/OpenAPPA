@@ -60,7 +60,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use appa_runtime_api::AutoApply;
 use serde::{Deserialize, Serialize};
 
-use crate::authority::{Authority, DeclaredTransition, Mandate, Sanitizer};
+use crate::authority::{Attends, Authority, DeclaredTransition, Mandate, Sanitizer};
 use crate::candidate::{CallStage, SanitizerLineage};
 use crate::check::{self, CallRole, Gap, Narrowing, RawBlock};
 use crate::contract::{StaticAnnotation, ToolAnnotation, ToolDeclaration};
@@ -948,7 +948,7 @@ pub(crate) enum RulingPower<'a> {
     Trust(crate::label::Trust),
     Readers(&'a Audience),
     Waivers(BTreeSet<&'a EffectKind>),
-    Attention,
+    Attention(&'a Attends),
 }
 
 impl<'a> RulingPower<'a> {
@@ -965,7 +965,7 @@ impl<'a> RulingPower<'a> {
             }
             Gap::NoPrior(_) => RulingPower::Waivers(mandate.waivers.iter().collect()),
             Gap::Prior(_) => RulingPower::Waivers(mandate.prior_waivers.iter().collect()),
-            Gap::Attention(_) => RulingPower::Attention,
+            Gap::Attention(_) => RulingPower::Attention(&mandate.attends),
         }
     }
 }
@@ -1074,7 +1074,7 @@ pub(crate) fn gap_power_cmp(a: &GapPower<'_>, b: &GapPower<'_>, within: &WithinA
                 b.derives_within_audience(a, within),
             ),
             (RulingPower::Waivers(a), RulingPower::Waivers(b)) => inclusion_cmp(a.is_subset(b), b.is_subset(a)),
-            (RulingPower::Attention, RulingPower::Attention) => Some(Ordering::Equal),
+            (RulingPower::Attention(a), RulingPower::Attention(b)) => inclusion_cmp(a.within(b), b.within(a)),
             _ => unreachable!("two rulings compared on one gap resolve the same power"),
         },
     }
@@ -3338,6 +3338,47 @@ mod tests {
     }
 
     #[test]
+    fn an_approver_of_one_mark_precedes_the_catch_all_whatever_order_declares_them() {
+        let refund = ToolAnnotation {
+            requires: Requires {
+                attention: vec![MarkName::new("refund")],
+                ..Requires::default()
+            },
+            ..plain_tool("refund_order")
+        };
+        let attending = |name: &str, attends: Attends| {
+            mandated(
+                name,
+                Mandate {
+                    attends,
+                    ..Mandate::default()
+                },
+            )
+        };
+        let anyone = || attending("human-approval", Attends::Any);
+        let desk = || {
+            attending(
+                "refund-desk",
+                Attends::Named(vec![MarkName::new("refund"), MarkName::new("discount")]),
+            )
+        };
+        let limit = || attending("refund-limit", Attends::Named(vec![MarkName::new("refund")]));
+        let log = vec![opened(Label::new(TRUSTED, Audience::public()))];
+        for authorities in [
+            vec![anyone(), desk(), limit()],
+            vec![limit(), anyone(), desk()],
+            vec![desk(), limit(), anyone()],
+        ] {
+            let registry = registry(vec![refund.clone()], authorities, vec![]);
+            let planned = plan_of(&registry, &log, &call("refund_order", json!({})));
+            assert_eq!(
+                assigned(&planned),
+                vec![vec!["refund-limit"], vec!["refund-desk"], vec!["human-approval"]]
+            );
+        }
+    }
+
+    #[test]
     fn a_hint_never_changes_the_presented_order() {
         let tool = || gated("wire", floor(TRUSTED));
         let officer = |name: &str, hint: Option<Hint>| Authority {
@@ -4861,7 +4902,18 @@ mod tests {
                         let sb: std::collections::BTreeSet<_> = b.prior_waivers.iter().collect();
                         inclusion(sa.is_subset(&sb), sb.is_subset(&sa))
                     }
-                    Gap::Attention(_) => Some(O::Equal),
+                    Gap::Attention(_) => {
+                        let marks = |attends: &Attends| match attends {
+                            Attends::Any => None,
+                            Attends::Named(marks) => Some(marks.iter().cloned().collect::<std::collections::BTreeSet<_>>()),
+                        };
+                        match (marks(&a.attends), marks(&b.attends)) {
+                            (None, None) => Some(O::Equal),
+                            (Some(_), None) => Some(O::Less),
+                            (None, Some(_)) => Some(O::Greater),
+                            (Some(a), Some(b)) => inclusion(a.is_subset(&b), b.is_subset(&a)),
+                        }
+                    }
                 }
             };
             let precedes = |a: &Vec<(AuthorityName, Vec<Gap>)>, b: &Vec<(AuthorityName, Vec<Gap>)>| -> bool {
