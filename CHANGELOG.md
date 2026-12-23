@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.51.0](https://github.com/archestra-ai/OpenAPPA/compare/v0.50.0...v0.51.0) (2026-12-23)
+
+
+### ⚠ BREAKING CHANGES
+
+* **runtime:** Rust callers must handle the new `offers` and `review` fields of `RemedyOutcome::NoAnswer`, the new `denied_by` field of `RemedyOutcome::Declined`, the new `Remedies::Programs` variant, and the new declined and approved results in `replay`. In replay, an authority that declines is now a mismatch, or a pass with `declined`, and no longer `could not run`. In the JSON report, `answered_by` can be `both`, and `got` can name an authority that approved or declined.
+
+### Features
+
+* **google-workspace:** add a multi-user target for Google Drive reads ([#1139](https://github.com/archestra-ai/OpenAPPA/issues/1139)) ([f37427f](https://github.com/archestra-ai/OpenAPPA/commit/f37427fc44430242fcaabc87baa89b96c3a3b241))
+* **runtime:** check custom batteries, add the skill that writes them, and ask a person last ([#1152](https://github.com/archestra-ai/OpenAPPA/issues/1152)) ([3e8a407](https://github.com/archestra-ai/OpenAPPA/commit/3e8a4077c247e6cb8c03dc379dcb80fe24b0ca39))
+
+
+### Bug Fixes
+
+* **runtime:** leave a field out of the annotation schema when its vocabulary is empty ([#1150](https://github.com/archestra-ai/OpenAPPA/issues/1150)) ([e0c19d4](https://github.com/archestra-ai/OpenAPPA/commit/e0c19d4d97647c5cec0027ae968b30ee4f9543c4))
+
+
+### Dependencies
+
+* bump google.golang.org/genai from 1.81.0 to 1.82.0 in /integrations/kagent/appa-kagent-adk-go in the go-dependencies group ([#1146](https://github.com/archestra-ai/OpenAPPA/issues/1146)) ([ab8f5a9](https://github.com/archestra-ai/OpenAPPA/commit/ab8f5a933d062c41cfd81f230de61cda63b66336))
+* bump the bun-dependencies group across 2 directories with 4 updates ([#1147](https://github.com/archestra-ai/OpenAPPA/issues/1147)) ([f74d244](https://github.com/archestra-ai/OpenAPPA/commit/f74d244fbf055eeb9478cd64add3a71a8feff7a0))
+
+
+### Miscellaneous Chores
+
+* **deps:** bump Go, x/net, DHI Python base, npm-12 and brace-expansion in images ([#1145](https://github.com/archestra-ai/OpenAPPA/issues/1145)) ([16923db](https://github.com/archestra-ai/OpenAPPA/commit/16923dba5d7d5ebf1b949dfbecd5c03e961d21d2))
+
 ## [0.50.0](https://github.com/archestra-ai/OpenAPPA/compare/v0.49.0...v0.50.0) (2026-12-19)
 
 
