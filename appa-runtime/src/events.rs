@@ -238,6 +238,8 @@ pub enum ExternalOutcome {
 #[serde(rename_all = "snake_case")]
 pub enum NoAnswerClass {
     Unregistered,
+    NoPrincipal,
+    PrincipalCredentialMissing,
     Unreachable,
     #[cfg(feature = "daemon")]
     Dismissed,
@@ -273,6 +275,8 @@ impl std::fmt::Display for NoAnswerClass {
                 write!(f, "refused retry={retry}")
             }
             NoAnswerClass::Unregistered => f.write_str("unregistered"),
+            NoAnswerClass::NoPrincipal => f.write_str("no_principal"),
+            NoAnswerClass::PrincipalCredentialMissing => f.write_str("principal_credential_missing"),
             NoAnswerClass::Unreachable => f.write_str("unreachable"),
             #[cfg(feature = "daemon")]
             NoAnswerClass::Dismissed => f.write_str("dismissed"),
@@ -302,6 +306,8 @@ impl NoAnswerClass {
             NoAnswerClass::NonSuccess { status } => matches!(status, 429 | 500..=599),
             NoAnswerClass::Refused { retry } => *retry == appa_runtime_api::RetryHint::Later,
             NoAnswerClass::Unregistered
+            | NoAnswerClass::NoPrincipal
+            | NoAnswerClass::PrincipalCredentialMissing
             | NoAnswerClass::Malformed
             | NoAnswerClass::Oversized
             | NoAnswerClass::UnsupportedVersion
@@ -318,6 +324,8 @@ impl From<&crate::external::NoAnswerReason> for NoAnswerClass {
         use crate::external::NoAnswerReason as Reason;
         match reason {
             Reason::Unregistered => NoAnswerClass::Unregistered,
+            Reason::NoPrincipal => NoAnswerClass::NoPrincipal,
+            Reason::PrincipalCredentialMissing { .. } => NoAnswerClass::PrincipalCredentialMissing,
             Reason::Unreachable => NoAnswerClass::Unreachable,
             #[cfg(feature = "daemon")]
             Reason::Dismissed => NoAnswerClass::Dismissed,

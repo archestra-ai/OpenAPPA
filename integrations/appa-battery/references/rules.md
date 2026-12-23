@@ -13,7 +13,8 @@ A session starts with trusted data that everyone may read. Each result can narro
 nothing widens it again:
 
 - **Readers** (`audience`): who may see what the session holds now. `self` is the user,
-  `internal` is their organization, `public` is everyone.
+  `internal` is their organization, `public` is everyone. A record that opens for anyone who has
+  its link is not public.
 - **Trust**: `trusted`, or `suspicious` after the session reads text that an outsider can write.
 
 A rule has two sides. `delta` says what a result does to the session. `requires` says what the
@@ -91,6 +92,12 @@ delta = {}
 the whole value and is case-sensitive. Only strings and lists of strings can be selected. The rule
 that follows gets every other call, also one with a missing argument or `Roadmap` in capitals: make
 sure that it is the stricter one, or list every value that needs the narrow rule.
+
+Sometimes the last rule must be looser, for example when a call without a folder saves for the user
+only. A folder that is a number or an object then ends up in that looser rule too. Give the last rule
+`parameters`, a schema of the arguments, so that OpenAPPA refuses every other kind. List each
+argument of the tool there, because one that is not listed is refused too. `create_file` in
+`examples/files` does this, and its tests show what to prove.
 
 ## Rules about what happened before
 
@@ -186,7 +193,12 @@ delta = { trust = "suspicious" }
   description, and arguments of each call go to TypeSafe. Use it only when the user asks for it.
   Validations then run only with that key set, so the user runs the check in their own terminal.
 - **Floors:** beside `annotator`, a tool can have only `requires.trust`, `requires.audience`, and
-  `delta.trust`. They hold whatever the answer is. Write what is always true there.
+  `delta.trust`. They hold whatever the answer is. Write what is always true there. The audience can name
+  only `self`, `internal`, or `public`, and no `$email` and no lookup with an `$id`.
+- **All else comes from the answer:** readers of one record, `forwards`, approvals, and effects. List the
+  lookups in `audiences`, the approvals in `marks`, and the effects in `effects`. `audiences` cannot hold
+  `$email`. To send to the person in an argument, add a template such as `address/<email>/readers`, which
+  answers with that address.
 - **No answer:** the call is refused. To ask a person instead, add this to the tool. It needs
   `forwards` and a mark:
 
@@ -202,6 +214,24 @@ delta = { trust = "suspicious" }
 - `audiences` can hold a lookup, such as `"@tickets:ticket/$id/readers"`. The script gets it with the
   real id and must answer with exactly that text.
 - An empty list allows nothing: `audiences = []` allows only `public`.
+
+### Copy, move, or share a record
+
+Such a call sends stored text, and the text is not in the call. The new readers must be people who can
+already read the record.
+
+- **Copy or move into another place:** the text goes from one record's readers to those of another. A rule
+  can look up only one record, so a script labels the call. It answers with the readers of the record in
+  `forwards`, and with those of the new place in `requires`. OpenAPPA compares them, and also what the
+  session read. `copy_text` in `examples/files` does this.
+- **A place with two sets of readers,** such as a file that keeps its own readers in a shared folder: a list
+  cannot hold two lookups. Add one template with both ids, such as `moved/<id>/<folder>/readers`. The script
+  answers with everyone from both.
+- **Share with a person:** the new reader could not read the record before, so `forwards` would block
+  every call. Leave it out, require that the session may go to that person, and add an `attention` mark, so
+  that a person decides each time.
+- **A setting that opens the record,** such as "editors can share" or "anyone with the link", is sharing too,
+  also when it is one argument of an ordinary update. Select it, or let the script find it.
 
 ### Stop a call by what is in it
 
@@ -274,6 +304,12 @@ confined_results = ["mcp/crm/list_deals"]
 - List each tool whose results it cleans in `confined_results`. OpenAPPA then holds the result back
   until it is clean. A battery can list only its own tools there. If no listed tool has the
   sanitizer's tag, OpenAPPA refuses the battery with "the deployment confines no application point".
+- **With two variants,** `appa.toml` cannot run a script. So put the sanitizer and `confined_results` into
+  the file of each variant, and repeat there the rule of each tool that it cleans: `confined_results` can
+  name only a tool of the same file.
+- **Suspicious and private at once:** one sanitizer changes only one of the two. Add one for each, and one
+  script can serve both. The agent then uses one after the other, in either order, and the second gets what
+  the first left. So each keeps the fields that the other decides by. `examples/files` does this.
 - **A script** keeps what is known to be safe, and drops the rest. Do not list what to remove.
 - **Ready-made:** `builtin = "redact-email"` or `builtin = "redact-secrets"` in place of `command`.
   They remove addresses or keys, and nothing else. Names and amounts stay, so do not let them turn
@@ -299,7 +335,8 @@ selectors = [
 ```
 
 - Name the source after the battery.
-- `viewer` is the owner of the key. Only `single-user.toml` has it.
+- `viewer` is the owner of the key. Only `single-user.toml` has it. In `multi-user.toml`, the binding
+  has `principal_token_env` for each person's own key: see "Keys" in [package.md](package.md).
 - `full-members` is everyone in the service, without guests. Use it in the rules for what they all
   see. The root policy chooses whether to use it for `internal` too: `[policy.audience]` with
   `internal = ["tickets:full-members"]`.
@@ -308,7 +345,7 @@ selectors = [
 - When the service knows people only by an id, and the root policy keeps a list of who is who, add
   `lookup = "people"`. The user then writes `[externals.audience.people]` with
   `readers = { "tickets:17" = "ana@example.com" }` in the root policy.
-- In Archestra, the variant works only after an administrator connects its keys. Until then the root
+- In Archestra, the variant works only after its keys are connected. Until then the root
   policy cannot use what the variant declares: an `[externals.audience.people]` list,
   `tickets:full-members`, or an annotator. Put the battery in one pull request, and the root lines
   that use it in a second one, after the keys are connected.
@@ -316,6 +353,67 @@ selectors = [
 
 These bindings go into `single-user.toml` and `multi-user.toml`, and never into `appa.toml`. See
 [package.md](package.md).
+
+### A link is not public
+
+Many services can open a record to people whom nobody named. Find out what each such setting of the
+service means, and treat each one for what it is:
+
+| Who can open the record | Examples | Its readers |
+|---|---|---|
+| Anyone, and anyone can find it: in a search, in a list, or on a public page | A public repository, "anyone can find" | `public` |
+| Anyone who has the link | "Anyone with the link", an unlisted video, a secret gist, a guest link, a page published at an address that nobody can guess | The people it is shared with, and one more reader for the link: `<battery>:link/<record id>` |
+| Anyone in the company who has the link | "Anyone at Example with the link" | The people it is shared with, and the company as the lookup lists it |
+
+The owner gave the link to some people and not to everyone, and the service cannot say to whom. So the
+link is one reader with an id of its own, which only this record has. From this follows, without a
+special rule:
+
+- Text of the record can go back into the same record. It can also go where only people read it to whom the
+  record is shared by name, such as the user's own notes. It can go to no other place.
+- Private text cannot go into the record, because the link is a reader there.
+- Public data can go into it.
+
+Calling such a record `public` lets its text go anywhere. Leaving the link out lets private text go into
+a record that strangers can open. If you do not know which kind a setting is, treat it as a link.
+
+Six more things to look at:
+
+- **An id can be the link.** Whoever has the id of such a record, or its address, can often open it. So
+  an id is as private as the record. A script that cleans results for more readers drops the ids and
+  addresses of records that are open by link, and of those where it cannot tell. `clean_list.py` in
+  `examples/files` does this, and its tests show what to prove.
+- **Other ids in one record.** A record can name its folder, or the record it was copied from. If that one is
+  open by link and has fewer readers than this record, its id lets more people in. Let a script label the
+  read: the result goes only to people who can read both, or to `self` when it cannot tell.
+  `label_file.py` in `examples/files` answers `self` for each such record.
+- **The id of a new record.** A write that makes a record in a place open by link returns an id that can be a
+  link too. Limit the result of that write to the readers of the place, as `create_file` in
+  `examples/files` does.
+- **A link of a folder** opens what is in the folder too. Find out if the service counts it in the setting
+  of the file. If it does not, ask about the folder as well. If the service says which folder a link comes from,
+  use the id of that folder for the link reader of everything in it. Text can then go from one
+  file of the folder into the next. If the service does not say, use the id of the record. That is only
+  stricter.
+- **A link that lets people write** makes the text suspicious.
+- **A tool that makes a link** gives stored text to people nobody named. It needs `public` data, and a
+  person who decides each time.
+
+### When the service does not say who can read
+
+- **Only editors see the list of people.** A person who can only read the record gets no list. Let the script
+  that labels the call answer `self` for a read, and `"public"` for a write. A lookup cannot do that: it
+  must not call one person the whole list.
+- **A group or a company whose members nobody can list.** Use the group as one reader: its address, or an id
+  such as `tickets:group/<id>`. Its text can then go where the same group reads it. A person who is only said
+  to be in it does not count. With a shared key that lists the members, answer with the members too.
+
+### A record that anyone can find
+
+A list of readers cannot hold everyone. When the service also has records that anyone can find, a script
+labels the call: it answers `"public"` for those, and the lookup for all others. `examples/files` does both.
+This is also true for a call that makes a record in such a place, not only for reads and updates. With a
+lookup there, the call is refused, also when the data is public.
 
 ## What a battery cannot hold
 

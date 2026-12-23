@@ -6,6 +6,7 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::path::PathBuf;
 
+use appa_engine::label::ReaderId;
 use rusqlite::{Connection, OptionalExtension, params};
 
 #[derive(Debug, Clone)]
@@ -77,7 +78,10 @@ impl CredentialStore {
                 .execute_batch(
                     "PRAGMA secure_delete = ON; CREATE TABLE IF NOT EXISTS credentials (
                 deployment TEXT NOT NULL, variable TEXT NOT NULL, value TEXT NOT NULL,
-                PRIMARY KEY (deployment, variable));",
+                PRIMARY KEY (deployment, variable));
+                CREATE TABLE IF NOT EXISTS principal_credentials (
+                deployment TEXT NOT NULL, principal TEXT NOT NULL, variable TEXT NOT NULL, value TEXT NOT NULL,
+                PRIMARY KEY (deployment, principal, variable));",
                 )
                 .map_err(|_| "Cannot initialize credential database")?;
         }
@@ -113,20 +117,100 @@ impl CredentialStore {
             .map_err(|_| "Cannot read credential database".into())
     }
 
+    /// The credential `principal` saved for `variable`. A database written before people had
+    /// credentials of their own has no table for them, and so none.
+    pub(crate) fn of_principal(&self, principal: &ReaderId, variable: &str) -> Result<Option<String>, String> {
+        let Some(connection) = self.open(false)? else {
+            return Ok(None);
+        };
+        if !has_principal_credentials(&connection)? {
+            return Ok(None);
+        }
+        connection
+            .query_row(
+                "SELECT value FROM principal_credentials WHERE deployment = ?1 AND principal = ?2 AND variable = ?3",
+                params![self.deployment, principal.as_str(), variable],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| "Cannot read credential database".into())
+    }
+
+    /// What `principal` saved for themselves.
+    #[cfg(feature = "daemon")]
+    pub(crate) fn values_of(&self, principal: &ReaderId) -> Result<BTreeMap<String, String>, String> {
+        let Some(connection) = self.open(false)? else {
+            return Ok(BTreeMap::new());
+        };
+        if !has_principal_credentials(&connection)? {
+            return Ok(BTreeMap::new());
+        }
+        let mut statement = connection
+            .prepare("SELECT variable, value FROM principal_credentials WHERE deployment = ?1 AND principal = ?2")
+            .map_err(|_| "Cannot read credential database")?;
+        let rows = statement
+            .query_map(params![self.deployment, principal.as_str()], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .map_err(|_| "Cannot read credential database")?;
+        rows.collect::<Result<_, _>>()
+            .map_err(|_| "Cannot read credential database".into())
+    }
+
+    /// Everyone with a saved credential of their own, and the variables each has.
+    #[cfg(any(feature = "daemon", test))]
+    pub(crate) fn principals(&self) -> Result<BTreeMap<String, Vec<String>>, String> {
+        let mut principals: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let Some(connection) = self.open(false)? else {
+            return Ok(principals);
+        };
+        if !has_principal_credentials(&connection)? {
+            return Ok(principals);
+        }
+        let mut statement = connection
+            .prepare("SELECT principal, variable FROM principal_credentials WHERE deployment = ?1 ORDER BY variable")
+            .map_err(|_| "Cannot read credential database")?;
+        let rows = statement
+            .query_map([&self.deployment], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|_| "Cannot read credential database")?;
+        for row in rows {
+            let (principal, variable): (String, String) = row.map_err(|_| "Cannot read credential database")?;
+            principals.entry(principal).or_default().push(variable);
+        }
+        Ok(principals)
+    }
+
+    /// [`CredentialStore::update`] for one person's own credentials.
+    #[cfg(any(feature = "daemon", test))]
+    pub(crate) fn update_principal(
+        &self,
+        principal: &ReaderId,
+        changes: &BTreeMap<String, Option<String>>,
+    ) -> Result<(), String> {
+        check_changes(changes)?;
+        let mut connection = self.open(true)?.ok_or("Cannot open credential database")?;
+        let transaction = connection.transaction().map_err(|_| "Cannot update credentials")?;
+        for (variable, value) in changes {
+            match value {
+                Some(value) => transaction.execute(
+                    "INSERT INTO principal_credentials (deployment, principal, variable, value) VALUES (?1, ?2, ?3, ?4)
+                    ON CONFLICT(deployment, principal, variable) DO UPDATE SET value = excluded.value",
+                    params![self.deployment, principal.as_str(), variable, value],
+                ),
+                None => transaction.execute(
+                    "DELETE FROM principal_credentials WHERE deployment = ?1 AND principal = ?2 AND variable = ?3",
+                    params![self.deployment, principal.as_str(), variable],
+                ),
+            }
+            .map_err(|_| "Cannot update credentials")?;
+        }
+        transaction.commit().map_err(|_| "Cannot commit credentials".into())
+    }
+
     /// A batch is atomic. None deletes a saved value; an empty value is refused.
     #[cfg(any(feature = "daemon", test))]
     pub(crate) fn update(&self, changes: &BTreeMap<String, Option<String>>) -> Result<(), String> {
-        if changes.iter().any(|(var, value)| {
-            !var.starts_with("APPA_")
-                || !var
-                    .bytes()
-                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-                || value
-                    .as_ref()
-                    .is_some_and(|v| v.trim().is_empty() || v.len() > 16384 || v.contains('\0'))
-        }) {
-            return Err("Invalid credential variable or value".into());
-        }
+        check_changes(changes)?;
         let mut connection = self.open(true)?.ok_or("Cannot open credential database")?;
         let transaction = connection.transaction().map_err(|_| "Cannot update credentials")?;
         for (variable, value) in changes {
@@ -145,6 +229,34 @@ impl CredentialStore {
         }
         transaction.commit().map_err(|_| "Cannot commit credentials".into())
     }
+}
+
+#[cfg(any(feature = "daemon", test))]
+fn check_changes(changes: &BTreeMap<String, Option<String>>) -> Result<(), String> {
+    if changes.iter().any(|(var, value)| {
+        !var.starts_with("APPA_")
+            || !var
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            || value
+                .as_ref()
+                .is_some_and(|v| v.trim().is_empty() || v.len() > 16384 || v.contains('\0'))
+    }) {
+        return Err("Invalid credential variable or value".into());
+    }
+    Ok(())
+}
+
+fn has_principal_credentials(connection: &Connection) -> Result<bool, String> {
+    connection
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'principal_credentials'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()
+        .map(|found| found.is_some())
+        .map_err(|_| "Cannot read credential database".into())
 }
 
 /// Preserve environment precedence, including an explicitly empty environment value.
@@ -189,6 +301,64 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn each_principal_reads_only_their_own_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CredentialStore::for_config(&dir.path().join("one.toml")).unwrap();
+        let other = CredentialStore::for_config(&dir.path().join("two.toml")).unwrap();
+        let variable = "APPA_PROVIDER_STORAGE_TEST";
+        let (alice, bob) = (ReaderId::new("alice@corp.example"), ReaderId::new("bob@corp.example"));
+        assert_eq!(store.of_principal(&alice, variable), Ok(None));
+        store
+            .update(&BTreeMap::from([(variable.into(), Some("shared".into()))]))
+            .unwrap();
+        store
+            .update_principal(&alice, &BTreeMap::from([(variable.into(), Some("alice".into()))]))
+            .unwrap();
+        assert_eq!(store.of_principal(&alice, variable), Ok(Some("alice".into())));
+        // The domain of an address is spelled without case, and the address is still Alice's.
+        let respelled = ReaderId::new("alice@CORP.example");
+        assert_eq!(store.of_principal(&respelled, variable), Ok(Some("alice".into())));
+        assert_eq!(store.of_principal(&bob, variable), Ok(None));
+        assert_eq!(other.of_principal(&alice, variable), Ok(None));
+        assert_eq!(resolve(Some(&store), variable).unwrap(), Some("shared".into()));
+        assert_eq!(
+            store.principals().unwrap(),
+            BTreeMap::from([("alice@corp.example".to_string(), vec![variable.to_string()])])
+        );
+        store
+            .update_principal(&alice, &BTreeMap::from([(variable.into(), None)]))
+            .unwrap();
+        assert_eq!(store.of_principal(&alice, variable), Ok(None));
+        assert_eq!(resolve(Some(&store), variable).unwrap(), Some("shared".into()));
+    }
+
+    #[test]
+    fn a_database_from_before_principal_credentials_holds_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CredentialStore::for_config(&dir.path().join("appa.toml")).unwrap();
+        Connection::open(&store.path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE credentials (deployment TEXT NOT NULL, variable TEXT NOT NULL, value TEXT NOT NULL,
+                PRIMARY KEY (deployment, variable));",
+            )
+            .unwrap();
+        let alice = ReaderId::new("alice@corp.example");
+        assert_eq!(store.of_principal(&alice, "APPA_PROVIDER_STORAGE_TEST"), Ok(None));
+        assert!(store.principals().unwrap().is_empty());
+        store
+            .update_principal(
+                &alice,
+                &BTreeMap::from([("APPA_PROVIDER_STORAGE_TEST".into(), Some("a".into()))]),
+            )
+            .unwrap();
+        assert_eq!(
+            store.of_principal(&alice, "APPA_PROVIDER_STORAGE_TEST"),
+            Ok(Some("a".into()))
+        );
+    }
+
     #[test]
     fn environment_wins_and_invalid_batch_changes_nothing() {
         let dir = tempfile::tempdir().unwrap();

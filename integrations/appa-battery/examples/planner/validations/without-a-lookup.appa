@@ -1,0 +1,8 @@
+# A list names no event, so no lookup runs and its result stays with the user.
+mcp/planner/list_events {}
+expect allow
+
+appa/do_something {
+  requires: {"audience": {"contains": ["public"]}}
+}
+expect deny

@@ -117,6 +117,16 @@ Each call in a test file can be followed by one `expect` line:
 
 With a name, the offer must involve that authority or sanitizer. Without a name, any authority or sanitizer passes. A person is [asked last](/contracts#authorities): if a script can approve the same call, an `expect authority` step that names the person passes only after the script declined that call. After a taken offer, the trajectory continues from the remedied call. After a declined approval, the call did not run, so its `delta` does not change the trajectory.
 
+## Replay as one person
+
+Some annotators and audience sources ask with [each person's own credential](/contracts#session-principal-credentials). To replay them, set that person's credentials in the environment and name the person:
+
+```sh
+APPA_BATTERY_TARGET=multi-user appa replay --principal ana@example.com --config appa.toml policy-tests/
+```
+
+`APPA_BATTERY_TARGET` selects the files that batteries use for many people. The default is `single-user`, and a replay for one person then refuses `--principal`. All sessions of the replay then act for this person. Without `--principal`, a call that needs such a credential reports `could not run`.
+
 ## Stand-in and live remedies
 
 By default, replay does not consult the authorities and sanitizers that your configuration binds. A stand-in answers them in the process: every authority approves, and every sanitizer returns the value unchanged. No model, service, or person is asked. Such a run checks which remedies the policy offers and how the trajectory continues after them. It does not check what an authority decides or what a sanitizer writes.

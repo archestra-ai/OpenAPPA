@@ -1,4 +1,5 @@
-"""The connection check: is the key set, accepted, and allowed to list the members?
+"""The connection check: is the key set, accepted, and allowed to list the members? For many
+people: is it the key of the person who connects it, and is the shared key a service account's?
 
 It prints one status object, and never a key, a name, or a response.
 """
@@ -7,24 +8,23 @@ import json
 import sys
 
 from consult import CannotAnswer
-from ticket_readers import api
+from ticket_readers import OtherAccount, api, directory
 
 
 def status(state, reason, authentication="token"):
     return {"status": state, "authentication": authentication, "reason": reason}
 
 
-def check(service_account=False):
+def check():
     try:
         service = api()
-    except CannotAnswer:
-        return status("needs_configuration", "missing_credential", "none")
-    try:
-        account = service.get("/api/me")
-        if service_account and account.get("type") != "service_account":
-            return status("needs_configuration", "invalid_credential")
-        service.get("/api/members", page=1)
+        service.get("/api/me")
+        directory(service).get("/api/members", page=1)
+    except OtherAccount:
+        return status("needs_configuration", "other_account")
     except CannotAnswer as error:
+        if "is not set" in str(error):
+            return status("needs_configuration", "missing_credential", "none")
         if "HTTP 401" in str(error):
             return status("needs_configuration", "invalid_credential")
         if "HTTP 403" in str(error):

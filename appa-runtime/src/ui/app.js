@@ -13,6 +13,7 @@ const reasons = {
   missing_configuration: 'Setup is not complete. Follow the steps in the chat.',
   missing_executable: 'A program the battery needs is missing. Install it, then check again.',
   invalid_credential: '{name} did not accept the token. The token can be expired, revoked, or copied incompletely. Add a new token.',
+  other_account: 'This token belongs to another account. Sign in to {name} as {principal}, and make the token there.',
   insufficient_access: 'The token works, but it cannot read all that the battery needs. Compare its scopes with the steps in the chat.',
   not_an_installation: 'This deployment serves many people, so it needs an app installation token, not a personal one. Add the installation token.',
   no_repositories: 'The app installation covers no repository. Give it access to the repositories, then check again.',
@@ -80,6 +81,9 @@ function credentialField(b, c) {
   return field;
 }
 
+// The page for what everyone shares, of a battery that also reads each person's own token.
+function isShared(b) { return !state.principal && b.principal_credentials.length > 0; }
+
 function render() {
   content.replaceChildren();
   const b = state.batteries.find(item => item.name === batteryName);
@@ -88,14 +92,25 @@ function render() {
     return;
   }
   const name = displayName(b.name);
+  if (b.check?.status === 'ready' && isShared(b)) {
+    content.append(el('h1', `${name}: shared values are set`), el('p', 'Each person now adds their own token. You can close this tab.', 'description'));
+    return;
+  }
   if (b.check?.status === 'ready') {
     content.append(el('h1', `${name} is connected`), el('p', 'Go back to Claude Code. You can close this tab.', 'description'));
     return;
   }
   content.append(el('h1', `${name} token`));
+  if (state.principal) content.append(el('p', `For ${state.principal}. Nobody else can use this token.`, 'description'));
   state.errors.forEach(error => content.append(el('p', error, 'notice error')));
   const reason = reasons[b.check?.reason];
-  if (reason) content.append(el('p', reason.replaceAll('{name}', name), 'notice error'));
+  if (reason) content.append(el('p', reason.replaceAll('{name}', name).replaceAll('{principal}', state.principal ?? 'the right person'), 'notice error'));
+  if (b.check && b.missing_shared.length && (state.principal || isShared(b))) {
+    const needs = `${name} needs ${b.missing_shared.join(' and ')}, which everyone shares.`;
+    content.append(el('p', state.principal
+      ? `${needs} Set it in the environment of this command, or save it with the same command without --principal. Then add your token.`
+      : needs, 'notice error'));
+  }
   const form = el('form');
   form.setAttribute('aria-label', `${name} token`);
   b.credentials.forEach(c => form.append(credentialField(b, c)));
@@ -122,6 +137,12 @@ function render() {
 function check() { return work('Checking…', () => api('check', { batteries: [batteryName] })); }
 
 (async () => {
-  try { state = await api('state'); render(); await check(); }
+  try {
+    state = await api('state'); render();
+    // A check that finds nothing missing ends the command, before anybody could add a
+    // shared token that the battery can also work without.
+    const b = state.batteries.find(item => item.name === batteryName);
+    if (!b || !isShared(b)) await check();
+  }
   catch (error) { content.replaceChildren(el('h1', 'Connection needed'), el('p', error.message, 'description')); }
 })();

@@ -6,19 +6,56 @@
 
 A reader is the email address that Tickets verified, else `tickets:<id>`. A member who left
 is no reader.
+
+Two keys are possible. A person's own key asks what that person can see. The key of a service
+account is shared: it lists the members, and it asks everything where the policy binds no
+person's key.
 """
+
+import os
 
 from consult import Api, CannotAnswer, segment
 
 URL_VARIABLE = "APPA_PROVIDER_TICKETS_URL"
 TOKEN_VARIABLE = "APPA_PROVIDER_TICKETS_TOKEN"
+SHARED_TOKEN_VARIABLE = "APPA_PROVIDER_TICKETS_SHARED_TOKEN"
+# OpenAPPA sets it for many people: the address of the person the session acts for.
+PRINCIPAL_VARIABLE = "APPA_PRINCIPAL"
 SHARED_TEMPLATES = ["full-members", "project/<key>/readers", "ticket/<id>/readers"]
 # A longer list cannot arrive in time. Refuse it, and never answer with a part of it.
 MAX_PAGES = 20
 
 
+class OtherAccount(CannotAnswer):
+    """The key works, and it is not the key of the account that it has to be."""
+
+
 def api():
-    return Api(URL_VARIABLE, TOKEN_VARIABLE)
+    """Tickets, asked with the person's own key.
+
+    OpenAPPA never starts a script whose person's key is missing. So without one, the policy
+    binds none, and the shared key asks.
+    """
+    if not os.environ.get(TOKEN_VARIABLE) and os.environ.get(SHARED_TOKEN_VARIABLE):
+        return shared_api()
+    service = Api(URL_VARIABLE, TOKEN_VARIABLE)
+    principal = os.environ.get(PRINCIPAL_VARIABLE)
+    if principal and reader(service.get("/api/me")).lower() != principal.lower():
+        raise OtherAccount("the key belongs to another account than the person's")
+    return service
+
+
+def shared_api():
+    """Tickets, asked with the shared key. A person's key would show only what they can see."""
+    service = Api(URL_VARIABLE, SHARED_TOKEN_VARIABLE)
+    if service.get("/api/me").get("type") != "service_account":
+        raise OtherAccount("the shared key belongs to a person; use a service account's key")
+    return service
+
+
+def directory(service):
+    """Who lists the members: the shared key where there is one, else the key in use."""
+    return shared_api() if os.environ.get(SHARED_TOKEN_VARIABLE) else service
 
 
 def check_templates(request, served):
@@ -30,7 +67,11 @@ def check_templates(request, served):
 
 def reader(person):
     email = person.get("email")
-    return email if email and person.get("email_verified") else f"tickets:{person['id']}"
+    if not email or not person.get("email_verified"):
+        return f"tickets:{person['id']}"
+    # The person keeps the name that OpenAPPA uses, which can hold other capitals.
+    principal = os.environ.get(PRINCIPAL_VARIABLE, "")
+    return principal if email.lower() == principal.lower() else email
 
 
 def people(service, path):
@@ -45,7 +86,7 @@ def people(service, path):
 
 
 def full_members(service):
-    return [reader(person) for person in people(service, "/api/members") if not person["guest"]]
+    return [reader(person) for person in people(directory(service), "/api/members") if not person["guest"]]
 
 
 def project_readers(service, key):

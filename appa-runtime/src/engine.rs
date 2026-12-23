@@ -4810,9 +4810,28 @@ impl ValueKind {
 /// What a call denied on a fact not obtained reads: which source failed, how, and the next
 /// step. Without them a model retries what only a repair fixes, or gives up on what a retry
 /// would fix. An audience source's class and hint follow which members its lookups met,
-/// directory data the model has not seen, so its text depends on its name alone.
+/// directory data the model has not seen, so its text depends on its name alone. Two classes
+/// are exceptions, since no member that a lookup met decides them: the session names no
+/// person, or that person has not supplied a credential, which only they can repair.
 pub(crate) fn unchecked_call(fact: &Unobtained, arguments: &[String]) -> String {
     let source = match fact {
+        Unobtained::Annotator {
+            name,
+            class: crate::events::NoAnswerClass::PrincipalCredentialMissing,
+        } => return unsupplied_credential(&format!("annotator {name}")),
+        Unobtained::AudienceSource {
+            name,
+            class: crate::events::NoAnswerClass::PrincipalCredentialMissing,
+        } => return unsupplied_credential(&format!("audience source {name}")),
+        Unobtained::Sanitizer {
+            name,
+            class: Some(crate::events::NoAnswerClass::PrincipalCredentialMissing),
+        } => return unsupplied_credential(&format!("sanitizer {name}")),
+        // It follows from the session alone, so it tells nothing about a lookup's members.
+        Unobtained::AudienceSource {
+            name,
+            class: crate::events::NoAnswerClass::NoPrincipal,
+        } => format!("audience source {name} acts for a person, and this session names none"),
         Unobtained::Annotator { name, class } => format!("annotator {name} gave no answer ({class})"),
         Unobtained::AudienceSource { name, .. } => {
             return format!(
@@ -4839,6 +4858,14 @@ pub(crate) fn unchecked_call(fact: &Unobtained, arguments: &[String]) -> String 
         }
     };
     format!("[appa] this call was not checked: {source}. {next}")
+}
+
+fn unsupplied_credential(external: &str) -> String {
+    format!(
+        "[appa] this call was not checked: {external} asks with the credential of the person this session acts for, \
+         and this person has not supplied one. Tell them to connect their own account for it. Making the call again \
+         will not help until they do."
+    )
 }
 
 /// What a fact not obtained withheld or left standing. The model reads one text per kind:
@@ -6769,6 +6796,28 @@ mod tests {
             unchecked_call(&repair, &[]),
             "[appa] this call was not checked: annotator file-tracker gave no answer (refused retry=after_repair). \
              The deployment needs fixing, and making the call again will not help until it is fixed."
+        );
+
+        // An audience source's other failures read as temporary. This one is not.
+        let nobody = Unobtained::AudienceSource {
+            name: "tickets".to_string(),
+            class: NoAnswerClass::NoPrincipal,
+        };
+        assert_eq!(nobody.retry(), RetryHint::AfterRepair);
+        assert_eq!(
+            unchecked_call(&nobody, &[]),
+            "[appa] this call was not checked: audience source tickets acts for a person, and this session names none. \
+             The deployment needs fixing, and making the call again will not help until it is fixed."
+        );
+        let unsupplied = Unobtained::AudienceSource {
+            name: "tickets".to_string(),
+            class: NoAnswerClass::PrincipalCredentialMissing,
+        };
+        assert_eq!(
+            unchecked_call(&unsupplied, &[]),
+            "[appa] this call was not checked: audience source tickets asks with the credential of the person this \
+             session acts for, and this person has not supplied one. Tell them to connect their own account for it. \
+             Making the call again will not help until they do."
         );
     }
 

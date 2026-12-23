@@ -431,15 +431,24 @@ fn setup_notices<'a>(
                 battery.setup_steps(target),
             )
         })
-        .filter(|(_, _, credentials, setup)| !credentials.is_empty() || !setup.is_empty())
+        .filter(|(_, battery, credentials, setup)| {
+            !credentials.is_empty() || !setup.is_empty() || !battery.principal_credentials_for(target).is_empty()
+        })
         .map(|(name, battery, credentials, setup)| {
             let credentials: Vec<serde_json::Value> = credentials
                 .into_iter()
-                .map(|variable| serde_json::json!({"variable": variable, "set": is_set(variable)}))
+                .map(|variable| {
+                    let optional = battery
+                        .optional_credentials_for(target)
+                        .iter()
+                        .any(|name| name == variable);
+                    serde_json::json!({"variable": variable, "set": is_set(variable), "optional": optional})
+                })
                 .collect();
             serde_json::json!({
                 "battery": name.as_str(),
                 "credentials": credentials,
+                "principal_credentials": battery.principal_credentials_for(target),
                 "benefit": battery.benefit,
                 "setup": setup,
             })
@@ -458,9 +467,14 @@ fn render_setup(output: &mut impl Write, style: Style, result: &serde_json::Valu
             .flatten()
             .map(|credential| {
                 let variable = credential["variable"].as_str().unwrap_or_default();
+                let optional = if credential["optional"] == true {
+                    "optional, "
+                } else {
+                    ""
+                };
                 match credential["set"] == true {
-                    true => format!("{variable} (set in this shell)"),
-                    false => format!("{variable} (not set in this shell)"),
+                    true => format!("{variable} ({optional}set in this shell)"),
+                    false => format!("{variable} ({optional}not set in this shell)"),
                 }
             })
             .collect();
@@ -472,6 +486,14 @@ fn render_setup(output: &mut impl Write, style: Style, result: &serde_json::Valu
         writeln!(output, "{}", style.detail(&headline))?;
         if let Some(benefit) = notice["benefit"].as_str() {
             writeln!(output, "{}", style.detail(benefit))?;
+        }
+        if notice["principal_credentials"]
+            .as_array()
+            .is_some_and(|variables| !variables.is_empty())
+        {
+            let each =
+                format!("Each person supplies their own token: `appa ui --battery {battery} --principal <address>`.");
+            writeln!(output, "{}", style.detail(&each))?;
         }
         let steps = notice["setup"]
             .as_array()
@@ -1677,6 +1699,7 @@ mod tests {
             helpers: vec![],
             audiences: vec![],
             credentials: credentials.iter().map(|variable| variable.to_string()).collect(),
+            principal_credentials: vec![],
             benefit: benefit.map(str::to_owned),
             setup: setup.iter().map(|step| step.to_string()).collect(),
             readiness: None,
@@ -1729,6 +1752,8 @@ mod tests {
             policy: appa_package::RelativePath::parse("target.toml").unwrap(),
             audiences: vec![],
             credentials: vec![],
+            principal_credentials: vec![],
+            optional_credentials: vec![],
             readiness: None,
             setup: setup.map(|step| vec![step.to_owned()]),
         };
@@ -1743,6 +1768,7 @@ mod tests {
             helpers: vec![],
             audiences: vec![],
             credentials: vec![],
+            principal_credentials: vec![],
             benefit: None,
             setup: vec!["Make a token.".to_owned()],
             readiness: None,

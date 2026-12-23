@@ -36,6 +36,11 @@ If a script and a person can approve the same call, write the call with `decline
 stop there. The battery does not know the person, so only the copy in `traces/` can show the person's
 approval. "In an Archestra repository" below says how.
 
+A validation runs with empty results, so it shows that the cleaning is offered, and not what is left. Prove
+that in `test_<battery>.py`, with a real answer of the service. If the result is both suspicious and
+private, one cleaning settles only one of them. The file must then end at that line: a further call
+fails with "already outstanding".
+
 Your scripts that approve or clean run for real. A stand-in approves in place of a person or a model,
 and it never declines. If a script runs out of time, it is asked once more; if it still gives no answer, the line fails with "cannot run".
 
@@ -55,6 +60,8 @@ Write one file for each promise that you made to the user, with both sides of it
 
 - **Data stays inside.** Read it, then show that it cannot go to the public, and that it can still go
   where it belongs.
+- **A link is not public.** Its text cannot go to the public or into another record. This needs the lookup:
+  see "Lookups and models" below.
 - **Suspicious text cannot start a change.** Read it, then show that each kind of change is blocked.
 - **An approval.** The call waits for it. For a script, use the limit itself and a value just above it.
 - **A tool that must never run.** `expect deny`.
@@ -125,13 +132,38 @@ the command again until all files pass.
 ## Lookups and models
 
 Files in `validations/` run for both variants, and without a key. A call that needs a lookup then
-fails with "cannot run". So test lookups in `test_<battery>.py`, against the stand-in for the service,
-and use calls here that need none. No lookup runs while the session holds nothing private, or when the
-rule names the same lookup as everything that the session read.
+fails with "cannot run". So use calls here that need none. No lookup runs while the session holds nothing
+private, or when the rule names the same lookup as everything that the session read.
+
+A script that labels a call is different: it runs for every such call, also in an empty session. If it asks the
+service, the call cannot run here at all. Prove it in the test below.
+
+Prove the rules with a lookup in `test_<battery>.py`, against the stand-in for the service. A script's own
+test shows the list of readers, and not what that list allows. `ThroughTheEngine` in
+`examples/files/test_files.py` does it: it copies the battery to a temporary folder, writes a session into
+`validations/multi-user/` there, and runs `appa battery check` on the copy with the stand-in's address and
+key. If the service has one fixed address, keep it in one constant, and replace it in the copy.
+
+Write a session for each kind of reader that the service has: a named person, a group, the company, a link,
+and everyone. Read such a record, and then check where its text may go: back into the same record, into a
+record with other readers, and to the public. If the text is suspicious, that alone blocks every write and
+hides a wrong list of readers. So take `trust = "trusted"` out of every write rule in the copy, also where
+the rule has an `audience` next to it. A write that returns the record limits the session like a read, so
+start a new session for each write of that kind. The tests skip when `appa` is not on the PATH: say in
+your report whether they ran.
 
 If the user has a test account and wants more, write files for one variant into
 `validations/single-user/` or `validations/multi-user/`. The user sets the key in their own terminal
 and runs the check there. Say in the file which records must exist.
+
+When each person has their own key, the check needs to know whose key is set:
+
+```sh
+appa battery check batteries/<name> --validations --target multi-user --principal ana@example.com
+```
+
+`appa replay` has `--principal` too. Set `APPA_BATTERY_TARGET=multi-user` for it, or it uses the files for one
+person.
 
 A model can answer differently each time, so do not write a validation for its answer. To see what it
 answers, the user runs this with a root config that includes the battery:

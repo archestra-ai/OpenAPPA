@@ -187,6 +187,9 @@ pub struct Step {
 #[derive(Debug, Clone)]
 pub struct Trace {
     pub path: PathBuf,
+    /// The person the trace's session acts for, as a multi-user host names one. The file
+    /// does not say: whoever replays it does.
+    pub principal: Option<String>,
     pub steps: Vec<Step>,
 }
 
@@ -449,6 +452,7 @@ impl Parser<'_> {
             State::AfterBlock { line, tool, arguments } => self.observe(line, tool, arguments),
         }
         Ok(Trace {
+            principal: None,
             path: self.path.to_path_buf(),
             steps: self.steps,
         })
@@ -626,7 +630,7 @@ async fn run_trace(runtime: &Runtime, trace: &Trace, root: TrajectoryId) -> Trac
         runtime,
         HookEvent::SessionStart {
             root,
-            principal: None,
+            principal: trace.principal.clone(),
             address: None,
             title: None,
             launch: None,
@@ -1286,6 +1290,7 @@ pub fn main(
     modules: Option<PathBuf>,
     remedies: Remedies,
     format: Format,
+    principal: Option<&appa_engine::label::ReaderId>,
     paths: &[PathBuf],
 ) -> ExitCode {
     tracing_subscriber::fmt()
@@ -1308,7 +1313,10 @@ pub fn main(
     for file in &files {
         match read_trace(file) {
             Ok(text) => match parse(file, &text) {
-                Ok(trace) => traces.push(trace),
+                Ok(trace) => traces.push(Trace {
+                    principal: principal.map(|principal| principal.as_str().to_owned()),
+                    ..trace
+                }),
                 Err(error) => {
                     eprintln!("{error}");
                     refused = true;
@@ -1324,7 +1332,20 @@ pub fn main(
         return ExitCode::from(2);
     }
     let config = match Config::load(config) {
-        Ok(config) => config.with_do_something(),
+        Ok(config) => match principal {
+            // A battery's files for one person bind the same variable as an ordinary
+            // credential, so the replay would pass without asking whose it is.
+            Some(_)
+                if !(config.externals.acts_for_a_person() && config.included_batteries().is_empty())
+                    && crate::config::battery_target()
+                        .is_ok_and(|target| target == appa_package::BatteryTarget::SingleUser) =>
+            {
+                eprintln!("appa replay: {}", crate::battery_check::PRINCIPAL_NEEDS_MULTI_USER);
+                return ExitCode::from(2);
+            }
+            Some(principal) => config.with_environment_of(principal.clone()).with_do_something(),
+            None => config.with_do_something(),
+        },
         Err(error) => {
             eprintln!("appa replay: {error}");
             return ExitCode::from(2);

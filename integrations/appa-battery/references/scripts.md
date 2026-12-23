@@ -44,11 +44,14 @@ in `[externals.audience.<name>]` or `[externals.context.<name>]`.
 - `selector` is a filled template, such as `ticket/T-1/readers`. Check each part before you use it.
 - A reader is an email address that the service verified. If there is none, use `<battery>:<id>`, such
   as `tickets:17`. An address that the person typed and nobody verified can belong to someone else.
-- `member` asks for the person behind one such id. Answer `{"principal": None}` when you do not know.
-- Leave out people who left. Include everyone who can really read the record: members, people it is
-  shared with, and whoever a public link reaches. If a public link exists, do not guess: an empty list
-  or a short list is wrong when everyone can read. Give no answer, or leave that record to a stricter
-  rule.
+- `member` asks for the person behind one such id. Answer `{"principal": None}` when you do not know, and
+  for a link.
+- Leave out people who left. Include everyone who can really read the record: members and people it is
+  shared with.
+- When the record is open to anyone who has its link, add the reader `<battery>:link/<record id>`. That is
+  not everyone: see "A link is not public" in [rules.md](rules.md).
+- When anyone can find the record, no list is right. Give no answer here, and let the script that labels the
+  call answer `"public"`.
 - Read every page. If the list is too long to read in time, give no answer. Never return a part of it.
 
 ### Labels
@@ -61,6 +64,8 @@ return {
 }
 ```
 
+- `forwards` says who may read stored text that the call sends, in the same form as `delta`. Leave it out when
+  the call sends only its arguments.
 - `delta` and `requires` take what a rule takes. For everyone, write `"public"` as a string and not in a
   list: `"audience": {"contains": "public"}`.
 - Leave out `trust` when nothing suspicious is in the result. `trusted` cannot raise the session.
@@ -69,6 +74,11 @@ return {
   `emits`, and `requires` must have `history`. All three can be empty lists.
 - Answer only with what the annotator lists. `declaration` holds those lists, with the real id in a
   lookup.
+- **Say what the agent can do.** Without an answer, the agent reads that the same call will not help until a
+  person fixes something. Where that is not true, raise `CannotAnswer(reason, retry="revise",
+  arguments=["id"])` for a wrong argument, such as a record that does not exist, or `retry="later"` when the
+  service is busy or slow. `consult.py` already does the second one. Only a script that labels a call can do
+  this.
 - `context` holds the facts, by name: `{"tickets": {"answer": …}}` or `{"tickets": {"error": "…"}}`. A
   missing or failed fact means "unknown": use the stricter label.
 
@@ -89,7 +99,8 @@ return {
 
 - `body` is text, and `declaration.on` says what it holds: the result of the tool, or for
   `tool_input` the arguments as one JSON object. Read JSON with `json.loads`, and answer with text too.
-- Return the same shape. Keep a list of the fields that are safe, and drop every other field.
+- Return the same shape. Keep a list of the fields that are safe, and drop every other field. An id is not
+  always safe: see "A link is not public" in [rules.md](rules.md).
 - The agent writes the arguments of a call, so a name can be in any of its fields. For
   `tool_input`, also check each value: a number in a range, or a word from a fixed list.
 - Return an empty body unchanged: validations run with empty results.
@@ -102,11 +113,14 @@ return {
   possible.
 - **Python only,** with the standard library. Nothing gets installed. Write code that Python 3.9 runs:
   no `match`, and no `X | None` in annotations.
-- **Read only.** Use `GET`, or a query that changes nothing.
+- **Read only.** Use `GET`, or a query that changes nothing. The one other call is the exchange of a key for a
+  short-lived token: see "Keys that expire" in [package.md](package.md).
 - **Keep no state.** Each question starts a new process, and files do not stay.
 - **Print nothing private.** Errors go to a log: no key, name, address, or response body.
-- **Keys** come only from the variables in `token_env`. The service's address is one of them too. The
-  user sets both, so never write an address of the user's service into a script.
+- **Keys** come only from the variables in `token_env` and `principal_token_env`. The service's address is
+  one of them too. The user sets both, so never write an address of the user's service into a script.
+- **A person's key answers only for that person.** When `APPA_PRINCIPAL` is set, check whose account
+  the key opens, as the package reference says under "Each person's own key". When a call fails with it, never ask again with the shared key.
 - Send the key only to that address.
 
 ## Test each script
@@ -117,6 +131,14 @@ script as OpenAPPA does, against a small stand-in for the service. Test at least
 - a normal answer;
 - a record that does not exist, a wrong key, and a response of another shape: no answer;
 - every page is read, and people who left are gone;
-- for `multi-user.toml`: a person's key is refused;
+- for `multi-user.toml`: two people, each with their own key, get their own answers; the key of a
+  colleague is refused; a personal account counts as the person, where the service has them;
+- for a shared key: it opens no record for a person; one that belongs to a person is refused; one that acts for
+  people never asks without a person;
+- for a label: a wrong id answers with `"revise"`;
+- for a copy: it reaches only people who can read the record, also when the session has read nothing;
+- a record open by link has the link as a reader, and only a record that anyone can find is `public`;
 - for an approval: the limit itself, just above it, a wrong type, and a second broken rule;
-- for cleaning: a new field that nobody listed is gone.
+- for cleaning: a new field that nobody listed is gone;
+- for cleaning a list for more readers: no id or address of a record that is open by link is left, and none
+  where the service does not say. Look for them in the whole answer, also after two cleanings in either order.

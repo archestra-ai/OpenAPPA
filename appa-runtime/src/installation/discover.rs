@@ -340,6 +340,7 @@ mod tests {
                 helpers: vec![],
                 audiences: vec![],
                 credentials: vec![],
+                principal_credentials: vec![],
                 benefit: None,
                 setup: vec![],
                 readiness: None,

@@ -1,0 +1,21 @@
+# Planner battery, the rules that need no lookup. OpenAPPA adds `single-user.toml`
+# or `multi-user.toml` in front of them. Anyone can invite the user to an event,
+# so the notes of every event are suspicious.
+
+[policy]
+version = 2
+
+[[policy.tool]]
+name = "mcp/planner/get_event"
+delta = { trust = "suspicious", audience = ["self"] }
+
+# A list can hold any event that the account can see, and names none of them.
+[[policy.tool]]
+name = "mcp/planner/list_events"
+delta = { trust = "suspicious", audience = ["self"] }
+
+[[policy.tool]]
+name = "mcp/planner/update_event"
+requires = { trust = "trusted", audience = { contains = ["public"] } }
+delta = {}
+effects = ["planner.changed"]

@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 
 use crate::credentials::CredentialStore;
 use crate::loopback_http::{Deadline, Endpoint};
+use appa_engine::label::ReaderId;
 
 #[derive(clap::Args, Clone)]
 pub struct Args {
@@ -30,6 +31,10 @@ pub struct Args {
     /// The one battery whose token the page asks for.
     #[arg(long, required = true)]
     battery: Vec<String>,
+    /// The address of the person whose own token the page asks for, in a deployment that
+    /// serves many people. The battery's check must find that the token is this person's.
+    #[arg(long, value_name = "ADDRESS", value_parser = crate::battery_check::parse_principal)]
+    principal: Option<ReaderId>,
     #[arg(long, env = "APPA_RUNTIME_URL", default_value_t = crate::runtime_url::deployment_url())]
     runtime_url: String,
     /// Print the browser URL without opening the browser.
@@ -53,6 +58,9 @@ pub struct StatusArgs {
     /// Run bounded read-only provider checks for all selected batteries.
     #[arg(long)]
     check: bool,
+    /// Report and check the tokens that this person supplied for themselves.
+    #[arg(long, value_name = "ADDRESS", value_parser = crate::battery_check::parse_principal)]
+    principal: Option<ReaderId>,
 }
 
 struct Local {
@@ -61,6 +69,8 @@ struct Local {
     selected: BTreeSet<String>,
     store: CredentialStore,
     target: appa_package::BatteryTarget,
+    /// The person this page or report is about; none for the deployment's shared tokens.
+    principal: Option<ReaderId>,
     runtime_url: String,
     checks: Mutex<BTreeMap<String, readiness::CheckResult>>,
     gate: tokio::sync::Mutex<()>,
@@ -103,6 +113,14 @@ impl BatteryEntry {
     }
 }
 impl Local {
+    /// The person's own saved tokens, where this is about one person.
+    fn personal(&self) -> Result<BTreeMap<String, String>, String> {
+        match &self.principal {
+            Some(principal) => self.store.values_of(principal),
+            None => Ok(BTreeMap::new()),
+        }
+    }
+
     fn new(args: &Args) -> Result<Self, String> {
         let config = args.config.clone().unwrap_or_else(crate::init::installed_config_path);
         let config = std::path::absolute(config).map_err(|_| "Cannot resolve configuration path")?;
@@ -122,6 +140,7 @@ impl Local {
             selected: args.battery.iter().cloned().collect(),
             store,
             target,
+            principal: args.principal.clone(),
             runtime_url: args.runtime_url.clone(),
             checks: Mutex::new(BTreeMap::new()),
             gate: tokio::sync::Mutex::new(()),
@@ -216,6 +235,12 @@ impl Local {
     async fn snapshot(&self) -> Result<Value, String> {
         let (entries, mut errors) = self.catalog();
         let saved = self.store.values()?;
+        let personal = self.personal()?;
+        let mut principals = self.store.principals()?;
+        if let Some(principal) = &self.principal {
+            // Who else connected is not this person's to know.
+            principals.retain(|connected, _| connected == principal.as_str());
+        }
         let configured = self.configured();
         let runtime_info = self.runtime().await;
         let active: BTreeSet<String> = runtime_info
@@ -242,6 +267,23 @@ impl Local {
                     "available": env.as_ref().is_some_and(|v| !v.is_empty()) || (env.is_none() && saved.contains_key(var)),
                     "saved": saved.contains_key(var)})
             }).collect();
+            // What everyone shares and the battery cannot work without. A person's check runs
+            // here and not in the runtime, so it needs these values here.
+            let optional = battery.optional_credentials_for(self.target);
+            let missing_shared: Vec<_> = bound.iter().zip(&credentials)
+                .filter(|(var, status)| !optional.iter().any(|name| name == *var) && match (&self.principal, std::env::var_os(var)) {
+                    (None, _) => status["available"] != json!(true),
+                    (Some(_), Some(value)) => value.is_empty(),
+                    (Some(_), None) => !saved.contains_key(**var),
+                })
+                .map(|(var, _)| *var).collect();
+            let credentials = match &self.principal {
+                Some(_) => battery.principal_credentials_for(self.target).into_iter().map(|variable| {
+                    let saved = personal.contains_key(variable);
+                    json!({"variable": variable, "source": if saved { "database" } else { "missing" }, "available": saved, "saved": saved})
+                }).collect(),
+                None => credentials,
+            };
             let dependencies: Vec<_> = battery.readiness.as_ref().into_iter().flat_map(|r| &r.required_executables)
                 .map(|exe| json!({"executable": exe, "installed": runtime_info.as_ref().and_then(|r| r["prerequisites"]["executables"][exe].as_bool()).unwrap_or_else(|| readiness::executable_available(exe))})).collect();
             let alternatives: Vec<_> = entry.cli_alternatives(self.target).into_iter()
@@ -251,7 +293,8 @@ impl Local {
                 "benefit": battery.benefit, "setup": battery.setup_steps(self.target),
                 "included": active.contains(&entry.name), "configured": configured.contains(&entry.name),
                 "selected": configured.contains(&entry.name) || self.selected.contains(&entry.name),
-                "credentials": credentials, "dependencies": dependencies, "alternatives": alternatives,
+                "credentials": credentials, "missing_shared": missing_shared, "principal_credentials": battery.principal_credentials_for(self.target),
+                "connected": connected(battery, self.target, &principals), "dependencies": dependencies, "alternatives": alternatives,
                 "check": checks.get(&entry.name), "has_check": battery.readiness.is_some()})
         }).collect()
         };
@@ -264,7 +307,8 @@ impl Local {
                 ));
             }
         }
-        Ok(json!({"batteries": batteries, "errors": errors, "runtime": runtime_info}))
+        let principal = self.principal.as_ref().map(ReaderId::as_str);
+        Ok(json!({"batteries": batteries, "errors": errors, "runtime": runtime_info, "principal": principal}))
     }
 
     async fn check(&self, names: &[String]) -> Result<(), String> {
@@ -282,7 +326,22 @@ impl Local {
                 }
             })
             .collect();
-        let results = if self.runtime().await.is_some() {
+        let results = if let Some(principal) = &self.principal {
+            // The runtime's check knows no person. The shared tokens it reads from its own
+            // environment are not here, and a check says so itself.
+            let personal = self.personal()?;
+            let mut results = BTreeMap::new();
+            for entry in selected {
+                let battery = entry.battery().expect("catalog contains batteries");
+                let person = readiness::Person {
+                    principal,
+                    credentials: &personal,
+                };
+                let result = readiness::check(&entry.dir, battery, self.target, &self.store, Some(person)).await;
+                results.insert(entry.name.clone(), result);
+            }
+            results
+        } else if self.runtime().await.is_some() {
             let names: Vec<_> = selected.iter().map(|e| e.name.clone()).collect();
             let url = self.runtime_url.clone();
             tokio::task::spawn_blocking(move || {
@@ -313,6 +372,24 @@ impl Local {
         Ok(())
     }
 }
+/// Everyone who supplied each of the battery's personal tokens.
+fn connected<'a>(
+    battery: &appa_package::Battery,
+    target: appa_package::BatteryTarget,
+    principals: &'a BTreeMap<String, Vec<String>>,
+) -> Vec<&'a str> {
+    let variables = battery.principal_credentials_for(target);
+    principals
+        .iter()
+        .filter(|(_, saved)| {
+            !variables.is_empty()
+                && variables
+                    .iter()
+                    .all(|variable| saved.iter().any(|saved| saved == variable))
+        })
+        .map(|(principal, _)| principal.as_str())
+        .collect()
+}
 async fn check_entries(
     entries: Vec<BatteryEntry>,
     store: CredentialStore,
@@ -324,7 +401,7 @@ async fn check_entries(
             let store = store.clone();
             async move {
                 let battery = entry.battery().expect("catalog contains batteries");
-                let result = readiness::check(&entry.dir, battery, target, &store).await;
+                let result = readiness::check(&entry.dir, battery, target, &store, None).await;
                 (entry.name, result)
             }
         })
@@ -337,6 +414,7 @@ fn runtime_local(config: &Path, dirs: &[PathBuf]) -> Result<Local, String> {
         config: Some(config.to_path_buf()),
         batteries_dir: dirs.to_vec(),
         battery: vec![],
+        principal: None,
         runtime_url: String::new(),
         no_open: true,
         port: None,
@@ -484,6 +562,9 @@ struct Changes {
 }
 async fn save(State(web): State<Web>, axum::Json(changes): axum::Json<Changes>) -> ApiResult {
     let _gate = web.local.gate.lock().await;
+    if let Some(principal) = &web.local.principal {
+        return save_personal(&web, principal, changes).await;
+    }
     let (entries, _) = web.local.catalog();
     let target = web.local.target;
     let allowed: BTreeSet<_> = entries.iter().flat_map(|entry| entry.credentials(target)).collect();
@@ -550,6 +631,52 @@ async fn save(State(web): State<Web>, axum::Json(changes): axum::Json<Changes>) 
     settle(&web);
     Ok(axum::Json(snapshot))
 }
+/// Save one person's own tokens for the page's battery, once its check finds that they are
+/// that person's. A token that fails the check is never saved, so nobody acts with it.
+async fn save_personal(web: &Web, principal: &ReaderId, changes: Changes) -> ApiResult {
+    let (entries, _) = web.local.catalog();
+    let entry = entries
+        .iter()
+        .find(|entry| entry.name == web.setup.battery)
+        .ok_or((StatusCode::BAD_REQUEST, "Unknown battery"))?;
+    let battery = entry.battery().expect("catalog contains batteries");
+    let allowed = battery.principal_credentials_for(web.local.target);
+    if changes.credentials.keys().any(|key| !allowed.contains(&key.as_str())) {
+        return Err((StatusCode::BAD_REQUEST, "Undeclared credential"));
+    }
+    let unreadable = |_| (StatusCode::INTERNAL_SERVER_ERROR, "Cannot read the saved credentials");
+    let mut supplied = web.local.personal().map_err(unreadable)?;
+    for (variable, value) in &changes.credentials {
+        match value {
+            Some(value) => supplied.insert(variable.clone(), value.clone()),
+            None => supplied.remove(variable),
+        };
+    }
+    let person = readiness::Person {
+        principal,
+        credentials: &supplied,
+    };
+    let result = readiness::check(&entry.dir, battery, web.local.target, &web.local.store, Some(person)).await;
+    let withdrawn = changes.credentials.values().all(Option::is_none);
+    if result.status == readiness::Status::Ready || withdrawn {
+        web.local
+            .store
+            .update_principal(principal, &changes.credentials)
+            .map_err(|_| (StatusCode::BAD_REQUEST, "Credentials could not be saved"))?;
+    }
+    web.local
+        .checks
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(entry.name.clone(), result);
+    let snapshot = web
+        .local
+        .snapshot()
+        .await
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Cannot inspect local setup"))?;
+    settle(web);
+    Ok(axum::Json(snapshot))
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Check {
@@ -593,6 +720,32 @@ fn launch(args: Args) -> Result<(), String> {
             .filter(|error| error.starts_with(&prefix))
             .collect::<Vec<_>>()
             .join("\n"));
+    }
+    let personal = entries
+        .iter()
+        .filter(|entry| &entry.name == name)
+        .filter_map(BatteryEntry::battery)
+        .any(|battery| !battery.principal_credentials_for(local.target).is_empty());
+    match (&local.principal, personal) {
+        (Some(_), false) if local.target == appa_package::BatteryTarget::SingleUser => {
+            return Err(crate::battery_check::PRINCIPAL_NEEDS_MULTI_USER.into());
+        }
+        (Some(_), false) => {
+            return Err(format!(
+                "{name} reads no person's own token in a {} deployment; leave out --principal",
+                local.target
+            ));
+        }
+        (None, true)
+            if entries
+                .iter()
+                .any(|entry| &entry.name == name && entry.credentials(local.target).is_empty()) =>
+        {
+            return Err(format!(
+                "{name} reads each person's own token; name the person with --principal"
+            ));
+        }
+        _ => {}
     }
     let setup = Arc::new(Setup {
         battery: name.clone(),
@@ -757,6 +910,7 @@ pub fn describe_readiness(config: &Path, dirs: &[PathBuf]) -> Result<String, Str
         config: Some(config.to_path_buf()),
         batteries_dir: dirs.to_vec(),
         battery: vec![],
+        principal: None,
         no_open: true,
         port: None,
         runtime_url: std::env::var("APPA_RUNTIME_URL").unwrap_or_else(|_| crate::runtime_url::deployment_url()),
@@ -787,12 +941,16 @@ pub fn status(args: StatusArgs) -> ExitCode {
         config: args.config,
         batteries_dir: args.batteries_dir,
         battery: args.battery,
+        principal: args.principal,
         runtime_url: std::env::var("APPA_RUNTIME_URL").unwrap_or_else(|_| crate::runtime_url::deployment_url()),
         no_open: true,
         port: None,
     };
     let result = (|| {
         let local = Local::new(&options)?;
+        if local.principal.is_some() && local.target == appa_package::BatteryTarget::SingleUser {
+            return Err(crate::battery_check::PRINCIPAL_NEEDS_MULTI_USER.into());
+        }
         let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
         runtime.block_on(async {
             if args.check {
@@ -839,6 +997,7 @@ mod tests {
             config: Some(dir.join("appa.toml")),
             batteries_dir: vec![],
             battery: vec!["demo".into()],
+            principal: None,
             runtime_url: "http://127.0.0.1:1".into(),
             no_open: true,
             port: None,
@@ -952,7 +1111,7 @@ mod tests {
         let mut battery = entry.battery().unwrap().clone();
         battery.credentials.clear();
         battery.readiness.as_mut().unwrap().command.clear();
-        let result = readiness::check(&entry.dir, &battery, local.target, &local.store).await;
+        let result = readiness::check(&entry.dir, &battery, local.target, &local.store, None).await;
         assert_eq!(result.status, readiness::Status::Ready);
         battery
             .readiness
@@ -960,7 +1119,7 @@ mod tests {
             .unwrap()
             .required_executables
             .push("appa-missing-fixture-cli".into());
-        let result = readiness::check(&entry.dir, &battery, local.target, &local.store).await;
+        let result = readiness::check(&entry.dir, &battery, local.target, &local.store, None).await;
         assert_eq!(result.status, readiness::Status::NeedsConfiguration);
     }
 
@@ -973,7 +1132,7 @@ mod tests {
         let entry = &entries[0];
         let mut battery = entry.battery().unwrap().clone();
         battery.readiness = None;
-        let result = readiness::check(&entry.dir, &battery, local.target, &local.store).await;
+        let result = readiness::check(&entry.dir, &battery, local.target, &local.store, None).await;
         assert_eq!(result.status, readiness::Status::NeedsConfiguration);
         assert!(matches!(result.reason, readiness::Reason::MissingCredential));
         local
@@ -983,7 +1142,7 @@ mod tests {
                 Some("fixture-only-secret".into()),
             )]))
             .unwrap();
-        let result = readiness::check(&entry.dir, &battery, local.target, &local.store).await;
+        let result = readiness::check(&entry.dir, &battery, local.target, &local.store, None).await;
         assert_eq!(result.status, readiness::Status::Ready);
         assert!(matches!(result.reason, readiness::Reason::Configured));
         battery.credentials.clear();
@@ -991,7 +1150,7 @@ mod tests {
             .store
             .update(&BTreeMap::from([("APPA_PROVIDER_DEMO_TOKEN".into(), None)]))
             .unwrap();
-        let result = readiness::check(&entry.dir, &battery, local.target, &local.store).await;
+        let result = readiness::check(&entry.dir, &battery, local.target, &local.store, None).await;
         assert_eq!(result.status, readiness::Status::Ready);
     }
 
@@ -1060,6 +1219,142 @@ mod tests {
         }
     }
 
+    /// The page saves a person's token only once the battery's check finds that the token is
+    /// theirs, for them alone, and tells the page nothing about the token.
+    #[tokio::test]
+    async fn a_person_supplies_only_their_own_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = fixture(dir.path());
+        let battery = dir.path().join("batteries/desk");
+        std::fs::create_dir_all(&battery).unwrap();
+        for (file, text) in [
+            (
+                "appa-package.toml",
+                "schema = 1\nname = \"desk\"\ndescription = \"Desk\"\n[battery]\npolicy = \"appa.toml\"\nhosts = [\"claude-code\"]\nhelpers = [\"check.py\"]\n[battery.targets.single-user]\npolicy = \"single-user.toml\"\n[battery.targets.multi-user]\npolicy = \"multi-user.toml\"\n[battery.readiness]\ncommand = [\"python3\", \"check.py\"]\nrequired_executables = [\"python3\"]\n",
+            ),
+            ("appa.toml", "[policy]\nversion = 2\n"),
+            ("single-user.toml", "[policy]\nversion = 2\n"),
+            (
+                "multi-user.toml",
+                "[policy]\nversion = 2\n[externals.annotators.desk]\ncommand = [\"python3\", \"check.py\"]\nprincipal_token_env = \"APPA_PROVIDER_DESK_TOKEN\"\n",
+            ),
+            (
+                "check.py",
+                "import json, os\nmine = os.environ['APPA_PROVIDER_DESK_TOKEN'] == 'fixture-key-of-' + os.environ['APPA_PRINCIPAL']\nprint(json.dumps(dict(status='ready' if mine else 'needs_configuration', authentication='token', reason='verified' if mine else 'other_account')))\n",
+            ),
+        ] {
+            std::fs::write(battery.join(file), text).unwrap();
+        }
+        let person = |address: &str| crate::battery_check::parse_principal(address).unwrap();
+        let (alice, bob) = (person("alice@corp.example"), person("bob@corp.example"));
+        args.battery = vec!["desk".into()];
+        args.principal = Some(alice.clone());
+        let mut local = Local::new(&args).unwrap();
+        local.target = appa_package::BatteryTarget::MultiUser;
+        let (_, errors) = local.catalog();
+        assert!(errors.is_empty(), "{errors:?}");
+        let store = local.store.clone();
+        let web = Web {
+            local: Arc::new(local),
+            authority: String::new(),
+            origin: String::new(),
+            setup: Arc::new(Setup {
+                battery: "desk".into(),
+                ready: tokio::sync::Notify::new(),
+            }),
+        };
+        let supply = async |variable: &str, value: Option<&str>| {
+            let changes = Changes {
+                credentials: BTreeMap::from([(variable.to_owned(), value.map(str::to_owned))]),
+                batteries: vec![],
+            };
+            let axum::Json(state) = save(State(web.clone()), axum::Json(changes)).await?;
+            let desk = |battery: &&Value| battery["name"] == "desk";
+            Ok::<_, (StatusCode, &str)>(
+                state["batteries"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(desk)
+                    .unwrap()
+                    .clone(),
+            )
+        };
+        const TOKEN: &str = "APPA_PROVIDER_DESK_TOKEN";
+
+        let refused = supply(TOKEN, Some("fixture-key-of-bob@corp.example")).await.unwrap();
+        assert_eq!(refused["check"]["reason"], "other_account");
+        assert!(!refused.to_string().contains("fixture-key-of"), "{refused}");
+        assert_eq!(store.of_principal(&alice, TOKEN).unwrap(), None);
+
+        let saved = supply(TOKEN, Some("fixture-key-of-alice@corp.example")).await.unwrap();
+        assert_eq!(saved["check"]["status"], "ready");
+        assert_eq!(saved["connected"], json!(["alice@corp.example"]));
+        assert_eq!(
+            store.of_principal(&alice, TOKEN).unwrap().as_deref(),
+            Some("fixture-key-of-alice@corp.example")
+        );
+        assert_eq!(store.of_principal(&bob, TOKEN).unwrap(), None);
+        assert!(store.values().unwrap().is_empty(), "it is not a shared token");
+
+        // Who else connected is not for this person's page.
+        let bobs = BTreeMap::from([(TOKEN.to_owned(), Some("fixture-key-of-bob@corp.example".to_owned()))]);
+        store.update_principal(&bob, &bobs).unwrap();
+        let state = web.local.snapshot().await.unwrap();
+        assert!(!state.to_string().contains("bob@corp.example"), "{state}");
+
+        // A refused replacement keeps the token that works, and a person can withdraw theirs.
+        supply(TOKEN, Some("fixture-key-of-bob@corp.example")).await.unwrap();
+        assert!(store.of_principal(&alice, TOKEN).unwrap().is_some());
+        assert!(supply("APPA_PROVIDER_OTHER_TOKEN", Some("x")).await.is_err());
+        supply(TOKEN, None).await.unwrap();
+        assert_eq!(store.of_principal(&alice, TOKEN).unwrap(), None);
+    }
+
+    /// Without a person, a battery with personal tokens is ready only once it has what
+    /// everyone shares and it cannot work without.
+    #[tokio::test]
+    async fn a_battery_of_personal_tokens_waits_for_its_shared_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = fixture(dir.path());
+        let battery = dir.path().join("batteries/lib");
+        std::fs::create_dir_all(&battery).unwrap();
+        for (file, text) in [
+            (
+                "appa-package.toml",
+                "schema = 1\nname = \"lib\"\ndescription = \"Lib\"\n[battery]\npolicy = \"appa.toml\"\nhosts = [\"claude-code\"]\nhelpers = [\"label.py\"]\n[battery.targets.single-user]\npolicy = \"single-user.toml\"\n[battery.targets.multi-user]\npolicy = \"multi-user.toml\"\noptional_credentials = [\"APPA_PROVIDER_LIB_SHARED\"]\n",
+            ),
+            ("appa.toml", "[policy]\nversion = 2\n"),
+            ("single-user.toml", "[policy]\nversion = 2\n"),
+            (
+                "multi-user.toml",
+                "[policy]\nversion = 2\n[externals.annotators.lib]\ncommand = [\"python3\", \"label.py\"]\nprincipal_token_env = \"APPA_PROVIDER_LIB_TOKEN\"\ntoken_env = [\"APPA_PROVIDER_LIB_URL\", \"APPA_PROVIDER_LIB_SHARED\"]\n",
+            ),
+            ("label.py", ""),
+        ] {
+            std::fs::write(battery.join(file), text).unwrap();
+        }
+        let mut local = Local::new(&args).unwrap();
+        local.target = appa_package::BatteryTarget::MultiUser;
+        let status = async || {
+            local.check(&["lib".to_owned()]).await.unwrap();
+            let state = local.snapshot().await.unwrap();
+            let lib = |battery: &&Value| battery["name"] == "lib";
+            let lib = state["batteries"].as_array().unwrap().iter().find(lib).unwrap().clone();
+            (lib["check"]["reason"].clone(), lib["missing_shared"].clone())
+        };
+        assert_eq!(
+            status().await,
+            (json!("missing_credential"), json!(["APPA_PROVIDER_LIB_URL"]))
+        );
+        let address = BTreeMap::from([(
+            "APPA_PROVIDER_LIB_URL".to_owned(),
+            Some("http://lib.example".to_owned()),
+        )]);
+        local.store.update(&address).unwrap();
+        assert_eq!(status().await, (json!("configured"), json!([])));
+    }
+
     #[tokio::test]
     async fn a_deployment_runs_its_targets_readiness_check() {
         let dir = tempfile::tempdir().unwrap();
@@ -1073,6 +1368,7 @@ mod tests {
             team.battery().unwrap(),
             appa_package::BatteryTarget::SingleUser,
             &local.store,
+            None,
         )
         .await;
         assert!(matches!(single.reason, readiness::Reason::Verified));
@@ -1081,6 +1377,7 @@ mod tests {
             team.battery().unwrap(),
             appa_package::BatteryTarget::MultiUser,
             &local.store,
+            None,
         )
         .await;
         assert_eq!(multi.status, readiness::Status::NeedsConfiguration);
@@ -1096,7 +1393,7 @@ mod tests {
         assert!(errors.is_empty());
         let entry = entries.pop().unwrap();
         std::fs::write(entry.dir.join("check.py"), "print('{\"status\":\"ready\",\"authentication\":\"token\",\"reason\":\"verified\",\"message\":\"secret\"}')").unwrap();
-        let result = readiness::check(&entry.dir, entry.battery().unwrap(), local.target, &local.store).await;
+        let result = readiness::check(&entry.dir, entry.battery().unwrap(), local.target, &local.store, None).await;
         assert!(matches!(result.reason, readiness::Reason::CheckFailed));
         let mut battery = entry.battery().unwrap().clone();
         battery
@@ -1105,7 +1402,7 @@ mod tests {
             .unwrap()
             .required_executables
             .push("appa-no-such-fixture-executable".into());
-        let result = readiness::check(&entry.dir, &battery, local.target, &local.store).await;
+        let result = readiness::check(&entry.dir, &battery, local.target, &local.store, None).await;
         assert!(matches!(result.reason, readiness::Reason::MissingExecutable));
     }
 }
