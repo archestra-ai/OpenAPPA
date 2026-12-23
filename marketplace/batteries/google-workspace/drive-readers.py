@@ -5,8 +5,7 @@ from standard output.
 
   google-workspace.drive-account   a read that returns more than one file's
                                    content: it stays with the person
-  google-workspace.drive-search    the same for a search, whose result also
-                                   enters `suspicious`
+  google-workspace.drive-search    the same for a search
   google-workspace.file-readers    a read of one file, or a change to it
   google-workspace.drive-readers   a new file or a copy
   google-workspace.document-readers, spreadsheet-readers, presentation-readers
@@ -263,8 +262,6 @@ def answer(drive, tool, arguments, declaration):
 
     if tool not in WRITES:
         delta = {"audience": written(limited(read_audience(drive, tool, arguments), level))}
-        if tool == "search_files":
-            delta["trust"] = "suspicious"
         return {"delta": delta, "requires": requires, "emits": []}
     target, source = write_reach(drive, tool, arguments, rules)
     requires["audience"] = {"contains": written(target)}
@@ -284,8 +281,6 @@ def answer(drive, tool, arguments, declaration):
 def stays_with_the_person(tool, marks=()):
     """The answer that needs no check of a file."""
     delta = {"audience": [SELF]}
-    if tool == "search_files":
-        delta["trust"] = "suspicious"
     return {"delta": delta, "requires": {"history": [], "attention": list(marks)}, "emits": []}
 
 

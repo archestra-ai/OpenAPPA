@@ -155,7 +155,7 @@ class ReadTests(unittest.TestCase):
         self.assertEqual(read(google, includeHistory=True), ["self"])
         for tool in ["get_file_metadata", "get_file_permissions", "list_recent_files", "list_shared_drives"]:
             self.assertEqual(ask(google, tool, {})["delta"], {"audience": ["self"]})
-        self.assertEqual(ask(google, "search_files", {"query": "x"})["delta"], {"audience": ["self"], "trust": "suspicious"})
+        self.assertEqual(ask(google, "search_files", {"query": "x"})["delta"], {"audience": ["self"]})
 
     def test_an_outage_is_no_answer(self):
         class Down(Google):

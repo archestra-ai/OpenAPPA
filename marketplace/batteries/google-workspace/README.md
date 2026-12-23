@@ -151,7 +151,7 @@ file. A link, and a group or a domain outside the company, count as one reader,
 because Google does not say who is behind them. With a Directory, the readers of
 a file that anyone with the link can open also include every active colleague.
 
-Each result is `suspicious`, because anyone can share a file with the person.
+A read does not change the trust of the session.
 
 These results stay `self`:
 
@@ -196,18 +196,14 @@ The checked writes are:
 
 For example, an agent reads a private plan. It can save a summary in a private
 folder. It cannot add the plan's date to a file that is shared with a partner.
-If the agent reads only the partner's file and removes its instructions, it can
-change that file.
+If the agent reads only the partner's file, it can change that file.
 
-- A target that only the person can read takes untrusted data. Text in a file
-  can steer such a write, but no other person can read the result.
+- A target that only the person can read takes untrusted data, such as text from
+  a web page. No other person can read the result.
 - A copy and a move also forward the audience of the source file.
 - `copy_sheet_to_another_spreadsheet` counts as a copy into the other
   spreadsheet. If people outside the company can read that one, it needs
   `public` data.
-- The trust check does not cover the text that a copy or a move carries. The
-  session does not see that text. A session that reads the copy gets it as
-  `suspicious`.
 - An argument that the script does not know refuses the write. It could change
   who can read the file.
 - `writersCanShare` needs `public` data, because each writer can then share the
@@ -310,22 +306,15 @@ internal = ["google-workspace:full-members"]
 
 Without the Directory, leave out `internal`.
 
-## Sanitizers
+## Find one file by its title
 
-The battery binds `google-workspace.one-file` to its own script. It needs no model and no setting. The deployment binds `google-workspace.strip-instructions`.
-
-When a sanitizer below is bound, the battery confines the results of the Drive reads. A read that narrows the session then offers, beside the plain narrowing, each bound sanitizer that applies to the tool, and the agent chooses. `google-workspace.strip-instructions` runs a model on the confined result with the sanitizer's `hint`. The output of a sanitizer enters the session at the label the sanitizer's `permits` declare, and the raw result never reaches the agent.
+A search shows many private files, so its result stays `self`, and the agent can then not change a shared file. `google-workspace.one-file` lets it find one file by its title instead. The battery binds it to its own script. It needs no model and no setting. A search for one full title offers it beside the plain result, and the agent chooses.
 
 | Sanitizer | `permits` | Effect |
 |---|---|---|
-| `google-workspace.strip-instructions` | `trust`: `suspicious` → `trusted` | Removes every instruction from the result and keeps the data. The read does not lower the session's trust, so it adds no trust gap to a later call that requires `trusted` data. The audience does not change. It does not apply to a download through Google's server, which is not text. |
 | `google-workspace.one-file` | `audience`: `self` → `public` | Reduces a search for one full title, `title = 'Full title'`, to the ID of the file with exactly that title. Upper and lower case count. Google also finds files whose titles only start with these words, and the script leaves them out. Other searches cannot use it, also one for a part of a title, because their answers tell what private files say. The search then does not limit who can read what the agent writes later. It looks at one page of results and only at files that the person has opened. The search cannot set `orderBy`, `pageToken`, or a `pageSize` below 100. The result has no ID if none of these files has the title, or if more than one does. A file that the person never opened, or one on a later page, does not count, also if it has the same title. |
 
-A sanitizer settles one dimension of a narrowing. When a read narrows both trust and audience, the agent accepts the other dimension or applies the other sanitizer to the result. A sanitizer never clears a requirement, such as a review mark.
-
-The model is configured in the deployment, not in the battery. `google-workspace.strip-instructions` runs only when the root config binds it under `[externals.sanitizers]`: for example `builtin = "llm"` with an `[externals.llm]` profile, `builtin = "claude-code"` where the `claude` CLI is installed, or a `url`. The default config of the Claude Code plugin binds every battery sanitizer to `claude-code`, so in `clappa` sessions it is active once the battery is installed. A sanitizer that the root does not bind is not offered, and the results that only it covers are not confined. The battery then decides as it would without sanitizers.
-
-APPA does not verify what the model removed: binding a sanitizer registers it as trusted. A root rule for a tool takes precedence over the battery's rule, and a root rule without the battery's tag offers no sanitizer. To change a sanitizer's hint, declare a `[[policy.sanitizer]]` with the same name in the root config. The root declaration replaces the battery's whole, so copy its `on`, `tags`, and `permits`.
+A root rule for a tool takes precedence over the battery's rule, and a root rule without the battery's tag offers no sanitizer. To change the sanitizer's hint, declare a `[[policy.sanitizer]]` with the same name in the root config. The root declaration replaces the battery's whole, so copy its `on`, `tags`, and `permits`.
 
 ## Limits
 

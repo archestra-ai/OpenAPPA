@@ -226,9 +226,6 @@ builtin = "claude-code"
 [externals.sanitizers."github.strip-instructions"]
 builtin = "claude-code"
 
-[externals.sanitizers."google-workspace.strip-instructions"]
-builtin = "claude-code"
-
 [externals.sanitizers."grain.strip-instructions"]
 builtin = "claude-code"
 
