@@ -1,0 +1,8 @@
+# Text from the public form makes the session suspicious.
+mcp/taskboard/list_requests {}
+expect allow
+
+mcp/taskboard/create_task {
+  title: "Requested by a stranger"
+}
+expect deny

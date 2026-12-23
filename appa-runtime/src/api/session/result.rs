@@ -66,6 +66,7 @@ pub(super) fn outcome_decision(
         // that accepts it.
         Next::PresentToModel(Presentation::Blocked {
             feedback,
+            denied_by: _,
             outcomes,
             offers,
             review,

@@ -299,7 +299,7 @@ async fn the_declared_remedy_entry(runtime: &Runtime, acting: &Actor, offer: Off
         RemedyOutcome::Returned { value } => {
             let _: String = value;
         }
-        RemedyOutcome::Declined { presentation } => {
+        RemedyOutcome::Declined { presentation, .. } => {
             let _: String = presentation.feedback;
             let _: Vec<appa_runtime_api::OfferedRemedy> = presentation.offers;
             let _: Vec<appa_runtime_api::Review> = presentation.review;

@@ -1,0 +1,22 @@
+schema = 1
+name = "call-judge"
+description = "An annotator for tools that no rule names: results stay inside the organization, and only its own servers get internal data in a read."
+
+[battery]
+policy = "appa.toml"
+hosts = ["claude-code", "kagent", "opencode"]
+helpers = ["consult.py", "judge.py"]
+benefit = "A tool that has no rule yet still works for reading. Internal data can go with a read to the servers inside your organization that you list, and to no other."
+setup = [
+  "In `judge.py`, list the MCP servers that only your organization reads in `INSIDE`.",
+  "Send tools to it from your root config with `annotator = \"call-judge.tool-call\"`.",
+]
+
+[battery.readiness]
+required_executables = ["python3"]
+
+[battery.targets.single-user]
+policy = "appa.toml"
+
+[battery.targets.multi-user]
+policy = "appa.toml"

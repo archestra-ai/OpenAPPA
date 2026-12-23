@@ -1,0 +1,21 @@
+# appa-battery
+
+A skill that creates and changes custom batteries for any MCP server. It works in any agent
+that has files and a shell. The agent needs no connection to OpenAPPA or Archestra.
+
+`SKILL.md` is the procedure. The references hold what a battery can contain:
+
+- `references/rules.md` — tool contracts, authorities, annotators, sanitizers, audience sources.
+- `references/scripts.md` — what a script receives and answers.
+- `references/package.md` — the manifest, credentials, targets, and the root policy's part.
+- `references/validations.md` — the trace files that prove the rules.
+
+`examples/` holds one complete battery for each kind of part. An agent copies the closest one.
+`appa-runtime/tests/battery_skill.rs` runs `appa battery check --validations` on all of them. Run
+their Python tests with `python3 -m unittest discover -s examples/<name>`. The batteries that
+OpenAPPA ships are in `marketplace/batteries/`; see
+[Create your own battery](https://openappa.com/write-a-battery) to add one there.
+
+The skill describes only fields that every supported Archestra release reads. A deployment can run
+an older OpenAPPA than the `appa` command that checks the battery, and it refuses a field it does
+not know. Add a new field here after those releases are out of support.

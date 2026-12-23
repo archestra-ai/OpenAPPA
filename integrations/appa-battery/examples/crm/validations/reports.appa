@@ -1,0 +1,8 @@
+# The script cleans the deals, so the report can still be public.
+mcp/crm/list_deals {}
+expect sanitizer crm.remove-customers
+
+mcp/crm/publish_report {
+  title: "Deals by country"
+}
+expect allow

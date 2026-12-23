@@ -834,7 +834,7 @@ impl Run<'_> {
                 },
                 value,
             ),
-            RemedyOutcome::Declined { presentation } => (
+            RemedyOutcome::Declined { presentation, .. } => (
                 Record::OfferRefused {
                     call: id,
                     feedback: presentation.feedback.clone(),

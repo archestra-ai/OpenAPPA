@@ -1,0 +1,84 @@
+"""Who can read what in Tickets, asked of its REST API. Both reader scripts import this.
+
+  full-members           every active member, without guests
+  project/<key>/readers  everyone for an open project, else the people in it
+  ticket/<id>/readers    the readers of the ticket's project, and the people it is shared with
+
+A reader is the email address that Tickets verified, else `tickets:<id>`. A member who left
+is no reader.
+"""
+
+from consult import Api, CannotAnswer, segment
+
+URL_VARIABLE = "APPA_PROVIDER_TICKETS_URL"
+TOKEN_VARIABLE = "APPA_PROVIDER_TICKETS_TOKEN"
+SHARED_TEMPLATES = ["full-members", "project/<key>/readers", "ticket/<id>/readers"]
+# A longer list cannot arrive in time. Refuse it, and never answer with a part of it.
+MAX_PAGES = 20
+
+
+def api():
+    return Api(URL_VARIABLE, TOKEN_VARIABLE)
+
+
+def check_templates(request, served):
+    """The policy and this script must agree on what it serves, before any key is read."""
+    declared = request.get("declaration", {}).get("templates")
+    if not isinstance(declared, list) or sorted(declared) != sorted(served):
+        raise CannotAnswer(f"the policy declares {declared!r}, this script serves {served!r}")
+
+
+def reader(person):
+    email = person.get("email")
+    return email if email and person.get("email_verified") else f"tickets:{person['id']}"
+
+
+def people(service, path):
+    found, page = [], 1
+    while page:
+        if page > MAX_PAGES:
+            raise CannotAnswer("the list of people is too long to read in time")
+        answer = service.get(path, page=page)
+        found += [person for person in answer["people"] if person["active"]]
+        page = answer.get("next_page")
+    return found
+
+
+def full_members(service):
+    return [reader(person) for person in people(service, "/api/members") if not person["guest"]]
+
+
+def project_readers(service, key):
+    project = service.get(f"/api/projects/{segment(key, 'the project key')}")
+    if project["access"] == "open":
+        return full_members(service)
+    if project["access"] == "restricted":
+        return [reader(person) for person in people(service, f"/api/projects/{segment(key, 'the project key')}/members")]
+    raise CannotAnswer("the project has an access setting this script does not know")
+
+
+def ticket_readers(service, ticket_id):
+    ticket = service.get(f"/api/tickets/{segment(ticket_id, 'the ticket id')}")
+    shared = [reader(person) for person in ticket["shared_with"] if person["active"]]
+    return project_readers(service, ticket["project"]) + shared
+
+
+def readers_of(service, selector):
+    parts = selector.split("/")
+    if parts == ["full-members"]:
+        readers = full_members(service)
+    elif len(parts) == 3 and parts[0] == "project" and parts[2] == "readers":
+        readers = project_readers(service, parts[1])
+    elif len(parts) == 3 and parts[0] == "ticket" and parts[2] == "readers":
+        readers = ticket_readers(service, parts[1])
+    else:
+        raise CannotAnswer("the policy asked for readers this script does not serve")
+    return {"members": sorted(set(readers))}
+
+
+def person_behind(service, member):
+    """One `tickets:<id>` as its reader; `None` keeps the id as it is."""
+    prefix, _, person_id = member.partition(":")
+    if prefix != "tickets":
+        return {"principal": None}
+    return {"principal": reader(service.get(f"/api/members/{segment(person_id, 'the member id')}"))}

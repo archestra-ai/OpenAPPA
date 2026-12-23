@@ -1,0 +1,34 @@
+# Tickets battery, the rules that need no lookup. OpenAPPA adds
+# `single-user.toml` or `multi-user.toml` in front of them, and those ask
+# Tickets who can read a record. Where no lookup rule matches, these stricter
+# rules decide: a ticket stays with the person who asked for it, and its text is
+# suspicious, because customers write tickets by email.
+
+[policy]
+version = 2
+
+[[policy.tool]]
+name = "mcp/tickets/get_ticket"
+delta = { trust = "suspicious", audience = ["self"] }
+
+[[policy.tool]]
+name = "mcp/tickets/list_project_tickets"
+delta = { trust = "suspicious", audience = ["self"] }
+
+# A search can return any ticket the key can see, and names none of them.
+[[policy.tool]]
+name = "mcp/tickets/search_tickets"
+delta = { trust = "suspicious", audience = ["self"] }
+
+[[policy.tool]]
+name = "mcp/tickets/add_comment"
+requires = { trust = "trusted", audience = { contains = ["public"] } }
+delta = {}
+effects = ["tickets.changed"]
+
+# A notice is on the start page of every member.
+[[policy.tool]]
+name = "mcp/tickets/post_notice"
+requires = { trust = "trusted", audience = { contains = ["public"] } }
+delta = {}
+effects = ["tickets.changed"]

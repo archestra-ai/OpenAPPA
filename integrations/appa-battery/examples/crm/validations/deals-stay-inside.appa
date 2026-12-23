@@ -1,0 +1,16 @@
+# The agent takes the deal as it is, so only the figures of a report can go out.
+mcp/crm/get_deal {
+  id: "D-1"
+}
+expect allow
+
+appa/do_something {
+  requires: {"audience": {"contains": ["public"]}}
+}
+expect deny
+
+mcp/crm/publish_report {
+  title: "The deal of Example Customer"
+  rows: [{"country": "DE", "stage": "won", "deals": 1, "note": "Ask ana@example.com"}]
+}
+expect sanitizer crm.figures-only

@@ -401,6 +401,15 @@ pub struct Externals {
 }
 
 impl Externals {
+    /// The authorities a person answers: those bound to the `hitl` builtin.
+    pub(crate) fn people(&self) -> std::collections::BTreeSet<String> {
+        self.authorities
+            .iter()
+            .filter(|(_, bound)| matches!(bound, Implementation::Builtin(name) if name == crate::external::HITL))
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
     /// The limits of `builtin`'s table, where the deployment declares one.
     pub(crate) fn model_limits(&self, builtin: AnnotatorBuiltin) -> Option<ModelLimits> {
         match builtin {
@@ -1392,6 +1401,17 @@ impl Config {
             target,
             KeySource::Lookup(&|var| std::env::var(var).ok()),
         )
+    }
+
+    /// [`Config::load_for_target`] without the keys its bindings name: for a check of a policy
+    /// that nothing will serve.
+    #[cfg(feature = "daemon")]
+    pub(crate) fn load_without_keys(
+        path: &Path,
+        battery_dirs: &[PathBuf],
+        target: BatteryTarget,
+    ) -> Result<Config, ConfigError> {
+        Self::load_with_keys(path, battery_dirs, target, KeySource::Deferred)
     }
 
     /// Standalone configuration only: embedding hosts keep their existing environment interface.

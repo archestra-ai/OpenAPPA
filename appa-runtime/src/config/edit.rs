@@ -235,12 +235,21 @@ pub fn add_empty_roster(text: &str, name: &str) -> Result<String, ConfigError> {
 /// composition is missing, until it loads; the names added, in order. Any other
 /// refusal, or a target an added roster does not satisfy, is returned.
 pub fn add_missing_rosters(path: &Path, battery_dirs: &[std::path::PathBuf]) -> Result<Vec<String>, ConfigError> {
+    add_missing_rosters_for(path, battery_dirs, super::battery_target()?)
+}
+
+/// [`add_missing_rosters`] for the composition `target` makes.
+pub(crate) fn add_missing_rosters_for(
+    path: &Path,
+    battery_dirs: &[std::path::PathBuf],
+    target: appa_package::BatteryTarget,
+) -> Result<Vec<String>, ConfigError> {
     let rewrite = |error: std::io::Error| ConfigError::UneditableDocument {
         reason: format!("{}: {error}", path.display()),
     };
     let mut added = Vec::new();
     loop {
-        match super::Config::load_from(path, battery_dirs) {
+        match super::Config::load_for_target(path, battery_dirs, target) {
             Ok(_) => return Ok(added),
             Err(ConfigError::UnknownLookupTarget { target, .. }) if !added.contains(&target) => {
                 let text = std::fs::read_to_string(path).map_err(rewrite)?;

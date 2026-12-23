@@ -1,0 +1,38 @@
+schema = 1
+name = "tickets"
+description = "Rules for the Tickets MCP server: a ticket's text goes only to people who can already read that ticket, and text from customers is suspicious."
+
+[battery]
+policy = "appa.toml"
+hosts = ["claude-code", "kagent", "opencode"]
+namespaces = ["tickets"]
+helpers = [
+  "check.py",
+  "check-multi-user.py",
+  "consult.py",
+  "label_ticket.py",
+  "readers.py",
+  "readers-multi-user.py",
+  "ticket_readers.py",
+]
+benefit = "OpenAPPA asks Tickets who can read each ticket and who wrote in it, so ticket text goes only to people who can already read it, and a customer's text cannot steer a change."
+
+[battery.readiness]
+command = ["python3", "check.py"]
+required_executables = ["python3"]
+
+[battery.targets.single-user]
+policy = "single-user.toml"
+setup = [
+  "In Tickets, open Settings, then API keys, and create a key with the scopes `tickets:read` and `members:read`. It starts with `tk_`.",
+  "Set `APPA_PROVIDER_TICKETS_URL` to the address of your Tickets site, for example `https://tickets.example.com`.",
+]
+
+[battery.targets.multi-user]
+policy = "multi-user.toml"
+readiness = ["python3", "check-multi-user.py"]
+setup = [
+  "In Tickets, open Admin, then Service accounts, and create one that can see every project the agents use. A person's own key is refused.",
+  "Give it the scopes `tickets:read` and `members:read`, and create its key. It starts with `tks_`.",
+  "Set `APPA_PROVIDER_TICKETS_URL` to the address of your Tickets site, for example `https://tickets.example.com`.",
+]
