@@ -195,6 +195,20 @@ class WriteTests(unittest.TestCase):
                 with self.subTest(tool=tool, grants=grants):
                     self.assertEqual(needed(ask(Google({"F": grants}), tool, {"fileId": "F"})), expected)
 
+    def test_the_answer_to_a_write_is_for_the_readers_of_the_file(self):
+        me, guest = user(ALICE, "owner"), user("guest@partner.com")
+        for grants, copied, changed in [([me], ["self"], ["self"]), ([me, guest], ["self"], file("F")), ([me, domain("corp.com")], COMPANY, COMPANY)]:
+            with self.subTest(grants=grants):
+                google = Google({"F": grants})
+                self.assertEqual(ask(google, "copy_file", {"fileId": "F"})["delta"], {"audience": copied})
+                for tool in ["update_file", "upload_file_revision"]:
+                    self.assertEqual(ask(google, tool, {"fileId": "F"})["delta"], {"audience": changed})
+        # A new file holds only what the session wrote.
+        self.assertEqual(ask(Google({}), "create_file", {})["delta"], {})
+
+    def test_an_empty_sharing_list_does_not_make_a_file_private(self):
+        self.assertEqual(needed(ask(Google({"F": []}), "update_file", {"fileId": "F"})), "public")
+
     def test_a_copy_and_a_move_forward_who_reads_the_source(self):
         me = user(ALICE, "owner")
         for tool in ["copy_file", "update_file"]:

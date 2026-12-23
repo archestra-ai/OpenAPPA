@@ -49,12 +49,13 @@ def member_principal(connections, member):
     if not member.startswith(prefix) or member == prefix:
         raise ValueError(f"{member!r} is not a google-workspace-qualified member")
     # A link, a group or a domain that a file is shared with is no user.
-    call = connections.directory_call() if "@" in member else None
+    name = member[len(prefix):]
+    call = connections.directory_call() if "@" in name and not name.startswith("group-") else None
     if call is None:
         # Nobody can say that the address belongs to a user of another name.
         return None
     try:
-        return call(f"{ROOT}/users/{quote(member[len(prefix):])}")["primaryEmail"]
+        return call(f"{ROOT}/users/{quote(name)}")["primaryEmail"]
     except CLOSED:
         # The Workspace does not know this member, who stays the reader as written.
         return None

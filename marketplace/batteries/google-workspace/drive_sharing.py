@@ -243,8 +243,9 @@ class Drive:
             # A deleted account reads nothing.
             grants = [grant for grant in listing if not grant.get("deleted")]
             people = [grant for grant in grants if (grant.get("emailAddress") or "").lower() not in self.keys]
-            # A file of the key's own names nobody who reads it through the key.
-            return None if self.as_key and not people else people
+            # Somebody always reads a file. An empty list does not say who, also
+            # for a file of the key's own.
+            return people or None
         except CLOSED:
             return None
 

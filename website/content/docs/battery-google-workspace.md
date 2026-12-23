@@ -103,6 +103,8 @@ APPA does not verify what the model removed: binding a sanitizer registers it as
 ## Limits
 
 - A search that lists several files keeps the session `self`. To change a shared file, the agent must find it by its full title.
+- A copy or a change of a file returns its title and a part of its text. The session gets them as it gets a read of the file.
+- An agent can test whether the person has a file with a given title.
 - For a file that anyone with the link can open, the ID is enough to open the file. After `google-workspace.one-file`, the agent can write that ID where other people read.
 - In a company account, an agent can save private data to an existing private file, but not to a new file. Google can open each new file to the whole company. If your company keeps new files private, write `new files: private` in the `hint` of the battery's Annotators.
 - Sharing that changes after a check does not affect that check.

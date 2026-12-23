@@ -122,7 +122,8 @@ tags = ["google-workspace", "google-workspace-text"]
 
 # Only a search for one title and nothing else can be reduced to a file's ID. The
 # answer to any other search tells what private files say. A query with a third
-# quote has a second condition, so it takes the first of these rules.
+# quote has a second condition, so it takes the first of these rules. A page of
+# few files would hide that more files have the title.
 [[policy.tool]]
 name = "mcp/google-workspace/search_files(query:*'*'*'*)"
 parameters = { type = "object", properties = { query = { type = "string" }, pageToken = { type = "string" }, pageSize = { type = "integer" }, excludeContentSnippets = { type = "boolean" }, snippetVerbosity = { type = "string" }, orderBy = { type = "string" }, includeRichMetadata = { type = "boolean" }, includeExternalityState = { type = "boolean" } }, additionalProperties = false }
@@ -132,7 +133,7 @@ tags = ["google-workspace", "google-workspace-text"]
 
 [[policy.tool]]
 name = "mcp/google-workspace/search_files(query:title = '*'|title contains '*')"
-parameters = { type = "object", properties = { query = { type = "string" }, pageToken = { type = "string" }, pageSize = { type = "integer" }, excludeContentSnippets = { type = "boolean" }, snippetVerbosity = { type = "string" }, orderBy = { type = "string" }, includeRichMetadata = { type = "boolean" }, includeExternalityState = { type = "boolean" } }, additionalProperties = false }
+parameters = { type = "object", properties = { query = { type = "string" }, pageToken = { type = "string" }, pageSize = { type = "integer", minimum = 5 }, excludeContentSnippets = { type = "boolean" }, snippetVerbosity = { type = "string" }, orderBy = { type = "string" }, includeRichMetadata = { type = "boolean" }, includeExternalityState = { type = "boolean" } }, additionalProperties = false }
 annotator = "google-workspace.drive-search"
 requires = { audience = { contains = ["self"] } }
 tags = ["google-workspace", "google-workspace-text", "google-workspace-search"]
@@ -191,19 +192,22 @@ tags = ["google-workspace"]
 name = "mcp/google-workspace/copy_file"
 parameters = { type = "object", properties = { fileId = { type = "string", minLength = 1 }, title = { type = "string" }, parentId = { type = "string", minLength = 1 } }, required = ["fileId"], additionalProperties = false }
 annotator = "google-workspace.drive-readers"
-tags = ["google-workspace"]
+delta = { trust = "suspicious" }
+tags = ["google-workspace", "google-workspace-text"]
 
 [[policy.tool]]
 name = "mcp/google-workspace/update_file"
 parameters = { type = "object", properties = { fileId = { type = "string", minLength = 1 }, title = { type = "string", minLength = 1 }, description = { type = "string" }, parentId = { type = "string", minLength = 1 }, starred = { type = "boolean" }, etag = { type = "string" } }, required = ["fileId"], additionalProperties = false }
 annotator = "google-workspace.file-readers"
-tags = ["google-workspace"]
+delta = { trust = "suspicious" }
+tags = ["google-workspace", "google-workspace-text"]
 
 [[policy.tool]]
 name = "mcp/google-workspace/upload_file_revision"
 parameters = { type = "object", properties = { fileId = { type = "string", minLength = 1 }, contentMimeType = { type = "string" }, textContent = { type = "string" }, base64Content = { type = "string" }, etag = { type = "string" } }, required = ["fileId"], additionalProperties = false }
 annotator = "google-workspace.file-readers"
-tags = ["google-workspace"]
+delta = { trust = "suspicious" }
+tags = ["google-workspace", "google-workspace-text"]
 
 # --- sanitizers ---
 
@@ -254,4 +258,7 @@ confined_results = [
   "mcp/google-workspace/list_file_revisions",
   "mcp/google-workspace/list_shared_drives",
   "mcp/google-workspace/get_shared_drive_metadata",
+  "mcp/google-workspace/copy_file",
+  "mcp/google-workspace/update_file",
+  "mcp/google-workspace/upload_file_revision",
 ]

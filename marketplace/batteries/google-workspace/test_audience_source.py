@@ -97,6 +97,9 @@ class MemberTests(unittest.TestCase):
         # A link is no user, so nobody is asked about it.
         google.asked.clear()
         self.assertEqual(ask(google, member="google-workspace:link-F"), {"principal": None})
+        # A group is no user, also where a user's address looks like the group's name.
+        named = Google({}, users={"group-crew@corp.com": {}})
+        self.assertEqual(ask(named, member="google-workspace:group-crew@corp.com"), {"principal": None})
         self.assertEqual(google.asked, [])
 
     def test_a_foreign_or_bare_member_is_refused(self):

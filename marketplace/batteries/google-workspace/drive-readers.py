@@ -187,6 +187,10 @@ def answer(drive, tool, arguments, declaration):
     if target != SELF:
         requires["trust"] = "trusted"
     result = {"delta": {}, "requires": requires, "emits": [CHANGED]}
+    if file_id:
+        # Drive answers with the title and a part of the text of the file.
+        shown = drive.content(file_id) if source is None else source
+        result["delta"] = {"audience": written(limited(shown, level))}
     if source is not None:
         result["forwards"] = {"audience": written(limited(source, level))}
     return result

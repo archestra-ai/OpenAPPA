@@ -228,20 +228,18 @@ async fn drive_reads_stay_private_and_writes_reach_only_readers_the_session_allo
     for target in ["mine", "team", "outside"] {
         for (tool, args) in writes(target) {
             let write = call(tool, args);
-            assert_eq!(
-                propose(&runtime, write.clone()).await,
-                HookDecision::AllowCall { spawn: None },
-                "{tool} to {target}"
-            );
-            ran(&runtime, write).await;
+            let decision = propose(&runtime, write.clone()).await;
+            assert!(target_open(&decision), "{tool} to {target}: {decision:?}");
+            // Only a new file's answer holds nothing that somebody else wrote.
+            let unchanged = matches!(decision, HookDecision::AllowCall { .. });
+            assert_eq!(unchanged, tool == "create_file", "{tool} to {target}: {decision:?}");
+            if unchanged {
+                ran(&runtime, write).await;
+            }
         }
     }
     let copy = |target: &str| call("copy_file", json!({"fileId": "mine", "parentId": target}));
-    assert_eq!(
-        propose(&runtime, copy("mine")).await,
-        HookDecision::AllowCall { spawn: None }
-    );
-    ran(&runtime, copy("mine")).await;
+    assert!(target_open(&propose(&runtime, copy("mine")).await));
     for target in ["team", "outside"] {
         let decision = propose(&runtime, copy(target)).await;
         assert!(denied(&decision, Outcome::HardBlock), "copy to {target}: {decision:?}");
@@ -462,9 +460,12 @@ url = "{strips}"
         // The cleaned text is trusted, so only its readers decide where it may go.
         for (folder, open) in [("outside", file == "website"), ("team", file != "mine"), ("own", true)] {
             let decision = propose(&runtime, write(folder)).await;
-            let allowed = matches!(decision, HookDecision::AllowCall { .. });
-            assert_eq!(allowed, open, "a write to {folder} after {file}: {decision:?}");
-            if allowed {
+            assert_eq!(
+                target_open(&decision),
+                open,
+                "a write to {folder} after {file}: {decision:?}"
+            );
+            if matches!(decision, HookDecision::AllowCall { .. }) {
                 ran(&runtime, write(folder)).await;
             }
         }
@@ -613,11 +614,17 @@ async fn the_content_of_a_file_can_go_back_to_its_readers_only() {
         }
         let write = call("upload_file_revision", json!({"fileId": target, "textContent": "text"}));
         let decision = propose(&runtime, write).await;
-        assert_eq!(
-            matches!(decision, HookDecision::AllowCall { .. }),
-            open,
-            "{case}: {decision:?}"
-        );
+        assert_eq!(target_open(&decision), open, "{case}: {decision:?}");
+    }
+}
+
+/// Whether a write may reach its target. The agent may still have to choose how its answer
+/// enters the session.
+fn target_open(decision: &HookDecision) -> bool {
+    match decision {
+        HookDecision::AllowCall { .. } => true,
+        HookDecision::DenyCall { feedback, .. } => feedback.contains("cannot run yet"),
+        _ => false,
     }
 }
 
@@ -784,7 +791,7 @@ async fn one_person_writes_back_to_the_readers_of_what_they_read() {
             let write = call("update_file", json!({"fileId": target, "title": "T"}));
             let decision = propose(&runtime, write).await;
             assert_eq!(
-                matches!(decision, HookDecision::AllowCall { .. }),
+                target_open(&decision),
                 open,
                 "{server}: {read}, then a write to {target}: {decision:?}"
             );

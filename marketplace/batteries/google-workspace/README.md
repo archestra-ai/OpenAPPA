@@ -293,6 +293,9 @@ APPA does not verify what the model removed: binding a sanitizer registers it as
   file's audience is that person only.
 - A search narrows the session to `self`, unless the agent uses
   `google-workspace.one-file`.
+- A copy or a change of a file returns its title and a part of its text. The
+  session gets them as it gets a read of the file.
+- An agent can test whether the person has a file with a given title.
 - For a file that anyone with the link can open, the ID is enough to open the
   file. After `google-workspace.one-file`, the agent can write that ID where
   other people read.
