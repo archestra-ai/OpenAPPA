@@ -1,6 +1,6 @@
-# Without the account check, even a read might use someone else's Drive.
-# Only the multi-user target overrides the nine reads and four checked
-# writes. Sharing, comments, access requests and trashing stay blocked.
+# Google Drive's MCP server with every tool blocked. Each target opens the nine
+# reads and four writes that its scripts check. Sharing, comments, access
+# requests and trashing stay blocked.
 [policy]
 version = 2
 

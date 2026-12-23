@@ -126,7 +126,8 @@ many people behind one deployment. You decide how to serve both, without asking:
 - A reader lookup: strict rules in `appa.toml`, `single-user.toml` for one person with their
   own key, and `multi-user.toml` for many people. There, each person supplies their own key, and
   it answers only for that person. A shared key is optional: it adds what a person's key cannot
-  ask, and never replaces a person's key that is missing. If the service gives people no keys, a
+  ask. It serves a person who supplied no key only when it can tell by itself who may read a
+  record, and `principal_token_fallback` names it. If the service gives people no keys, a
   service account's key can serve everyone alone. If no key can tell who may read a record,
   `multi-user.toml` has no lookup, and the strict rules decide. Tell the user what that changes:
   what a person reads stays with that person.

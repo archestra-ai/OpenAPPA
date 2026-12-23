@@ -663,7 +663,7 @@ impl Engine {
                         sanitizer: sanitizer.clone(),
                         source,
                         body,
-                        tool: views.dispatch_tool(dispatch).cloned(),
+                        call: views.dispatch_call(dispatch).cloned(),
                     })
                 }
                 None => Ok(OfferConsult::Accept { sanitizer: None }),

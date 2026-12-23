@@ -23,9 +23,9 @@ fn stdout(output: &Output) -> String {
 }
 
 /// These need their host to bind or compose something no other deployment has, so alone they
-/// load nowhere: `claude-code` maps its tools through `coding`, `file-tracker` leaves its
-/// annotator to the root, and `google-workspace` leaves its account check to Archestra.
-const NEEDS_ITS_HOST: [&str; 3] = ["claude-code", "file-tracker", "google-workspace"];
+/// load nowhere: `claude-code` maps its tools through `coding`, and `file-tracker` leaves its
+/// annotator to the root.
+const NEEDS_ITS_HOST: [&str; 2] = ["claude-code", "file-tracker"];
 
 #[test]
 fn every_shipped_battery_that_stands_alone_passes() {

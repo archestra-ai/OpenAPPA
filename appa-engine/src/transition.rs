@@ -287,12 +287,12 @@ pub enum OfferConsult {
         call: ResolvedCall,
     },
     /// An output sanitizer over a value the host withholds: a confined tool result naming
-    /// the tool that produced it, or a child return naming none.
+    /// the call that produced it, or a child return naming none.
     Sanitizer {
         sanitizer: SanitizerName,
         source: RawResultDigest,
         body: ValueBody,
-        tool: Option<crate::value::ToolName>,
+        call: Option<ResolvedCall>,
     },
     Replay(OfferOutcome),
     /// Nothing executes: the offer's basis moved, or its subject holds no stage to settle.

@@ -550,6 +550,7 @@ mod tests {
                     audiences: vec!["slack".to_owned()],
                     credentials: vec![],
                     principal_credentials: vec![],
+                    principal_fallbacks: BTreeMap::new(),
                     optional_credentials: vec![],
                     readiness: None,
                     setup: None,

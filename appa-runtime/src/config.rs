@@ -30,9 +30,11 @@
 //!    refused at composition ([`ConfigError::DuplicateComponent`]), so composition never
 //!    silently chooses between two fragments.
 //! 4. An included binding of a component the root declares is dropped when the root binds
-//!    the component or its declaration names a builtin. Otherwise the binding stays and
-//!    binds the root's declaration. This reads only the root, so it holds whichever
-//!    fragment declares the component and whichever binds it, in any order.
+//!    the component or its declaration names a builtin. For an Annotator, the root's
+//!    binding alone is enough: the root need not declare it. Otherwise the binding stays
+//!    and binds the root's declaration. The included binding is dropped whole, with its
+//!    credentials. This reads only the root, so it holds whichever fragment declares the
+//!    component and whichever binds it, in any order.
 //!
 //! **Leaving out unbound sanitizers**
 //!
@@ -798,10 +800,13 @@ pub struct ResolverCommand {
 /// A command that acts for the session principal: its child reads the principal's address in
 /// [`PRINCIPAL_VARIABLE`], and in each `token_env` variable the principal's own credential.
 /// The command runs only for a session that has a principal, and only when every credential
-/// is saved for that principal.
+/// is saved for that principal or `fallback` has a value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrincipalAccess {
     pub token_env: Vec<String>,
+    /// The shared variable, one of the command's own `token_env`, with which the child can act
+    /// for a principal who saved no credential. The child then reads no personal one.
+    pub fallback: Option<String>,
 }
 
 /// Where a command that acts for the session principal reads the principal's address.
@@ -1380,6 +1385,7 @@ struct RawBinding {
     command: Option<Vec<String>>,
     principal: Option<bool>,
     principal_token_env: Option<RawTokenEnv>,
+    principal_token_fallback: Option<String>,
 }
 
 /// A context provider's binding and the deployer's `hint` on reading its answers. Only this
@@ -1393,6 +1399,7 @@ struct RawContextBinding {
     command: Option<Vec<String>>,
     principal: Option<bool>,
     principal_token_env: Option<RawTokenEnv>,
+    principal_token_fallback: Option<String>,
     hint: Option<String>,
 }
 
@@ -1405,6 +1412,7 @@ impl RawContextBinding {
             command,
             principal,
             principal_token_env,
+            principal_token_fallback,
             hint,
         } = self;
         let binding = RawBinding {
@@ -1414,6 +1422,7 @@ impl RawContextBinding {
             command,
             principal,
             principal_token_env,
+            principal_token_fallback,
         };
         (binding, hint)
     }
@@ -1427,6 +1436,7 @@ struct RawAudienceBinding {
     command: Option<Vec<String>>,
     principal: Option<bool>,
     principal_token_env: Option<RawTokenEnv>,
+    principal_token_fallback: Option<String>,
     readers: Option<BTreeMap<String, String>>,
     lookup: Option<String>,
     /// The selector templates this source serves, with what each may feed.
@@ -1603,8 +1613,8 @@ impl Config {
 
     /// [`Config::hosted`] with batteries composed under the root document the way a
     /// root file's `include` composes them: each battery's declarations append to the
-    /// root's, a root annotator replaces one included default, a repeated external is
-    /// refused, and the composed document is what the configuration stores. The host
+    /// root's, a root annotator or its binding replaces one included default, any other
+    /// repeated external is refused, and the composed document is what the configuration stores. The host
     /// holds every text in memory, so nothing here reads a file; a battery's `command`
     /// bindings are refused as the root's are, and a host that runs a battery's helpers
     /// rewrites them into `url` bindings it serves before composing.
@@ -2710,12 +2720,18 @@ impl Composition {
                 // An included binding for a component the root declares belongs to the
                 // declaration the root replaces. The root's own binding, or a builtin on its
                 // declaration, takes its place; a root declaration with neither keeps the
-                // included binding. This reads only the root, so it holds whichever of a
-                // battery's files declares the component and whichever binds it, in any order.
+                // included binding. An Annotator that only a battery declares can also be
+                // bound by the root: a battery that starts to bind its own Annotators then
+                // leaves the deployment's implementation in charge. The included entry is
+                // dropped whole, so none of its credentials reaches the root's. This reads
+                // only the root, so it holds whichever of a battery's files declares the
+                // component and whichever binds it, in any order.
                 if let Some(component) = component {
                     let key = (component.to_owned(), name.clone());
-                    if self.root_components.contains(&key)
-                        && (self.root_bound.contains(&key) || self.root_builtin_components.contains(&key))
+                    let declared = self.root_components.contains(&key);
+                    let bound = self.root_bound.contains(&key);
+                    if (bound && (declared || component == "annotator"))
+                        || (declared && self.root_builtin_components.contains(&key))
                     {
                         continue;
                     }
@@ -3118,8 +3134,16 @@ fn resolve_binding(
         command,
         principal,
         principal_token_env,
+        principal_token_fallback,
     } = entry;
-    let acts_for = resolve_principal(section, name, command.is_some(), principal, principal_token_env)?;
+    let acts_for = resolve_principal(
+        section,
+        name,
+        command.is_some(),
+        principal,
+        principal_token_env,
+        principal_token_fallback,
+    )?;
     match (url, builtin, command) {
         (Some(url), None, None) => {
             let url = validated_url(section.name(), name, url)?;
@@ -3164,11 +3188,19 @@ fn resolve_audience_bindings(
             command,
             principal,
             principal_token_env,
+            principal_token_fallback,
             readers,
             lookup: redirect,
             selectors,
         } = entry;
-        let acts_for = resolve_principal(section, &name, command.is_some(), principal, principal_token_env)?;
+        let acts_for = resolve_principal(
+            section,
+            &name,
+            command.is_some(),
+            principal,
+            principal_token_env,
+            principal_token_fallback,
+        )?;
         let templates = match &selectors {
             None => Vec::new(),
             Some(selectors) => declare_templates(&name, selectors)?,
@@ -3309,6 +3341,15 @@ fn resolve_command(
             reason: format!("names {var} in both token_env and principal_token_env"),
         });
     }
+    if let Some(var) = principal.iter().find_map(|principal| principal.fallback.as_ref())
+        && !token_env.contains(var)
+    {
+        return Err(ConfigError::PrincipalBinding {
+            section: section.name(),
+            name: name.to_string(),
+            reason: format!("falls back to {var}, which its token_env does not name"),
+        });
+    }
     Ok(ResolverCommand {
         argv,
         cwd: origins
@@ -3354,12 +3395,20 @@ fn resolve_principal(
     is_command: bool,
     principal: Option<bool>,
     token_env: Option<RawTokenEnv>,
+    fallback: Option<String>,
 ) -> Result<Option<PrincipalAccess>, ConfigError> {
     let refused = |reason: &str| ConfigError::PrincipalBinding {
         section: section.name(),
         name: name.to_string(),
         reason: reason.to_string(),
     };
+    let one = matches!(&token_env, Some(RawTokenEnv::One(_)))
+        || matches!(&token_env, Some(RawTokenEnv::Many(vars)) if vars.len() == 1);
+    if fallback.is_some() && !one {
+        return Err(refused(
+            "sets principal_token_fallback, which stands in for exactly one principal_token_env variable",
+        ));
+    }
     match (principal, &token_env) {
         (None | Some(false), None) => return Ok(None),
         (Some(false), Some(_)) => return Err(refused("sets principal = false beside principal_token_env")),
@@ -3375,6 +3424,7 @@ fn resolve_principal(
     }
     Ok(Some(PrincipalAccess {
         token_env: command_credentials(section, name, token_env)?,
+        fallback,
     }))
 }
 
@@ -3895,6 +3945,7 @@ mod tests {
         let own = |variables: &[&str]| {
             Some(PrincipalAccess {
                 token_env: variables.iter().map(|variable| variable.to_string()).collect(),
+                fallback: None,
             })
         };
         assert_eq!(bound("").unwrap(), (vec![], None));
@@ -3912,7 +3963,16 @@ mod tests {
                 own(&["APPA_PROVIDER_DESK_ID", "APPA_PROVIDER_DESK_TOKEN"])
             )
         );
+        let either =
+            "token_env = \"APPA_PROVIDER_DESK_SHARED\"\nprincipal_token_fallback = \"APPA_PROVIDER_DESK_SHARED\"";
+        let (_, access) = bound(&format!("principal_token_env = \"APPA_PROVIDER_DESK_TOKEN\"\n{either}")).unwrap();
+        assert_eq!(access.unwrap().fallback.as_deref(), Some("APPA_PROVIDER_DESK_SHARED"));
         for refused in [
+            // The fallback is one of the command's shared variables, for one variable of the person's.
+            "principal_token_env = \"APPA_PROVIDER_DESK_TOKEN\"\nprincipal_token_fallback = \"APPA_PROVIDER_DESK_SHARED\"",
+            &format!("principal_token_env = [\"APPA_PROVIDER_DESK_ID\", \"APPA_PROVIDER_DESK_TOKEN\"]\n{either}"),
+            &format!("principal = true\n{either}"),
+            either,
             "principal = false\nprincipal_token_env = \"APPA_PROVIDER_DESK_TOKEN\"",
             "principal_token_env = []",
             // One variable cannot hold the shared value and the person's.
@@ -5625,10 +5685,120 @@ mod tests {
         ));
         let root_with_external =
             "[policy]\nversion = 2\n[externals.annotators.\"github.visibility\"]\nurl = \"https://example.com/v\"\n";
-        assert!(matches!(
-            hosted_composed(root_with_external, &[battery(GITHUB_BATTERY)]),
-            Err(ConfigError::DuplicateExternal { path, section, name }) if path == "github" && section == "annotators" && name == "github.visibility"
-        ));
+        let config = hosted_composed(root_with_external, &[battery(GITHUB_BATTERY)]).expect("the root's binding wins");
+        let Some(Transport::Url(endpoint)) = config.externals.annotators.get("github.visibility") else {
+            panic!("the root binds the annotator to an endpoint")
+        };
+        assert_eq!(endpoint.url, "https://example.com/v");
+        assert!(
+            endpoint.token.is_none(),
+            "the battery's key never goes to the root's endpoint"
+        );
+    }
+
+    /// The root's binding takes the place of an included Annotator's whole: a credential
+    /// that the battery's own script reads never reaches the implementation the root names.
+    #[test]
+    fn a_root_annotator_binding_replaces_an_included_one_and_inherits_no_credential() {
+        let dir = tempfile::tempdir().expect("temp directory");
+        let root = dir.path().join("appa.toml");
+        std::fs::create_dir(dir.path().join("desk")).expect("battery directory");
+        std::fs::write(
+            dir.path().join("desk/appa.toml"),
+            "[policy]\nversion = 2\n[[policy.annotator]]\nname = \"desk.readers\"\nranks = []\naudiences = [\"self\"]\nmarks = []\n\
+             [externals.annotators.\"desk.readers\"]\ncommand = [\"python3\", \"readers.py\"]\n\
+             token_env = \"APPA_PROVIDER_DESK_SHARED\"\nprincipal_token_env = \"APPA_PROVIDER_DESK_TOKEN\"\n\
+             principal_token_fallback = \"APPA_PROVIDER_DESK_SHARED\"\n",
+        )
+        .expect("write battery");
+        let bound = |binding: &str| {
+            std::fs::write(
+                &root,
+                format!(
+                    "include = [\"desk/appa.toml\"]\n[policy]\nversion = 2\n[externals]\ntimeout_ms = 5000\n\
+                     max_body_bytes = 65536\n{binding}"
+                ),
+            )
+            .expect("write root");
+            let config = Config::load(&root).expect("the configuration loads");
+            config.externals.annotators["desk.readers"].clone()
+        };
+
+        let Transport::Command(own) = bound("") else {
+            panic!("without a root binding the battery's script answers")
+        };
+        assert_eq!(own.token_env, ["APPA_PROVIDER_DESK_SHARED"]);
+        assert!(own.principal.is_some());
+
+        let Transport::Url(endpoint) =
+            bound("[externals.annotators.\"desk.readers\"]\nurl = \"https://host.example/readers\"\n")
+        else {
+            panic!("the root's endpoint answers")
+        };
+        assert_eq!(endpoint.url, "https://host.example/readers");
+        assert!(endpoint.token.is_none());
+
+        let Transport::Command(command) =
+            bound("[externals.annotators.\"desk.readers\"]\ncommand = [\"python3\", \"ours.py\"]\n")
+        else {
+            panic!("the root's command answers")
+        };
+        assert_eq!(command.argv, ["python3", "ours.py"]);
+        assert_eq!((command.token_env, command.principal), (vec![], None));
+        let folder = dir.path().canonicalize().expect("the root's folder");
+        assert_eq!(command.cwd, folder, "a root command runs beside the root");
+    }
+
+    /// The root that the google-workspace battery gave to hosts that answer its checks
+    /// themselves, from the time when the battery bound none of them.
+    #[test]
+    fn a_root_that_binds_the_google_workspace_checks_to_its_own_host_keeps_loading() {
+        let dir = tempfile::tempdir().expect("temp directory");
+        let battery = dir.path().join("batteries/google-workspace");
+        std::fs::create_dir_all(&battery).expect("battery directory");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../marketplace/batteries/google-workspace");
+        for file in ["appa.toml", "single-user.toml", "multi-user.toml", "appa-package.toml"] {
+            std::fs::copy(source.join(file), battery.join(file)).expect("copy the battery");
+        }
+        let root = dir.path().join("appa.toml");
+        std::fs::write(
+            &root,
+            r#"
+            include = ["batteries/google-workspace/appa.toml"]
+            [policy]
+            version = 2
+            [aliases.mcp]
+            google-workspace = ["drive"]
+            [externals.annotators."google-workspace.drive-account"]
+            url = "https://host.example/drive-account"
+            token_env = "APPA_DRIVE_ACCOUNT_TOKEN"
+            [externals.annotators."google-workspace.drive-search"]
+            url = "https://host.example/drive-search"
+            token_env = "APPA_DRIVE_ACCOUNT_TOKEN"
+            [externals.annotators."google-workspace.file-readers"]
+            url = "https://host.example/file-readers"
+            token_env = "APPA_DRIVE_ACCOUNT_TOKEN"
+            [externals.annotators."google-workspace.drive-readers"]
+            url = "https://host.example/drive-readers"
+            token_env = "APPA_DRIVE_ACCOUNT_TOKEN"
+            "#,
+        )
+        .expect("write root");
+        let key = |var: &str| (var == "APPA_DRIVE_ACCOUNT_TOKEN").then(|| "host-key".to_string());
+        let mut config = Config::load_with_keys(&root, &[], BatteryTarget::MultiUser, KeySource::Lookup(&key))
+            .expect("the documented root loads");
+        for check in ["drive-account", "drive-search", "file-readers", "drive-readers"] {
+            let (name, url) = (
+                format!("google-workspace.{check}"),
+                format!("https://host.example/{check}"),
+            );
+            let Transport::Url(endpoint) = &config.externals.annotators[&name] else {
+                panic!("{name}: the host answers, not the battery's script")
+            };
+            assert_eq!(endpoint.url, url);
+            assert!(matches!(endpoint.token, Some(EndpointToken::Set(_))), "{name}");
+            assert!(config.enable_consult_principal(ExternalRole::Annotator, &name, &url));
+        }
     }
 
     /// A hosted document declares its externals the way a file does, and they resolve to
@@ -6109,8 +6279,8 @@ mod tests {
     }
 
     /// Per section: a fragment may add named entries and nothing else; the same name in
-    /// the root or in another fragment is a refusal, never an override; the deployment
-    /// tables are the root's alone.
+    /// another fragment is a refusal, and it never overrides the root's, which wins for an
+    /// Annotator and is a refusal elsewhere; the deployment tables are the root's alone.
     #[test]
     fn included_files_cannot_replace_root_settings_or_named_externals() {
         let dir = tempfile::tempdir().expect("temp directory");
@@ -6148,20 +6318,29 @@ mod tests {
             assert!(bound(section, &config, "fresh").is_some(), "{}", section.name());
         }
 
-        for (section, name) in [("annotators", "classifier"), ("authorities", "desk")] {
-            std::fs::write(
-                &battery,
-                format!("[policy]\nversion = 2\n[externals.{section}.{name}]\nurl = \"https://other.internal\"\n"),
-            )
-            .expect("write duplicate external");
-            assert!(
-                matches!(
-                    Config::load(&root),
-                    Err(ConfigError::DuplicateExternal { section: found, name: dup, .. }) if found == section && dup == name
-                ),
-                "{section}.{name} in a fragment must not override the root"
-            );
-        }
+        std::fs::write(
+            &battery,
+            "[policy]\nversion = 2\n[externals.annotators.classifier]\nurl = \"https://other.internal\"\n",
+        )
+        .expect("write duplicate annotator");
+        let config = Config::load(&root).expect("the root's annotator binding wins");
+        let Some(Transport::Url(endpoint)) = config.externals.annotators.get("classifier") else {
+            panic!("the annotator is bound to an endpoint")
+        };
+        assert_eq!(endpoint.url, "https://classifier.internal");
+
+        std::fs::write(
+            &battery,
+            "[policy]\nversion = 2\n[externals.authorities.desk]\nurl = \"https://other.internal\"\n",
+        )
+        .expect("write duplicate external");
+        assert!(
+            matches!(
+                Config::load(&root),
+                Err(ConfigError::DuplicateExternal { section, name, .. }) if section == "authorities" && name == "desk"
+            ),
+            "an authority in a fragment must not override the root"
+        );
 
         write_root("\"battery.toml\", \"other.toml\"");
         for file in ["battery.toml", "other.toml"] {

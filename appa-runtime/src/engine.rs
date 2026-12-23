@@ -2836,8 +2836,14 @@ impl RuntimeEngine {
                 sanitizer,
                 source,
                 body,
-                tool,
-            } => match self.sanitizer_derived(evidence, &sanitizer, source, body, SanitizerSubject::Output { tool })? {
+                call,
+            } => match self.sanitizer_derived(
+                evidence,
+                &sanitizer,
+                source,
+                body,
+                SanitizerSubject::result_of(call.as_ref()),
+            )? {
                 Ok(derived) => OfferOutcome::Derived(Evidence::Sanitizer {
                     sanitizer,
                     source,
@@ -3483,12 +3489,16 @@ impl RuntimeEngine {
         staged: &[(EngineOfferId, appa_engine::plan::ExecutableRemedyPlan)],
         presentation: &EmbeddedPresentationOptions,
     ) -> Presentation {
-        let offers: Vec<OfferId> = staged.iter().map(|(offer, _)| offer_id(offer)).collect();
+        let registry = self.engine.registry();
+        let offers: Vec<(OfferId, String)> = staged
+            .iter()
+            .map(|(offer, plan)| (offer_id(offer), stage_choice(plan, registry)))
+            .collect();
         let feedback = stage_feedback(
             headline,
             residual,
             &offers,
-            self.engine.registry().trust_chain(),
+            registry.trust_chain(),
             self.naming,
             presentation,
         );
@@ -3502,7 +3512,7 @@ impl RuntimeEngine {
             ),
             offers: offers
                 .into_iter()
-                .map(|offer| OfferedRemedy {
+                .map(|(offer, _)| OfferedRemedy {
                     id: offer.0,
                     returns: None,
                     input_sanitizer: None,
@@ -3974,6 +3984,7 @@ impl RuntimeEngine {
                     ValueBody::new(value),
                     SanitizerSubject::Output {
                         tool: tool.map(ToolName::new),
+                        arguments: None,
                     },
                 )
                 .expect("a freshly constructed ValueBody is inline"),
@@ -4141,22 +4152,28 @@ impl RuntimeEngine {
         let registered = registry
             .sanitizer(sanitizer)
             .expect("plans reference only registered sanitizers");
-        let (on, tool, parameters) = match subject {
+        let (on, tool, arguments, parameters) = match subject {
             SanitizerSubject::Input { call } => {
                 let declaration = registry
                     .declaration(call)
                     .expect("a resolved call names its registered declaration");
                 let parameters =
                     serde_json::to_value(declaration.parameters()).expect("a compiled parameter schema serializes");
-                (SanitizerPoint::ToolInput, Some(call.tool().clone()), Some(parameters))
+                (
+                    SanitizerPoint::ToolInput,
+                    Some(call.tool().clone()),
+                    None,
+                    Some(parameters),
+                )
             }
-            SanitizerSubject::Output { tool } => (SanitizerPoint::ToolOutput, tool, None),
+            SanitizerSubject::Output { tool, arguments } => (SanitizerPoint::ToolOutput, tool, arguments, None),
         };
         let body = self.body_text(&body)?.to_string();
         Ok((
             SanitizerDeclaration::of(registered, on, registry.trust_chain(), parameters),
             SanitizerArtifact {
                 tool: tool.map(|tool| tool.as_str().to_string()),
+                arguments,
                 body,
             },
         ))
@@ -4201,11 +4218,9 @@ impl RuntimeEngine {
                 source,
                 body,
             } => {
-                let tool = dispatch.and_then(|dispatch| {
-                    view.views(trajectory)
-                        .and_then(|views| views.dispatch_tool(dispatch).cloned())
-                });
-                let subject = SanitizerSubject::Output { tool };
+                let views = view.views(trajectory);
+                let call = dispatch.and_then(|dispatch| views.as_ref()?.dispatch_call(dispatch));
+                let subject = SanitizerSubject::result_of(call);
                 if let SanitizerAnswer::NoAnswer(class) = sanitizer_derivation(evidence, sanitizer.as_str(), &source) {
                     return Ok(withheld
                         .present(sanitizer_unobtained(sanitizer.as_str(), class, &subject))
@@ -5318,8 +5333,23 @@ fn sanitizer_evidence(evidence: &[ExternalEvidence]) -> Vec<Evidence> {
 /// What a sanitizer consult judges: the arguments of the call about to run, or a value on
 /// its way in — a tool's result naming its producer, a child's return naming none.
 enum SanitizerSubject<'a> {
-    Input { call: &'a ResolvedCall },
-    Output { tool: Option<ToolName> },
+    Input {
+        call: &'a ResolvedCall,
+    },
+    Output {
+        tool: Option<ToolName>,
+        arguments: Option<serde_json::Value>,
+    },
+}
+
+impl SanitizerSubject<'_> {
+    /// The result of `call`, or a child's return where there is none.
+    fn result_of(call: Option<&ResolvedCall>) -> Self {
+        SanitizerSubject::Output {
+            tool: call.map(|call| call.tool().clone()),
+            arguments: call.map(|call| call.arguments().clone()),
+        }
+    }
 }
 
 fn sanitizer_derivation(evidence: &[ExternalEvidence], name: &str, source: &RawResultDigest) -> SanitizerAnswer {
@@ -5389,15 +5419,28 @@ fn control_spelling(naming: ToolNaming, presentation: &EmbeddedPresentationOptio
     }
 }
 
+/// What one offer on a staged value does, for a model that has to choose between them.
+fn stage_choice(plan: &ExecutableRemedyPlan, registry: &Registry) -> String {
+    let Some(sanitizer) = plan.hop() else {
+        return "Accept the change for the rest of this session.".to_string();
+    };
+    let mut choice = format!("Use sanitizer {}'s result.", terminal_safe(sanitizer.as_str()));
+    if let Some(hint) = sanitizer_hint(registry, sanitizer) {
+        choice.push_str(" The sanitizer is instructed: ");
+        choice.push_str(&hint);
+    }
+    choice
+}
+
 /// The feedback on a staged tool result or child return. Its offers follow the line
 /// `To accept this change and receive the output:`, one `  - <control>(offer_id: "<id>")`
 /// line each. That call line is part of the contract on [`remedy_lines`], and here the text
 /// is the only carrier: `HookDecision::ReplaceOutput` and `HookDecision::Block` name no
-/// offers as data.
+/// offers as data. Where the model has a choice, a further line says what each offer does.
 fn stage_feedback(
     headline: &str,
     residual: &appa_engine::check::Narrowing,
-    offers: &[OfferId],
+    offers: &[(OfferId, String)],
     chain: &TrustChain,
     naming: ToolNaming,
     presentation: &EmbeddedPresentationOptions,
@@ -5412,8 +5455,11 @@ fn stage_feedback(
         let control = control_spelling(naming, presentation);
         lines.push(String::new());
         lines.push("To accept this change and receive the output:".to_string());
-        for offer in offers {
+        for (offer, choice) in offers {
             lines.push(format!("  - {control}(offer_id: \"{}\")", terminal_safe(&offer.0)));
+            if offers.len() > 1 {
+                lines.push(format!("    {choice}"));
+            }
         }
     }
     lines.join("\n")
@@ -7136,19 +7182,27 @@ mod tests {
         assert_eq!(declaration.on, SanitizerPoint::ToolInput);
         assert_eq!(artifact.tool.as_deref(), Some("fetch"));
         assert_eq!(artifact.body, "raw");
+        assert_eq!(artifact.arguments, None, "the arguments of a rewrite are its body");
         let parameters = declaration.parameters.expect("a rewrite carries the contract's schema");
         assert_eq!(parameters["required"], serde_json::json!(["url"]));
 
-        let (declaration, artifact) = request(SanitizerSubject::Output {
-            tool: Some(ToolName::new("fetch")),
-        });
+        let (declaration, artifact) = request(SanitizerSubject::result_of(Some(&call)));
         assert_eq!(declaration.on, SanitizerPoint::ToolOutput);
         assert_eq!(artifact.tool.as_deref(), Some("fetch"));
+        assert_eq!(
+            artifact.arguments,
+            Some(serde_json::json!({"url": "https://example.test"})),
+            "a result names the call it answers"
+        );
         assert_eq!(declaration.parameters, None, "a result's schema is nobody's to satisfy");
 
-        let (declaration, artifact) = request(SanitizerSubject::Output { tool: None });
+        let (declaration, artifact) = request(SanitizerSubject::result_of(None));
         assert_eq!(declaration.on, SanitizerPoint::ToolOutput);
-        assert_eq!(artifact.tool, None, "a child return originates from no tool");
+        assert_eq!(
+            (artifact.tool, artifact.arguments),
+            (None, None),
+            "a child return originates from no tool"
+        );
     }
 
     fn opened_view(engine: &RuntimeEngine, trajectory: &TrajectoryId) -> EngineView {
@@ -7817,7 +7871,7 @@ mod tests {
             super::stage_feedback(
                 "[appa] Blocked: this result cannot be delivered yet.",
                 &residual,
-                &[OfferId("offer-1".to_string())],
+                &[(OfferId("offer-1".to_string()), "Accept the change.".to_string())],
                 &TrustChain::new(Vec::new()),
                 naming,
                 &EmbeddedPresentationOptions::default(),
@@ -8255,7 +8309,10 @@ mod tests {
         let staged = super::stage_feedback(
             "[appa] Blocked: this result cannot be delivered yet.",
             &narrowing,
-            &[OfferId("0123456789abcdef".to_string())],
+            &[(
+                OfferId("0123456789abcdef".to_string()),
+                "Accept the change.".to_string(),
+            )],
             &TrustChain::new(Vec::new()),
             ToolNaming::AsAuthored,
             &EmbeddedPresentationOptions::default(),

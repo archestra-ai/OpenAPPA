@@ -28,6 +28,8 @@ GITHUB = load("github")
 SLACK = load("slack")
 HF = load("huggingface")
 DATABRICKS = load("databricks")
+GOOGLE = load("google-workspace")
+GOOGLE_CONNECTIONS = sys.modules["connections"]
 
 
 class ReadinessTests(unittest.TestCase):
@@ -45,6 +47,51 @@ class ReadinessTests(unittest.TestCase):
         self.assertEqual(result["status"], "ready")
         self.assertEqual(len(calls), 2)
         self.assert_safe(result)
+
+    def test_google_checks_the_persons_own_drive(self):
+        drive = {"user": {"emailAddress": "alice@example.com"}}
+
+        def google(answer):
+            def call(url, **_):
+                if isinstance(answer, Exception):
+                    raise answer
+                return answer
+            return lambda token, timeout: call
+
+        token = {GOOGLE.TOKEN_VAR: "fixture-secret"}
+        for environ, saved, answer, expected in [
+            (token, None, drive, ("ready", "token", "verified")),
+            ({}, "fixture-secret", drive, ("ready", "cli", "verified")),
+            ({}, None, drive, ("needs_configuration", "none", "missing_credential")),
+            (token, None, GOOGLE.SignInRefused("no"), ("needs_configuration", "token", "invalid_credential")),
+            (token, None, GOOGLE.Forbidden("no"), ("needs_configuration", "token", "insufficient_access")),
+            (token, None, GOOGLE.GoogleError("503"), ("unavailable", "token", "provider_unavailable")),
+        ]:
+            with self.subTest(expected=expected):
+                with patch.object(GOOGLE_CONNECTIONS, "local_sign_in", return_value=saved):
+                    result = GOOGLE.check(environ, google(answer))
+                self.assertEqual((result["status"], result["authentication"], result["reason"]), expected)
+                self.assert_safe(result)
+
+    def test_google_on_a_shared_host_checks_whose_account_it_is(self):
+        def google(address, domain):
+            profile = {"email": address, "email_verified": True, **({"hd": domain} if domain else {})}
+            return lambda token, timeout: lambda url, **_: profile if url.endswith("/userinfo") else {"user": {"emailAddress": address}}
+
+        person = {"APPA_PRINCIPAL": "alice@corp.example", GOOGLE.TOKEN_VAR: "fixture-secret"}
+        for environ, connect, expected in [
+            (person, google("Alice@corp.example", "corp.example"), ("ready", "verified")),
+            (person, google("alice@gmail.com", None), ("ready", "verified")),
+            (person, google("bob@corp.example", "corp.example"), ("needs_configuration", "other_account")),
+            ({**person, GOOGLE.TOKEN_VAR: ""}, None, ("needs_configuration", "missing_credential")),
+            ({GOOGLE_CONNECTIONS.DIRECTORY_VAR: "fixture-secret"}, google("", None), ("ready", "verified")),
+            ({GOOGLE.TOKEN_VAR: "fixture-secret"}, None, ("needs_configuration", "missing_credential")),
+        ]:
+            with self.subTest(expected=expected):
+                result = GOOGLE.check_shared(environ, connect)
+                self.assertEqual((result["status"], result["reason"]), expected)
+                self.assert_safe(result)
+
     def test_github_cli_uses_active_account_status_without_extracting_tokens(self):
         env = {"GITHUB_API_URL": "https://github.example.test/api/v3"}
         def run(argv, **kwargs):

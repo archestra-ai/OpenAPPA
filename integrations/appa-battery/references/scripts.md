@@ -32,7 +32,7 @@ OpenAPPA discard it.
 | Labels a call | `annotation` | `args` with `name`, `description`, `arguments`; and `context` | `{"delta": {…}, "requires": {…}, "emits": []}` |
 | Adds facts | `context` | `tool`, `arguments` | any JSON, or `None` when the call is not about this service |
 | Approves | `authority` | `tool`, `arguments`, `requirements` | `{"ruling": "approve"}` or `{"ruling": "deny"}`, with an optional `reason` |
-| Cleans | `sanitizer` | `body`, and `tool` | `{"body": …}` |
+| Cleans | `sanitizer` | `body`, and `tool`; for a result also the `arguments` of its call | `{"body": …}` |
 
 `name` is the name in the rules, such as `payments.refund-limit`. For readers and facts, it is the name
 in `[externals.audience.<name>]` or `[externals.context.<name>]`.
@@ -103,6 +103,8 @@ return {
   always safe: see "A link is not public" in [rules.md](rules.md).
 - The agent writes the arguments of a call, so a name can be in any of its fields. For
   `tool_input`, also check each value: a number in a range, or a word from a fixed list.
+- For a result, `arguments` holds what the agent asked for. Use it when the service answers more than the
+  question, such as a search that also finds longer names. A script that needs it gives no answer when it is missing.
 - Return an empty body unchanged: validations run with empty results.
 
 ## Rules for every script
@@ -120,7 +122,9 @@ return {
 - **Keys** come only from the variables in `token_env` and `principal_token_env`. The service's address is
   one of them too. The user sets both, so never write an address of the user's service into a script.
 - **A person's key answers only for that person.** When `APPA_PRINCIPAL` is set, check whose account
-  the key opens, as the package reference says under "Each person's own key". When a call fails with it, never ask again with the shared key.
+  the key opens, as the package reference says under "Each person's own key". When a call
+  fails with it, never ask again with the shared key. Only a person who supplied no key can be served by
+  the shared one, and only if `principal_token_fallback` names it.
 - Send the key only to that address.
 
 ## Test each script
@@ -133,8 +137,9 @@ script as OpenAPPA does, against a small stand-in for the service. Test at least
 - every page is read, and people who left are gone;
 - for `multi-user.toml`: two people, each with their own key, get their own answers; the key of a
   colleague is refused; a personal account counts as the person, where the service has them;
-- for a shared key: it opens no record for a person; one that belongs to a person is refused; one that acts for
-  people never asks without a person;
+- for a shared key: it opens no record for a person who has a key; with `principal_token_fallback`, a record
+  that does not list a person without a key is never called theirs; one that belongs to a person is refused; one
+  that acts for people never asks without a person;
 - for a label: a wrong id answers with `"revise"`;
 - for a copy: it reaches only people who can read the record, also when the session has read nothing;
 - a record open by link has the link as a reader, and only a record that anyone can find is `public`;

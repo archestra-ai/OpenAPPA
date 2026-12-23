@@ -143,6 +143,24 @@ setup = [
   sign-in here: declare it as a CLI alternative (see below), and `appa ui`
   shows it as a separate choice below the token field.
 
+Give each credential a name that the person knows. Without one, a host can
+show only the variable:
+
+```toml
+[battery.credentials.APPA_PROVIDER_SLACK_TOKEN]
+label = "Slack user token"
+description = "Reads who is in each channel."
+```
+
+- `label` is the name of the credential. `description` is optional: say what
+  the helpers use it for. Each is one line.
+- If the credential is in `optional_credentials`, say in the `description`
+  what the person loses without it.
+- Do not say whose credential it is. A host knows that from the policy: a
+  `principal_token_env` variable is each person's own, and a `token_env`
+  variable is shared.
+- The manifest is invalid if no binding reads the variable.
+
 A step may contain `code spans` in backticks and bare `https://` URLs.
 No other Markdown is rendered. `appa battery install` prints the benefit
 and the numbered steps after the battery is included, beside every
@@ -218,6 +236,17 @@ does not wait for it:
 policy = "multi-user.toml"
 optional_credentials = ["APPA_PROVIDER_TICKETS_SHARED_TOKEN"]
 ```
+
+If a shared token can also answer for a person, name it as the fallback:
+
+```toml
+principal_token_fallback = "APPA_PROVIDER_TICKETS_SHARED_TOKEN"
+```
+
+The helper then also runs for a person who supplied no token. It reads the
+person's address from `APPA_PRINCIPAL`, and must answer only what the provider
+says about that person. A person's own token always comes first. With neither
+token, the call is refused.
 
 The helper must compare the token's owner with `APPA_PRINCIPAL`. If they
 differ, it must give no answer.

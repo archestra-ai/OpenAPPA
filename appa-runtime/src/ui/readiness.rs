@@ -152,6 +152,10 @@ pub(super) async fn check(
     if let Some(person) = &person {
         for &variable in &personal {
             let Some(value) = person.credentials.get(variable) else {
+                let shared = battery.principal_fallback_for(target, variable);
+                if shared.is_some_and(|shared| environment.contains_key(shared)) {
+                    continue;
+                }
                 return CheckResult::new(Status::NeedsConfiguration, Reason::MissingCredential);
             };
             environment.insert(variable.to_owned(), value.into());

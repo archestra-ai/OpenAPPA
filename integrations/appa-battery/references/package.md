@@ -76,18 +76,22 @@ token_env = ["APPA_PROVIDER_TICKETS_URL", "APPA_PROVIDER_TICKETS_SHARED_TOKEN"]
   that variable, so the same code serves one person and many. `APPA_PRINCIPAL` holds that person's email
   address.
 - If that person supplied no key, or nobody knows who the person is, the script does not run. OpenAPPA never
-  takes a shared key or a key of the environment in its place. For a lookup, a label, or a cleaning script,
+  takes a key of the environment in its place, and takes a shared key only if `principal_token_fallback`
+  names it. For a lookup, a label, or a cleaning script,
   the call then stops, and the agent reads that the person must connect their account. A rule with
   `on_no_answer` uses its fallback, a script that approves gives no approval, and a script that only gives
   facts lets the call go on without them: the label must treat a missing fact as "unknown".
 - Compare the owner of the key with `APPA_PRINCIPAL` without regard to capitals, and answer with
   `APPA_PRINCIPAL` exactly as it is. `Ana@` and `ana@` are two readers for OpenAPPA.
+- `principal_token_fallback` names one variable of `token_env`. Use it when the shared key can tell who
+  may read a record without the person's own key. A person's own key still comes first. See "A shared key
+  for people without their own" below.
 - `token_env` here holds what everyone shares: the address, and a shared key when there is one. A
   variable cannot be in both lists.
 - `principal = true` gives the script only `APPA_PRINCIPAL`, and no key. Use it for a shared key that the
   service lets act for a named person, as `examples/planner` does.
 
-These two fields, and `optional_credentials` below, are newer than the released OpenAPPA 0.51.0, and Archestra
+These fields, and `optional_credentials` below, are newer than the released OpenAPPA 0.51.0, and Archestra
 needs a release that contains them. An older one refuses the battery. Do not go by the version number: run
 `appa battery check examples/files` in the folder of this skill. If it passes, this `appa` knows them. The
 fields are not allowed in `appa.toml` or `single-user.toml`.
@@ -153,6 +157,7 @@ The deployment says who each session acts for, so `multi-user.toml` has no `view
 | Keys | When | In both bindings |
 |---|---|---|
 | Each person's own, and an optional shared one | The usual choice. The service gives people keys. | `principal_token_env` for the person's key, `token_env` for the shared one |
+| Each person's own, or a shared one for people without it | The shared key can tell who may read each record. | As above, and `principal_token_fallback` with the shared key's variable |
 | A shared key that acts for each person | An administrator can let one key ask as any person in the company, and the service then answers as it would to that person. | `principal = true`, and `token_env` with the address and the shared key |
 | A shared key alone | People cannot make keys, or nobody should have to connect one. A service account can tell who may read each record. | Only `token_env`, with the address and the shared key |
 | None | Neither kind of key can tell who may read a record. | No lookup: see below |
@@ -177,8 +182,23 @@ right for that person and for nobody else.
 
 **A shared key next to it.** Add it only for what a person's own key cannot ask, such as the list of all
 members. It is optional: without it, the script asks with the person's key. Check that it belongs to a
-service account. Never use it for a record that the person's key cannot open, because that would tell the
-person about it.
+service account. When the person has a key, never use the shared one for a record that their key cannot
+open, because that would tell the person about it.
+
+**A shared key for people without their own.** Name it in `principal_token_fallback`. The script then runs
+with `APPA_PRINCIPAL` and without a person's key. The shared key often sees more than the person does, so:
+
+- Look for `APPA_PRINCIPAL` in the readers that the service lists. If the person is not there, give the
+  same answer as for a record that does not exist. Else the answer tells the person about a record that
+  they cannot open. Only where people also have personal accounts, the person can be in the list under an
+  address that the key cannot match. There, you can answer with the readers exactly as the service lists
+  them. Never add the person, and never call the record theirs. Tell the user that the answer then shows
+  that the record exists.
+- If the service does not show the key who can read a record, give no answer or the strict one: `self` for
+  a read, and `public` for a write that other people read. Never let private data into such a record.
+- Do not count the key's own account as a reader.
+- Do not say what the person may change, or where their new records go. The key cannot know.
+- Use the shared key only when the person has no key. If their key fails, give no answer.
 
 **A shared key that acts for each person.** Every question must name the person, and the script must check
 that the service answered as that person. Never ask without a person: the key alone would show what

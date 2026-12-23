@@ -1,9 +1,9 @@
-//! Drive MCP on a shared deployment, with an account check in place of Google OAuth.
+//! The Google Workspace battery's rules, with a stand-in for its scripts, which ask Google.
 use std::sync::Arc;
 
 use appa_eventlog::{Backend, LogStore};
 use appa_package::BatteryTarget;
-use appa_runtime::api::{AuditEvent, ExternalRole, OpenError, RemedyOutcome, Runtime};
+use appa_runtime::api::{AuditEvent, ExternalRole, OfferId, RemedyOutcome, Runtime};
 use appa_runtime::{config::Config, hooks};
 use appa_runtime_api::{HookDecision, HookEvent, Outcome, OutcomeBody, ProposedCall, ToolOutcome};
 use axum::{
@@ -23,6 +23,9 @@ const CHECKS: [&str; 4] = [CHECK, SEARCH, FILE, READERS];
 const ALICE: &str = "alice@corp.example";
 const COMPANY: &str = "@google-workspace:full-members";
 const STRIP: &str = "google-workspace.strip-instructions";
+const ONE_FILE: &str = "google-workspace.one-file";
+/// What an agent reads before it accepts a search that closes shared files.
+const FIND_FIRST: &str = "For the agent: to change a file others can open, first search title = 'Full title' and use one-file if offered; after private content you cannot write to it.";
 const RULES: &str = "label L1/C1: self";
 const ROOT: &str = r#"
 include = ["google-workspace/appa.toml"]
@@ -47,28 +50,56 @@ fn installed(dir: &tempfile::TempDir) -> std::path::PathBuf {
             std::fs::copy(file.path(), target.join(file.file_name())).unwrap();
         }
     }
-    // The Directory's answer, with no call to Google.
-    std::fs::write(
-        target.join("audience-source-multi-user.py"),
-        format!(r#"print('{{"version": 1, "answer": {{"members": ["{ALICE}", "bob@corp.example"]}}}}')"#),
-    )
-    .unwrap();
-    let policy = target.join("multi-user.toml");
-    let text = std::fs::read_to_string(&policy).unwrap();
-    let keyless = text.replace("token_env = \"APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY\"\n", "");
-    assert_ne!(keyless, text);
-    std::fs::write(&policy, keyless).unwrap();
     let path = dir.path().join("appa.toml");
     std::fs::write(&path, ROOT).unwrap();
     path
 }
 
-/// The bindings of a host that answers every check at one URL.
-fn checked_by(url: &str) -> String {
-    CHECKS
-        .map(|check| format!("[externals.annotators.\"{check}\"]\nurl = \"{url}\"\n"))
-        .concat()
+/// Answers a target's checks at one URL, in place of the battery's scripts.
+fn checked_at(dir: &tempfile::TempDir, target: &str, url: &str) {
+    replace_bindings(dir, target, "[externals.annotators.", 4, &format!("url = \"{url}\"\n"));
 }
+
+/// Lists people at one URL, or with a command, in place of the battery's script.
+fn listed_by(dir: &tempfile::TempDir, target: &str, binding: &str) {
+    replace_bindings(dir, target, "[externals.audience.google-workspace]", 1, binding);
+}
+
+fn replace_bindings(dir: &tempfile::TempDir, target: &str, header: &str, count: usize, binding: &str) {
+    let policy = dir.path().join(format!("google-workspace/{target}.toml"));
+    let mut within = false;
+    let mut replaced = 0;
+    let mut text = String::new();
+    for line in std::fs::read_to_string(&policy).unwrap().lines() {
+        if line.starts_with('[') {
+            within = line.starts_with(header);
+        }
+        let key = line.split(" = ").next().unwrap();
+        if within
+            && [
+                "command",
+                "token_env",
+                "principal_token_env",
+                "principal_token_fallback",
+            ]
+            .contains(&key)
+        {
+            if key == "command" {
+                text.push_str(binding);
+                replaced += 1;
+            }
+            continue;
+        }
+        text.push_str(line);
+        text.push('\n');
+    }
+    assert_eq!(replaced, count, "{target} {header}");
+    std::fs::write(&policy, text).unwrap();
+}
+
+/// The Directory's answer, with no call to Google.
+const DIRECTORY: &str = r#"command = ["python3", "-c", "print('{\"version\": 1, \"answer\": {\"members\": [\"alice@corp.example\", \"bob@corp.example\"]}}')"]
+"#;
 
 async fn sign_in(runtime: &Arc<Runtime>) {
     let start = HookEvent::SessionStart {
@@ -84,17 +115,13 @@ async fn sign_in(runtime: &Arc<Runtime>) {
 }
 
 #[test]
-fn the_host_must_bind_the_account_check_only_on_the_shared_target() {
+fn both_targets_open_with_the_batterys_own_scripts() {
     let dir = tempfile::tempdir().unwrap();
     let path = installed(&dir);
-    let open = |target| {
+    for target in [BatteryTarget::SingleUser, BatteryTarget::MultiUser] {
         let config = Config::load_for_target(&path, &[], target).unwrap();
-        Runtime::open(config, dir.path().join("runtime.db"), None)
-    };
-    open(BatteryTarget::SingleUser).unwrap();
-    assert!(
-        matches!(open(BatteryTarget::MultiUser), Err(OpenError::UnboundExternal { name, .. }) if CHECKS.contains(&name.as_str()))
-    );
+        Runtime::open(config, dir.path().join("runtime.db"), None).unwrap();
+    }
 }
 
 #[tokio::test]
@@ -146,12 +173,11 @@ async fn drive_reads_stay_private_and_writes_reach_only_readers_the_session_allo
     let path = installed(&dir);
     std::fs::write(
         &path,
-        format!(
-            "{ROOT}\n[aliases.mcp]\ngoogle-workspace = [\"drive_prod\"]\n{}",
-            checked_by(&url)
-        ),
+        format!("{ROOT}\n[aliases.mcp]\ngoogle-workspace = [\"drive_prod\"]\n"),
     )
     .unwrap();
+    checked_at(&dir, "multi-user", &url);
+    listed_by(&dir, "multi-user", DIRECTORY);
     let mut config = Config::load_for_target(&path, &[], BatteryTarget::MultiUser).unwrap();
     for check in CHECKS {
         assert!(config.enable_consult_principal(ExternalRole::Annotator, check, &url));
@@ -204,20 +230,18 @@ async fn drive_reads_stay_private_and_writes_reach_only_readers_the_session_allo
     for target in ["mine", "team", "outside"] {
         for (tool, args) in writes(target) {
             let write = call(tool, args);
-            assert_eq!(
-                propose(&runtime, write.clone()).await,
-                HookDecision::AllowCall { spawn: None },
-                "{tool} to {target}"
-            );
-            ran(&runtime, write).await;
+            let decision = propose(&runtime, write.clone()).await;
+            assert!(target_open(&decision), "{tool} to {target}: {decision:?}");
+            // Only a new file's answer holds nothing that somebody else wrote.
+            let unchanged = matches!(decision, HookDecision::AllowCall { .. });
+            assert_eq!(unchanged, tool == "create_file", "{tool} to {target}: {decision:?}");
+            if unchanged {
+                ran(&runtime, write).await;
+            }
         }
     }
     let copy = |target: &str| call("copy_file", json!({"fileId": "mine", "parentId": target}));
-    assert_eq!(
-        propose(&runtime, copy("mine")).await,
-        HookDecision::AllowCall { spawn: None }
-    );
-    ran(&runtime, copy("mine")).await;
+    assert!(target_open(&propose(&runtime, copy("mine")).await));
     for target in ["team", "outside"] {
         let decision = propose(&runtime, copy(target)).await;
         assert!(denied(&decision, Outcome::HardBlock), "copy to {target}: {decision:?}");
@@ -346,14 +370,14 @@ name = "reviewer"
 permits = {{ attention = ["google-workspace-review"] }}
 [externals.authorities.reviewer]
 builtin = "approve"
-{}
 [externals.sanitizers."{STRIP}"]
 url = "{strips}"
-"#,
-            checked_by(&checks)
+"#
         ),
     )
     .unwrap();
+    checked_at(&dir, "multi-user", &checks);
+    listed_by(&dir, "multi-user", DIRECTORY);
     let config = Config::load_for_target(&path, &[], BatteryTarget::MultiUser).unwrap();
     let store = Arc::new(LogStore::open(Backend::Memory).unwrap());
     let runtime =
@@ -403,13 +427,8 @@ url = "{strips}"
             file == "mine",
             "{file}: {feedback}"
         );
-        let strip = feedback
-            .lines()
-            .skip_while(|line| !line.contains(STRIP))
-            .find(|line| line.contains("offer_id:"))
-            .unwrap_or_else(|| panic!("the sanitizer is offered: {feedback}"));
         assert!(matches!(
-            runtime.execute_remedy(&actor(), last_offer(strip)).await,
+            runtime.execute_remedy(&actor(), offer_of(&feedback, STRIP)).await,
             RemedyOutcome::Authorized { .. }
         ));
         assert_eq!(
@@ -443,16 +462,19 @@ url = "{strips}"
         // The cleaned text is trusted, so only its readers decide where it may go.
         for (folder, open) in [("outside", file == "website"), ("team", file != "mine"), ("own", true)] {
             let decision = propose(&runtime, write(folder)).await;
-            let allowed = matches!(decision, HookDecision::AllowCall { .. });
-            assert_eq!(allowed, open, "a write to {folder} after {file}: {decision:?}");
-            if allowed {
+            assert_eq!(
+                target_open(&decision),
+                open,
+                "a write to {folder} after {file}: {decision:?}"
+            );
+            if matches!(decision, HookDecision::AllowCall { .. }) {
                 ran(&runtime, write(folder)).await;
             }
         }
     }
 }
 
-/// A name lookup leaves the session as it is, and the content of a file enters at the
+/// A search reduced to one file's ID leaves the session as it is, and the content of a file enters at the
 /// people who can open that file. It can go back to them, never to anyone else.
 #[tokio::test]
 async fn the_content_of_a_file_can_go_back_to_its_readers_only() {
@@ -475,6 +497,8 @@ async fn the_content_of_a_file_can_go_back_to_its_readers_only() {
                     "file/partners" => vec![ALICE, guest, "other@outside.example"],
                     "file/supplier" => vec![ALICE, "supplier@outside.example"],
                     "file/colleague" => vec![ALICE, "bob@corp.example"],
+                    // Google stopped listing this file's readers after the check.
+                    "file/hidden" => vec![ALICE, "google-workspace:unlisted-hidden"],
                     "file/linked" => vec![
                         ALICE,
                         "bob@corp.example",
@@ -495,9 +519,6 @@ async fn the_content_of_a_file_can_go_back_to_its_readers_only() {
                 };
                 let open = json!({"history": [], "attention": []});
                 match tool {
-                    "search_files" if args["arguments"]["query"] == "title = 'Partner update'" => {
-                        json!({"delta": {}, "requires": open, "emits": []})
-                    }
                     "search_files" => {
                         json!({"delta": {"trust": "suspicious", "audience": ["self"]}, "requires": open, "emits": []})
                     }
@@ -523,20 +544,12 @@ async fn the_content_of_a_file_can_go_back_to_its_readers_only() {
     std::fs::write(
         &path,
         format!(
-            "{ROOT}\n[aliases.mcp]\ngoogle-workspace = [\"drive_prod\"]\n{}[externals.sanitizers.\"{STRIP}\"]\nurl = \"{strips}\"\n",
-            checked_by(&host)
+            "{ROOT}\n[aliases.mcp]\ngoogle-workspace = [\"drive_prod\"]\n[externals.sanitizers.\"{STRIP}\"]\nurl = \"{strips}\"\n"
         ),
     )
     .unwrap();
-    // The host lists a file's readers itself, in place of the battery's Directory script.
-    let policy = dir.path().join("google-workspace/multi-user.toml");
-    let text = std::fs::read_to_string(&policy).unwrap();
-    let hosted = text.replace(
-        "command = [\"python3\", \"audience-source-multi-user.py\"]",
-        &format!("url = \"{host}\""),
-    );
-    assert_ne!(hosted, text);
-    std::fs::write(&policy, hosted).unwrap();
+    checked_at(&dir, "multi-user", &host);
+    listed_by(&dir, "multi-user", &format!("url = \"{host}\"\n"));
 
     let call = |name: &str, args| ProposedCall {
         tool: format!("mcp/drive_prod/{name}"),
@@ -546,8 +559,10 @@ async fn the_content_of_a_file_can_go_back_to_its_readers_only() {
     let search = |query: &str| call("search_files", json!({"query": query}));
     let read = |file: &str| call("read_file_content", json!({"fileId": file}));
     let named = || search("title = 'Partner update'");
+    let quoted = || search(r"title = 'Partner\'s update'");
     for (steps, target, open) in [
         (vec![named(), read("partner")], "partner", true),
+        (vec![quoted(), read("partner")], "partner", true),
         (vec![named(), read("linked")], "linked", true),
         (vec![named(), read("colleague")], "colleague", true),
         // Fewer people than could already read it, or the company's own data to one of them.
@@ -560,6 +575,11 @@ async fn the_content_of_a_file_can_go_back_to_its_readers_only() {
         (vec![read("colleague")], "handbook", false),
         (vec![read("handbook")], "partner", false),
         (vec![read("handbook")], "linked", false),
+        (vec![read("plan")], "hidden", false),
+        (vec![read("partner")], "hidden", false),
+        (vec![read("handbook")], "hidden", false),
+        // A session that read such a file goes on.
+        (vec![read("hidden")], "plan", true),
         // The host cannot say who would see it.
         (vec![read("plan")], "unlisted", false),
         (vec![named(), read("partner")], "unlisted", false),
@@ -570,6 +590,21 @@ async fn the_content_of_a_file_can_go_back_to_its_readers_only() {
         (vec![read("plan")], "linked", false),
         (
             vec![search("fullText contains 'Partner'"), read("partner")],
+            "partner",
+            false,
+        ),
+        // A part of a title would spell out a private title letter by letter.
+        (
+            vec![search("title contains 'Partner'"), read("partner")],
+            "partner",
+            false,
+        ),
+        // A second condition would tell what a private file says.
+        (
+            vec![
+                search("title = 'Plan' and fullText contains 'Partner'"),
+                read("partner"),
+            ],
             "partner",
             false,
         ),
@@ -585,16 +620,93 @@ async fn the_content_of_a_file_can_go_back_to_its_readers_only() {
         sign_in(&runtime).await;
         let case = format!("{} steps, then a write to {target}", steps.len());
         for step in steps {
-            clean(&runtime, step).await;
+            if step == named() {
+                find_one(&runtime, step, "Partner update").await;
+            } else if step == quoted() {
+                find_one(&runtime, step, "Partner's update").await;
+            } else {
+                if let HookDecision::DenyCall { feedback, .. } = propose(&runtime, step.clone()).await {
+                    assert!(!feedback.contains(ONE_FILE), "{case}: {feedback}");
+                    // What the agent reads before it accepts says how to find the file instead.
+                    if step.tool.ends_with("/search_files") {
+                        assert!(feedback.contains(FIND_FIRST), "{case}: {feedback}");
+                    }
+                }
+                clean(&runtime, step).await;
+            }
         }
         let write = call("upload_file_revision", json!({"fileId": target, "textContent": "text"}));
         let decision = propose(&runtime, write).await;
-        assert_eq!(
-            matches!(decision, HookDecision::AllowCall { .. }),
-            open,
-            "{case}: {decision:?}"
-        );
+        assert_eq!(target_open(&decision), open, "{case}: {decision:?}");
     }
+}
+
+/// Whether a write may reach its target. The agent may still have to choose how its answer
+/// enters the session.
+fn target_open(decision: &HookDecision) -> bool {
+    match decision {
+        HookDecision::AllowCall { .. } => true,
+        HookDecision::DenyCall { feedback, .. } => feedback.contains("cannot run yet"),
+        _ => false,
+    }
+}
+
+/// The offer that runs one sanitizer.
+fn offer_of(feedback: &str, sanitizer: &str) -> OfferId {
+    let action = format!("Use sanitizer {sanitizer}'s result");
+    let lines: Vec<&str> = feedback.lines().collect();
+    let named = lines
+        .iter()
+        .position(|line| line.contains(&action))
+        .unwrap_or_else(|| panic!("{sanitizer} is offered: {feedback}"));
+    // A block names the offer above its call, a staged result below it.
+    if lines[named].starts_with("  - ") {
+        last_offer(lines[named + 1])
+    } else {
+        last_offer(lines[named - 1])
+    }
+}
+
+/// Reduce a search to one file's ID with the battery's own script, then clean what is left.
+async fn find_one(runtime: &Arc<Runtime>, search: ProposedCall, title: &str) {
+    let feedback = match propose(runtime, search.clone()).await {
+        HookDecision::DenyCall { feedback, .. } => feedback,
+        other => panic!("a search asks how to go on, got {other:?}"),
+    };
+    assert!(matches!(
+        runtime.execute_remedy(&actor(), offer_of(&feedback, ONE_FILE)).await,
+        RemedyOutcome::Authorized { .. }
+    ));
+    assert_eq!(
+        propose(runtime, search.clone()).await,
+        HookDecision::AllowCall { spawn: None }
+    );
+    let result = json!({"files": [
+        // Google also finds titles that only start with the words of the query.
+        {"id": "1partnerUpdateSummary", "title": format!("{title} – a secret summary"), "viewedByMeTime": "2026-12-23T11:48:24Z"},
+        {"id": "1partnerUpdate", "title": title, "contentSnippet": "a secret", "viewedByMeTime": "2026-12-23T11:48:24Z"}
+    ]});
+    let delivered = hooks::handle(
+        runtime,
+        HookEvent::ToolResult {
+            actor: actor(),
+            call: search,
+            call_id: None,
+            outcome: ToolOutcome::Success {
+                body: OutcomeBody::Available(result.to_string()),
+            },
+        },
+    )
+    .await;
+    let HookDecision::ReplaceOutput { output, .. } = delivered else {
+        panic!("the ID is still suspicious, got {delivered:?}");
+    };
+    assert!(!output.contains("a secret"), "{output}");
+    assert!(!output.contains("More than one file"), "{output}");
+    assert!(matches!(
+        runtime.execute_remedy(&actor(), offer_of(&output, STRIP)).await,
+        RemedyOutcome::Returned { .. }
+    ));
 }
 
 /// Run a read through the instruction sanitizer where the policy asks for a choice, and
@@ -602,13 +714,8 @@ async fn the_content_of_a_file_can_go_back_to_its_readers_only() {
 async fn clean(runtime: &Arc<Runtime>, read: ProposedCall) {
     let decision = propose(runtime, read.clone()).await;
     if let HookDecision::DenyCall { feedback, .. } = &decision {
-        let strip = feedback
-            .lines()
-            .skip_while(|line| !line.contains(STRIP))
-            .find(|line| line.contains("offer_id:"))
-            .unwrap_or_else(|| panic!("the sanitizer is offered: {feedback}"));
         assert!(matches!(
-            runtime.execute_remedy(&actor(), last_offer(strip)).await,
+            runtime.execute_remedy(&actor(), offer_of(feedback, STRIP)).await,
             RemedyOutcome::Authorized { .. }
         ));
         assert_eq!(
@@ -635,5 +742,91 @@ async fn clean(runtime: &Arc<Runtime>, read: ProposedCall) {
             runtime.execute_remedy(&actor(), last_offer(&output)).await,
             RemedyOutcome::Returned { .. }
         ));
+    }
+}
+
+/// One person's own account, with no company: what they read goes back to the people who can
+/// open it, through Google's server and through the claude.ai connector.
+#[tokio::test]
+async fn one_person_writes_back_to_the_readers_of_what_they_read() {
+    let google = serve(Router::new().route(
+        "/",
+        post(|Json(request): Json<serde_json::Value>| async move {
+            if request["kind"] == "audience" {
+                let members = match request["artifact"]["selector"].as_str().unwrap() {
+                    "viewer" | "file/plan" => vec![ALICE],
+                    "file/partner" => vec![ALICE, "guest@outside.example"],
+                    other => panic!("{other} is not a list this test needs"),
+                };
+                return Json(json!({"version": 1, "answer": {"members": members}}));
+            }
+            let args = &request["artifact"]["args"];
+            let tool = args["name"].as_str().unwrap().rsplit('/').next().unwrap();
+            let file = args["arguments"]["fileId"].as_str().unwrap_or("plan");
+            let audience = if file == "partner" { json!(["@google-workspace:file/partner"]) } else { json!(["self"]) };
+            let answer = match tool {
+                "read_file_content" => json!({"delta": {"audience": audience}, "requires": {"history": [], "attention": []}, "emits": []}),
+                "search_files" => json!({"delta": {"audience": ["self"], "trust": "suspicious"}, "requires": {"history": [], "attention": []}, "emits": []}),
+                _ => {
+                    let mut requires = json!({"audience": {"contains": audience}, "history": [], "attention": []});
+                    if file == "partner" {
+                        requires["trust"] = json!("trusted");
+                    }
+                    json!({"delta": {}, "requires": requires, "emits": ["google-workspace.changed"]})
+                }
+            };
+            Json(json!({"version": 1, "answer": answer}))
+        }),
+    ))
+    .await;
+    let strips = serve(Router::new().route(
+        "/",
+        post(|| async { Json(json!({"version": 1, "answer": {"body": "the facts"}})) }),
+    ))
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = installed(&dir);
+    let root = ROOT.replace("internal = [\"app:members\"]", "self = [\"google-workspace:viewer\"]");
+    let (head, _) = root.split_once("[externals.audience.app]").unwrap();
+    std::fs::write(
+        &path,
+        format!("{head}[externals]\ntimeout_ms = 5000\nmax_body_bytes = 65536\n[externals.sanitizers.\"{STRIP}\"]\nurl = \"{strips}\"\n"),
+    )
+    .unwrap();
+    checked_at(&dir, "single-user", &google);
+    listed_by(&dir, "single-user", &format!("url = \"{google}\"\n"));
+    for server in ["google-workspace", "claude_ai_Google_Drive"] {
+        for (read, target, open) in [
+            ("partner", "partner", true),
+            ("partner", "plan", true),
+            ("plan", "plan", true),
+            ("plan", "partner", false),
+        ] {
+            let config = Config::load_for_target(&path, &[], BatteryTarget::SingleUser).unwrap();
+            let store = Arc::new(LogStore::open(Backend::Memory).unwrap());
+            let runtime = Arc::new(
+                Runtime::open_with_store_as(config, store, None, appa_adapter_claude_code::adapter()).unwrap(),
+            );
+            sign_in(&runtime).await;
+            let call = |name: &str, args| ProposedCall {
+                tool: format!("mcp/{server}/{name}"),
+                arguments: raw(args),
+                cwd: None,
+            };
+            let search = call("search_files", json!({"query": "fullText contains 'Partner'"}));
+            let HookDecision::DenyCall { feedback, .. } = propose(&runtime, search).await else {
+                panic!("{server}: a search asks how to go on")
+            };
+            assert!(feedback.contains(FIND_FIRST), "{server}: {feedback}");
+            assert!(!feedback.contains(ONE_FILE), "{server}: {feedback}");
+            clean(&runtime, call("read_file_content", json!({"fileId": read}))).await;
+            let write = call("update_file", json!({"fileId": target, "title": "T"}));
+            let decision = propose(&runtime, write).await;
+            assert_eq!(
+                target_open(&decision),
+                open,
+                "{server}: {read}, then a write to {target}: {decision:?}"
+            );
+        }
     }
 }
