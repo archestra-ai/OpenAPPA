@@ -1,13 +1,13 @@
 schema = 1
 name = "google-workspace"
-description = "Protects Google Drive. What an agent reads in a file can go only to people who can already open that file. Works with personal and company accounts."
+description = "Protects Google Drive. What an agent reads in a file can go only to people who can already open that file."
 
 [battery]
 policy = "appa.toml"
 hosts = ["claude-code"]
 namespaces = ["google-workspace", "claude_ai_Google_Drive"]
 helpers = ["audience-source.py", "audience-source-multi-user.py", "drive-readers.py", "drive-readers-multi-user.py", "check.py", "check-multi-user.py", "sign_in.py", "connections.py", "drive_labels.py", "drive_sharing.py", "google_client.py", "saved_sign_in.py", "workspace_directory.py"]
-benefit = "What an agent reads in a Google Drive file can go only to people who can already open that file. Works with personal and company accounts."
+benefit = "What an agent reads in a Google Drive file can go only to people who can already open that file."
 setup = [
   "In a Google Cloud project, enable the Google Drive API and the Google Docs API.",
   "Create an OAuth client of the type Desktop app and download its JSON file. For a personal account, add yourself as a test user.",
