@@ -139,7 +139,10 @@ key. If the service has one fixed address, keep it in one constant, and replace 
 Write a session for each kind of reader that the service has: a named person, a group, the company, a link,
 and everyone. Read such a record, and then check where its text may go: back into the same record, into a
 record with other readers, and to the public. If the text is suspicious, that alone blocks every write and
-hides a wrong list of readers. So take `trust = "trusted"` out of the write rules in the copy.
+hides a wrong list of readers. So take `trust = "trusted"` out of every write rule in the copy, also where
+the rule has an `audience` next to it. A write that returns the record limits the session like a read, so
+start a new session for each write of that kind. The tests skip when `appa` is not on the PATH: say in
+your report whether they ran.
 
 If the user has a test account and wants more, write files for one variant into
 `validations/single-user/` or `validations/multi-user/`. The user sets the key in their own terminal

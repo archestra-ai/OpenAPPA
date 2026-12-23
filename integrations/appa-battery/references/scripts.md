@@ -92,7 +92,8 @@ return {
 
 - `body` is text, and `declaration.on` says what it holds: the result of the tool, or for
   `tool_input` the arguments as one JSON object. Read JSON with `json.loads`, and answer with text too.
-- Return the same shape. Keep a list of the fields that are safe, and drop every other field.
+- Return the same shape. Keep a list of the fields that are safe, and drop every other field. An id is not
+  always safe: see "A link is not public" in [rules.md](rules.md).
 - The agent writes the arguments of a call, so a name can be in any of its fields. For
   `tool_input`, also check each value: a number in a range, or a word from a fixed list.
 - Return an empty body unchanged: validations run with empty results.
