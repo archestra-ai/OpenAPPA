@@ -560,6 +560,11 @@ impl SanitizerDeclaration {
 pub struct SanitizerArtifact {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
+    /// The canonical arguments of the call that returned a `tool_output` value, so an
+    /// implementation can compare a result with what was asked for. None for a child return,
+    /// and for a `tool_input` value, whose arguments are the body. A model never reads them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<serde_json::Value>,
     pub body: String,
 }
 
@@ -1079,7 +1084,7 @@ const ANNOTATION_ANSWER: &str = concat!(
 impl ModelPrompt {
     /// An annotation's `args` go through [`AnnotationArtifact::redacted_args`] and its
     /// `context` through [`crate::secrets::redact_args`]; a sanitizer sees the value it
-    /// rewrites, and the consult record keeps both whole. `None` for an audience or context
+    /// rewrites, without the arguments of its call. The consult record keeps all of them whole. `None` for an audience or context
     /// consult: no model serves a directory read or a provider's finding, and the
     /// configuration refuses the binding before a consult can reach here.
     pub fn new(consult: &Consult) -> Option<ModelPrompt> {
@@ -1109,6 +1114,11 @@ impl ModelPrompt {
                     None => serde_json::json!({"args": args, "context": context}),
                 }
             }
+            ConsultBody::Sanitizer { artifact, .. } => serde_json::to_value(SanitizerArtifact {
+                arguments: None,
+                ..artifact.clone()
+            })
+            .expect("an artifact serializes: it holds strings"),
             _ => consult.artifact_json(),
         };
         Some(ModelPrompt {
@@ -2104,15 +2114,25 @@ mod tests {
                     parameters: None,
                 },
                 artifact: SanitizerArtifact {
-                    tool: None,
+                    tool: Some("fetch".to_string()),
+                    arguments: Some(serde_json::json!({"url": "https://example.test"})),
                     body: "token=t0k3n".to_string(),
                 },
             },
         };
         assert_eq!(
             ModelPrompt::new(&sanitizer).expect("a sanitizer consult renders").input,
-            serde_json::json!({"body": "token=t0k3n"}).to_string(),
-            "a sanitizer sees the value it rewrites"
+            serde_json::json!({"tool": "fetch", "body": "token=t0k3n"}).to_string(),
+            "a model sees the value it rewrites, never the arguments of the call"
+        );
+        assert_eq!(
+            serde_json::to_value(&sanitizer).expect("a consult serializes")["artifact"],
+            serde_json::json!({
+                "tool": "fetch",
+                "arguments": {"url": "https://example.test"},
+                "body": "token=t0k3n"
+            }),
+            "a script or an endpoint can compare the result with the call"
         );
         assert_eq!(
             prompt.schema["required"],

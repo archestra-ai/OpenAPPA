@@ -6327,20 +6327,18 @@ mod tests {
         };
         assert_eq!(endpoint.url, "https://classifier.internal");
 
-        for (section, name) in [("authorities", "desk")] {
-            std::fs::write(
-                &battery,
-                format!("[policy]\nversion = 2\n[externals.{section}.{name}]\nurl = \"https://other.internal\"\n"),
-            )
-            .expect("write duplicate external");
-            assert!(
-                matches!(
-                    Config::load(&root),
-                    Err(ConfigError::DuplicateExternal { section: found, name: dup, .. }) if found == section && dup == name
-                ),
-                "{section}.{name} in a fragment must not override the root"
-            );
-        }
+        std::fs::write(
+            &battery,
+            "[policy]\nversion = 2\n[externals.authorities.desk]\nurl = \"https://other.internal\"\n",
+        )
+        .expect("write duplicate external");
+        assert!(
+            matches!(
+                Config::load(&root),
+                Err(ConfigError::DuplicateExternal { section, name, .. }) if section == "authorities" && name == "desk"
+            ),
+            "an authority in a fragment must not override the root"
+        );
 
         write_root("\"battery.toml\", \"other.toml\"");
         for file in ["battery.toml", "other.toml"] {

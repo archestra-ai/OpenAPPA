@@ -32,7 +32,7 @@ OpenAPPA discard it.
 | Labels a call | `annotation` | `args` with `name`, `description`, `arguments`; and `context` | `{"delta": {…}, "requires": {…}, "emits": []}` |
 | Adds facts | `context` | `tool`, `arguments` | any JSON, or `None` when the call is not about this service |
 | Approves | `authority` | `tool`, `arguments`, `requirements` | `{"ruling": "approve"}` or `{"ruling": "deny"}`, with an optional `reason` |
-| Cleans | `sanitizer` | `body`, and `tool` | `{"body": …}` |
+| Cleans | `sanitizer` | `body`, and `tool`; for a result also the `arguments` of its call | `{"body": …}` |
 
 `name` is the name in the rules, such as `payments.refund-limit`. For readers and facts, it is the name
 in `[externals.audience.<name>]` or `[externals.context.<name>]`.
@@ -103,6 +103,8 @@ return {
   always safe: see "A link is not public" in [rules.md](rules.md).
 - The agent writes the arguments of a call, so a name can be in any of its fields. For
   `tool_input`, also check each value: a number in a range, or a word from a fixed list.
+- For a result, `arguments` holds what the agent asked for. Use it when the service answers more than the
+  question, such as a search that also finds longer names. A script that needs it gives no answer when it is missing.
 - Return an empty body unchanged: validations run with empty results.
 
 ## Rules for every script

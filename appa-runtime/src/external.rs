@@ -1458,6 +1458,7 @@ mod tests {
                 },
                 artifact: SanitizerArtifact {
                     tool: Some("read_file".to_string()),
+                    arguments: None,
                     body: body.to_string(),
                 },
             },

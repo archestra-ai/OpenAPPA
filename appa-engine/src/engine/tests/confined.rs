@@ -876,11 +876,16 @@ fn offer_consults_names_the_external_work_each_offer_needs() {
     use crate::transition::{OfferConsult, OfferOutcome};
 
     let e = staged_engine();
-    let (log, _dispatch, derived, staged) = staged_candidate(&e);
+    let (log, dispatch, derived, staged) = staged_candidate(&e);
     let confined = confined_of(&staged.follow_up).clone();
     let log = [log, appended_facts(staged)].concat();
     let hop = confined.offers[0].0;
     let accept = confined.offers[1].0;
+    let view = viewing(&e, &log);
+    let released = view
+        .views(&traj())
+        .and_then(|views| views.dispatch_call(&dispatch).cloned());
+    assert_eq!(released.as_ref().map(|call| call.tool().as_str()), Some("fetch"));
 
     assert_eq!(
         e.offer_consults(&viewing(&e, &log), &traj(), &hop),
@@ -888,7 +893,7 @@ fn offer_consults_names_the_external_work_each_offer_needs() {
             sanitizer: crate::names::SanitizerName::new("scrubber"),
             source: derived.digest(),
             body: derived.clone(),
-            tool: Some(ToolName::new("fetch")),
+            call: released,
         }),
     );
     assert_eq!(
