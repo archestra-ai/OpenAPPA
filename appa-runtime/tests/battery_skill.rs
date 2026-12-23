@@ -38,6 +38,44 @@ fn every_example_passes_the_check_without_a_warning() {
     }
 }
 
+/// Each example's own tests, with this `appa` on the PATH: some of them run the rules and the
+/// scripts together, and skip without it.
+#[test]
+fn every_example_passes_its_own_tests() {
+    let appa = Path::new(env!("CARGO_BIN_EXE_appa"))
+        .parent()
+        .expect("the binary has a folder");
+    let path = std::env::var_os("PATH").expect("a PATH");
+    let path = std::env::join_paths(std::iter::once(appa.to_owned()).chain(std::env::split_paths(&path)))
+        .expect("the PATH joins");
+    let tested: Vec<(PathBuf, Child)> = examples()
+        .into_iter()
+        .filter(|example| {
+            let name = example.file_name().expect("a name").to_string_lossy().replace('-', "_");
+            example.join(format!("test_{name}.py")).is_file()
+        })
+        .map(|example| {
+            let tests = Command::new("python3")
+                .args(["-m", "unittest", "discover", "-s"])
+                .arg(&example)
+                .env("PATH", &path)
+                .env("PYTHONDONTWRITEBYTECODE", "1")
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("the tests start");
+            (example, tests)
+        })
+        .collect();
+    assert!(tested.len() > 3, "only {} examples have tests", tested.len());
+    for (example, tests) in tested {
+        let output = tests.wait_with_output().expect("the tests end");
+        let report = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{}: {report}", example.display());
+        assert!(!report.contains("skipped"), "{}: {report}", example.display());
+    }
+}
+
 /// `consult.py` is copied into each battery that runs a script. A fix in one copy belongs in all.
 #[test]
 fn every_example_ships_the_same_consult_module() {

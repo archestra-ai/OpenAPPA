@@ -12,12 +12,25 @@ selectors = [
   { template = "file/<id>/readers" },
 ]
 
+# A file that anyone can find is public. No list of readers can say that, so a script does. It
+# may answer with this file's readers or with everyone, and nothing else.
+[[policy.annotator]]
+name = "files.file-label"
+ranks = ["suspicious"]
+audiences = ["@files:file/$id/readers"]
+marks = []
+effects = []
+
+[externals.annotators."files.file-label"]
+command = ["python3", "label_file.py"]
+token_env = ["APPA_PROVIDER_FILES_URL", "APPA_PROVIDER_FILES_TOKEN"]
+
 [[policy.tool]]
 name = "mcp/files/get_file(id:*)"
-delta = { trust = "suspicious", audience = ["@files:file/$id/readers"] }
+annotator = "files.file-label"
+delta = { trust = "suspicious" }
 
 [[policy.tool]]
 name = "mcp/files/update_file(id:*)"
-requires = { trust = "trusted", audience = { contains = ["@files:file/$id/readers"] } }
-delta = {}
-effects = ["files.changed"]
+annotator = "files.file-label"
+requires = { trust = "trusted" }

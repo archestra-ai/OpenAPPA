@@ -1,12 +1,15 @@
-"""Runs the scripts of this battery as OpenAPPA does, against a stand-in for Files.
+"""Runs the scripts of this battery as OpenAPPA does, against a stand-in for Files. Then `appa`
+runs the rules and the scripts together: only that shows what a list of readers allows.
 
 No key and no network: python3 -m unittest discover -s <this folder>
 """
 
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20,8 +23,15 @@ KEYS = {
     "odd": {"email": "ana@odd.example", "kind": "robot"},
 }
 RESPONSES = {
+    "/api/files/F-1": {"link": "off"},
+    "/api/files/F-LINK": {"link": "open"},
+    "/api/files/F-LINK-2": {"link": "open"},
+    "/api/files/F-LISTED": {"link": "listed"},
+    "/api/files/F-ODD": {"link": "company"},
     "/api/files/F-1/people?page=1": {"people": [{"email": "Ana@Home.example"}], "next_page": 2},
     "/api/files/F-1/people?page=2": {"people": [{"email": "guest@other.example"}]},
+    "/api/files/F-LINK/people?page=1": {"people": [{"email": "ana@home.example"}]},
+    "/api/files/F-LINK-2/people?page=1": {"people": [{"email": "ana@home.example"}]},
 }
 
 
@@ -37,7 +47,7 @@ class Files(BaseHTTPRequestHandler):
         pass
 
 
-class Scripts(unittest.TestCase):
+class StandIn(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Files)
@@ -48,12 +58,14 @@ class Scripts(unittest.TestCase):
         cls.server.shutdown()
         cls.server.server_close()
 
-    def run_script(self, script, key, person=None, selector="file/F-1/readers"):
+
+class Scripts(StandIn):
+    def run_script(self, script, key, person=None, selector="file/F-1/readers", request=None):
         env = {"PATH": os.environ["PATH"], "APPA_PROVIDER_FILES_URL": f"http://127.0.0.1:{self.server.server_port}"}
         given = {"APPA_PROVIDER_FILES_TOKEN": key, "APPA_PRINCIPAL": person}
         env.update({variable: value for variable, value in given.items() if value})
         templates = ["file/<id>/readers"] if person else ["viewer", "file/<id>/readers"]
-        request = {
+        request = request or {
             "version": 1,
             "kind": "audience",
             "name": "files",
@@ -91,9 +103,35 @@ class Scripts(unittest.TestCase):
     def test_what_the_script_cannot_know_gets_no_answer(self):
         self.refusal(None, "ana@corp.example")
         self.refusal("wrong", "ana@corp.example")
-        for selector in ("viewer", "file/NONE/readers", "file/../readers", "folder/F-1/readers"):
+        for selector in ("viewer", "file/NONE/readers", "file/F-ODD/readers", "file/../readers", "folder/F-1/readers"):
             with self.subTest(selector):
                 self.refusal("ana-home", "ana@corp.example", selector=selector)
+
+    def test_whoever_has_the_link_is_one_reader_of_that_file(self):
+        readers = self.members("ana-home", selector="file/F-LINK/readers")
+        self.assertEqual(readers, ["ana@home.example", "files:link/F-LINK"])
+        # Everyone can find it, and no list holds everyone.
+        self.refusal("ana-home", selector="file/F-LISTED/readers")
+
+    def test_only_a_file_that_anyone_can_find_is_public(self):
+        for file_id, public in (("F-1", False), ("F-LINK", False), ("F-LISTED", True)):
+            readers = [f"@files:file/{file_id}/readers"]
+            with self.subTest(file_id):
+                self.assertEqual(self.label("get_file", file_id)["delta"], {} if public else {"audience": readers})
+                needed = self.label("update_file", file_id)["requires"]
+                self.assertEqual(needed, {"audience": {"contains": "public" if public else readers}})
+        self.assertIsNone(self.label("get_file", "F-ODD"))
+
+    def label(self, tool, file_id):
+        request = {
+            "version": 1,
+            "kind": "annotation",
+            "name": "files.file-label",
+            "declaration": {"audiences": [f"@files:file/{file_id}/readers"]},
+            "artifact": {"args": {"name": f"mcp/files/{tool}", "arguments": {"id": file_id}}, "context": {}},
+        }
+        done = self.run_script("label_file.py", "ana-home", request=request)
+        return json.loads(done.stdout)["answer"] if done.returncode == 0 else None
 
     def test_the_check_says_what_to_fix(self):
         for key, person, reason in (
@@ -105,6 +143,61 @@ class Scripts(unittest.TestCase):
         ):
             with self.subTest(reason=reason, person=person):
                 self.assertEqual(json.loads(self.run_script("check.py", key, person).stdout)["reason"], reason)
+
+
+def reads(file_id):
+    return f'mcp/files/get_file {{\n  id: "{file_id}"\n}}\nexpect allow\n\n'
+
+
+def writes(file_id, verdict):
+    return f'mcp/files/update_file {{\n  id: "{file_id}"\n}}\nexpect {verdict}\n\n'
+
+
+def publishes(verdict):
+    return f'appa/do_something {{\n  requires: {{"audience": {{"contains": ["public"]}}}}\n}}\nexpect {verdict}\n\n'
+
+
+@unittest.skipUnless(shutil.which("appa"), "appa is not on the PATH")
+class ThroughTheEngine(StandIn):
+    def check(self, *steps, person="ana@corp.example"):
+        """`appa battery check` on a copy with this session, for a person with a personal account.
+
+        The copy asks for no trust before a write. Every file is suspicious, and that alone would
+        block each write, whoever reads it."""
+        with tempfile.TemporaryDirectory() as folder:
+            battery = Path(folder, "files")
+            shutil.copytree(HERE, battery, ignore=shutil.ignore_patterns("__pycache__"))
+            policy, trusted = battery / "multi-user.toml", 'requires = { trust = "trusted" }\n'
+            self.assertIn(trusted, policy.read_text())
+            policy.write_text(policy.read_text().replace(trusted, ""))
+            sessions = battery / "validations" / "multi-user"
+            sessions.mkdir()
+            (sessions / "session.appa").write_text("".join(steps))
+            address = f"http://127.0.0.1:{self.server.server_port}"
+            env = {**os.environ, "APPA_PROVIDER_FILES_URL": address, "APPA_PROVIDER_FILES_TOKEN": "ana-home"}
+            command = ["appa", "battery", "check", str(battery), "--validations", "--target", "multi-user"]
+            done = subprocess.run([*command, "--principal", person], env=env, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+
+    def test_text_of_a_file_open_by_link_goes_back_into_that_file_only(self):
+        self.check(
+            reads("F-LINK"),
+            writes("F-LINK", "allow"),
+            writes("F-1", "deny"),
+            writes("F-LINK-2", "deny"),
+            writes("F-LISTED", "deny"),
+            publishes("deny"),
+        )
+
+    def test_private_text_does_not_go_into_a_file_open_by_link(self):
+        self.check(
+            reads("F-1"),
+            writes("F-1", "allow"),
+            writes("F-LINK", "deny"),
+        )
+
+    def test_a_file_that_anyone_can_find_is_public(self):
+        self.check(reads("F-LISTED"), publishes("allow"), writes("F-LINK", "allow"), writes("F-1", "allow"))
 
 
 if __name__ == "__main__":

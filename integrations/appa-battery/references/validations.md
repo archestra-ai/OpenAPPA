@@ -55,6 +55,8 @@ Write one file for each promise that you made to the user, with both sides of it
 
 - **Data stays inside.** Read it, then show that it cannot go to the public, and that it can still go
   where it belongs.
+- **A link is not public.** Its text cannot go to the public or into another record. This needs the lookup:
+  see "Lookups and models" below.
 - **Suspicious text cannot start a change.** Read it, then show that each kind of change is blocked.
 - **An approval.** The call waits for it. For a script, use the limit itself and a value just above it.
 - **A tool that must never run.** `expect deny`.
@@ -125,9 +127,19 @@ the command again until all files pass.
 ## Lookups and models
 
 Files in `validations/` run for both variants, and without a key. A call that needs a lookup then
-fails with "cannot run". So test lookups in `test_<battery>.py`, against the stand-in for the service,
-and use calls here that need none. No lookup runs while the session holds nothing private, or when the
-rule names the same lookup as everything that the session read.
+fails with "cannot run". So use calls here that need none. No lookup runs while the session holds nothing
+private, or when the rule names the same lookup as everything that the session read.
+
+Prove the rules with a lookup in `test_<battery>.py`, against the stand-in for the service. A script's own
+test shows the list of readers, and not what that list allows. `ThroughTheEngine` in
+`examples/files/test_files.py` does it: it copies the battery to a temporary folder, writes a session into
+`validations/multi-user/` there, and runs `appa battery check` on the copy with the stand-in's address and
+key. If the service has one fixed address, keep it in one constant, and replace it in the copy.
+
+Write a session for each kind of reader that the service has: a named person, a group, the company, a link,
+and everyone. Read such a record, and then check where its text may go: back into the same record, into a
+record with other readers, and to the public. If the text is suspicious, that alone blocks every write and
+hides a wrong list of readers. So take `trust = "trusted"` out of the write rules in the copy.
 
 If the user has a test account and wants more, write files for one variant into
 `validations/single-user/` or `validations/multi-user/`. The user sets the key in their own terminal

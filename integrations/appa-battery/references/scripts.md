@@ -44,11 +44,14 @@ in `[externals.audience.<name>]` or `[externals.context.<name>]`.
 - `selector` is a filled template, such as `ticket/T-1/readers`. Check each part before you use it.
 - A reader is an email address that the service verified. If there is none, use `<battery>:<id>`, such
   as `tickets:17`. An address that the person typed and nobody verified can belong to someone else.
-- `member` asks for the person behind one such id. Answer `{"principal": None}` when you do not know.
-- Leave out people who left. Include everyone who can really read the record: members, people it is
-  shared with, and whoever a public link reaches. If a public link exists, do not guess: an empty list
-  or a short list is wrong when everyone can read. Give no answer, or leave that record to a stricter
-  rule.
+- `member` asks for the person behind one such id. Answer `{"principal": None}` when you do not know, and
+  for a link.
+- Leave out people who left. Include everyone who can really read the record: members and people it is
+  shared with.
+- When the record is open to anyone who has its link, add the reader `<battery>:link/<record id>`. That is
+  not everyone: see "A link is not public" in [rules.md](rules.md).
+- When anyone can find the record, no list is right. Give no answer here, and let the script that labels the
+  call answer `"public"`.
 - Read every page. If the list is too long to read in time, give no answer. Never return a part of it.
 
 ### Labels
@@ -122,5 +125,6 @@ script as OpenAPPA does, against a small stand-in for the service. Test at least
 - for `multi-user.toml`: two people, each with their own key, get their own answers; the key of a
   colleague is refused; a personal account counts as the person, where the service has them; the shared key opens no record for a person; a shared key that is a person's is
   refused; a shared key that acts for people never asks without one;
+- a record open by link has the link as a reader, and only a record that anyone can find is `public`;
 - for an approval: the limit itself, just above it, a wrong type, and a second broken rule;
 - for cleaning: a new field that nobody listed is gone.

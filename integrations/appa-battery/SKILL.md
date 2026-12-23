@@ -82,7 +82,9 @@ Go through every tool. Leave none out: a tool without a rule is refused or judge
 knowledge. For each one, answer these questions from what the tool does:
 
 - **Who may read what it returns?** Only the user, the people who can open that one record,
-  everyone who uses the service, or the public?
+  everyone who uses the service, or the public? Public is only what anyone can find. A record that
+  is open to anyone who has its link is not public: see "A link is not public" in
+  [references/rules.md](references/rules.md).
 - **Who can write the text it returns?** If anyone outside the organization can, the result is
   suspicious. Think of customers, form answers, emails, web pages, and public comments.
 - **Where does the data in the call go?** Who can read it after the call?
@@ -99,6 +101,7 @@ answer the question:
 |---|---|---|
 | Always | Fixed rules | `examples/taskboard` |
 | Readers differ from record to record, and the service has an API that lists them | A reader lookup | `examples/tickets` |
+| A record can be open to anyone who has its link, or to everyone | A reader lookup, and a script that labels the call | `examples/files` |
 | People use the service with a personal account too, such as Gmail | The same lookup, which treats that account as the person | `examples/files` |
 | One company key can ask as each person, so nobody connects a key of their own | The same lookup, which names the person to the service | `examples/planner` |
 | Who wrote a record decides if it is suspicious, and the service can tell | A script that labels the call | `examples/tickets` |

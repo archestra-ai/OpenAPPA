@@ -13,7 +13,8 @@ A session starts with trusted data that everyone may read. Each result can narro
 nothing widens it again:
 
 - **Readers** (`audience`): who may see what the session holds now. `self` is the user,
-  `internal` is their organization, `public` is everyone.
+  `internal` is their organization, `public` is everyone. A record that opens for anyone who has
+  its link is not public.
 - **Trust**: `trusted`, or `suspicious` after the session reads text that an outsider can write.
 
 A rule has two sides. `delta` says what a result does to the session. `requires` says what the
@@ -317,6 +318,32 @@ selectors = [
 
 These bindings go into `single-user.toml` and `multi-user.toml`, and never into `appa.toml`. See
 [package.md](package.md).
+
+### A link is not public
+
+Many services can open a record to people whom nobody named. Find out what each such setting of the
+service means, and treat each one for what it is:
+
+| Who can open the record | Examples | Its readers |
+|---|---|---|
+| Anyone, and anyone can find it: in a search, in a list, or on a public page | A public repository, a published page, "anyone can find" | `public` |
+| Anyone who has the link | "Anyone with the link", an unlisted video, a secret gist, a guest link | The people it is shared with, and one more reader for the link: `<battery>:link/<record id>` |
+| Anyone in the company who has the link | "Anyone at Example with the link" | The people it is shared with, and the company as the lookup lists it |
+
+The owner gave the link to some people and not to everyone, and the service cannot say to whom. So the
+link is one reader with an id of its own, which only this record has. From this follows, without a
+special rule:
+
+- Text of the record can go back into the same record, and to no other place.
+- Private text cannot go into the record, because the link is a reader there.
+- Public data can go into it.
+
+Calling such a record `public` lets its text go anywhere. Leaving the link out lets private text go into
+a record that strangers can open. If you do not know which kind a setting is, treat it as a link.
+
+A list of readers cannot hold everyone. When the service also has records that anyone can find, a script
+labels the call: it answers `"public"` for those, and the lookup for all others. `examples/files` does both.
+If the link also lets people write, the text is suspicious.
 
 ## What a battery cannot hold
 

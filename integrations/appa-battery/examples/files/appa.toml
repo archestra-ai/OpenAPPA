@@ -18,4 +18,3 @@ delta = { trust = "suspicious", audience = ["self"] }
 name = "mcp/files/update_file"
 requires = { trust = "trusted", audience = { contains = ["public"] } }
 delta = {}
-effects = ["files.changed"]
