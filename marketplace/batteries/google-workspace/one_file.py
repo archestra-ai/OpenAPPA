@@ -3,7 +3,11 @@
 A search result holds titles and text of many private files, so it stays with
 the person. The ID alone tells nothing that a file holds, and it is a value of a
 fixed form, so no instruction gets through. With it the session can still write
-to a file that other people read."""
+to a file that other people read.
+
+Google also finds titles that only start with the words of `title = '...'`. The
+script compares each title with the whole one of the query, because an answer
+about the start of a title would spell out a private title letter by letter."""
 
 import json
 import re
@@ -11,9 +15,20 @@ import sys
 
 NAME = "google-workspace.one-file"
 FILE_ID = re.compile(r"[A-Za-z0-9_-]{10,200}")
+# One title and nothing else. Google escapes a quote and a backslash with a backslash.
+TITLE_QUERY = re.compile(r"\s*title\s*=\s*'((?:[^'\\]|\\['\\])*)'\s*")
 # A sanitizer that removes instructions reads these too, so they only state facts.
-NONE = "No file that this person has opened has this title."
-MANY = "More than one file has this title. The full title, or a link from the person, tells which one."
+NONE = "No file that this person has opened has exactly this title. Upper and lower case count."
+MANY = "More than one file has exactly this title. A link from the person tells which one."
+
+
+def title_of(arguments):
+    """The title that the search asked for."""
+    query = arguments.get("query") if isinstance(arguments, dict) else None
+    asked = TITLE_QUERY.fullmatch(query) if isinstance(query, str) else None
+    if not asked:
+        raise ValueError("the search is not for one title")
+    return re.sub(r"\\(.)", r"\1", asked.group(1))
 
 
 def found(body):
@@ -32,13 +47,15 @@ def found(body):
     return body
 
 
-def one_file(body):
-    if not body:
-        return body  # Nothing to reduce.
+def one_file(artifact):
+    body = artifact["body"]
+    if not body and "arguments" not in artifact:
+        return body  # A check of the script, with no search to reduce.
+    title = title_of(artifact.get("arguments"))
     result = found(body)
     # Anyone can share a file under a title that the person uses, and the agent
     # would then write to that stranger. So the person must know the file.
-    known = [file for file in result.get("files", []) if file.get("viewedByMeTime")]
+    known = [file for file in result.get("files", []) if file.get("title") == title and file.get("viewedByMeTime")]
     # Google gives a token for a next page also after the last file, so it says nothing.
     if len(known) > 1:
         return json.dumps({"files": [], "note": MANY})
@@ -57,7 +74,7 @@ def respond(consult):
         raise ValueError("unexpected consult")
     if consult["declaration"].get("on") != "tool_output":
         raise ValueError("this script reduces results only")
-    return {"body": one_file(consult["artifact"]["body"])}
+    return {"body": one_file(consult["artifact"])}
 
 
 if __name__ == "__main__":

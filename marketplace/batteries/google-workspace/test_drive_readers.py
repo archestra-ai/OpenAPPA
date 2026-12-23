@@ -528,7 +528,7 @@ class PolicyTests(unittest.TestCase):
         for target in ["single-user", "multi-user"]:
             policy = tomllib.loads((FOLDER / f"{target}.toml").read_text(encoding="utf-8"))["policy"]
             tools = [tool for tool in policy["tool"] if tool["name"].startswith("mcp/google-workspace/")]
-            self.assertEqual(len(tools), 15)
+            self.assertEqual(len(tools), 16)
             rules.append((policy["annotator"], tools, policy["sanitizer"]))
         self.assertEqual(rules[0], rules[1])
 

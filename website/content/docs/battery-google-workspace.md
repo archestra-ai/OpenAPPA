@@ -94,7 +94,7 @@ When a sanitizer below is bound, the battery confines the results of the Drive r
 | Sanitizer | `permits` | Effect |
 |---|---|---|
 | `google-workspace.strip-instructions` | `trust`: `suspicious` → `trusted` | Removes every instruction from the result and keeps the data. The read does not lower the session's trust, so it adds no trust gap to a later call that requires `trusted` data. The audience does not change. It does not apply to a download through Google's server, which is not text. |
-| `google-workspace.one-file` | `audience`: `self` → `public` | Reduces a search for one full title, `title = 'Full title'`, to the ID of the file that it finds. Other searches cannot use it, also one for a part of a title, because their answers tell what private files say. The search then does not limit who can read what the agent writes later. It looks at one page of results and only at files that the person has opened. The result has no ID if none of these files matches, or if more than one does. A file that the person never opened, or one on a later page, does not count, also if it has the same title. |
+| `google-workspace.one-file` | `audience`: `self` → `public` | Reduces a search for one full title, `title = 'Full title'`, to the ID of the file with exactly that title. Upper and lower case count. Google also finds files whose titles only start with these words, and the script leaves them out. Other searches cannot use it, also one for a part of a title, because their answers tell what private files say. The search then does not limit who can read what the agent writes later. It looks at one page of results and only at files that the person has opened. The result has no ID if none of these files has the title, or if more than one does. A file that the person never opened, or one on a later page, does not count, also if it has the same title. |
 
 A sanitizer settles one dimension of a narrowing. When a read narrows both trust and audience, the agent accepts the other dimension or applies the other sanitizer to the result. A sanitizer never clears a requirement, such as a review mark.
 
@@ -104,7 +104,7 @@ APPA does not verify what the model removed: binding a sanitizer registers it as
 
 ## Limits
 
-- A search that lists several files keeps the session `self`. To change a shared file, the agent must find it by its full title.
+- A search that lists several files keeps the session `self`. To change a shared file, the agent must find it by its exact, full title.
 - A copy or a change of a file returns its title and a part of its text. The session gets them as it gets a read of the file.
 - An agent can test whether the person has a file with a given title.
 - For a file that anyone with the link can open, the ID is enough to open the file. After `google-workspace.one-file`, the agent can write that ID where other people read.

@@ -24,6 +24,8 @@ const ALICE: &str = "alice@corp.example";
 const COMPANY: &str = "@google-workspace:full-members";
 const STRIP: &str = "google-workspace.strip-instructions";
 const ONE_FILE: &str = "google-workspace.one-file";
+/// What an agent reads before it accepts a search that closes shared files.
+const FIND_FIRST: &str = "For the agent: to change a file others can open, first search title = 'Full title' and use one-file if offered; after private content you cannot write to it.";
 const RULES: &str = "label L1/C1: self";
 const ROOT: &str = r#"
 include = ["google-workspace/appa.toml"]
@@ -557,8 +559,10 @@ async fn the_content_of_a_file_can_go_back_to_its_readers_only() {
     let search = |query: &str| call("search_files", json!({"query": query}));
     let read = |file: &str| call("read_file_content", json!({"fileId": file}));
     let named = || search("title = 'Partner update'");
+    let quoted = || search(r"title = 'Partner\'s update'");
     for (steps, target, open) in [
         (vec![named(), read("partner")], "partner", true),
+        (vec![quoted(), read("partner")], "partner", true),
         (vec![named(), read("linked")], "linked", true),
         (vec![named(), read("colleague")], "colleague", true),
         // Fewer people than could already read it, or the company's own data to one of them.
@@ -617,13 +621,15 @@ async fn the_content_of_a_file_can_go_back_to_its_readers_only() {
         let case = format!("{} steps, then a write to {target}", steps.len());
         for step in steps {
             if step == named() {
-                find_one(&runtime, step).await;
+                find_one(&runtime, step, "Partner update").await;
+            } else if step == quoted() {
+                find_one(&runtime, step, "Partner's update").await;
             } else {
                 if let HookDecision::DenyCall { feedback, .. } = propose(&runtime, step.clone()).await {
                     assert!(!feedback.contains(ONE_FILE), "{case}: {feedback}");
                     // What the agent reads before it accepts says how to find the file instead.
                     if step.tool.ends_with("/search_files") {
-                        assert!(feedback.contains("search title = 'Full title'"), "{case}: {feedback}");
+                        assert!(feedback.contains(FIND_FIRST), "{case}: {feedback}");
                     }
                 }
                 clean(&runtime, step).await;
@@ -662,7 +668,7 @@ fn offer_of(feedback: &str, sanitizer: &str) -> OfferId {
 }
 
 /// Reduce a search to one file's ID with the battery's own script, then clean what is left.
-async fn find_one(runtime: &Arc<Runtime>, search: ProposedCall) {
+async fn find_one(runtime: &Arc<Runtime>, search: ProposedCall, title: &str) {
     let feedback = match propose(runtime, search.clone()).await {
         HookDecision::DenyCall { feedback, .. } => feedback,
         other => panic!("a search asks how to go on, got {other:?}"),
@@ -676,7 +682,9 @@ async fn find_one(runtime: &Arc<Runtime>, search: ProposedCall) {
         HookDecision::AllowCall { spawn: None }
     );
     let result = json!({"files": [
-        {"id": "1partnerUpdate", "title": "Partner update", "contentSnippet": "a secret", "viewedByMeTime": "2026-12-23T11:48:24Z"}
+        // Google also finds titles that only start with the words of the query.
+        {"id": "1partnerUpdateSummary", "title": format!("{title} – a secret summary"), "viewedByMeTime": "2026-12-23T11:48:24Z"},
+        {"id": "1partnerUpdate", "title": title, "contentSnippet": "a secret", "viewedByMeTime": "2026-12-23T11:48:24Z"}
     ]});
     let delivered = hooks::handle(
         runtime,
@@ -694,6 +702,7 @@ async fn find_one(runtime: &Arc<Runtime>, search: ProposedCall) {
         panic!("the ID is still suspicious, got {delivered:?}");
     };
     assert!(!output.contains("a secret"), "{output}");
+    assert!(!output.contains("More than one file"), "{output}");
     assert!(matches!(
         runtime.execute_remedy(&actor(), offer_of(&output, STRIP)).await,
         RemedyOutcome::Returned { .. }
@@ -804,6 +813,12 @@ async fn one_person_writes_back_to_the_readers_of_what_they_read() {
                 arguments: raw(args),
                 cwd: None,
             };
+            let search = call("search_files", json!({"query": "fullText contains 'Partner'"}));
+            let HookDecision::DenyCall { feedback, .. } = propose(&runtime, search).await else {
+                panic!("{server}: a search asks how to go on")
+            };
+            assert!(feedback.contains(FIND_FIRST), "{server}: {feedback}");
+            assert!(!feedback.contains(ONE_FILE), "{server}: {feedback}");
             clean(&runtime, call("read_file_content", json!({"fileId": read}))).await;
             let write = call("update_file", json!({"fileId": target, "title": "T"}));
             let decision = propose(&runtime, write).await;
