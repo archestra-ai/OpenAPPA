@@ -130,8 +130,14 @@ The deployment says who each session acts for, so `multi-user.toml` has no `view
 **Each person's own key.** The service shows a person only what that person may see, so its answer is
 right for that person and for nobody else.
 
-- Compare the owner of the key with `APPA_PRINCIPAL`, by the address that the service verified, and give
-  no answer when they differ. Else one person could connect the key of another.
+- Compare the owner of the key with `APPA_PRINCIPAL`, by the address that the service verified. What a
+  difference means depends on the accounts that the service has:
+  - **Only company accounts:** give no answer. Else one person could connect the key of a colleague.
+  - **Personal accounts too,** such as Gmail: the same person often has another address there. Accept a
+    personal account, and write `APPA_PRINCIPAL` in place of the account's own address in every list of
+    readers. Else the person counts as a stranger in their own files. Still give no answer for another
+    account of the same company. If the service cannot tell a personal account from a company one, give
+    no answer when the addresses differ.
 - A record that the service does not show to this person has no answer. The call stops.
 
 **A shared key next to it.** Add it only for what a person's own key cannot ask, such as the list of all
@@ -207,8 +213,8 @@ prints one object:
   `other_account`, `insufficient_access`, `provider_unavailable`, or `check_failed`.
 
 When a person connects their own key, the check gets that key and `APPA_PRINCIPAL`. It must compare them
-as the scripts do, and answer `other_account` with `needs_configuration` when they differ. The key is
-then not saved.
+as the scripts do, and answer `other_account` with `needs_configuration` when the scripts would refuse
+that account. The key is then not saved.
 
 It prints nothing else, and ends with exit code 0. `examples/tickets/check.py` is a complete one.
 
