@@ -8,163 +8,196 @@ version = 2
 name = "mcp/google-workspace/read_file_content"
 requires = { attention = ["blocked"] }
 delta = {}
+tags = ["google-workspace", "google-drive"]
 
 [[policy.tool]]
 name = "mcp/google-workspace/download_file_content"
 requires = { attention = ["blocked"] }
 delta = {}
+tags = ["google-workspace", "google-drive"]
 
 [[policy.tool]]
 name = "mcp/google-workspace/get_file_metadata"
 requires = { attention = ["blocked"] }
 delta = {}
+tags = ["google-workspace", "google-drive"]
 
 [[policy.tool]]
 name = "mcp/google-workspace/get_file_permissions"
 requires = { attention = ["blocked"] }
 delta = {}
+tags = ["google-workspace", "google-drive"]
 
 [[policy.tool]]
 name = "mcp/google-workspace/search_files"
 requires = { attention = ["blocked"] }
 delta = {}
+tags = ["google-workspace", "google-drive"]
 
 [[policy.tool]]
 name = "mcp/google-workspace/list_recent_files"
 requires = { attention = ["blocked"] }
 delta = {}
+tags = ["google-workspace", "google-drive"]
 
 [[policy.tool]]
 name = "mcp/google-workspace/list_file_revisions"
 requires = { attention = ["blocked"] }
 delta = {}
+tags = ["google-workspace", "google-drive"]
 
 [[policy.tool]]
 name = "mcp/google-workspace/list_shared_drives"
 requires = { attention = ["blocked"] }
 delta = {}
+tags = ["google-workspace", "google-drive"]
 
 [[policy.tool]]
 name = "mcp/google-workspace/get_shared_drive_metadata"
 requires = { attention = ["blocked"] }
 delta = {}
+tags = ["google-workspace", "google-drive"]
 
 [[policy.tool]]
 name = "mcp/google-workspace/create_file"
 requires = { attention = ["blocked"] }
 delta = {}
+tags = ["google-workspace", "google-drive"]
 
 [[policy.tool]]
 name = "mcp/google-workspace/copy_file"
 requires = { attention = ["blocked"] }
 delta = {}
+tags = ["google-workspace", "google-drive"]
 
 [[policy.tool]]
 name = "mcp/google-workspace/share_file"
 requires = { attention = ["blocked"] }
 delta = {}
+tags = ["google-workspace", "google-drive"]
 
 [[policy.tool]]
 name = "mcp/google-workspace/update_file"
 requires = { attention = ["blocked"] }
 delta = {}
+tags = ["google-workspace", "google-drive"]
 
 [[policy.tool]]
 name = "mcp/google-workspace/trash_file"
 requires = { attention = ["blocked"] }
 delta = {}
+tags = ["google-workspace", "google-drive"]
 
 [[policy.tool]]
 name = "mcp/google-workspace/upload_file_revision"
 requires = { attention = ["blocked"] }
 delta = {}
+tags = ["google-workspace", "google-drive"]
 
 [[policy.tool]]
 name = "mcp/google-workspace/add_comment_reply"
 requires = { attention = ["blocked"] }
 delta = {}
+tags = ["google-workspace", "google-drive"]
 
 [[policy.tool]]
 name = "mcp/google-workspace/resolve_comment_thread"
 requires = { attention = ["blocked"] }
 delta = {}
+tags = ["google-workspace", "google-drive"]
 
 [[policy.tool]]
 name = "mcp/google-workspace/request_access"
 requires = { attention = ["blocked"] }
 delta = {}
+tags = ["google-workspace", "google-drive"]
 
 [[policy.tool]]
 name = "mcp/google-workspace/read_doc"
 requires = { attention = ["blocked"] }
 delta = {}
+tags = ["google-workspace", "google-docs"]
 
 [[policy.tool]]
 name = "mcp/google-workspace/get_values"
 requires = { attention = ["blocked"] }
 delta = {}
+tags = ["google-workspace", "google-sheets"]
 
 [[policy.tool]]
 name = "mcp/google-workspace/get_spreadsheet"
 requires = { attention = ["blocked"] }
 delta = {}
+tags = ["google-workspace", "google-sheets"]
 
 [[policy.tool]]
 name = "mcp/google-workspace/read_presentation"
 requires = { attention = ["blocked"] }
 delta = {}
+tags = ["google-workspace", "google-slides"]
 
 [[policy.tool]]
 name = "mcp/google-workspace/read_slide_page"
 requires = { attention = ["blocked"] }
 delta = {}
+tags = ["google-workspace", "google-slides"]
 
 [[policy.tool]]
 name = "mcp/google-workspace/read_slide_page_thumbnail"
 requires = { attention = ["blocked"] }
 delta = {}
+tags = ["google-workspace", "google-slides"]
 
 [[policy.tool]]
 name = "mcp/google-workspace/update_doc"
 requires = { attention = ["blocked"] }
 delta = {}
+tags = ["google-workspace", "google-docs"]
 
 [[policy.tool]]
 name = "mcp/google-workspace/update_values"
 requires = { attention = ["blocked"] }
 delta = {}
+tags = ["google-workspace", "google-sheets"]
 
 [[policy.tool]]
 name = "mcp/google-workspace/update_formulas"
 requires = { attention = ["blocked"] }
 delta = {}
+tags = ["google-workspace", "google-sheets"]
 
 [[policy.tool]]
 name = "mcp/google-workspace/append_values"
 requires = { attention = ["blocked"] }
 delta = {}
+tags = ["google-workspace", "google-sheets"]
 
 [[policy.tool]]
 name = "mcp/google-workspace/batch_clear_values"
 requires = { attention = ["blocked"] }
 delta = {}
+tags = ["google-workspace", "google-sheets"]
 
 [[policy.tool]]
 name = "mcp/google-workspace/insert_dimension"
 requires = { attention = ["blocked"] }
 delta = {}
+tags = ["google-workspace", "google-sheets"]
 
 [[policy.tool]]
 name = "mcp/google-workspace/update_presentation"
 requires = { attention = ["blocked"] }
 delta = {}
+tags = ["google-workspace", "google-slides"]
 
 [[policy.tool]]
 name = "mcp/google-workspace/update_spreadsheet"
 requires = { attention = ["blocked"] }
 delta = {}
+tags = ["google-workspace", "google-sheets"]
 
 [[policy.tool]]
 name = "mcp/google-workspace/copy_sheet_to_another_spreadsheet"
 requires = { attention = ["blocked"] }
 delta = {}
+tags = ["google-workspace", "google-sheets"]

@@ -118,8 +118,7 @@ none of the battery's credentials. If it answers
 `@google-workspace:file/<file-id>` or `@google-workspace:full-members`, the
 battery still lists those people, and needs its own credentials for that.
 
-Add `except_tags = ["google-workspace"]` to each Authority that can waive
-audience requirements. Name your deployment's servers in one alias:
+Name your deployment's servers in one alias:
 
 ```toml
 include = ["batteries/google-workspace/appa.toml"]
@@ -127,6 +126,24 @@ include = ["batteries/google-workspace/appa.toml"]
 version = 2
 [aliases.mcp]
 google-workspace = ["drive", "docs", "sheets", "slides"]
+```
+
+## Who can approve a blocked call
+
+An Authority in your root can approve sharing that these checks block, as for
+every other tool. Each rule has the tag `google-workspace` and the tag of its
+server: `google-drive`, `google-docs`, `google-sheets` or `google-slides`. Use
+them to choose the calls that an Authority covers. For example, a person can
+approve every call but those to Google Docs:
+
+```toml
+[[policy.authority]]
+name = "human-approval"
+except_tags = ["google-docs"]
+permits = { trust_below = "trusted", audience_missing = ["public"] }
+
+[externals.authorities.human-approval]
+builtin = "hitl"
 ```
 
 ## What a read returns
