@@ -312,7 +312,8 @@ pub struct PlannedBlock {
     pub unanswerable: Vec<ChainAudience>,
 }
 
-/// How a narrowing moves the policy's argument-free tools, judged on the current history:
+/// How a narrowing moves the policy's argument-free tools, judged on the current history and by
+/// the rules a call can select, never by one behind a rule that matches every call:
 /// `sign_off` names the tools that start needing an authority and `blocked` the tools that
 /// lose every authority and input sanitizer that could clear them. `recipient_checked` names the tools
 /// with a declared variant that checks recipients from its arguments against an audience this
@@ -644,14 +645,14 @@ fn narrowing_impact(
     for name in registry.tool_names() {
         if audience_narrows
             && registry
-                .variants(name)
+                .reachable_variants(name)
                 .filter_map(ToolDeclaration::declared)
                 .any(ToolAnnotation::reads_recipients)
         {
             impact.recipient_checked.push(name.clone());
         }
         let Some((before, after)) = registry
-            .variants(name)
+            .reachable_variants(name)
             .filter_map(ToolDeclaration::declared)
             .filter_map(|tool| StaticAnnotation::of(tool).ok())
             .filter_map(|tool| {
@@ -674,6 +675,9 @@ fn narrowing_impact(
     for tool in registry.semantic_tools().map(|(_, tool)| tool) {
         if let ToolDeclaration::Annotated { name, .. } = tool
             && !impact.per_call.contains(name)
+            // A name selector and the wildcard name no one tool, so no rule in front decides for them.
+            && (!registry.declared(name)
+                || registry.reachable_variants(name).any(|reached| std::ptr::eq(reached, tool)))
         {
             impact.per_call.push(name.clone());
         }
@@ -3849,8 +3853,13 @@ mod tests {
                     fetch
                 },
                 emitting(tool("approve", &[], vec![]), "approved"),
-                tool("read", &[], vec![]),
                 tool("read(scope:org)", &[], to_alice()),
+                tool("read", &[], vec![]),
+                tool(
+                    "post(scope:any)",
+                    &["mail"],
+                    vec![RecipientSpec::Placeholder("to".to_string())],
+                ),
                 tool("post", &["mail"], to_alice()),
                 tool("share", &["docs"], to_alice()),
                 tool("notify", &["docs", "mail"], to_alice()),
@@ -3864,11 +3873,6 @@ mod tests {
                     gated.requires.history = vec![HistoryRequirement::Prior(EffectKind::new("approved"))];
                     gated
                 },
-                tool(
-                    "post(scope:any)",
-                    &["mail"],
-                    vec![RecipientSpec::Placeholder("to".to_string())],
-                ),
                 tool("reply", &[], vec![RecipientSpec::Placeholder("to".to_string())]),
             ],
             vec![Authority {
@@ -3942,6 +3946,82 @@ mod tests {
         );
     }
 
+    /// The first matching rule decides a call, so a rule behind one that matches every call never
+    /// does, and says nothing about what accepting costs. A battery's rules for several people
+    /// stand before its own this way.
+    #[test]
+    fn a_rule_no_call_can_reach_is_not_part_of_the_impact() {
+        let insider = || DeclaredAudience::restricted([ReaderId::new("insider")]);
+        let to = |name: &str, recipients: DeclaredAudience| {
+            ToolDeclaration::Declared(gated(
+                name,
+                LabelRequirements {
+                    trust_floor: None,
+                    audience: vec![AudienceRequirement::Includes(RecipientSpec::Static(recipients))],
+                },
+            ))
+        };
+        let per_call = |name: &str| ToolDeclaration::Annotated {
+            name: ToolName::new(name),
+            tags: vec![],
+            description: None,
+            parameters: crate::params::ToolParameters::open(),
+            annotator: crate::names::AnnotatorName::new("classifier"),
+            requires: Default::default(),
+            delta_trust: None,
+            on_no_answer: None,
+        };
+        let impact = |rules: Vec<ToolDeclaration>| {
+            let fetch = ToolAnnotation {
+                delta: Delta {
+                    trust: None,
+                    audience: Some(DeltaAudience::Static(insider())),
+                },
+                ..plain_tool("fetch")
+            };
+            let registry = build(RegistryConfig {
+                tools: std::iter::once(ToolDeclaration::Declared(fetch)).chain(rules).collect(),
+                annotators: vec![crate::registry::AnnotatorDeclaration {
+                    name: crate::names::AnnotatorName::new("classifier"),
+                    trust: None,
+                    audiences: None,
+                    marks: None,
+                    effects: None,
+                }],
+                authorities: vec![mandated(
+                    "desk",
+                    Mandate {
+                        reader_ceiling: Some(DeclaredAudience::Public),
+                        ..Mandate::default()
+                    },
+                )],
+                ..config(vec![])
+            });
+            let log = vec![opened(Label::new(TRUSTED, Audience::public()))];
+            plan_of(&registry, &log, &call("fetch", json!({}))).narrowing_impact
+        };
+        let signed_off = |rules| impact(rules).map(|impact| (impact.sign_off, impact.per_call));
+        let public = || DeclaredAudience::Public;
+        let book = || vec![ToolName::new("book")];
+
+        assert_eq!(impact(vec![to("book", insider()), to("book", public())]), None);
+        assert_eq!(impact(vec![to("book", insider()), per_call("book")]), None);
+        assert_eq!(
+            signed_off(vec![to("book", public()), to("book", insider())]),
+            Some((book(), vec![])),
+            "the rule in front decides"
+        );
+        assert_eq!(
+            signed_off(vec![to("book(room:oak)", insider()), to("book", public())]),
+            Some((book(), vec![])),
+            "a rule for some arguments leaves the next one within reach"
+        );
+        assert_eq!(
+            signed_off(vec![to("book(room:oak)", insider()), per_call("book")]),
+            Some((vec![], book()))
+        );
+    }
+
     #[test]
     fn a_tool_whose_own_narrowing_the_floor_refuses_is_not_promised_sign_off() {
         let alice = || DeclaredAudience::restricted([ReaderId::new("alice")]);
@@ -3962,12 +4042,12 @@ mod tests {
             vec![
                 tool("post", None),
                 tool("lookup", Some(SUSPICIOUS)),
-                tool("audit", None),
                 {
                     let mut spent = tool("audit(scope:org)", None);
                     spent.requires.history = vec![HistoryRequirement::NoPrior(EffectKind::new("spent"))];
                     spent
                 },
+                tool("audit", None),
             ],
             vec![Authority {
                 except: Vec::new(),

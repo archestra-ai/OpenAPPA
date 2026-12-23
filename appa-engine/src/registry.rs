@@ -2116,6 +2116,15 @@ impl Registry {
             .chain(self.wildcard.iter().filter(move |_| fallback))
     }
 
+    /// The variants some call to this tool can select: those up to the first that matches every
+    /// call. [`Registry::select_tool`] takes the first match, so no call reaches a later one.
+    pub(crate) fn reachable_variants(&self, name: &ToolName) -> impl Iterator<Item = &ToolDeclaration> {
+        let always = self
+            .matching_variants(name.clone())
+            .position(|(matcher, _)| matches!(matcher, ToolMatcher::Bare));
+        self.variants(name).take(always.map_or(usize::MAX, |first| first + 1))
+    }
+
     fn matching_variants(&self, name: ToolName) -> impl Iterator<Item = &(ToolMatcher, ToolDeclaration)> {
         let overlap = name
             .as_str()
