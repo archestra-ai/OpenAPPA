@@ -834,6 +834,7 @@ impl ExternalServices {
     }
 
     /// Whether the stand-in answers `name` in place of a bound party.
+    #[cfg(feature = "daemon")]
     pub(crate) fn stands_in(&self, kind: ConsultKind, name: &str) -> bool {
         matches!(
             self.backends.get(&kind).and_then(|table| table.get(name)),

@@ -2528,6 +2528,7 @@ impl Runtime {
     }
 
     /// Which of the parties an offer involves the stand-in answers for here.
+    #[cfg(feature = "daemon")]
     pub(crate) fn stood_in(&self, offer: &OfferKind) -> Vec<String> {
         let externals = &self.inner.deployment().externals;
         let stood_in = |kind, name: &String| externals.stands_in(kind, name).then(|| name.clone());
