@@ -2718,12 +2718,18 @@ impl Composition {
                 // An included binding for a component the root declares belongs to the
                 // declaration the root replaces. The root's own binding, or a builtin on its
                 // declaration, takes its place; a root declaration with neither keeps the
-                // included binding. This reads only the root, so it holds whichever of a
-                // battery's files declares the component and whichever binds it, in any order.
+                // included binding. An Annotator that only a battery declares can also be
+                // bound by the root: a battery that starts to bind its own Annotators then
+                // leaves the deployment's implementation in charge. The included entry is
+                // dropped whole, so none of its credentials reaches the root's. This reads
+                // only the root, so it holds whichever of a battery's files declares the
+                // component and whichever binds it, in any order.
                 if let Some(component) = component {
                     let key = (component.to_owned(), name.clone());
-                    if self.root_components.contains(&key)
-                        && (self.root_bound.contains(&key) || self.root_builtin_components.contains(&key))
+                    let declared = self.root_components.contains(&key);
+                    let bound = self.root_bound.contains(&key);
+                    if (bound && (declared || component == "annotator"))
+                        || (declared && self.root_builtin_components.contains(&key))
                     {
                         continue;
                     }
@@ -5677,10 +5683,120 @@ mod tests {
         ));
         let root_with_external =
             "[policy]\nversion = 2\n[externals.annotators.\"github.visibility\"]\nurl = \"https://example.com/v\"\n";
-        assert!(matches!(
-            hosted_composed(root_with_external, &[battery(GITHUB_BATTERY)]),
-            Err(ConfigError::DuplicateExternal { path, section, name }) if path == "github" && section == "annotators" && name == "github.visibility"
-        ));
+        let config = hosted_composed(root_with_external, &[battery(GITHUB_BATTERY)]).expect("the root's binding wins");
+        let Some(Transport::Url(endpoint)) = config.externals.annotators.get("github.visibility") else {
+            panic!("the root binds the annotator to an endpoint")
+        };
+        assert_eq!(endpoint.url, "https://example.com/v");
+        assert!(
+            endpoint.token.is_none(),
+            "the battery's key never goes to the root's endpoint"
+        );
+    }
+
+    /// The root's binding takes the place of an included Annotator's whole: a credential
+    /// that the battery's own script reads never reaches the implementation the root names.
+    #[test]
+    fn a_root_annotator_binding_replaces_an_included_one_and_inherits_no_credential() {
+        let dir = tempfile::tempdir().expect("temp directory");
+        let root = dir.path().join("appa.toml");
+        std::fs::create_dir(dir.path().join("desk")).expect("battery directory");
+        std::fs::write(
+            dir.path().join("desk/appa.toml"),
+            "[policy]\nversion = 2\n[[policy.annotator]]\nname = \"desk.readers\"\nranks = []\naudiences = [\"self\"]\nmarks = []\n\
+             [externals.annotators.\"desk.readers\"]\ncommand = [\"python3\", \"readers.py\"]\n\
+             token_env = \"APPA_PROVIDER_DESK_SHARED\"\nprincipal_token_env = \"APPA_PROVIDER_DESK_TOKEN\"\n\
+             principal_token_fallback = \"APPA_PROVIDER_DESK_SHARED\"\n",
+        )
+        .expect("write battery");
+        let bound = |binding: &str| {
+            std::fs::write(
+                &root,
+                format!(
+                    "include = [\"desk/appa.toml\"]\n[policy]\nversion = 2\n[externals]\ntimeout_ms = 5000\n\
+                     max_body_bytes = 65536\n{binding}"
+                ),
+            )
+            .expect("write root");
+            let config = Config::load(&root).expect("the configuration loads");
+            config.externals.annotators["desk.readers"].clone()
+        };
+
+        let Transport::Command(own) = bound("") else {
+            panic!("without a root binding the battery's script answers")
+        };
+        assert_eq!(own.token_env, ["APPA_PROVIDER_DESK_SHARED"]);
+        assert!(own.principal.is_some());
+
+        let Transport::Url(endpoint) =
+            bound("[externals.annotators.\"desk.readers\"]\nurl = \"https://host.example/readers\"\n")
+        else {
+            panic!("the root's endpoint answers")
+        };
+        assert_eq!(endpoint.url, "https://host.example/readers");
+        assert!(endpoint.token.is_none());
+
+        let Transport::Command(command) =
+            bound("[externals.annotators.\"desk.readers\"]\ncommand = [\"python3\", \"ours.py\"]\n")
+        else {
+            panic!("the root's command answers")
+        };
+        assert_eq!(command.argv, ["python3", "ours.py"]);
+        assert_eq!((command.token_env, command.principal), (vec![], None));
+        let folder = dir.path().canonicalize().expect("the root's folder");
+        assert_eq!(command.cwd, folder, "a root command runs beside the root");
+    }
+
+    /// The root that the google-workspace battery gave to hosts that answer its checks
+    /// themselves, from the time when the battery bound none of them.
+    #[test]
+    fn a_root_that_binds_the_google_workspace_checks_to_its_own_host_keeps_loading() {
+        let dir = tempfile::tempdir().expect("temp directory");
+        let battery = dir.path().join("batteries/google-workspace");
+        std::fs::create_dir_all(&battery).expect("battery directory");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../marketplace/batteries/google-workspace");
+        for file in ["appa.toml", "single-user.toml", "multi-user.toml", "appa-package.toml"] {
+            std::fs::copy(source.join(file), battery.join(file)).expect("copy the battery");
+        }
+        let root = dir.path().join("appa.toml");
+        std::fs::write(
+            &root,
+            r#"
+            include = ["batteries/google-workspace/appa.toml"]
+            [policy]
+            version = 2
+            [aliases.mcp]
+            google-workspace = ["drive"]
+            [externals.annotators."google-workspace.drive-account"]
+            url = "https://host.example/drive-account"
+            token_env = "APPA_DRIVE_ACCOUNT_TOKEN"
+            [externals.annotators."google-workspace.drive-search"]
+            url = "https://host.example/drive-search"
+            token_env = "APPA_DRIVE_ACCOUNT_TOKEN"
+            [externals.annotators."google-workspace.file-readers"]
+            url = "https://host.example/file-readers"
+            token_env = "APPA_DRIVE_ACCOUNT_TOKEN"
+            [externals.annotators."google-workspace.drive-readers"]
+            url = "https://host.example/drive-readers"
+            token_env = "APPA_DRIVE_ACCOUNT_TOKEN"
+            "#,
+        )
+        .expect("write root");
+        let key = |var: &str| (var == "APPA_DRIVE_ACCOUNT_TOKEN").then(|| "host-key".to_string());
+        let mut config = Config::load_with_keys(&root, &[], BatteryTarget::MultiUser, KeySource::Lookup(&key))
+            .expect("the documented root loads");
+        for check in ["drive-account", "drive-search", "file-readers", "drive-readers"] {
+            let (name, url) = (
+                format!("google-workspace.{check}"),
+                format!("https://host.example/{check}"),
+            );
+            let Transport::Url(endpoint) = &config.externals.annotators[&name] else {
+                panic!("{name}: the host answers, not the battery's script")
+            };
+            assert_eq!(endpoint.url, url);
+            assert!(matches!(endpoint.token, Some(EndpointToken::Set(_))), "{name}");
+            assert!(config.enable_consult_principal(ExternalRole::Annotator, &name, &url));
+        }
     }
 
     /// A hosted document declares its externals the way a file does, and they resolve to
@@ -6161,8 +6277,8 @@ mod tests {
     }
 
     /// Per section: a fragment may add named entries and nothing else; the same name in
-    /// the root or in another fragment is a refusal, never an override; the deployment
-    /// tables are the root's alone.
+    /// another fragment is a refusal, and it never overrides the root's, which wins for an
+    /// Annotator and is a refusal elsewhere; the deployment tables are the root's alone.
     #[test]
     fn included_files_cannot_replace_root_settings_or_named_externals() {
         let dir = tempfile::tempdir().expect("temp directory");
@@ -6200,7 +6316,18 @@ mod tests {
             assert!(bound(section, &config, "fresh").is_some(), "{}", section.name());
         }
 
-        for (section, name) in [("annotators", "classifier"), ("authorities", "desk")] {
+        std::fs::write(
+            &battery,
+            "[policy]\nversion = 2\n[externals.annotators.classifier]\nurl = \"https://other.internal\"\n",
+        )
+        .expect("write duplicate annotator");
+        let config = Config::load(&root).expect("the root's annotator binding wins");
+        let Some(Transport::Url(endpoint)) = config.externals.annotators.get("classifier") else {
+            panic!("the annotator is bound to an endpoint")
+        };
+        assert_eq!(endpoint.url, "https://classifier.internal");
+
+        for (section, name) in [("authorities", "desk")] {
             std::fs::write(
                 &battery,
                 format!("[policy]\nversion = 2\n[externals.{section}.{name}]\nurl = \"https://other.internal\"\n"),
