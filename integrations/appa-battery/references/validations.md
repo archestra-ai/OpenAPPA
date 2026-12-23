@@ -36,7 +36,7 @@ If a script and a person can approve the same call, first write the call with `d
 script. Then write the same call again with the person's name.
 
 Your scripts that approve or clean run for real. A stand-in approves in place of a person or a model,
-and it never declines. If a script gives no answer, the line fails with "cannot run".
+and it never declines. If a script runs out of time, it is asked once more; if it still gives no answer, the line fails with "cannot run".
 
 To check a promise about data without naming a tool, use `appa/do_something`. It says what a tool
 somewhere else would require:

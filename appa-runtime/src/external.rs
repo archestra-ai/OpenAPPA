@@ -107,6 +107,14 @@ impl NoAnswerReason {
         }
     }
 
+    /// The program was asked and its time was up, here or at the gateway that runs it.
+    fn ran_out_of_time(&self) -> bool {
+        matches!(
+            self,
+            NoAnswerReason::Timeout | NoAnswerReason::NonSuccess { status: 504, .. }
+        )
+    }
+
     /// Validated argument names carried by a typed `revise` refusal, if any.
     pub(crate) fn refusal_arguments(&self) -> &[String] {
         match self {
@@ -384,6 +392,9 @@ pub struct ExternalServices {
     /// The bound recorders: delivered to, never consulted.
     recorders: BTreeMap<String, Transport>,
     gates: ConsultGates,
+    /// Whether a program that ran out of time is asked once more, as a replay asks: its first
+    /// start can take longer than the program, and that says nothing about the policy.
+    asks_late_programs_again: bool,
 }
 
 /// How many `command` consults may run at once across a runtime: every trajectory's
@@ -629,7 +640,12 @@ impl ExternalServices {
             backends,
             recorders,
             gates,
+            asks_late_programs_again: false,
         })
+    }
+
+    pub(crate) fn ask_late_programs_again(&mut self) {
+        self.asks_late_programs_again = true;
     }
 
     /// One context consult per bound provider, each asking about the same call.
@@ -719,7 +735,7 @@ impl ExternalServices {
         consult: &Consult,
         principal: Option<&ReaderId>,
         reviewer: Option<AuthorityReview<'_>>,
-        seen: Option<&mut Transcript>,
+        mut seen: Option<&mut Transcript>,
         recall: Recall,
     ) -> ConsultOutcome {
         let kind = consult.kind();
@@ -731,9 +747,22 @@ impl ExternalServices {
         let answered = match backend {
             Backend::Url(endpoint) => {
                 let principal = principal.filter(|_| endpoint.sends_principal(kind.into(), name));
-                self.post_consult(endpoint, consult, principal, seen).await
+                match self
+                    .post_consult(endpoint, consult, principal, seen.as_deref_mut())
+                    .await
+                {
+                    Err(late) if self.asks_late_programs_again && late.ran_out_of_time() => {
+                        self.post_consult(endpoint, consult, principal, seen).await
+                    }
+                    answered => answered,
+                }
             }
-            Backend::Command(command) => self.run_command_consult(command, consult, seen).await,
+            Backend::Command(command) => match self.run_command_consult(command, consult, seen.as_deref_mut()).await {
+                Err(late) if self.asks_late_programs_again && late.ran_out_of_time() => {
+                    self.run_command_consult(command, consult, seen).await
+                }
+                answered => answered,
+            },
             Backend::Stock(stock) => stock.answer(consult).ok_or(NoAnswerReason::Malformed),
             Backend::Readers(readers) => match &consult.body {
                 ConsultBody::AudienceSource {
@@ -2588,6 +2617,40 @@ printf '%s' '{"version":1,"answer":{"delta.trust":"trusted"}}'"#,
             services.consult(&sanitizer_consult("channel", "x"), None, None).await,
             ConsultOutcome::NoAnswer(NoAnswerReason::Malformed),
         );
+    }
+
+    #[tokio::test]
+    async fn only_a_replay_asks_a_late_program_again_and_only_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for (replay, late, asked, answers) in [(false, 1, 1, false), (true, 1, 2, true), (true, 2, 2, false)] {
+            let asks = Arc::new(AtomicUsize::new(0));
+            let counted = asks.clone();
+            let url = stub(Router::new().route(
+                "/",
+                post(move || async move {
+                    if counted.fetch_add(1, Ordering::SeqCst) < late {
+                        (axum::http::StatusCode::GATEWAY_TIMEOUT, "")
+                    } else {
+                        (
+                            axum::http::StatusCode::OK,
+                            r#"{"version":1,"answer":{"ruling":"approve"}}"#,
+                        )
+                    }
+                }),
+            ))
+            .await;
+            let mut config = externals(None, 2000, 65536);
+            config.authorities.insert("security".to_string(), endpoint(&url));
+            let mut services = services_over(config);
+            if replay {
+                services.ask_late_programs_again();
+            }
+            let outcome = services
+                .consult(&authority_consult("security", serde_json::json!({})), None, None)
+                .await;
+            assert_eq!(matches!(outcome, ConsultOutcome::Answer(_)), answers, "{outcome:?}");
+            assert_eq!(asks.load(Ordering::SeqCst), asked);
+        }
     }
 
     #[tokio::test]

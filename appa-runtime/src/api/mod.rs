@@ -1260,7 +1260,8 @@ impl Deployment {
     }
 
     /// Answer the authorities and sanitizers `remedies` keeps from their bound parties in
-    /// process: approve, and the body unchanged. An in-memory deployment only.
+    /// process: approve, and the body unchanged. A program that ran out of time is asked once
+    /// more. An in-memory deployment only.
     fn answer_remedies(&mut self, remedies: Remedies) {
         let spares_programs = match remedies {
             Remedies::Live => return,
@@ -1268,18 +1269,19 @@ impl Deployment {
             Remedies::StandIn => false,
         };
         let registry = self.resident.registry();
-        Arc::get_mut(&mut self.externals)
-            .expect("a deployment stands in for its remedies before anything shares its externals")
-            .stand_in_for_remedies(
-                spares_programs,
-                registry
-                    .authorities()
-                    .iter()
-                    .map(|authority| authority.name.as_str().to_string()),
-                registry
-                    .sanitizers()
-                    .map(|sanitizer| sanitizer.name.as_str().to_string()),
-            );
+        let externals = Arc::get_mut(&mut self.externals)
+            .expect("a deployment stands in for its remedies before anything shares its externals");
+        externals.ask_late_programs_again();
+        externals.stand_in_for_remedies(
+            spares_programs,
+            registry
+                .authorities()
+                .iter()
+                .map(|authority| authority.name.as_str().to_string()),
+            registry
+                .sanitizers()
+                .map(|sanitizer| sanitizer.name.as_str().to_string()),
+        );
     }
 
     fn resident(&self) -> PolicyEngine<'_> {

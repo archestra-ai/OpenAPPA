@@ -136,7 +136,7 @@ ok    policy-tests/release-note.appa:6 host/claude-code/SendMessage sanitizer re
 
 Replay then consults each authority and sanitizer exactly as a running deployment does. Models, URLs, and commands run, and they can cost money and time. When a sanitizer rewrites the call's arguments, the report shows them, and replay proposes the rewritten call again. A `hitl` authority has nobody to ask in replay, so its step reports `could not run`. When an authority gives no answer, its step also reports `could not run`. Do not use `--live-remedies` for checks that must give the same result on every run.
 
-To check the decisions of your own programs, pass `--live-remedies=programs`. Replay then consults only the authorities and sanitizers bound to a command, a URL, or a module. The stand-in answers for people, models, and builtins. One test file can then check a script that approves small refunds and continue after an approval by a person:
+To check the decisions of your own programs, pass `--live-remedies=programs`. Replay then consults only the authorities and sanitizers bound to a command, a URL, or a module. The stand-in answers for people, models, and builtins. A program that runs out of time is asked once more. One test file can then check a script that approves small refunds and continue after an approval by a person:
 
 ```text
 mcp/shop/refund {
