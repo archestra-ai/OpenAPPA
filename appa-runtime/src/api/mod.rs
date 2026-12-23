@@ -363,7 +363,6 @@ pub(crate) enum RemedyDecision {
     Declined {
         presentation: RemedyPresentation,
         denied_by: Vec<String>,
-        rewritten: Option<ExactCall>,
     },
     NoAnswer {
         feedback: String,
@@ -555,13 +554,10 @@ pub enum RemedyOutcome {
         value: String,
     },
     /// The offer released nothing. `denied_by` names the authorities that denied it now; it is
-    /// empty when the offer ended for another reason. `rewritten` is the call as an input
-    /// sanitizer rewrote it: the offers and reviews are for that call, not for the one proposed,
-    /// so a host that shows a review shows these arguments.
+    /// empty when the offer ended for another reason.
     Declined {
         presentation: RemedyPresentation,
         denied_by: Vec<String>,
-        rewritten: Option<ProposedCall>,
     },
     /// The offer stands. `retry` is set when a fact the remedy needs was not obtained: what
     /// executing it again can do. `offers` can be taken instead, and `feedback` lists them in this
@@ -4217,7 +4213,6 @@ impl Runtime {
                     display: Vec::new(),
                 },
                 denied_by: Vec::new(),
-                rewritten: None,
             },
             Err(EventError::UnknownOffer) => RemedyOutcome::Refused {
                 reason: RemedyRefusal::UnknownOffer,
@@ -4342,11 +4337,9 @@ impl Runtime {
             Ok(RemedyDecision::Declined {
                 presentation,
                 denied_by,
-                rewritten,
             }) => RemedyOutcome::Declined {
                 presentation,
                 denied_by,
-                rewritten: rewritten.map(ExactCall::proposed),
             },
             Ok(RemedyDecision::NoAnswer {
                 feedback,

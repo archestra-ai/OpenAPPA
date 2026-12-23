@@ -67,7 +67,6 @@ pub(super) fn outcome_decision(
         Next::PresentToModel(Presentation::Blocked {
             feedback,
             denied_by: _,
-            rewritten: _,
             outcomes,
             offers,
             review,

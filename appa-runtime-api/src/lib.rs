@@ -497,6 +497,10 @@ pub struct Review {
     /// under the same two conditions as `authority`: show `text` instead. `Some(vec![])`
     /// means approving accepts nothing else.
     pub scope: Option<Vec<ReviewScopeItem>>,
+    /// The canonical arguments that approving releases. They are not the arguments the agent
+    /// proposed when an input sanitizer rewrote the call, so a host that draws its own review
+    /// shows these. `None` only for a decision stored before this field.
+    pub arguments: Option<serde_json::Value>,
 }
 
 /// One thing approving a review accepts. Identifiers are exact and unescaped; `text` is the

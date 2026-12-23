@@ -2154,11 +2154,7 @@ async fn a_denial_names_the_authority_that_denied_the_plan() {
         .await
         .expect("the block is delivered");
     let offer = surfaced_offer(&runtime);
-    let RemedyDecision::Declined {
-        presentation,
-        rewritten,
-        ..
-    } = session
+    let RemedyDecision::Declined { presentation, .. } = session
         .on_remedy(offer, RemedyArguments::default(), None, None)
         .await
         .expect("the denial is delivered")
@@ -2170,7 +2166,6 @@ async fn a_denial_names_the_authority_that_denied_the_plan() {
         .split_once('\n')
         .expect("the call's block follows the denial");
     assert_eq!(lead, "[appa] authority approver denied this plan.");
-    assert_eq!(rewritten, None, "the call is as it was proposed");
     let Ok(ToolCallDecision::Deny { feedback, .. }) = session.on_tool_call(wire(500), false).await else {
         panic!("the call stays blocked after the denial");
     };
@@ -2546,7 +2541,6 @@ async fn a_persons_denial_counts_beside_a_scripts() {
     let RemedyDecision::Declined {
         presentation,
         denied_by,
-        rewritten: None,
     } = session
         .on_remedy(
             with_first,
@@ -3468,26 +3462,18 @@ async fn a_hop_that_leaves_a_gap_chains_into_an_approval_of_the_replaced_call() 
     let mut session = runtime.create_session(root(), None).expect("a fresh id opens");
     let hop = narrowed_and_blocked(&runtime, &mut session).await;
 
-    let Ok(RemedyDecision::Declined { rewritten, .. }) =
-        session.on_remedy(hop, RemedyArguments::default(), None, None).await
-    else {
-        panic!("the rewritten call still needs an approval");
-    };
+    assert!(matches!(
+        session.on_remedy(hop, RemedyArguments::default(), None, None).await,
+        Ok(RemedyDecision::Declined { .. }),
+    ));
     assert!(runtime.open_dispatches(&root(), &root()).is_empty());
     let approval = latest_offer(&runtime);
-    let approved = session
-        .on_remedy(approval, RemedyArguments::default(), None, None)
-        .await
-        .expect("the approval executes");
-    let RemedyDecision::Authorized { call, .. } = &approved else {
-        panic!("the approval authorizes the call: {approved:?}");
-    };
-    assert_eq!(
-        rewritten.as_ref(),
-        Some(call),
-        "the block names the call that the approval releases"
+    let replaced = substituted_send(
+        &session
+            .on_remedy(approval, RemedyArguments::default(), None, None)
+            .await
+            .expect("the approval executes"),
     );
-    let replaced = substituted_send(&approved);
     assert!(matches!(
         session.on_tool_call(send(RAW_BODY), false).await,
         Ok(ToolCallDecision::Deny { .. }),
@@ -3501,31 +3487,100 @@ async fn a_hop_that_leaves_a_gap_chains_into_an_approval_of_the_replaced_call() 
     ));
 }
 
-/// The offers after a denial are for the rewritten call as well.
+/// `send` after a redaction, where a person can approve the redacted call, and a script too when
+/// `script` is its URL.
+fn substituted_send_for_a_person(script: Option<&str>) -> Config {
+    let authority = |name: &str, binding: String| {
+        format!(
+            "[[policy.authority]]\nname = \"{name}\"\npermits = {{ attention = [\"irreversible\"] }}\n\
+             [externals.authorities.{name}]\n{binding}\n"
+        )
+    };
+    let person = authority("person", "builtin = \"hitl\"".to_string());
+    let script = script.map_or(String::new(), |url| authority("script", format!("url = \"{url}\"")));
+    let policy = SUBSTITUTED_ATTENDED_SEND
+        .split_once("[[policy.authority]]")
+        .expect("the policy ends with its authority")
+        .0;
+    config_from(&format!(
+        "[policy]\n{policy}\n[externals]\ntimeout_ms = 2000\nmax_body_bytes = 65536\n\
+         [externals.sanitizers.redactor]\nbuiltin = \"redact-email\"\n{person}{script}"
+    ))
+}
+
+/// The arguments that the one review of an answer names.
+fn reviewed(review: &[appa_runtime_api::Review]) -> serde_json::Value {
+    let [review] = review else {
+        panic!("one person is asked: {review:?}");
+    };
+    review.arguments.clone().expect("a review names its arguments")
+}
+
+/// A review of a rewritten call names the arguments that its approval releases, also when the host
+/// delivers the proposal again under its call id.
 #[tokio::test]
-async fn a_denial_of_a_rewritten_call_names_that_call() {
+async fn a_review_names_the_arguments_that_the_approval_releases() {
     let dir = tempfile::tempdir().expect("a temp dir is creatable");
-    let url = stub(serde_json::json!({"ruling": "deny"})).await;
+    let runtime = Runtime::open(substituted_send_for_a_person(None), dir.path().join("appa.db"), None)
+        .expect("the deployment opens");
+    let mut session = runtime.create_session(root(), None).expect("a fresh id opens");
+    narrowed_and_blocked(&runtime, &mut session).await;
+    let propose = || session.on_tool_call_identified(send(RAW_BODY), Some("t1".to_string()), None, None);
+    assert!(matches!(propose().await, Ok(ToolCallDecision::Deny { .. })));
+
+    let hop = latest_offer(&runtime);
+    let Ok(RemedyDecision::Declined { presentation, .. }) =
+        session.on_remedy(hop, RemedyArguments::default(), None, None).await
+    else {
+        panic!("the rewritten call still needs an approval");
+    };
+    let arguments = reviewed(&presentation.review);
+    let Ok(ToolCallDecision::Deny { review, .. }) = propose().await else {
+        panic!("the proposal is still blocked");
+    };
+    assert_eq!(reviewed(&review), arguments);
+
+    let approved = session
+        .on_remedy(
+            quoted(&runtime, &presentation.offers),
+            RemedyArguments::default(),
+            None,
+            Some(appa_runtime_api::Ruling::Approve),
+        )
+        .await
+        .expect("the approval executes");
+    let released: serde_json::Value =
+        serde_json::from_str(substituted_send(&approved).arguments.get()).expect("the released call is JSON");
+    assert_eq!(arguments, released);
+}
+
+/// A script that gives no answer about a rewritten call leaves a person's review of that call.
+#[tokio::test]
+async fn a_review_after_a_silent_script_names_the_rewritten_arguments() {
+    let dir = tempfile::tempdir().expect("a temp dir is creatable");
+    let url = stub(serde_json::json!({"ruling": "unheard of"})).await;
     let runtime = Runtime::open(
-        substituting_config(SUBSTITUTED_ATTENDED_SEND, Some(&url)),
+        substituted_send_for_a_person(Some(&url)),
         dir.path().join("appa.db"),
         None,
     )
     .expect("the deployment opens");
     let mut session = runtime.create_session(root(), None).expect("a fresh id opens");
     let hop = narrowed_and_blocked(&runtime, &mut session).await;
-    let rewritten = declined_call(&session, hop).await;
-    assert!(rewritten.is_some());
-    let denied = declined_call(&session, latest_offer(&runtime)).await;
-    assert_eq!(denied, rewritten, "the denial is of the rewritten call");
-}
-
-/// The rewritten call that a declined remedy names.
-async fn declined_call(session: &Session, offer: OfferId) -> Option<ExactCall> {
-    match session.on_remedy(offer, RemedyArguments::default(), None, None).await {
-        Ok(RemedyDecision::Declined { rewritten, .. }) => rewritten,
-        other => panic!("the remedy releases nothing: {other:?}"),
-    }
+    let Ok(RemedyDecision::Declined { presentation, .. }) =
+        session.on_remedy(hop, RemedyArguments::default(), None, None).await
+    else {
+        panic!("the rewritten call still needs an approval");
+    };
+    assert_eq!(presentation.review, [], "the script is asked first");
+    let script = quoted(&runtime, &presentation.offers);
+    let Ok(RemedyDecision::NoAnswer { review, .. }) =
+        session.on_remedy(script, RemedyArguments::default(), None, None).await
+    else {
+        panic!("the script gives no answer");
+    };
+    let arguments = reviewed(&review);
+    assert!(!arguments.to_string().contains("@corp.example"), "{arguments}");
 }
 
 const SANITIZED_CHILD: &str = r#"
