@@ -3487,6 +3487,102 @@ async fn a_hop_that_leaves_a_gap_chains_into_an_approval_of_the_replaced_call() 
     ));
 }
 
+/// `send` after a redaction, where a person can approve the redacted call, and a script too when
+/// `script` is its URL.
+fn substituted_send_for_a_person(script: Option<&str>) -> Config {
+    let authority = |name: &str, binding: String| {
+        format!(
+            "[[policy.authority]]\nname = \"{name}\"\npermits = {{ attention = [\"irreversible\"] }}\n\
+             [externals.authorities.{name}]\n{binding}\n"
+        )
+    };
+    let person = authority("person", "builtin = \"hitl\"".to_string());
+    let script = script.map_or(String::new(), |url| authority("script", format!("url = \"{url}\"")));
+    let policy = SUBSTITUTED_ATTENDED_SEND
+        .split_once("[[policy.authority]]")
+        .expect("the policy ends with its authority")
+        .0;
+    config_from(&format!(
+        "[policy]\n{policy}\n[externals]\ntimeout_ms = 2000\nmax_body_bytes = 65536\n\
+         [externals.sanitizers.redactor]\nbuiltin = \"redact-email\"\n{person}{script}"
+    ))
+}
+
+/// The arguments that the one review of an answer names.
+fn reviewed(review: &[appa_runtime_api::Review]) -> serde_json::Value {
+    let [review] = review else {
+        panic!("one person is asked: {review:?}");
+    };
+    review.arguments.clone().expect("a review names its arguments")
+}
+
+/// A review of a rewritten call names the arguments that its approval releases, also when the host
+/// delivers the proposal again under its call id.
+#[tokio::test]
+async fn a_review_names_the_arguments_that_the_approval_releases() {
+    let dir = tempfile::tempdir().expect("a temp dir is creatable");
+    let runtime = Runtime::open(substituted_send_for_a_person(None), dir.path().join("appa.db"), None)
+        .expect("the deployment opens");
+    let mut session = runtime.create_session(root(), None).expect("a fresh id opens");
+    narrowed_and_blocked(&runtime, &mut session).await;
+    let propose = || session.on_tool_call_identified(send(RAW_BODY), Some("t1".to_string()), None, None);
+    assert!(matches!(propose().await, Ok(ToolCallDecision::Deny { .. })));
+
+    let hop = latest_offer(&runtime);
+    let Ok(RemedyDecision::Declined { presentation, .. }) =
+        session.on_remedy(hop, RemedyArguments::default(), None, None).await
+    else {
+        panic!("the rewritten call still needs an approval");
+    };
+    let arguments = reviewed(&presentation.review);
+    let Ok(ToolCallDecision::Deny { review, .. }) = propose().await else {
+        panic!("the proposal is still blocked");
+    };
+    assert_eq!(reviewed(&review), arguments);
+
+    let approved = session
+        .on_remedy(
+            quoted(&runtime, &presentation.offers),
+            RemedyArguments::default(),
+            None,
+            Some(appa_runtime_api::Ruling::Approve),
+        )
+        .await
+        .expect("the approval executes");
+    let released: serde_json::Value =
+        serde_json::from_str(substituted_send(&approved).arguments.get()).expect("the released call is JSON");
+    assert_eq!(arguments, released);
+}
+
+/// A script that gives no answer about a rewritten call leaves a person's review of that call.
+#[tokio::test]
+async fn a_review_after_a_silent_script_names_the_rewritten_arguments() {
+    let dir = tempfile::tempdir().expect("a temp dir is creatable");
+    let url = stub(serde_json::json!({"ruling": "unheard of"})).await;
+    let runtime = Runtime::open(
+        substituted_send_for_a_person(Some(&url)),
+        dir.path().join("appa.db"),
+        None,
+    )
+    .expect("the deployment opens");
+    let mut session = runtime.create_session(root(), None).expect("a fresh id opens");
+    let hop = narrowed_and_blocked(&runtime, &mut session).await;
+    let Ok(RemedyDecision::Declined { presentation, .. }) =
+        session.on_remedy(hop, RemedyArguments::default(), None, None).await
+    else {
+        panic!("the rewritten call still needs an approval");
+    };
+    assert_eq!(presentation.review, [], "the script is asked first");
+    let script = quoted(&runtime, &presentation.offers);
+    let Ok(RemedyDecision::NoAnswer { review, .. }) =
+        session.on_remedy(script, RemedyArguments::default(), None, None).await
+    else {
+        panic!("the script gives no answer");
+    };
+    let arguments = reviewed(&review);
+    assert!(!arguments.to_string().contains("@corp.example"), "{arguments}");
+}
+
 const SANITIZED_CHILD: &str = r#"
 version = 2
 

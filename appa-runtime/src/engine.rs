@@ -150,6 +150,7 @@ pub struct PendingReview {
     pub hint: Option<String>,
     pub scope: Vec<appa_runtime_api::ReviewScopeItem>,
     pub text: String,
+    pub arguments: serde_json::Value,
 }
 
 /// Why `appa runtime sanitize` cannot build a sanitizer consult for one value.
@@ -2671,6 +2672,7 @@ impl RuntimeEngine {
                     hint: declaration.hint.clone(),
                     scope: crate::elicit::review_scope(&artifact),
                     text: crate::elicit::review_text(requirement.authority.as_str(), &declaration, &artifact),
+                    arguments: artifact.arguments,
                 })
             })
             .collect()

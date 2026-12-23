@@ -1466,6 +1466,8 @@ pub struct WireReview {
     pub hint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<Vec<ReviewScopeItem>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<serde_json::Value>,
 }
 
 /// The runtime's answer on the wire.
@@ -1580,6 +1582,7 @@ impl WireDecision {
                             authority: entry.authority.clone(),
                             hint: entry.hint.clone(),
                             scope: entry.scope.clone(),
+                            arguments: entry.arguments.clone(),
                         })
                         .collect(),
                 ),
@@ -1691,6 +1694,7 @@ impl WireDecision {
                             authority: entry.authority,
                             hint: entry.hint,
                             scope: entry.scope,
+                            arguments: entry.arguments,
                         })
                         .collect(),
                     outcomes,
@@ -1900,6 +1904,7 @@ mod tests {
             authority: authority.map(str::to_string),
             hint: None,
             scope,
+            arguments: None,
         }
     }
 
@@ -3406,6 +3411,7 @@ mod tests {
                     authority: None,
                     hint: None,
                     scope: None,
+                    arguments: Some(serde_json::json!({"to": "a"})),
                 }],
                 outcomes: Some(Outcomes::Remediable(Remediable::new(
                     Remedy::Consent,

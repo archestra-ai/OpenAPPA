@@ -45,6 +45,7 @@ pub(in crate::api) fn reviews(
                 authority: Some(pending.authority.clone()),
                 hint: pending.hint.clone(),
                 scope: Some(pending.scope.clone()),
+                arguments: Some(pending.arguments.clone()),
             }),
         }
     }
