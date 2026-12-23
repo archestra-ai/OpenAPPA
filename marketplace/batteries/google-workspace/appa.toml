@@ -1,6 +1,6 @@
-# Google Drive's MCP server with every tool blocked. Each target opens the nine
-# reads and four writes that its scripts check. Sharing, comments, access
-# requests and trashing stay blocked.
+# Google's Drive, Docs, Sheets and Slides MCP servers with every tool blocked.
+# Each target opens the reads and writes that its scripts check. In Drive,
+# sharing, comments, access requests and trashing stay blocked.
 [policy]
 version = 2
 
@@ -91,5 +91,80 @@ delta = {}
 
 [[policy.tool]]
 name = "mcp/google-workspace/request_access"
+requires = { attention = ["blocked"] }
+delta = {}
+
+[[policy.tool]]
+name = "mcp/google-workspace/read_doc"
+requires = { attention = ["blocked"] }
+delta = {}
+
+[[policy.tool]]
+name = "mcp/google-workspace/get_values"
+requires = { attention = ["blocked"] }
+delta = {}
+
+[[policy.tool]]
+name = "mcp/google-workspace/get_spreadsheet"
+requires = { attention = ["blocked"] }
+delta = {}
+
+[[policy.tool]]
+name = "mcp/google-workspace/read_presentation"
+requires = { attention = ["blocked"] }
+delta = {}
+
+[[policy.tool]]
+name = "mcp/google-workspace/read_slide_page"
+requires = { attention = ["blocked"] }
+delta = {}
+
+[[policy.tool]]
+name = "mcp/google-workspace/read_slide_page_thumbnail"
+requires = { attention = ["blocked"] }
+delta = {}
+
+[[policy.tool]]
+name = "mcp/google-workspace/update_doc"
+requires = { attention = ["blocked"] }
+delta = {}
+
+[[policy.tool]]
+name = "mcp/google-workspace/update_values"
+requires = { attention = ["blocked"] }
+delta = {}
+
+[[policy.tool]]
+name = "mcp/google-workspace/update_formulas"
+requires = { attention = ["blocked"] }
+delta = {}
+
+[[policy.tool]]
+name = "mcp/google-workspace/append_values"
+requires = { attention = ["blocked"] }
+delta = {}
+
+[[policy.tool]]
+name = "mcp/google-workspace/batch_clear_values"
+requires = { attention = ["blocked"] }
+delta = {}
+
+[[policy.tool]]
+name = "mcp/google-workspace/insert_dimension"
+requires = { attention = ["blocked"] }
+delta = {}
+
+[[policy.tool]]
+name = "mcp/google-workspace/update_presentation"
+requires = { attention = ["blocked"] }
+delta = {}
+
+[[policy.tool]]
+name = "mcp/google-workspace/update_spreadsheet"
+requires = { attention = ["blocked"] }
+delta = {}
+
+[[policy.tool]]
+name = "mcp/google-workspace/copy_sheet_to_another_spreadsheet"
 requires = { attention = ["blocked"] }
 delta = {}

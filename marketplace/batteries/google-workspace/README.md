@@ -1,6 +1,7 @@
 # Google Workspace battery
 
-This battery protects Google Drive. Before each call it asks Google who can open
+This battery protects files in Google Drive, and the Google Docs, Sheets and
+Slides among them. Before each call it asks Google who can open
 the file. What the agent reads can go only to those people.
 
 It works with personal and company Google accounts.
@@ -10,9 +11,19 @@ It works with personal and company Google accounts.
 | `single-user` | One person at their own computer | Their own |
 | `multi-user` | One deployment for many people | Each person's own, or one key for everyone |
 
-Both targets cover Google's Drive MCP server,
-`https://drivemcp.googleapis.com/mcp/v1`. `single-user` also covers the
-claude.ai Google Drive connector.
+Both targets cover four of Google's MCP servers. Use the ones you need:
+
+| Server | URL |
+|---|---|
+| Drive | `https://drivemcp.googleapis.com/mcp/v1` |
+| Docs | `https://docsmcp.googleapis.com/mcp/v1` |
+| Sheets | `https://sheetsmcp.googleapis.com/mcp/v1` |
+| Slides | `https://slidesmcp.googleapis.com/mcp/v1` |
+
+The ID of a document, a spreadsheet or a presentation is its ID in Drive, so one
+check serves all four. What the agent reads through one server decides what it
+can change through another. `single-user` also covers the claude.ai Google Drive
+connector.
 
 ## Credentials
 
@@ -101,27 +112,31 @@ Add a `subject` to its JSON: the administrator that it acts as for this.
 A key that is not a service account, such as an access token, reads only the
 Directory.
 
-A host can also answer the checks itself. Bind all four Annotators in the root,
+A host can also answer the checks itself. Bind all seven Annotators in the root,
 each with a `url`. The root's binding replaces the battery's, and the host gets
 none of the battery's credentials. If it answers
 `@google-workspace:file/<file-id>` or `@google-workspace:full-members`, the
 battery still lists those people, and needs its own credentials for that.
 
 Add `except_tags = ["google-workspace"]` to each Authority that can waive
-audience requirements. If your deployment gives the server another name, map it:
+audience requirements. Name your deployment's servers in one alias:
 
 ```toml
 include = ["batteries/google-workspace/appa.toml"]
 [policy]
 version = 2
 [aliases.mcp]
-google-workspace = ["drive"]
+google-workspace = ["drive", "docs", "sheets", "slides"]
 ```
 
 ## What a read returns
 
-`read_file_content` and `download_file_content` enter at the audience that can
-already open the file:
+These reads enter at the audience that can already open the file:
+
+- Drive: `read_file_content` and `download_file_content`
+- Docs: `read_doc`
+- Sheets: `get_values` and `get_spreadsheet`
+- Slides: `read_presentation`, `read_slide_page` and `read_slide_page_thumbnail`
 
 | Who can already open the file | Label |
 |---|---|
@@ -136,7 +151,7 @@ file. A link, and a group or a domain outside the company, count as one reader,
 because Google does not say who is behind them. With a Directory, the readers of
 a file that anyone with the link can open also include every active colleague.
 
-Each result is `suspicious`, because anyone can share a file with the person.
+A read does not change the trust of the session.
 
 These results stay `self`:
 
@@ -149,11 +164,12 @@ These results stay `self`:
 
 People who can only view a file do not count for what they do not see:
 
-- Comments, with `includeComments`.
+- Comments, with `includeComments` or `commentsIncluded`.
 - A download of a Google Doc, Sheet or other Google format. Google converts the
   file, and the result can hold its comments.
 - Suggestions in a Google Doc. The script looks for open suggestions through
-  the Docs API. If it cannot look, it assumes that there are some.
+  the Docs API. If it cannot look, it assumes that there are some. `read_doc`
+  with `suggestionsViewMode` set to `PREVIEW_WITHOUT_SUGGESTIONS` shows none.
 - Content whose owner turned off download, print and copy for viewers.
 
 Such content is `@google-workspace:full-members` if the whole company can see
@@ -161,8 +177,14 @@ it, and `self` if not.
 
 ## What a write needs
 
-The checked writes are `create_file`, `copy_file`, `update_file` and
-`upload_file_revision`.
+The checked writes are:
+
+- Drive: `create_file`, `copy_file`, `update_file` and `upload_file_revision`
+- Docs: `update_doc`
+- Sheets: `update_spreadsheet`, `update_values`, `update_formulas`,
+  `append_values`, `batch_clear_values`, `insert_dimension` and
+  `copy_sheet_to_another_spreadsheet`
+- Slides: `update_presentation`
 
 | Who can read the target | Requirement |
 |---|---|
@@ -174,15 +196,14 @@ The checked writes are `create_file`, `copy_file`, `update_file` and
 
 For example, an agent reads a private plan. It can save a summary in a private
 folder. It cannot add the plan's date to a file that is shared with a partner.
-If the agent reads only the partner's file and removes its instructions, it can
-change that file.
+If the agent reads only the partner's file, it can change that file.
 
-- A target that only the person can read takes untrusted data. Text in a file
-  can steer such a write, but no other person can read the result.
+- A target that only the person can read takes untrusted data, such as text from
+  a web page. No other person can read the result.
 - A copy and a move also forward the audience of the source file.
-- The trust check does not cover the text that a copy or a move carries. The
-  session does not see that text. A session that reads the copy gets it as
-  `suspicious`.
+- `copy_sheet_to_another_spreadsheet` counts as a copy into the other
+  spreadsheet. If people outside the company can read that one, it needs
+  `public` data.
 - An argument that the script does not know refuses the write. It could change
   who can read the file.
 - `writersCanShare` needs `public` data, because each writer can then share the
@@ -214,7 +235,7 @@ blocked. On the claude.ai connector:
 
 ## Follow sensitivity labels
 
-Repeat all four Annotators of the target's policy in the root, and add the same
+Repeat all seven Annotators of the target's policy in the root, and add the same
 `hint` to each, with one rule on each line. Each Annotator checks other tools
 and sees only its own `hint`, so rules on one of them leave the others open.
 For `review` rules, also add `google-workspace-review` to the `marks` of each,
@@ -285,22 +306,15 @@ internal = ["google-workspace:full-members"]
 
 Without the Directory, leave out `internal`.
 
-## Sanitizers
+## Find one file by its title
 
-The battery binds `google-workspace.one-file` to its own script. It needs no model and no setting. The deployment binds `google-workspace.strip-instructions`.
-
-When a sanitizer below is bound, the battery confines the results of the Drive reads. A read that narrows the session then offers, beside the plain narrowing, each bound sanitizer that applies to the tool, and the agent chooses. `google-workspace.strip-instructions` runs a model on the confined result with the sanitizer's `hint`. The output of a sanitizer enters the session at the label the sanitizer's `permits` declare, and the raw result never reaches the agent.
+A search shows many private files, so its result stays `self`, and the agent can then not change a shared file. `google-workspace.one-file` lets it find one file by its title instead. The battery binds it to its own script. It needs no model and no setting. A search for one full title offers it beside the plain result, and the agent chooses.
 
 | Sanitizer | `permits` | Effect |
 |---|---|---|
-| `google-workspace.strip-instructions` | `trust`: `suspicious` → `trusted` | Removes every instruction from the result and keeps the data. The read does not lower the session's trust, so it adds no trust gap to a later call that requires `trusted` data. The audience does not change. It does not apply to a download through Google's server, which is not text. |
 | `google-workspace.one-file` | `audience`: `self` → `public` | Reduces a search for one full title, `title = 'Full title'`, to the ID of the file with exactly that title. Upper and lower case count. Google also finds files whose titles only start with these words, and the script leaves them out. Other searches cannot use it, also one for a part of a title, because their answers tell what private files say. The search then does not limit who can read what the agent writes later. It looks at one page of results and only at files that the person has opened. The search cannot set `orderBy`, `pageToken`, or a `pageSize` below 100. The result has no ID if none of these files has the title, or if more than one does. A file that the person never opened, or one on a later page, does not count, also if it has the same title. |
 
-A sanitizer settles one dimension of a narrowing. When a read narrows both trust and audience, the agent accepts the other dimension or applies the other sanitizer to the result. A sanitizer never clears a requirement, such as a review mark.
-
-The model is configured in the deployment, not in the battery. `google-workspace.strip-instructions` runs only when the root config binds it under `[externals.sanitizers]`: for example `builtin = "llm"` with an `[externals.llm]` profile, `builtin = "claude-code"` where the `claude` CLI is installed, or a `url`. The default config of the Claude Code plugin binds every battery sanitizer to `claude-code`, so in `clappa` sessions it is active once the battery is installed. A sanitizer that the root does not bind is not offered, and the results that only it covers are not confined. The battery then decides as it would without sanitizers.
-
-APPA does not verify what the model removed: binding a sanitizer registers it as trusted. A root rule for a tool takes precedence over the battery's rule, and a root rule without the battery's tag offers no sanitizer. To change a sanitizer's hint, declare a `[[policy.sanitizer]]` with the same name in the root config. The root declaration replaces the battery's whole, so copy its `on`, `tags`, and `permits`.
+A root rule for a tool takes precedence over the battery's rule, and a root rule without the battery's tag offers no sanitizer. To change the sanitizer's hint, declare a `[[policy.sanitizer]]` with the same name in the root config. The root declaration replaces the battery's whole, so copy its `on`, `tags`, and `permits`.
 
 ## Limits
 
@@ -321,8 +335,7 @@ APPA does not verify what the model removed: binding a sanitizer registers it as
 - For a file that anyone with the link can open, the ID is enough to open the
   file. After `google-workspace.one-file`, the agent can write that ID where
   other people read.
-- The battery does not cover Docs, Sheets, Slides, Gmail and Calendar servers.
-  Their tools stay blocked until a root rule names them.
+- The battery does not cover Gmail and Calendar servers.
 - A company with many users needs a larger `externals.timeout_ms` and
   `externals.max_body_bytes`, because `full-members` lists each account.
 
