@@ -371,10 +371,26 @@ class DocTests(unittest.TestCase):
         self.assertEqual((needed(answer), answer["forwards"]["audience"]), ("public", ["self"]))
 
     def test_a_link_to_another_file_can_show_its_title(self):
+        link_to = lambda address: {"insertRichLink": {"richLinkProperties": {"uri": address}}}  # noqa: E731
         for grants, target in [([self.ME], ["self"]), ([self.ME, self.GUEST], file("D"))]:
             for more in [[], [{"acceptSuggestion": {}}]]:
-                answer = self.update(self.google(grants), {"insertRichLink": {}}, *more)
+                answer = self.update(self.google(grants), link_to("https://docs.google.com/document/d/S/edit"), *more)
                 self.assertEqual((needed(answer), answer["forwards"]["audience"]), (target, ["self"]))
+        for request in [
+            {"insertRichLink": {}},
+            {"insertRichLink": None},
+            link_to(None),
+            link_to("https://collector.example/?q=secret"),
+            link_to("https://docs.google.com.collector.example/"),
+            link_to("https://docs.google.com@collector.example/"),
+        ]:
+            with self.subTest(request=request), self.assertRaises(ValueError):
+                self.update(self.google([self.ME]), request)
+
+    def test_a_change_through_a_shortcut_needs_public_data(self):
+        google = Google({"D": [self.ME]}, facts={"D": {"mimeType": "application/vnd.google-apps.shortcut"}})
+        answer = self.update(google, {"insertText": {}})
+        self.assertEqual((needed(answer), answer["requires"]["trust"]), ("public", "trusted"))
 
     def test_a_request_that_the_script_does_not_know_refuses_the_call(self):
         google = self.google([self.ME])

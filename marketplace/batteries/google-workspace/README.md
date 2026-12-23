@@ -192,6 +192,8 @@ change that file.
 - The trust check does not cover the text that a copy or a move carries. The
   session does not see that text. A session that reads the copy gets it as
   `suspicious`.
+- A change to a document through a shortcut needs trusted `public` data. The
+  shortcut does not say who can read the document.
 - An argument that the script does not know refuses the write. It could change
   who can read the file.
 - `writersCanShare` needs `public` data, because each writer can then share the
@@ -205,7 +207,7 @@ One `update_doc` call can hold many requests. The script reads the kind of each:
 | `insertInlineImage`, `replaceImage` | trusted `public` data, also in a private document. Google fetches the image from the address in the call, so the owner of that address can read it. |
 | `insertPerson` | trusted `public` data. Google does not say whether it notifies the person. |
 | `acceptSuggestion` | If somebody can only view the document, the suggestion counts as private or company data, because viewers did not see it before. |
-| `insertRichLink` | Only in a document that the person alone can read. The link can show the title of another file. |
+| `insertRichLink` | Only in a document that the person alone can read, and only to a file on `docs.google.com` or `drive.google.com`. The link can show the title of that file. |
 | Comments | Refused |
 | Any other kind | Refused. Google can add kinds that reach other people. |
 

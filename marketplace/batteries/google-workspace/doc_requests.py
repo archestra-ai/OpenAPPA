@@ -55,10 +55,18 @@ OUTSIDE = {"insertInlineImage", "replaceImage", "insertPerson"}
 SHOWS_SUGGESTION = {"acceptSuggestion"}
 # Google can show the title of the file that such a link opens.
 SHOWS_OTHER_FILE = {"insertRichLink"}
+# Google does not say whether it opens another address to show such a link.
+FILE_ADDRESSES = ("https://docs.google.com/", "https://drive.google.com/")
 KNOWN = INSIDE | OUTSIDE | SHOWS_SUGGESTION | SHOWS_OTHER_FILE
 # Known, and refused: a comment can send a notification, and its text can name
 # more people. The battery leaves comments out on the Drive server too.
 COMMENTS = {"insertComment", "addCommentReply", "updateCommentPost", "deleteComment", "deleteCommentReply"}
+
+
+def opens_a_file(link):
+    properties = link.get("richLinkProperties") if isinstance(link, dict) else None
+    address = properties.get("uri") if isinstance(properties, dict) else None
+    return isinstance(address, str) and address.startswith(FILE_ADDRESSES)
 
 
 def kinds(requests):
@@ -74,6 +82,8 @@ def kinds(requests):
         if not isinstance(request, dict) or len(request) != 1:
             raise ValueError("each request must name exactly one change")
         found.update(request)
+        if "insertRichLink" in request and not opens_a_file(request["insertRichLink"]):
+            raise ValueError("insertRichLink may only link to a file on docs.google.com or drive.google.com")
     if found & COMMENTS:
         raise ValueError("this battery does not let an agent write, answer or remove comments in a document")
     if found - KNOWN:

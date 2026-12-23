@@ -6,8 +6,8 @@
 
 `client.json` is the file of an OAuth client of the type "Desktop app" from a
 Google Cloud project. Your browser opens Google's sign-in page. Use the same
-Google account as your Drive tools. Access is read-only, and the login is saved
-in the system's password store.
+Google account as your Drive and Docs tools. Access is read-only, and the login
+is saved in the system's password store.
 """
 
 import base64

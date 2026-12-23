@@ -196,7 +196,9 @@ def write_reach(drive, tool, arguments, rules):
 
 def doc_reach(drive, file_id, changes):
     """`write_reach` for the changes that a call makes in a document."""
-    target = PUBLIC if changes & OUTSIDE else drive.named_readers(file_id) or drive.readers(file_id)
+    # A shortcut does not say who reads the document that it opens.
+    outside = changes & OUTSIDE or drive.is_shortcut(file_id)
+    target = PUBLIC if outside else drive.named_readers(file_id) or drive.readers(file_id)
     if changes & SHOWS_OTHER_FILE:
         # The call does not say who can open that file.
         return target, SELF
