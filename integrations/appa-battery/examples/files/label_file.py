@@ -7,11 +7,12 @@ file is public: when anyone can find it. A file that is open to whoever has its 
 
 from account import Account
 from consult import CannotAnswer, NotFound, serve
-from readers import link_of
+from readers import file_of, link_of
 
 
 def answer(request):
     call, admitted = request["artifact"]["args"], request["declaration"]["audiences"]
+    account = Account()
 
     def who_reads(argument):
         """The readers of the file that this argument names: "public", or a list."""
@@ -20,13 +21,22 @@ def answer(request):
         if readers not in admitted:
             raise CannotAnswer("the policy does not admit this file's readers")
         try:
-            return "public" if link_of(Account(), file_id) == "listed" else [readers]
+            return "public" if link_of(account, file_id) == "listed" else [readers]
         except NotFound:
             raise CannotAnswer("there is no such file", retry="revise", arguments=[argument]) from None
 
     label = {"delta": {}, "requires": {}, "emits": []}
     if call["name"] == "mcp/files/get_file":
-        label["delta"] = may_read(who_reads("id"))
+        # The result also names the folder of the file.
+        readers = who_reads("id")
+        label["delta"] = {"audience": ["self"]} if shows_a_link(account, call["arguments"]["id"]) else may_read(readers)
+    elif call["name"] == "mcp/files/create_file":
+        folder = who_reads("folder")
+        label["requires"] = {"audience": {"contains": folder}}
+        # A new file is open to the same people as its folder. When a link opens the folder, the id
+        # in the result is a link too, so only they may get it.
+        if folder != "public" and link_of(account, call["arguments"]["folder"]) == "open":
+            label["delta"] = may_read(folder)
     elif call["name"] == "mcp/files/update_file":
         label["requires"] = {"audience": {"contains": who_reads("id")}}
     elif call["name"] == "mcp/files/copy_text":
@@ -39,10 +49,21 @@ def answer(request):
     return label
 
 
+def shows_a_link(account, file_id):
+    """Whether the id of the file's folder can let more people in than the file has readers."""
+    folder = file_of(account, file_id).get("folder")
+    if folder is None:
+        return False
+    try:
+        return link_of(account, folder) == "open"
+    except CannotAnswer:
+        return True  # Files does not say who can open the folder.
+
+
 def may_read(readers):
     """As `delta` and `forwards` say it: what everyone may read has no entry."""
     return {} if readers == "public" else {"audience": readers}
 
 
 if __name__ == "__main__":
-    serve("annotation", ["files.file-label", "files.copy-label"], answer)
+    serve("annotation", ["files.file-label", "files.create-label", "files.copy-label"], answer)

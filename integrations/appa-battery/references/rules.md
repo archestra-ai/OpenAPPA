@@ -380,8 +380,10 @@ Six more things to look at:
 - **Other ids in one record.** A record can name its folder, or the record it was copied from. If that one is
   open by link and has fewer readers than this record, its id lets more people in. Let a script label the
   read: the result goes only to people who can read both, or to `self` when it cannot tell.
+  `label_file.py` in `examples/files` answers `self` for each such record.
 - **The id of a new record.** A write that makes a record in a place open by link returns an id that can be a
-  link too. Limit the result of that write to the readers of the place.
+  link too. Limit the result of that write to the readers of the place, as `create_file` in
+  `examples/files` does.
 - **A link of a folder** opens what is in the folder too. If the service says which folder a link comes from,
   use the id of that folder for the link reader of everything in it. Text can then go from one
   file of the folder into the next. If the service does not say, use the id of the record. That is only
