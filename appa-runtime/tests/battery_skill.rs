@@ -434,18 +434,31 @@ fn a_lookup_is_proved_as_one_person() {
     }
     assert_eq!(deployment.tickets.keys("/api/tickets/T-1"), ["ana"]);
     // The files for one person would pass with anybody's key, so they refuse the name.
-    let one_person = deployment
-        .command()
-        .env("APPA_BATTERY_TARGET", "single-user")
-        .env("APPA_PROVIDER_TICKETS_TOKEN", "guest")
-        .args(["replay", "--config"])
-        .arg(deployment.folder.path().join("appa.toml"))
-        .args(ana)
-        .arg(battery.join("validations/multi-user/lookup.appa"))
-        .output()
-        .expect("the replay runs");
-    assert_eq!(one_person.status.code(), Some(2), "{one_person:?}");
-    assert!(String::from_utf8_lossy(&one_person.stderr).contains("APPA_BATTERY_TARGET=multi-user"));
+    let refused = || {
+        let one_person = deployment
+            .command()
+            .env("APPA_BATTERY_TARGET", "single-user")
+            .env("APPA_PROVIDER_TICKETS_TOKEN", "guest")
+            .args(["replay", "--config"])
+            .arg(deployment.folder.path().join("appa.toml"))
+            .args(ana)
+            .arg(battery.join("validations/multi-user/lookup.appa"))
+            .output()
+            .expect("the replay runs");
+        assert_eq!(one_person.status.code(), Some(2), "{one_person:?}");
+        let said = String::from_utf8_lossy(&one_person.stderr);
+        assert!(said.contains("APPA_BATTERY_TARGET=multi-user"), "{said}");
+    };
+    refused();
+    // A script of the policy's own that acts for a person does not make the battery's do so.
+    let root = deployment.folder.path().join("appa.toml");
+    let text = fs::read_to_string(&root).expect("the policy reads");
+    fs::write(
+        &root,
+        format!("{text}\n[externals.context.whoami]\ncommand = [\"python3\", \"-V\"]\nprincipal = true\n"),
+    )
+    .expect("the policy is written");
+    refused();
 }
 
 /// The shared key can also be the only one: the policy then binds no person's key.

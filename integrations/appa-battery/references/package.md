@@ -266,6 +266,7 @@ as the scripts do, and answer `other_account` with `needs_configuration` when th
 that account. The key is then not saved.
 
 It prints nothing else, and ends with exit code 0. `examples/tickets/check.py` is a complete one.
+A battery that has only `principal = true` gets no `APPA_PRINCIPAL` in this check, so test the shared key alone.
 
 ## What the root policy adds
 

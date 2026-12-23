@@ -4811,7 +4811,7 @@ impl ValueKind {
 /// step. Without them a model retries what only a repair fixes, or gives up on what a retry
 /// would fix. An audience source's class and hint follow which members its lookups met,
 /// directory data the model has not seen, so its text depends on its name alone. Two classes
-/// are exceptions, since they follow whichever members a lookup met: the session names no
+/// are exceptions, since no member that a lookup met decides them: the session names no
 /// person, or that person has not supplied a credential, which only they can repair.
 pub(crate) fn unchecked_call(fact: &Unobtained, arguments: &[String]) -> String {
     let source = match fact {

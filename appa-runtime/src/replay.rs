@@ -1333,10 +1333,10 @@ pub fn main(
     }
     let config = match Config::load(config) {
         Ok(config) => match principal {
-            // The files for one person bind the same variable as an ordinary credential, so
-            // the replay would pass without asking whose it is.
+            // A battery's files for one person bind the same variable as an ordinary
+            // credential, so the replay would pass without asking whose it is.
             Some(_)
-                if !config.externals.acts_for_a_person()
+                if !(config.externals.acts_for_a_person() && config.included_batteries().is_empty())
                     && crate::config::battery_target()
                         .is_ok_and(|target| target == appa_package::BatteryTarget::SingleUser) =>
             {

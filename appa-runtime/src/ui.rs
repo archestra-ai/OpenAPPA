@@ -267,6 +267,16 @@ impl Local {
                     "available": env.as_ref().is_some_and(|v| !v.is_empty()) || (env.is_none() && saved.contains_key(var)),
                     "saved": saved.contains_key(var)})
             }).collect();
+            // What everyone shares and the battery cannot work without. A person's check runs
+            // here and not in the runtime, so it needs these values here.
+            let optional = battery.optional_credentials_for(self.target);
+            let missing_shared: Vec<_> = bound.iter().zip(&credentials)
+                .filter(|(var, status)| !optional.iter().any(|name| name == *var) && match (&self.principal, std::env::var_os(var)) {
+                    (None, _) => status["available"] != json!(true),
+                    (Some(_), Some(value)) => value.is_empty(),
+                    (Some(_), None) => !saved.contains_key(**var),
+                })
+                .map(|(var, _)| *var).collect();
             let credentials = match &self.principal {
                 Some(_) => battery.principal_credentials_for(self.target).into_iter().map(|variable| {
                     let saved = personal.contains_key(variable);
@@ -274,14 +284,6 @@ impl Local {
                 }).collect(),
                 None => credentials,
             };
-            // What everyone shares and the battery cannot work without. A person's check runs
-            // here and not in the runtime, so it needs these values here.
-            let missing_shared: Vec<_> = bound.iter()
-                .filter(|&&var| !battery.optional_credentials_for(self.target).iter().any(|name| name == var))
-                .filter(|&&var| match std::env::var_os(var) {
-                    Some(value) => value.is_empty(),
-                    None => !saved.contains_key(var),
-                }).collect();
             let dependencies: Vec<_> = battery.readiness.as_ref().into_iter().flat_map(|r| &r.required_executables)
                 .map(|exe| json!({"executable": exe, "installed": runtime_info.as_ref().and_then(|r| r["prerequisites"]["executables"][exe].as_bool()).unwrap_or_else(|| readiness::executable_available(exe))})).collect();
             let alternatives: Vec<_> = entry.cli_alternatives(self.target).into_iter()
