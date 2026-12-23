@@ -227,6 +227,16 @@ impl ExecutableRemedyPlan {
         hop_of(&self.steps, &self.required)
     }
 
+    /// Does this plan reach the same release as `other`, apart from who rules on it?
+    pub fn differs_only_in_rulings(&self, other: &ExecutableRemedyPlan) -> bool {
+        fn route(plan: &ExecutableRemedyPlan) -> impl Iterator<Item = &RemedyStep> {
+            plan.steps
+                .iter()
+                .filter(|step| !matches!(step, RemedyStep::Authorize(_)))
+        }
+        route(self).eq(route(other))
+    }
+
     /// Does executing this plan consult `authority`? The one home of the predicate: a
     /// denial consumes every offered plan naming the denying authority for this rendered call.
     pub fn names_authority(&self, authority: &AuthorityName) -> bool {

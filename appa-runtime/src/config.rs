@@ -401,6 +401,15 @@ pub struct Externals {
 }
 
 impl Externals {
+    /// The authorities a person answers: those bound to the `hitl` builtin.
+    pub(crate) fn people(&self) -> std::collections::BTreeSet<String> {
+        self.authorities
+            .iter()
+            .filter(|(_, bound)| matches!(bound, Implementation::Builtin(name) if name == crate::external::HITL))
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
     /// The limits of `builtin`'s table, where the deployment declares one.
     pub(crate) fn model_limits(&self, builtin: AnnotatorBuiltin) -> Option<ModelLimits> {
         match builtin {

@@ -115,7 +115,7 @@ Each call in a test file can be followed by one `expect` line:
 | `expect authority <name> declined` | The call is blocked with an offer to ask that authority. Replay takes the offer, and the authority declines. |
 | `expect sanitizer [name]` | The call is blocked with an offer to apply a sanitizer. Replay takes the offer. |
 
-With a name, the offer must involve that authority or sanitizer. Without a name, any authority or sanitizer passes. After a taken offer, the trajectory continues from the remedied call. After a declined approval, the call did not run, so its `delta` does not change the trajectory.
+With a name, the offer must involve that authority or sanitizer. Without a name, any authority or sanitizer passes. A person is [asked last](/contracts#authorities): if a script can approve the same call, an `expect authority` step that names the person passes only after the script declined that call. After a taken offer, the trajectory continues from the remedied call. After a declined approval, the call did not run, so its `delta` does not change the trajectory.
 
 ## Stand-in and live remedies
 

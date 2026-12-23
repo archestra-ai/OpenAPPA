@@ -373,9 +373,17 @@ impl Session {
                     display: Vec::new(),
                 },
             }),
-            Next::PresentToModel(Presentation::NoAnswer { feedback, retry }) => {
-                Ok(RemedyDecision::NoAnswer { feedback, retry })
-            }
+            Next::PresentToModel(Presentation::NoAnswer {
+                feedback,
+                retry,
+                offers,
+                review,
+            }) => Ok(RemedyDecision::NoAnswer {
+                feedback,
+                retry,
+                offers,
+                review: reviews(&review, &self.deployment().externals),
+            }),
             Next::PresentToModel(Presentation::Blocked {
                 feedback,
                 outcomes,

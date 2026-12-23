@@ -134,13 +134,12 @@ attention = ["payments.refund"]
 command = ["python3", "refund_limit.py"]
 ```
 
-- When a script and a person can approve the same call, the agent sees both names and picks one.
-  OpenAPPA puts the authority that permits fewer marks first. Let the script permit only its own mark.
-  Then it comes before a person who permits `"*"` or more marks than the script. If both permit the
-  same marks, the order of the policy decides. Use a name that says what the script decides, such as
-  `payments.refund-limit`.
-- When the script says no, the call stays blocked. If the root policy lets a person approve the same
-  mark, the agent can still ask that person.
+- When a script and a person can approve the same call, the script always decides first. The person is
+  asked only when the script says no or gives no answer. Use a name that says what the script decides,
+  such as `payments.refund-limit`.
+- When a person says no, that is final. No script can approve the same call again in that session.
+- When a call has several marks and the script permits only some of them, the person is asked only for
+  the rest.
 - `permits` can also name `trust_below = "trusted"`, `audience_missing = ["internal"]`,
   `effects_containing`, or `prior_effects_containing`. Then the script can approve a call that breaks
   a data rule. Do this only when the user asks for it and understands it. Add

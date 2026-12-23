@@ -366,6 +366,8 @@ pub(crate) enum RemedyDecision {
     NoAnswer {
         feedback: String,
         retry: Option<appa_runtime_api::RetryHint>,
+        offers: Vec<OfferedRemedy>,
+        review: Vec<Review>,
     },
 }
 
@@ -545,10 +547,13 @@ pub enum RemedyOutcome {
         presentation: RemedyPresentation,
     },
     /// The offer stands. `retry` is set when a fact the remedy needs was not obtained: what
-    /// executing it again can do.
+    /// executing it again can do. `offers` can be taken instead, and `feedback` lists them: a
+    /// person's approval that waited for the authority that gave no answer.
     NoAnswer {
         feedback: String,
         retry: Option<appa_runtime_api::RetryHint>,
+        offers: Vec<OfferedRemedy>,
+        review: Vec<Review>,
     },
     Refused {
         reason: RemedyRefusal,
@@ -563,6 +568,8 @@ impl From<EventError> for RemedyOutcome {
                 return RemedyOutcome::NoAnswer {
                     feedback: crate::engine::MissingIn::Remedy.model_text().to_string(),
                     retry: Some(appa_runtime_api::RetryHint::Later),
+                    offers: Vec::new(),
+                    review: Vec::new(),
                 };
             }
             EventError::AnnotationRefused {
@@ -1186,6 +1193,7 @@ impl Deployment {
             .map(|sanitizer| sanitizer.name.as_str().to_string())
             .collect();
         let mut in_use = config.externals.clone();
+        let people = Arc::new(in_use.people());
         in_use
             .sanitizers
             .retain(|name, _| declared.contains(name) || name == appa_engine::names::SanitizerName::ATTEST_SCHEMA);
@@ -1219,7 +1227,7 @@ impl Deployment {
         externals.credential_store = config.credential_store.clone();
         Ok(Deployment {
             config,
-            resident: RuntimeEngine::from_policy(&policy, naming),
+            resident: RuntimeEngine::from_policy(&policy, naming, people),
             externals: Arc::new(externals),
         })
     }
@@ -2267,7 +2275,8 @@ impl Inner {
             return Ok(Arc::clone(engine));
         }
         let naming = self.shared.naming;
-        let engine = Arc::new(RuntimeEngine::from_policy(&compile()?, naming).at(self.line(), key.revision));
+        let people = Arc::new(self.deployment().config.externals.people());
+        let engine = Arc::new(RuntimeEngine::from_policy(&compile()?, naming, people).at(self.line(), key.revision));
         Ok(Arc::clone(cache().entry(key).or_insert(engine)))
     }
 
@@ -4296,7 +4305,17 @@ impl Runtime {
             },
             Ok(RemedyDecision::Returned { value }) => RemedyOutcome::Returned { value },
             Ok(RemedyDecision::Declined { presentation }) => RemedyOutcome::Declined { presentation },
-            Ok(RemedyDecision::NoAnswer { feedback, retry }) => RemedyOutcome::NoAnswer { feedback, retry },
+            Ok(RemedyDecision::NoAnswer {
+                feedback,
+                retry,
+                offers,
+                review,
+            }) => RemedyOutcome::NoAnswer {
+                feedback,
+                retry,
+                offers,
+                review,
+            },
             Err(error) => error.into(),
         }
     }

@@ -32,6 +32,9 @@ expect deny
 | `expect authority payments.refund-limit declined` | be declined by that authority; the call does not run |
 | `expect sanitizer crm.remove-customers` | be cleaned first, and then continue |
 
+If a script and a person can approve the same call, first write the call with `declined` for the
+script. Then write the same call again with the person's name.
+
 Your scripts that approve or clean run for real. A stand-in approves in place of a person or a model,
 and it never declines. If a script gives no answer, the line fails with "cannot run".
 

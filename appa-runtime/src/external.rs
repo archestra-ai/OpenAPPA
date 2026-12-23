@@ -32,7 +32,7 @@ use appa_engine::label::ReaderId;
 use appa_policy::AnnotatorBuiltin;
 use appa_runtime_api::Ruling;
 
-const HITL: &str = "hitl";
+pub(crate) const HITL: &str = "hitl";
 
 /// A typed refusal returned by an Annotator in place of an `answer`.
 #[derive(Debug, Clone, PartialEq, Eq)]

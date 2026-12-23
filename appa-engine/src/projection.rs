@@ -2181,6 +2181,34 @@ impl<'a> Views<'a> {
     pub(crate) fn denied_authorities(&self, digest: &CanonicalDigest) -> Option<&BTreeSet<AuthorityName>> {
         self.projection.denials.get(self.trajectory)?.get(digest)
     }
+
+    /// The authorities that denied exactly this call on this trajectory, a fork's inherited
+    /// denials included.
+    pub fn denials_of(&self, call: &ResolvedCall) -> impl Iterator<Item = &AuthorityName> {
+        self.denied_authorities(&call.digest()).into_iter().flatten()
+    }
+
+    /// The plan an opened offer binds, whatever the offer's freshness.
+    pub fn plan_of(&self, offer: &crate::value::OfferId) -> Option<&crate::plan::ExecutableRemedyPlan> {
+        self.offer(offer).map(|recorded| &recorded.plan)
+    }
+
+    /// The other offers still standing on the block `offer` belongs to, in plan order.
+    pub fn standing_siblings(
+        &self,
+        offer: &crate::value::OfferId,
+    ) -> Vec<(crate::value::OfferId, crate::plan::ExecutableRemedyPlan)> {
+        let Some(recorded) = self.offer(offer) else {
+            return Vec::new();
+        };
+        self.pending_block(&recorded.subject)
+            .map(|(_, offers)| offers)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(sibling, _)| sibling != offer)
+            .filter_map(|(sibling, _)| Some((sibling, self.offer(&sibling)?.plan.clone())))
+            .collect()
+    }
 }
 
 #[cfg(test)]

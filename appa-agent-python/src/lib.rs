@@ -525,7 +525,7 @@ impl SessionInner {
                 retry: presentation.outcomes.as_ref().and_then(Outcomes::retry),
                 reply: presentation.feedback,
             },
-            RemedyOutcome::NoAnswer { feedback, retry } => ControlReply { reply: feedback, retry },
+            RemedyOutcome::NoAnswer { feedback, retry, .. } => ControlReply { reply: feedback, retry },
             RemedyOutcome::Refused { reason } => ControlReply {
                 reply: reason.detail().to_string(),
                 retry: reason.retry(),

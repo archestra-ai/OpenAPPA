@@ -514,6 +514,9 @@ pub enum Presentation {
         feedback: String,
         /// Set when a fact the remedy needs was not obtained: what executing it again can do.
         retry: Option<RetryHint>,
+        /// The offers that can be taken instead, which `feedback` lists.
+        offers: Vec<OfferedRemedy>,
+        review: Vec<PendingReview>,
     },
     NoValue,
     /// A child's return frozen for its parent's decision: nothing crossed.
@@ -1029,6 +1032,9 @@ pub struct RuntimeEngine {
     /// model to run one names it the way that model's harness dispatches it. A property of
     /// the deployment, not of the policy: an engine of any revision carries the same one.
     naming: ToolNaming,
+    /// The authorities a person answers, by name: the ones bound to the `hitl` builtin. A
+    /// person is asked last, and what a person denied stays denied ([`Self::offered`]).
+    people: std::sync::Arc<BTreeSet<String>>,
 }
 
 /// The last view this engine built for each of a bounded number of families, so the next read
@@ -1192,7 +1198,11 @@ impl RuntimeEngine {
     /// mapping — come from the same compiled policy, so an engine can never carry
     /// another policy's mapping. The naming is the deployment's, and every engine of one
     /// deployment carries the same one.
-    pub(crate) fn from_policy(policy: &appa_policy::Config, naming: ToolNaming) -> RuntimeEngine {
+    pub(crate) fn from_policy(
+        policy: &appa_policy::Config,
+        naming: ToolNaming,
+        people: std::sync::Arc<BTreeSet<String>>,
+    ) -> RuntimeEngine {
         RuntimeEngine {
             engine: policy.engine().clone(),
             annotators: policy
@@ -1201,6 +1211,7 @@ impl RuntimeEngine {
                 .collect(),
             deployment_hint: policy.deployment_hint().cloned(),
             naming,
+            people,
         }
     }
 
@@ -1215,6 +1226,7 @@ impl RuntimeEngine {
             annotators: self.annotators.clone(),
             deployment_hint: self.deployment_hint.clone(),
             naming: self.naming,
+            people: std::sync::Arc::clone(&self.people),
         }
     }
 
@@ -2414,6 +2426,7 @@ impl RuntimeEngine {
         bounds: &ReturnBounds,
         presentation: &EmbeddedPresentationOptions,
     ) -> Feedback {
+        let block = &self.offered(block, self.denied_by_a_person(views, &block.call));
         // Export gap classes, never recipient sets, review text, or call values.
         let gaps: BTreeSet<&str> = block
             .block
@@ -2474,6 +2487,79 @@ impl RuntimeEngine {
             display: Some(rendered.display),
             review,
         }
+    }
+
+    /// Whether a person denied exactly this call on this trajectory.
+    fn denied_by_a_person(&self, views: &Views, call: &ResolvedCall) -> bool {
+        views
+            .denials_of(call)
+            .any(|authority| self.people.contains(authority.as_str()))
+    }
+
+    /// The gaps a person rules on under this plan.
+    fn asked_of_people<'a>(&self, plan: &'a ExecutableRemedyPlan) -> Vec<&'a appa_engine::check::Gap> {
+        plan.required
+            .iter()
+            .filter(|ruling| self.people.contains(ruling.authority.as_str()))
+            .flat_map(|ruling| &ruling.covers)
+            .collect()
+    }
+
+    /// Whether `plan` asks a person for what `other` settles without one: the two reach the same
+    /// release, and `other` leaves less of it to a person.
+    fn waits_for(&self, plan: &ExecutableRemedyPlan, other: &ExecutableRemedyPlan) -> bool {
+        let (asked, less) = (self.asked_of_people(plan), self.asked_of_people(other));
+        less.len() < asked.len() && less.iter().all(|gap| asked.contains(gap)) && plan.differs_only_in_rulings(other)
+    }
+
+    /// The block as the agent may act on it. Two rules about people decide which of its plans are
+    /// offered, so neither depends on which plan an agent picks:
+    ///
+    /// - A person is asked last. A plan that asks one waits while another plan can settle the
+    ///   same gaps without one. The other authority's denial ends its own plan, and the block
+    ///   that follows offers the person's; so does its missing answer ([`Self::asked_instead`]).
+    /// - A person's denial is final (`denied`). No plan asks any authority about that call again on this
+    ///   trajectory. A plan that asks none, such as a sanitizer's, is still offered.
+    fn offered(&self, block: &CoreBlocked, denied: bool) -> CoreBlocked {
+        let executable = || block.block.plans.iter().filter_map(RemedyPlan::executable);
+        let mut offered = block.clone();
+        offered.block.plans.retain(|plan| match plan {
+            RemedyPlan::Executable(plan) => {
+                plan.required.is_empty() || !(denied || executable().any(|other| self.waits_for(plan, other)))
+            }
+            RemedyPlan::Redispatch(_) => true,
+        });
+        offered.offers.retain(|(_, id)| {
+            offered
+                .block
+                .plans
+                .iter()
+                .filter_map(RemedyPlan::executable)
+                .any(|plan| plan.id == *id)
+        });
+        offered
+    }
+
+    /// The offers to take instead of `offer`, now that its `silent` authority gave no answer: a
+    /// script that is down must not keep the call from a person. Of the plans that waited for
+    /// this one and do without that authority, those that ask a person for the least.
+    fn asked_instead(
+        &self,
+        views: &Views,
+        offer: &EngineOfferId,
+        silent: &str,
+    ) -> Vec<(OfferId, ExecutableRemedyPlan)> {
+        let Some(taken) = views.plan_of(offer) else {
+            return Vec::new();
+        };
+        let silent = AuthorityName::new(silent);
+        let mut waiting = views.standing_siblings(offer);
+        waiting.retain(|(_, plan)| !plan.names_authority(&silent) && self.waits_for(plan, taken));
+        waiting
+            .iter()
+            .filter(|(_, plan)| !waiting.iter().any(|(_, other)| self.waits_for(plan, other)))
+            .map(|(id, plan)| (offer_id(id), plan.clone()))
+            .collect()
     }
 
     fn offered_remedies(&self, block: &CoreBlocked, offers: Vec<OfferId>) -> Vec<OfferedRemedy> {
@@ -2742,13 +2828,19 @@ impl RuntimeEngine {
                 }),
                 Err(next) => return Ok(*next),
             },
+            OfferConsult::Authorities { call, .. } if self.denied_by_a_person(&views, &call) => {
+                return Ok(declined(DENIED_BY_A_PERSON.to_string()));
+            }
             OfferConsult::Authorities { call, required } => {
                 match self.offer_authorities(&views, &engine_offer, &call, &required, evidence) {
                     AuthorityOutcome::Outcome(outcome) => outcome,
                     AuthorityOutcome::Consult(requests) => {
                         return Ok(EngineDecision::deliver(Next::ResolveExternal(requests)));
                     }
-                    AuthorityOutcome::NoAnswer(feedback) => return Ok(no_answer(feedback, None)),
+                    AuthorityOutcome::NoAnswer { authority, feedback } => {
+                        let instead = self.asked_instead(&views, &engine_offer, &authority);
+                        return Ok(self.unanswered(&views, &call, feedback, instead, presentation));
+                    }
                 }
             }
         };
@@ -2889,22 +2981,67 @@ impl RuntimeEngine {
                 }
             }
         }
-        match abstained {
-            Some((name, Abstention::Unanswered)) => AuthorityOutcome::NoAnswer(format!(
-                "[appa] authority {name} gave no answer; the offer stands and may be executed again"
-            )),
-            Some((name, Abstention::Unreachable)) => AuthorityOutcome::NoAnswer(format!(
-                "[appa] authority {name} cannot be reached from this session, so executing the offer \
-                 again obtains no ruling. Tell the user that the call waits on {name}."
-            )),
-            Some((name, Abstention::Unregistered)) => AuthorityOutcome::NoAnswer(format!(
-                "[appa] this deployment binds no implementation to authority {name}, so executing the \
-                 offer again obtains no ruling. Tell the user that the deployment's configuration must \
-                 bind {name} under [externals.authorities]."
-            )),
-            None if !requests.is_empty() => AuthorityOutcome::Consult(requests),
-            None => AuthorityOutcome::Outcome(OfferOutcome::Approved(approvals)),
+        if let Some((authority, abstention)) = abstained {
+            let feedback = match abstention {
+                Abstention::Unanswered => {
+                    format!("[appa] authority {authority} gave no answer; the offer stands and may be executed again")
+                }
+                Abstention::Unreachable => format!(
+                    "[appa] authority {authority} cannot be reached from this session, so executing the offer \
+                     again obtains no ruling. Tell the user that the call waits on {authority}."
+                ),
+                Abstention::Unregistered => format!(
+                    "[appa] this deployment binds no implementation to authority {authority}, so executing the \
+                     offer again obtains no ruling. Tell the user that the deployment's configuration must \
+                     bind {authority} under [externals.authorities]."
+                ),
+            };
+            return AuthorityOutcome::NoAnswer { authority, feedback };
         }
+        match requests.is_empty() {
+            false => AuthorityOutcome::Consult(requests),
+            true => AuthorityOutcome::Outcome(OfferOutcome::Approved(approvals)),
+        }
+    }
+
+    /// An authority's missing answer. Its offer stands, and `instead` are the ones to take in its
+    /// place.
+    fn unanswered(
+        &self,
+        views: &Views,
+        call: &ResolvedCall,
+        mut feedback: String,
+        instead: Vec<(OfferId, ExecutableRemedyPlan)>,
+        presentation: &EmbeddedPresentationOptions,
+    ) -> EngineDecision {
+        let session = views.current_label();
+        let control = control_spelling(self.naming, presentation);
+        if !instead.is_empty() {
+            feedback.push_str("\n\nContinue:");
+        }
+        for (id, plan) in &instead {
+            feedback.push_str(&format!(
+                "\n  - Submit for approval:\n    {control}(offer_id: \"{}\")\n    This one asks {}.",
+                id.0,
+                approvers(plan).join(" and "),
+            ));
+        }
+        EngineDecision::deliver(Next::PresentToModel(Presentation::NoAnswer {
+            feedback,
+            retry: None,
+            review: instead
+                .iter()
+                .flat_map(|(id, plan)| self.reviews_of(id, call, &plan.required, Some(&session)))
+                .collect(),
+            offers: instead
+                .into_iter()
+                .map(|(id, _)| OfferedRemedy {
+                    id: id.0,
+                    returns: None,
+                    input_sanitizer: None,
+                })
+                .collect(),
+        }))
     }
 
     /// The call's block after an offer ended without approval. A denial leads with the
@@ -2918,6 +3055,9 @@ impl RuntimeEngine {
         presentation: &EmbeddedPresentationOptions,
         denied_by: Option<&AuthorityName>,
     ) -> Presentation {
+        // `views` precede the denial this block follows.
+        let denied = denied_by.is_some_and(|authority| self.people.contains(authority.as_str()));
+        let block = &self.offered(block, denied);
         let Feedback {
             text,
             outcomes,
@@ -4442,7 +4582,7 @@ fn unconfigured_audience(level: ChainAudience) -> String {
 enum AuthorityOutcome {
     Outcome(OfferOutcome),
     Consult(Vec<ExternalRequest>),
-    NoAnswer(String),
+    NoAnswer { authority: String, feedback: String },
 }
 
 enum SanitizerAnswer {
@@ -4776,7 +4916,12 @@ fn declined(feedback: String) -> EngineDecision {
 }
 
 fn no_answer(feedback: String, retry: Option<RetryHint>) -> EngineDecision {
-    EngineDecision::deliver(Next::PresentToModel(Presentation::NoAnswer { feedback, retry }))
+    EngineDecision::deliver(Next::PresentToModel(Presentation::NoAnswer {
+        feedback,
+        retry,
+        offers: Vec::new(),
+        review: Vec::new(),
+    }))
 }
 
 fn engine_nonce(entropy: &OfferNonce) -> EngineOfferNonce {
@@ -5990,6 +6135,10 @@ fn display_plans(
         .collect()
 }
 
+/// The answer to an offer that would ask another authority about a call a person denied.
+const DENIED_BY_A_PERSON: &str = "[appa] A person denied this call. The denial is final for this session, so no other \
+     authority is asked and the call does not run. Tell the user that it was denied.";
+
 /// The body of a block no action of the agent's can lift.
 pub(crate) const NO_REMEDY_FEEDBACK: &str = "Policy does not allow this call in this session, and there is no way to unblock \
      it here. Do not retry it or try to work around it. Tell the user this action was blocked by policy, and continue \
@@ -6565,7 +6714,7 @@ mod tests {
             "#,
         )
         .expect("the policy compiles");
-        let engine = RuntimeEngine::from_policy(&policy, ToolNaming::AsAuthored);
+        let engine = RuntimeEngine::from_policy(&policy, ToolNaming::AsAuthored, Default::default());
         let call = engine
             .engine
             .resolve_call(ToolName::new("fetch"), b"{}")
@@ -6758,7 +6907,7 @@ mod tests {
             "#,
         )
         .expect("the sanitizer policy compiles");
-        let engine = RuntimeEngine::from_policy(&policy, ToolNaming::AsAuthored);
+        let engine = RuntimeEngine::from_policy(&policy, ToolNaming::AsAuthored, Default::default());
         let scrub = appa_engine::names::SanitizerName::new("scrub");
         let request = |subject: SanitizerSubject<'_>| match engine
             .sanitizer_request(&scrub, RawResultDigest::of(b"raw"), ValueBody::new("raw"), subject)
@@ -6810,7 +6959,7 @@ mod tests {
         "#,
         )
         .expect("the read policy compiles");
-        let engine = RuntimeEngine::from_policy(&policy, ToolNaming::AsAuthored)
+        let engine = RuntimeEngine::from_policy(&policy, ToolNaming::AsAuthored, Default::default())
             .at(&appa_engine::profile::DeploymentName::new("default"), 1);
         let trajectory = TrajectoryId::new("file-delivery-retry");
         let mut facts = engine.root_opening(&trajectory, b"policy", None, Default::default());
@@ -6919,7 +7068,7 @@ mod tests {
     }
 
     fn annotator_engine(policy: &appa_policy::Config) -> RuntimeEngine {
-        RuntimeEngine::from_policy(policy, ToolNaming::AsAuthored)
+        RuntimeEngine::from_policy(policy, ToolNaming::AsAuthored, Default::default())
             .at(&appa_engine::profile::DeploymentName::new("default"), 1)
     }
 
@@ -8515,7 +8664,7 @@ mod tests {
     #[test]
     fn withholding_replaces_failure_output_too() {
         let policy = appa_policy::Config::from_toml_str("version = 2").expect("policy compiles");
-        let engine = RuntimeEngine::from_policy(&policy, ToolNaming::AsAuthored);
+        let engine = RuntimeEngine::from_policy(&policy, ToolNaming::AsAuthored, Default::default());
         assert_eq!(
             engine
                 .outcome_presentation(
@@ -8535,7 +8684,7 @@ mod tests {
     #[test]
     fn outcome_presentation_keep_output_works_on_detached_body() {
         let policy = appa_policy::Config::from_toml_str("version = 2").expect("policy compiles");
-        let engine = RuntimeEngine::from_policy(&policy, ToolNaming::AsAuthored);
+        let engine = RuntimeEngine::from_policy(&policy, ToolNaming::AsAuthored, Default::default());
         let raw = "large tool output payload".to_string();
         let mut detached = ValueBody::new(raw.clone());
         let at = appa_engine::value::BodyAt { seq: 3, fact: 1 };
