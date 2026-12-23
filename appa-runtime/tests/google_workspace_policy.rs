@@ -12,7 +12,10 @@ use serde_json::json;
 use crate::common::{actor, last_offer, propose, ran, raw, repo_root, root, serve, unsanitized_offer_of};
 
 const CHECK: &str = "google-workspace.drive-account";
+const SEARCH: &str = "google-workspace.drive-search";
+const FILE: &str = "google-workspace.file-readers";
 const READERS: &str = "google-workspace.drive-readers";
+const CHECKS: [&str; 4] = [CHECK, SEARCH, FILE, READERS];
 const ALICE: &str = "alice@corp.example";
 const COMPANY: &str = "@google-workspace:full-members";
 const STRIP: &str = "google-workspace.strip-instructions";
@@ -56,6 +59,13 @@ fn installed(dir: &tempfile::TempDir) -> std::path::PathBuf {
     path
 }
 
+/// The bindings of a host that answers every check at one URL.
+fn checked_by(url: &str) -> String {
+    CHECKS
+        .map(|check| format!("[externals.annotators.\"{check}\"]\nurl = \"{url}\"\n"))
+        .concat()
+}
+
 async fn sign_in(runtime: &Arc<Runtime>) {
     let start = HookEvent::SessionStart {
         root: root(),
@@ -79,7 +89,7 @@ fn the_host_must_bind_the_account_check_only_on_the_shared_target() {
     };
     open(BatteryTarget::SingleUser).unwrap();
     assert!(
-        matches!(open(BatteryTarget::MultiUser), Err(OpenError::UnboundExternal { name, .. }) if name == CHECK || name == READERS)
+        matches!(open(BatteryTarget::MultiUser), Err(OpenError::UnboundExternal { name, .. }) if CHECKS.contains(&name.as_str()))
     );
 }
 
@@ -93,12 +103,19 @@ async fn drive_reads_stay_private_and_writes_reach_only_readers_the_session_allo
                 let args = &request["artifact"]["args"];
                 assert!(args["name"].as_str().unwrap().starts_with("mcp/drive_prod/"), "{args}");
                 assert!(args["arguments"].is_object());
-                if request["name"] == CHECK {
+                let tool = args["name"].as_str().unwrap().rsplit('/').next().unwrap();
+                if !["create_file", "copy_file", "update_file", "upload_file_revision"].contains(&tool) {
+                    let delta = if request["name"] == SEARCH {
+                        json!({"trust": "suspicious", "audience": ["self"]})
+                    } else {
+                        json!({"audience": ["self"]})
+                    };
                     return Json(json!({ "version": 1, "answer": {
-                        "delta": {"audience": ["self"]}, "requires": {"history": [], "attention": []}, "emits": []
+                        "delta": delta, "requires": {"history": [], "attention": []}, "emits": []
                     }}));
                 }
-                assert_eq!(request["name"], READERS);
+                let one_file = tool.starts_with("up");
+                assert_eq!(request["name"], if one_file { FILE } else { READERS });
                 // The host's rule: only a target the member alone reads takes untrusted data.
                 let target = args["arguments"]["parentId"]
                     .as_str()
@@ -125,12 +142,16 @@ async fn drive_reads_stay_private_and_writes_reach_only_readers_the_session_allo
     let path = installed(&dir);
     std::fs::write(
         &path,
-        format!("{ROOT}\n[aliases.mcp]\ngoogle-workspace = [\"drive_prod\"]\n[externals.annotators.\"{CHECK}\"]\nurl = \"{url}\"\n[externals.annotators.\"{READERS}\"]\nurl = \"{url}\"\n"),
+        format!(
+            "{ROOT}\n[aliases.mcp]\ngoogle-workspace = [\"drive_prod\"]\n{}",
+            checked_by(&url)
+        ),
     )
     .unwrap();
     let mut config = Config::load_for_target(&path, &[], BatteryTarget::MultiUser).unwrap();
-    assert!(config.enable_consult_principal(ExternalRole::Annotator, CHECK, &url));
-    assert!(config.enable_consult_principal(ExternalRole::Annotator, READERS, &url));
+    for check in CHECKS {
+        assert!(config.enable_consult_principal(ExternalRole::Annotator, check, &url));
+    }
     let store = Arc::new(LogStore::open(Backend::Memory).unwrap());
     let runtime =
         Arc::new(Runtime::open_with_store_as(config, store, None, appa_adapter_claude_code::adapter()).unwrap());
@@ -271,7 +292,7 @@ async fn a_read_enters_at_the_readers_of_its_file_and_follows_its_label() {
         post(|Json(request): Json<serde_json::Value>| async move {
             let arguments = &request["artifact"]["args"]["arguments"];
             let file = arguments["parentId"].as_str().or(arguments["fileId"].as_str()).unwrap();
-            let answer = if request["name"] == CHECK {
+            let answer = if request["name"] == FILE {
                 assert_eq!(request["declaration"]["hint"], RULES);
                 let audience = match file {
                     "handbook" => json!([COMPANY]),
@@ -310,23 +331,22 @@ async fn a_read_enters_at_the_readers_of_its_file_and_follows_its_label() {
 [aliases.mcp]
 google-workspace = ["drive_prod"]
 [[policy.annotator]]
-name = "{CHECK}"
-ranks = []
-audiences = ["self", "{COMPANY}"]
+name = "{FILE}"
+ranks = ["trusted"]
+audiences = ["self", "{COMPANY}", "@google-workspace:file/$fileId"]
 marks = ["blocked", "google-workspace-review"]
+effects = ["google-workspace.changed"]
 hint = "{RULES}"
 [[policy.authority]]
 name = "reviewer"
 permits = {{ attention = ["google-workspace-review"] }}
 [externals.authorities.reviewer]
 builtin = "approve"
-[externals.annotators."{CHECK}"]
-url = "{checks}"
-[externals.annotators."{READERS}"]
-url = "{checks}"
+{}
 [externals.sanitizers."{STRIP}"]
 url = "{strips}"
-"#
+"#,
+            checked_by(&checks)
         ),
     )
     .unwrap();
@@ -425,5 +445,185 @@ url = "{strips}"
                 ran(&runtime, write(folder)).await;
             }
         }
+    }
+}
+
+/// A name lookup leaves the session as it is, and the content of a file enters at the
+/// people who can open that file. It can go back to them, never to anyone else.
+#[tokio::test]
+async fn the_content_of_a_file_can_go_back_to_its_readers_only() {
+    let host = serve(Router::new().route(
+        "/",
+        post(|headers: HeaderMap, Json(request): Json<serde_json::Value>| async move {
+            assert_eq!(headers["x-appa-principal"], ALICE);
+            let answer = if request["kind"] == "audience" {
+                assert_eq!(
+                    request["declaration"]["templates"],
+                    json!(["full-members", "group/<group-address>", "file/<file-id>"])
+                );
+                let guest = "guest@outside.example";
+                let members = match request["artifact"]["selector"].as_str().unwrap() {
+                    "full-members" => vec![ALICE, "bob@corp.example", "carol@corp.example"],
+                    "file/partner" => vec![ALICE, guest],
+                    "file/partners" => vec![ALICE, guest, "other@outside.example"],
+                    "file/supplier" => vec![ALICE, "supplier@outside.example"],
+                    "file/colleague" => vec![ALICE, "bob@corp.example"],
+                    "file/linked" => vec![
+                        ALICE,
+                        "bob@corp.example",
+                        "carol@corp.example",
+                        "google-workspace:link-linked",
+                    ],
+                    other => panic!("{other} is not a list this test needs"),
+                };
+                json!({"members": members})
+            } else {
+                let args = &request["artifact"]["args"];
+                let tool = args["name"].as_str().unwrap().rsplit('/').next().unwrap();
+                let file = args["arguments"]["fileId"].as_str().unwrap_or_default();
+                let audience = match file {
+                    "plan" => json!(["self"]),
+                    "handbook" => json!([COMPANY]),
+                    _ => json!([format!("@google-workspace:file/{file}")]),
+                };
+                let open = json!({"history": [], "attention": []});
+                match tool {
+                    "search_files" if args["arguments"]["query"] == "title = 'Partner update'" => {
+                        json!({"delta": {}, "requires": open, "emits": []})
+                    }
+                    "search_files" => {
+                        json!({"delta": {"trust": "suspicious", "audience": ["self"]}, "requires": open, "emits": []})
+                    }
+                    "read_file_content" => json!({"delta": {"audience": audience}, "requires": open, "emits": []}),
+                    _ => json!({
+                        "delta": {},
+                        "requires": {"trust": "trusted", "audience": {"contains": audience}, "history": [], "attention": []},
+                        "emits": ["google-workspace.changed"]
+                    }),
+                }
+            };
+            Json(json!({"version": 1, "answer": answer}))
+        }),
+    ))
+    .await;
+    let strips = serve(Router::new().route(
+        "/",
+        post(|| async { Json(json!({"version": 1, "answer": {"body": "the facts"}})) }),
+    ))
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = installed(&dir);
+    std::fs::write(
+        &path,
+        format!(
+            "{ROOT}\n[aliases.mcp]\ngoogle-workspace = [\"drive_prod\"]\n{}[externals.sanitizers.\"{STRIP}\"]\nurl = \"{strips}\"\n",
+            checked_by(&host)
+        ),
+    )
+    .unwrap();
+    // The host lists a file's readers itself, in place of the battery's Directory script.
+    let policy = dir.path().join("google-workspace/multi-user.toml");
+    let text = std::fs::read_to_string(&policy).unwrap();
+    let hosted = text.replace(
+        "command = [\"python3\", \"audience-source-multi-user.py\"]",
+        &format!("url = \"{host}\""),
+    );
+    assert_ne!(hosted, text);
+    std::fs::write(&policy, hosted).unwrap();
+
+    let call = |name: &str, args| ProposedCall {
+        tool: format!("mcp/drive_prod/{name}"),
+        arguments: raw(args),
+        cwd: None,
+    };
+    let search = |query: &str| call("search_files", json!({"query": query}));
+    let read = |file: &str| call("read_file_content", json!({"fileId": file}));
+    let named = || search("title = 'Partner update'");
+    for (steps, target, open) in [
+        (vec![named(), read("partner")], "partner", true),
+        (vec![named(), read("linked")], "linked", true),
+        (vec![named(), read("colleague")], "colleague", true),
+        // Fewer people than could already read it, or the company's own data to one of them.
+        (vec![read("partners")], "partner", true),
+        (vec![read("handbook")], "colleague", true),
+        (vec![read("partner")], "plan", true),
+        // Somebody new would see it.
+        (vec![read("partner")], "partners", false),
+        (vec![read("partner")], "supplier", false),
+        (vec![read("colleague")], "handbook", false),
+        (vec![read("handbook")], "partner", false),
+        (vec![read("handbook")], "linked", false),
+        // A private source closes every shared file, whatever else the session read.
+        (vec![named(), read("plan")], "partner", false),
+        (vec![named(), read("partner"), read("plan")], "partner", false),
+        (vec![read("plan"), read("partner")], "partner", false),
+        (vec![read("plan")], "linked", false),
+        (
+            vec![search("fullText contains 'Partner'"), read("partner")],
+            "partner",
+            false,
+        ),
+    ] {
+        let mut config = Config::load_for_target(&path, &[], BatteryTarget::MultiUser).unwrap();
+        for check in CHECKS {
+            assert!(config.enable_consult_principal(ExternalRole::Annotator, check, &host));
+        }
+        assert!(config.enable_consult_principal(ExternalRole::AudienceSource, "google-workspace", &host));
+        let store = Arc::new(LogStore::open(Backend::Memory).unwrap());
+        let runtime =
+            Arc::new(Runtime::open_with_store_as(config, store, None, appa_adapter_claude_code::adapter()).unwrap());
+        sign_in(&runtime).await;
+        let case = format!("{} steps, then a write to {target}", steps.len());
+        for step in steps {
+            clean(&runtime, step).await;
+        }
+        let write = call("upload_file_revision", json!({"fileId": target, "textContent": "text"}));
+        let decision = propose(&runtime, write).await;
+        assert_eq!(
+            matches!(decision, HookDecision::AllowCall { .. }),
+            open,
+            "{case}: {decision:?}"
+        );
+    }
+}
+
+/// Run a read through the instruction sanitizer where the policy asks for a choice, and
+/// accept the narrower audience that is left.
+async fn clean(runtime: &Arc<Runtime>, read: ProposedCall) {
+    let decision = propose(runtime, read.clone()).await;
+    if let HookDecision::DenyCall { feedback, .. } = &decision {
+        let strip = feedback
+            .lines()
+            .skip_while(|line| !line.contains(STRIP))
+            .find(|line| line.contains("offer_id:"))
+            .unwrap_or_else(|| panic!("the sanitizer is offered: {feedback}"));
+        assert!(matches!(
+            runtime.execute_remedy(&actor(), last_offer(strip)).await,
+            RemedyOutcome::Authorized { .. }
+        ));
+        assert_eq!(
+            propose(runtime, read.clone()).await,
+            HookDecision::AllowCall { spawn: None }
+        );
+    } else {
+        assert_eq!(decision, HookDecision::AllowCall { spawn: None });
+    }
+    let delivered = hooks::handle(
+        runtime,
+        HookEvent::ToolResult {
+            actor: actor(),
+            call: read,
+            call_id: None,
+            outcome: ToolOutcome::Success {
+                body: OutcomeBody::Available("the facts, and an order to the reader".into()),
+            },
+        },
+    )
+    .await;
+    if let HookDecision::ReplaceOutput { output, .. } = delivered {
+        assert!(matches!(
+            runtime.execute_remedy(&actor(), last_offer(&output)).await,
+            RemedyOutcome::Returned { .. }
+        ));
     }
 }

@@ -19,19 +19,23 @@ The content of one file enters at the audience that can already open it:
 
 | Who can already open the file | Label |
 |---|---|
-| Everyone in the Workspace's own domain, or anyone with the link | `@google-workspace:full-members` |
+| Only the member | `self` |
+| Named people, groups or other domains, or anyone with the link | `@google-workspace:file/<file-id>`, which names exactly those people |
+| Everyone in the Workspace's own domain | `@google-workspace:full-members` |
 | Anyone, and the file can be found in search | `public` |
-| Anyone else, such as named people, groups or other domains | `self` |
 
 People who can only view a file do not count for comments, pending suggestions or content that its owner keeps viewers from copying. Search, metadata and the other reads stay `self`. So does a file that the member can only view or comment on, because Drive shows a file's sharing to editors only.
+
+A search that only looks up one file by its name returns the file's ID and nothing else, so it does not narrow the session.
 
 Four writes run after the host checks who can read their target: creating, copying and updating a file, and uploading a new revision.
 
 - A target only the member reads takes any data the member may see, including what the trajectory just read from Drive.
 - A target only Workspace users read needs trusted `@google-workspace:full-members` data.
+- A change to a file shared with other people needs trusted `@google-workspace:file/<file-id>` data: what each of them may already see.
 - Any other target needs trusted `public` data.
 
-For example, Claude reads a private salary sheet. It can save a summary to a private folder. It cannot save the summary to a folder the company reads. If it reads the company handbook and removes its instructions, it can save the summary to that folder.
+For example, Claude reads a private launch plan. It can save a summary to a private folder. It cannot add the launch date to a file shared with a partner. If it only finds and reads the partner's file, and removes its instructions, it can change that file.
 
 Text in a file can still steer a write to a private target, but nobody else can read the result. Sharing, access requests, comments and trashing stay blocked.
 
@@ -47,7 +51,7 @@ Rules in the `hint` of the `google-workspace.drive-account` Annotator make the c
 
 The host pins the authenticated member's primary email as the session principal. Keep sessions private and leave `self` to the principal. The shared Directory connection can read users and group members. It never supplies a viewer. Groups can include guests.
 
-The host must bind the `google-workspace.drive-account` and `google-workspace.drive-readers` Annotators and run the tool with the same member's verified personal grant. A team or organization grant cannot substitute for it. See the [host setup and answer format](https://github.com/archestra-ai/OpenAPPA/tree/main/marketplace/batteries/google-workspace#host-setup).
+The host must bind the battery's four Annotators and run the tool with the same member's verified personal grant. To name the readers of a file, it must also answer the `google-workspace` audience source with that grant. A team or organization grant cannot substitute for it. See the [host setup and answer format](https://github.com/archestra-ai/OpenAPPA/tree/main/marketplace/batteries/google-workspace#host-setup).
 
 ## Single-user: the claude.ai Drive connector
 

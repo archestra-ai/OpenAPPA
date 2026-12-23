@@ -17,14 +17,24 @@ already open the file:
 
 | Who can already open the file | Label |
 |---|---|
-| Everyone in the Workspace's own domain, or anyone with the link | `@google-workspace:full-members` |
+| Only the member | `self` |
+| Named people, groups or other domains | `@google-workspace:file/<file-id>` |
+| Everyone in the Workspace's own domain | `@google-workspace:full-members` |
+| Anyone with the link | `@google-workspace:file/<file-id>`: the Workspace, and those who have the link |
 | Anyone, and the file can be found in search | `public` |
-| Anyone else, such as named people, groups or other domains | `self` |
+
+`@google-workspace:file/<file-id>` names exactly the people who can open that
+file. A group, a domain or a link outside the Workspace counts as one reader,
+because Google does not say who is behind it.
+
+A search that only looks up one file by its name returns the file's ID and
+nothing else. It enters as trusted `public` data, so the session stays as it
+was. The host decides what such a search is (see [Host setup](#host-setup)).
 
 These results stay `self`:
 
-- The other seven reads. A search mixes many files, and metadata also holds
-  facts about the member.
+- The other seven reads, and every other search. A search mixes many files, and
+  metadata also holds facts about the member.
 - An earlier revision, which only editors can open.
 - A shortcut, because its sharing is not that of the file it opens.
 - A file that the member can only view or comment on. Drive shows a file's
@@ -38,6 +48,9 @@ People who can only view a file do not count for what they do not see:
 - Any content whose owner turned off download, print and copy for viewers and
   commenters. Commenters do not count there either.
 
+Such content enters at `@google-workspace:full-members` if the whole Workspace
+can still see it, and at `self` if not.
+
 A host can read a Google Doc without its suggestions, as Archestra does. The
 people who can view it then count.
 
@@ -47,20 +60,24 @@ Four writes run after the host checks who can read their target:
 | Who can read the target | Requirement |
 |---|---|
 | Only the member, as in their My Drive root | `self` |
-| Active Workspace users, the Workspace's own domain, or groups whose members all are | trusted `@google-workspace:full-members` data |
+| The Workspace's own domain | trusted `@google-workspace:full-members` data |
+| Other people, for a change to a file that stays in its folder | trusted `@google-workspace:file/<file-id>` data |
+| Active Workspace users or groups whose members all are, for a new file, a copy or a move | trusted `@google-workspace:full-members` data |
 | Anyone else, or readers the grant may not list | trusted `public` data |
 
-Both checks name the company as `@google-workspace:full-members`, not
+The checks name the company as `@google-workspace:full-members`, not
 `internal`. A deployment can map `internal` to other people, such as the
 members of an app. A company file is open to more people than those.
 
 After a `self` read, the trajectory can therefore write only to a target the
 member alone reads. That target takes untrusted data, unlike in the
 single-user target: text in a file can still steer such a write, but the
-result reaches nobody else. After a company read, it can also write where
-the Workspace reads, once its instructions are removed (see
-[Remove instructions](#remove-instructions)). A copy or a move also forwards
-the audience that can already open the source.
+result reaches nobody else. After it reads a file shared with a partner, the
+trajectory can change that file, or one that fewer of the same people can
+open, once its instructions are removed (see
+[Remove instructions](#remove-instructions)). It cannot write where anybody
+else reads. A copy or a move also forwards the audience that can already open
+the source.
 
 Sharing, access requests, comment replies, resolving comments and trashing
 stay blocked. An argument that can change a file's readers, such as
@@ -101,7 +118,7 @@ label <other label ID>: blocked
 
 | Rule | Effect on a file with that label |
 |---|---|
-| `company` | A public file counts as a company file. |
+| `company` | The content stays in the Workspace: a public file counts as a company file, and a file with named readers as `self`. |
 | `self` | The content stays `self`, even when the company can open the file. |
 | `review` | As `self`, and each call needs `google-workspace-review`. |
 | `blocked` | Every call that names the file is refused. |
@@ -137,6 +154,12 @@ that has the label.
    [externals.annotators."google-workspace.drive-account"]
    url = "https://host.example/drive-account"
    token_env = "APPA_DRIVE_ACCOUNT_TOKEN"
+   [externals.annotators."google-workspace.drive-search"]
+   url = "https://host.example/drive-search"
+   token_env = "APPA_DRIVE_ACCOUNT_TOKEN"
+   [externals.annotators."google-workspace.file-readers"]
+   url = "https://host.example/file-readers"
+   token_env = "APPA_DRIVE_ACCOUNT_TOKEN"
    [externals.annotators."google-workspace.drive-readers"]
    url = "https://host.example/drive-readers"
    token_env = "APPA_DRIVE_ACCOUNT_TOKEN"
@@ -146,11 +169,16 @@ that has the label.
    `admin.directory.user.readonly` and `admin.directory.group.member.readonly`
    only. `audience-source-multi-user.py` serves `full-members`,
    `group/<group-address>` and member lookup, never `viewer`. A group can
-   include guests. Group membership alone does not imply `internal`.
+   include guests. Group membership alone does not imply `internal`. The
+   script refuses `file/<file-id>`: this token opens nobody's Drive. To use
+   that audience, bind `[externals.audience.google-workspace]` to a host that
+   lists the file's permissions with the member's grant.
 3. Before opening the runtime,
    call `config.enable_consult_principal(ExternalRole::Annotator, "google-workspace.drive-account", trusted_url)`
-   on each loaded config, and once more for `google-workspace.drive-readers`.
-   Check that each returns `true`. Supply the exact URL
+   on each loaded config, and once more for each of the other three
+   Annotators. If the host answers `file/<file-id>`, do the same with
+   `ExternalRole::AudienceSource` and `google-workspace`.
+   Check that each call returns `true`. Supply the exact URL
    from host configuration. Open a private session with the authenticated
    member's primary email as its principal. Leave `self` to that principal.
    The runtime sends `X-Appa-Principal` only to the approved binding.
@@ -167,20 +195,32 @@ that has the label.
    {"version":1,"answer":{"delta":{"audience":["self"]},"requires":{"attention":[],"history":[]},"emits":[]}}
    ```
 
-   A host that never answers another audience is valid. To label the content
-   of one file by its readers, list its Drive permissions with the same grant
-   and answer `["@google-workspace:full-members"]` or `"public"` as the table
-   above says. Read the label rules from `declaration.hint` and the file's
+   For `google-workspace.drive-search`, add `"trust":"suspicious"` to
+   `delta`. A host that never answers another audience is valid. To label the
+   content of one file by its readers, list its Drive permissions with the same
+   grant and answer `google-workspace.file-readers` as the table above says.
+   Answer `@google-workspace:file/<file-id>` only where the list says exactly
+   who can open the content. Name the same people when OpenAPPA asks for that
+   audience. If the list is not available then, name the member alone.
+
+   To let a search look up a name, answer it with an empty `delta`. Then run
+   the lookup in place of Drive MCP and return one ID at most. Accept only a
+   query on the title and the file type, without snippets, metadata or pages.
+   Ignore a file that the member neither owns nor has opened: anyone can share
+   a file with the member under a name that they use.
+
+   Read the label rules from `declaration.hint` and the file's
    labels from `files.listLabels`. A host that does not follow the rules must
    refuse a declaration with a `hint`.
 
    For a missing principal or an ambiguous, missing or mismatched grant,
    return the same answer with `"attention":["blocked"]`. Ignore identity
    claims in arguments. Return an error if Google cannot answer. Without
-   both Annotator bindings the multi-user target cannot open.
-6. Before a write, answer `google-workspace.drive-readers` from the target's
-   Drive permissions, listed with the same grant, as `drive-readers.py` does
-   for one user. The target is the folder a file is created or copied into,
+   all four Annotator bindings the multi-user target cannot open.
+6. Before a write, answer from the target's Drive permissions, listed with the
+   same grant, as `drive-readers.py` does for one user. OpenAPPA asks
+   `google-workspace.file-readers` about a change to a file, and
+   `google-workspace.drive-readers` about a new file or a copy. The target is the folder a file is created or copied into,
    the file being changed, or both for a move. For a target only the member
    reads, return:
 
@@ -189,14 +229,18 @@ that has the label.
    ```
 
    For any other target, add `"trust":"trusted"` and require
-   `["@google-workspace:full-members"]` or `"public"`. For a copy or a move,
+   `["@google-workspace:full-members"]`, `["@google-workspace:file/<file-id>"]`
+   or `"public"`. The second is only for a change to that file without a move. For a copy or a move,
    add `forwards` with the audience that reads the source. Block the same
    grants as in step 5.
-   Copies, moves and changes follow the same label rules as reads. Give this
-   Annotator the same `hint` and `marks` as the account check.
+   Copies, moves and changes follow the same label rules as reads. Give the
+   other Annotators the same `hint` and `marks` as the account check.
 7. Check again right before a call runs. Refuse a write whose readers grew, a
    read or copy whose source has fewer readers, and a file with a stricter
-   label.
+   label. For `@google-workspace:file/<file-id>`, refuse any change to the list.
+   `upload_file_revision` replaces the whole text, and Drive MCP compares
+   versions only if the call has an `etag`. Refuse it if the file changed after
+   the session read it.
    Drive MCP cannot turn off a Workspace's default sharing for new files.
    Run `create_file` and `copy_file` through the Drive API with
    `ignoreDefaultVisibility=true`. Return only the file's ID and link
