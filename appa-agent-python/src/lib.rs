@@ -521,7 +521,7 @@ impl SessionInner {
                 format!("Authorized. Retry the same {} call now.", call.tool)
             }),
             RemedyOutcome::Returned { value } => ControlReply::of(value),
-            RemedyOutcome::Declined { presentation } => ControlReply {
+            RemedyOutcome::Declined { presentation, .. } => ControlReply {
                 retry: presentation.outcomes.as_ref().and_then(Outcomes::retry),
                 reply: presentation.feedback,
             },
@@ -868,7 +868,7 @@ impl SessionInner {
             arguments,
         )) {
             RemedyOutcome::Authorized { call, .. } => Ok(Some(call)),
-            RemedyOutcome::Declined { presentation } => failed(format!(
+            RemedyOutcome::Declined { presentation, .. } => failed(format!(
                 "the return declaration was not taken: {}",
                 presentation.feedback
             )),

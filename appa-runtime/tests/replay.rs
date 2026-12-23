@@ -421,6 +421,74 @@ async fn a_script_rules_for_itself_while_the_stand_in_answers_for_people() {
     assert_eq!(verdicts(&live[1..3]), vec![Verdict::Failed, Verdict::Failed]);
 }
 
+/// Where one offer asks two scripts, a decline is the one of the script that declined. A limit
+/// that broke and approves everything must not pass for its neighbour's refusal.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_decline_counts_only_for_the_script_that_declined() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    for (name, ruling) in [("limit.sh", "approve"), ("region.sh", "deny")] {
+        std::fs::write(
+            dir.path().join(name),
+            format!("cat >/dev/null\nprintf '{{\"version\":1,\"answer\":{{\"ruling\":\"{ruling}\"}}}}'\n"),
+        )
+        .expect("the script writes");
+    }
+    let path = dir.path().join("appa.toml");
+    std::fs::write(
+        &path,
+        format!(
+            r#"[policy]
+version = 2
+
+[[policy.tool]]
+name = "mcp/shop/refund"
+requires = {{ attention = ["within-limit", "in-region"] }}
+delta = {{}}
+
+[[policy.authority]]
+name = "limit"
+permits = {{ attention = ["within-limit"] }}
+
+[[policy.authority]]
+name = "region"
+permits = {{ attention = ["in-region"] }}
+{EXTERNALS}
+[externals.authorities.limit]
+command = ["sh", "limit.sh"]
+
+[externals.authorities.region]
+command = ["sh", "region.sh"]
+"#
+        ),
+    )
+    .expect("the fixture writes");
+    let runtime = Runtime::open_in_memory(
+        Config::load(&path).expect("the fixture validates"),
+        None,
+        Remedies::Programs,
+    )
+    .expect("the deployment opens in memory");
+    let refund = |expect: &str| format!("mcp/shop/refund {{}}\nexpect authority {expect} declined\n");
+    let reports = run(
+        &runtime,
+        &[
+            trace("limit.appa", &refund("limit")),
+            trace("region.appa", &refund("region")),
+        ],
+    )
+    .await;
+    assert_eq!(
+        reports.iter().map(TraceReport::verdict).collect::<Vec<_>>(),
+        vec![Verdict::Failed, Verdict::Ok]
+    );
+    let shown = rendered_verbose(&reports);
+    assert!(
+        shown.contains("got authority region declined, want authority limit declined"),
+        "{shown}"
+    );
+}
+
 /// HR reads narrow the audience; an export needs `public`; the redactor is the declared
 /// way from `hr` to `public`.
 const REDACTION_POLICY: &str = r#"

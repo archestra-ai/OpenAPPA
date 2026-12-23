@@ -128,7 +128,7 @@ pub(crate) fn pin(registry: &Registry, call: &ResolvedCall) -> Result<PinnedAnno
         .declaration(call)
         .expect("a resolved call names its registered declaration");
     registry
-        .admits_requirements(declaration, &requires)
+        .admits_requirements(declaration, call.tool(), &requires)
         .map_err(|wide| format!("{NAME}: {wide}"))?;
     let produced = ProducedAnnotation {
         evidence: None,

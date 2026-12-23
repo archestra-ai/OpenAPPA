@@ -2154,7 +2154,7 @@ async fn a_denial_names_the_authority_that_denied_the_plan() {
         .await
         .expect("the block is delivered");
     let offer = surfaced_offer(&runtime);
-    let RemedyDecision::Declined { presentation } = session
+    let RemedyDecision::Declined { presentation, .. } = session
         .on_remedy(offer, RemedyArguments::default(), None, None)
         .await
         .expect("the denial is delivered")
@@ -2278,7 +2278,7 @@ async fn a_person_is_offered_once_the_script_refused() {
     assert!(!feedback.contains("person"), "{feedback}");
     assert!(review.is_empty(), "no person is asked yet: {review:?}");
 
-    let RemedyDecision::Declined { presentation } = session
+    let RemedyDecision::Declined { presentation, .. } = session
         .on_remedy(quoted(&runtime, &offers), RemedyArguments::default(), None, None)
         .await
         .expect("the denial is delivered")
@@ -2378,7 +2378,7 @@ async fn a_persons_denial_is_final_after_a_script_gave_no_answer() {
     );
     assert_eq!(review.len(), 1, "the person's review comes with the offer: {review:?}");
 
-    let RemedyDecision::Declined { presentation } = session
+    let RemedyDecision::Declined { presentation, .. } = session
         .on_remedy(
             person,
             RemedyArguments::default(),
@@ -2412,6 +2412,151 @@ async fn a_persons_denial_is_final_after_a_script_gave_no_answer() {
             .await,
         Ok(RemedyDecision::Authorized { .. })
     ));
+}
+
+/// [`script_and_person`] with a second script that may attend what the first may.
+fn two_scripts_and_person(first: &str, first_url: &str, second: &str, second_url: &str) -> Config {
+    config_from(&format!(
+        r#"[policy]
+version = 2
+
+[[policy.tool]]
+name = "wire"
+parameters = {{ type = "object", properties = {{ amount = {{ type = "integer" }} }} }}
+requires = {{ attention = ["refund", "release"] }}
+delta = {{}}
+
+[[policy.authority]]
+name = "person"
+permits = {{ attention = ["release"] }}
+
+[[policy.authority]]
+name = "first"
+permits = {{ attention = {first} }}
+
+[[policy.authority]]
+name = "second"
+permits = {{ attention = {second} }}
+
+[externals]
+timeout_ms = 2000
+max_body_bytes = 65536
+
+[externals.authorities.person]
+builtin = "hitl"
+
+[externals.authorities.first]
+url = "{first_url}"
+
+[externals.authorities.second]
+url = "{second_url}"
+"#
+    ))
+}
+
+/// The offer that asks exactly `authorities`.
+fn asking(runtime: &Runtime, offers: &[appa_runtime_api::OfferedRemedy], authorities: &[&str]) -> Option<OfferId> {
+    offers.iter().map(|offer| OfferId(offer.id.clone())).find_map(|id| {
+        let Some(crate::api::OfferKind::Authority { mut names }) = runtime.offer_kind(&root(), &id) else {
+            return None;
+        };
+        names.sort();
+        (names == authorities).then(|| runtime.resolve_in(&root(), &id).expect("the quoted id resolves").0)
+    })
+}
+
+fn asks(feedback: &str) -> Vec<&str> {
+    feedback
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("This one asks "))
+        .collect()
+}
+
+/// A script that is down leaves the call to the other script first. The person's offer is there
+/// too: were both scripts down, each would otherwise name only the other.
+#[tokio::test]
+async fn after_a_silence_another_script_comes_before_the_person() {
+    let dir = tempfile::tempdir().expect("a temp dir is creatable");
+    let down = stub(serde_json::json!({"note": "still starting"})).await;
+    let runtime = Runtime::open(
+        two_scripts_and_person(
+            r#"["refund", "release"]"#,
+            &down,
+            r#"["refund", "release"]"#,
+            &stub(serde_json::json!({"ruling": "approve"})).await,
+        ),
+        dir.path().join("appa.db"),
+        None,
+    )
+    .expect("the deployment opens");
+    let session = runtime.create_session(root(), None).expect("a fresh id opens");
+    let (blocked, offers, _) = blocked_wire(&session).await;
+    assert!(!blocked.contains("person"), "{blocked}");
+    let first =
+        asking(&runtime, &offers, &["first"]).unwrap_or_else(|| panic!("the first script is offered: {blocked}"));
+    let RemedyDecision::NoAnswer { feedback, offers, .. } = session
+        .on_remedy(first, RemedyArguments::default(), None, None)
+        .await
+        .expect("the missing answer is delivered")
+    else {
+        panic!("the first script gives no answer");
+    };
+    let asked = asks(&feedback);
+    assert_eq!(asked.first(), Some(&"second."), "{feedback}");
+    assert!(asked.last().is_some_and(|last| last.contains("person")), "{feedback}");
+    assert!(!asked.iter().any(|asked| asked.contains("first")), "{feedback}");
+    assert!(matches!(
+        session
+            .on_remedy(
+                runtime
+                    .resolve_in(&root(), &OfferId(offers[0].id.clone()))
+                    .expect("the quoted id resolves")
+                    .0,
+                RemedyArguments::default(),
+                None,
+                None
+            )
+            .await,
+        Ok(RemedyDecision::Authorized { .. })
+    ));
+}
+
+/// A plan that a script and a person both deny ends as the person's denial: both are named, and
+/// nobody is asked about the call again.
+#[tokio::test]
+async fn a_persons_denial_counts_beside_a_scripts() {
+    let dir = tempfile::tempdir().expect("a temp dir is creatable");
+    let denies = stub(serde_json::json!({"ruling": "deny", "reason": "over the limit"})).await;
+    let approves = stub(serde_json::json!({"ruling": "approve"})).await;
+    let runtime = Runtime::open(
+        two_scripts_and_person(r#"["refund"]"#, &denies, r#"["refund"]"#, &approves),
+        dir.path().join("appa.db"),
+        None,
+    )
+    .expect("the deployment opens");
+    let session = runtime.create_session(root(), None).expect("a fresh id opens");
+    let (blocked, offers, _) = blocked_wire(&session).await;
+    let with_first = asking(&runtime, &offers, &["first", "person"])
+        .unwrap_or_else(|| panic!("an offer asks the first script and the person: {blocked}"));
+    let RemedyDecision::Declined {
+        presentation,
+        denied_by,
+    } = session
+        .on_remedy(
+            with_first,
+            RemedyArguments::default(),
+            None,
+            Some(appa_runtime_api::Ruling::Deny),
+        )
+        .await
+        .expect("the denial is delivered")
+    else {
+        panic!("both refuse");
+    };
+    assert_eq!(denied_by, ["person", "first"]);
+    assert!(presentation.offers.is_empty(), "{presentation:?}");
+    let (feedback, offers, _) = blocked_wire(&session).await;
+    assert!(offers.is_empty(), "the person's denial is final: {feedback}");
 }
 
 #[tokio::test]

@@ -515,7 +515,7 @@ pub(crate) fn validate_annotation(
         return Err(outside("a produced effect is outside the mandate"));
     }
     registry
-        .admits_requirements(declaration, &annotation.requires)
+        .admits_requirements(declaration, call.tool(), &annotation.requires)
         .map_err(|wide| outside(&wide.to_string()))
 }
 

@@ -111,10 +111,10 @@ impl Expect {
         match (self, got) {
             (Expect::Allow, Got::Allowed) => true,
             (Expect::Deny, Got::Blocked(kinds)) => kinds.is_empty(),
-            (Expect::Declined(name), Got::Declined(names)) => names.contains(name),
+            (Expect::Declined(name), Got::Declined { by, .. }) => by.contains(name),
             (Expect::Declined(_), _) => false,
             (_, Got::Blocked(kinds)) => kinds.iter().any(|kind| self.takes(kind)),
-            (_, Got::Allowed | Got::Approved(_) | Got::Declined(_)) => false,
+            (_, Got::Allowed | Got::Approved(_) | Got::Declined { .. }) => false,
         }
     }
 }
@@ -483,7 +483,11 @@ pub enum Got {
     Blocked(BTreeSet<OfferKind>),
     /// The step expected the authority to decline.
     Approved(Vec<String>),
-    Declined(Vec<String>),
+    /// Of the authorities the offer asked, `by` declined.
+    Declined {
+        asked: Vec<String>,
+        by: Vec<String>,
+    },
 }
 
 impl fmt::Display for Got {
@@ -496,7 +500,7 @@ impl fmt::Display for Got {
                 f.write_str(&words.join("|"))
             }
             Got::Approved(names) => write!(f, "authority {} approved", names.join("+")),
-            Got::Declined(names) => write!(f, "authority {} declined", names.join("+")),
+            Got::Declined { by, .. } => write!(f, "authority {} declined", by.join("+")),
         }
     }
 }
@@ -709,8 +713,14 @@ async fn run_step(runtime: &Runtime, actor: &Actor, step: &Step) -> StepOutcome 
                 Check::Expect(_) | Check::Observe => false,
             };
             match (runtime.execute_remedy(actor, id).await, &offer) {
-                (RemedyOutcome::Declined { .. }, OfferKind::Authority { names }) => {
-                    (Got::Declined(names.clone()), None)
+                (RemedyOutcome::Declined { denied_by, .. }, OfferKind::Authority { names })
+                    if !denied_by.is_empty() =>
+                {
+                    let declined = Got::Declined {
+                        asked: names.clone(),
+                        by: denied_by,
+                    };
+                    (declined, None)
                 }
                 // The release is left unused: the mismatch ends the file.
                 (RemedyOutcome::Authorized { .. }, OfferKind::Authority { names }) if declines => {
@@ -878,7 +888,7 @@ async fn release(
     let call = match remedy {
         RemedyOutcome::Authorized { call, .. } => call,
         RemedyOutcome::Returned { .. } => return Ok(None),
-        RemedyOutcome::Declined { presentation } => {
+        RemedyOutcome::Declined { presentation, .. } => {
             return Err(format!(
                 "taking the offer did not release the call: {}",
                 presentation.feedback
@@ -1129,7 +1139,7 @@ impl JsonStep {
         };
         let offers = match got {
             Some(Got::Blocked(kinds)) => kinds.iter().map(offer_word).collect(),
-            Some(Got::Approved(names) | Got::Declined(names)) => {
+            Some(Got::Approved(names) | Got::Declined { asked: names, .. }) => {
                 vec![offer_word(&OfferKind::Authority { names: names.clone() })]
             }
             Some(Got::Allowed) | None => Vec::new(),

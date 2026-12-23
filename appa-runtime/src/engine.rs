@@ -525,6 +525,8 @@ pub enum Presentation {
     Discarded,
     Blocked {
         feedback: String,
+        /// The authorities that just denied a plan for the call.
+        denied_by: Vec<String>,
         /// Why the value or the call is held back.
         outcomes: Outcomes,
         offers: Vec<OfferedRemedy>,
@@ -2540,9 +2542,11 @@ impl RuntimeEngine {
         offered
     }
 
-    /// The offers to take instead of `offer`, now that its `silent` authority gave no answer: a
-    /// script that is down must not keep the call from a person. Of the plans that waited for
-    /// this one and do without that authority, those that ask a person for the least.
+    /// The offers to take instead of `offer`, now that its `silent` authority gave no answer: the
+    /// plans to the same release that do without it. Those that ask no more of a person than
+    /// `offer` come first. The ones that waited for it follow, those that ask a person for the
+    /// least: a script that is down must not keep the call from a person, and nothing records
+    /// the silence, so two such scripts would otherwise name only each other.
     fn asked_instead(
         &self,
         views: &Views,
@@ -2553,11 +2557,21 @@ impl RuntimeEngine {
             return Vec::new();
         };
         let silent = AuthorityName::new(silent);
-        let mut waiting = views.standing_siblings(offer);
-        waiting.retain(|(_, plan)| !plan.names_authority(&silent) && self.waits_for(plan, taken));
-        waiting
+        let asked = self.asked_of_people(taken);
+        let (waiting, ready): (Vec<_>, Vec<_>) = views
+            .standing_siblings(offer)
+            .into_iter()
+            .filter(|(_, plan)| !plan.names_authority(&silent) && plan.differs_only_in_rulings(taken))
+            .filter(|(_, plan)| {
+                self.waits_for(plan, taken) || self.asked_of_people(plan).iter().all(|gap| asked.contains(gap))
+            })
+            .partition(|(_, plan)| self.waits_for(plan, taken));
+        let least = waiting
             .iter()
-            .filter(|(_, plan)| !waiting.iter().any(|(_, other)| self.waits_for(plan, other)))
+            .filter(|(_, plan)| !waiting.iter().any(|(_, other)| self.waits_for(plan, other)));
+        ready
+            .iter()
+            .chain(least)
             .map(|(id, plan)| (offer_id(id), plan.clone()))
             .collect()
     }
@@ -2758,6 +2772,7 @@ impl RuntimeEngine {
         let return_policy = self
             .declared_return_policy(view, trajectory, &views, &engine_offer, declared)
             .map_err(|detail| EngineRefusal::Arguments { detail })?;
+        let mut denied_by = Vec::new();
         let outcome = match self
             .engine
             .offer_consults(view, trajectory, &engine_offer)
@@ -2833,7 +2848,10 @@ impl RuntimeEngine {
             }
             OfferConsult::Authorities { call, required } => {
                 match self.offer_authorities(&views, &engine_offer, &call, &required, evidence) {
-                    AuthorityOutcome::Outcome(outcome) => outcome,
+                    AuthorityOutcome::Outcome(outcome) => {
+                        denied_by = self.denials(&required, evidence);
+                        outcome
+                    }
                     AuthorityOutcome::Consult(requests) => {
                         return Ok(EngineDecision::deliver(Next::ResolveExternal(requests)));
                     }
@@ -2843,10 +2861,6 @@ impl RuntimeEngine {
                     }
                 }
             }
-        };
-        let denied_by = match &outcome {
-            OfferOutcome::Denied { authority } => Some(authority.clone()),
-            _ => None,
         };
         let judged = self.judge_under_audience(
             view.principal(),
@@ -2912,7 +2926,7 @@ impl RuntimeEngine {
                     &views,
                     &self.return_bounds(&views),
                     presentation,
-                    denied_by.as_ref(),
+                    &denied_by,
                 ))
             }
             FollowUp::Offer(OfferFollowUp::Staged(confined)) => Next::PresentToModel(self.stage_delivery(
@@ -2945,6 +2959,10 @@ impl RuntimeEngine {
         let registry = self.engine.registry();
         let chain = registry.trust_chain();
         let session = views.current_label();
+        // The log records one denial, and a person's is the one that is final for the call.
+        if let Some(authority) = self.denials(required, evidence).into_iter().next() {
+            return AuthorityOutcome::Outcome(OfferOutcome::Denied { authority });
+        }
         let mut approvals = Vec::new();
         let mut requests = Vec::new();
         let mut abstained = None;
@@ -2971,11 +2989,7 @@ impl RuntimeEngine {
                     covers: requirement.covers.clone(),
                     reviewed: review,
                 }),
-                Some((AuthorityVerdict::Deny, _)) => {
-                    return AuthorityOutcome::Outcome(OfferOutcome::Denied {
-                        authority: requirement.authority.clone(),
-                    });
-                }
+                Some((AuthorityVerdict::Deny, _)) => {}
                 Some((AuthorityVerdict::Abstain(abstention), _)) => {
                     abstained.get_or_insert((name, abstention));
                 }
@@ -3002,6 +3016,23 @@ impl RuntimeEngine {
             false => AuthorityOutcome::Consult(requests),
             true => AuthorityOutcome::Outcome(OfferOutcome::Approved(approvals)),
         }
+    }
+
+    /// The authorities that denied the plan, people first.
+    fn denials(&self, required: &[RequiredRuling], evidence: &[ExternalEvidence]) -> Vec<AuthorityName> {
+        let mut denials: Vec<AuthorityName> = required
+            .iter()
+            .map(|requirement| &requirement.authority)
+            .filter(|authority| {
+                matches!(
+                    authority_verdict(evidence, authority.as_str()),
+                    Some((AuthorityVerdict::Deny, _))
+                )
+            })
+            .cloned()
+            .collect();
+        denials.sort_by_key(|authority| !self.people.contains(authority.as_str()));
+        denials
     }
 
     /// An authority's missing answer. Its offer stands, and `instead` are the ones to take in its
@@ -3053,10 +3084,12 @@ impl RuntimeEngine {
         views: &Views,
         bounds: &ReturnBounds,
         presentation: &EmbeddedPresentationOptions,
-        denied_by: Option<&AuthorityName>,
+        denied_by: &[AuthorityName],
     ) -> Presentation {
         // `views` precede the denial this block follows.
-        let denied = denied_by.is_some_and(|authority| self.people.contains(authority.as_str()));
+        let denied = denied_by
+            .iter()
+            .any(|authority| self.people.contains(authority.as_str()));
         let block = &self.offered(block, denied);
         let Feedback {
             text,
@@ -3066,12 +3099,16 @@ impl RuntimeEngine {
             review,
             ..
         } = self.block_delivery(block, views, bounds, presentation);
-        let feedback = match denied_by {
+        let feedback = match denied_by.first() {
             Some(authority) => format!("[appa] authority {} denied this plan.\n{text}", authority.as_str()),
             None => text,
         };
         Presentation::Blocked {
             feedback,
+            denied_by: denied_by
+                .iter()
+                .map(|authority| authority.as_str().to_string())
+                .collect(),
             outcomes,
             offers,
             review,
@@ -3455,6 +3492,7 @@ impl RuntimeEngine {
         );
         Presentation::Blocked {
             feedback,
+            denied_by: Vec::new(),
             outcomes: route_outcomes(
                 staged
                     .iter()
@@ -3803,7 +3841,7 @@ impl RuntimeEngine {
             return match self
                 .engine
                 .registry()
-                .admits_requirements(declaration, &produced.requires)
+                .admits_requirements(declaration, resolved.tool(), &produced.requires)
             {
                 Ok(()) => Ok(PinnedAnnotation::new(annotator.clone(), digest, produced).with_context(context.clone())),
                 Err(wide) => unusable_annotation(
@@ -3969,11 +4007,12 @@ impl RuntimeEngine {
         self.engine
             .resolve_call(ToolName::new(tool), raw_arguments)
             .ok()
-            .and_then(|call| registry.declaration(&call))
-            .is_some_and(|declaration| {
-                registry
-                    .admits_requirements(declaration, &self.produced_annotation(answer).requires)
-                    .is_ok()
+            .is_some_and(|call| {
+                registry.declaration(&call).is_some_and(|declaration| {
+                    registry
+                        .admits_requirements(declaration, call.tool(), &self.produced_annotation(answer).requires)
+                        .is_ok()
+                })
             })
     }
 
@@ -4949,6 +4988,7 @@ fn deny_next(text: String, outcomes: Outcomes) -> Next {
 fn blocked_without_offers(feedback: String, outcomes: Outcomes) -> Presentation {
     Presentation::Blocked {
         feedback,
+        denied_by: Vec::new(),
         outcomes,
         offers: Vec::new(),
         review: Vec::new(),

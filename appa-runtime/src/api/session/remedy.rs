@@ -372,6 +372,7 @@ impl Session {
                     review: Vec::new(),
                     display: Vec::new(),
                 },
+                denied_by: Vec::new(),
             }),
             Next::PresentToModel(Presentation::NoAnswer {
                 feedback,
@@ -386,11 +387,13 @@ impl Session {
             }),
             Next::PresentToModel(Presentation::Blocked {
                 feedback,
+                denied_by,
                 outcomes,
                 offers,
                 review,
                 display,
             }) => Ok(RemedyDecision::Declined {
+                denied_by,
                 presentation: remedy_presentation(
                     feedback,
                     Some(outcomes),

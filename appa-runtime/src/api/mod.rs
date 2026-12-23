@@ -362,6 +362,7 @@ pub(crate) enum RemedyDecision {
     },
     Declined {
         presentation: RemedyPresentation,
+        denied_by: Vec<String>,
     },
     NoAnswer {
         feedback: String,
@@ -543,12 +544,16 @@ pub enum RemedyOutcome {
     Returned {
         value: String,
     },
+    /// The offer released nothing. `denied_by` names the authorities that denied it now; it is
+    /// empty when the offer ended for another reason.
     Declined {
         presentation: RemedyPresentation,
+        denied_by: Vec<String>,
     },
     /// The offer stands. `retry` is set when a fact the remedy needs was not obtained: what
-    /// executing it again can do. `offers` can be taken instead, and `feedback` lists them: a
-    /// person's approval that waited for the authority that gave no answer.
+    /// executing it again can do. `offers` can be taken instead, and `feedback` lists them in this
+    /// order: approvals that ask no more of a person, then a person's approval that waited for
+    /// the authority that gave no answer.
     NoAnswer {
         feedback: String,
         retry: Option<appa_runtime_api::RetryHint>,
@@ -558,6 +563,12 @@ pub enum RemedyOutcome {
     Refused {
         reason: RemedyRefusal,
     },
+}
+
+impl From<EventError> for Box<RemedyOutcome> {
+    fn from(error: EventError) -> Self {
+        Box::new(error.into())
+    }
 }
 
 impl From<EventError> for RemedyOutcome {
@@ -3671,7 +3682,7 @@ impl Runtime {
                 )
             }),
             RemedyOutcome::Returned { value } => answer(value),
-            RemedyOutcome::Declined { presentation } => answer(presentation.feedback),
+            RemedyOutcome::Declined { presentation, .. } => answer(presentation.feedback),
             RemedyOutcome::NoAnswer { feedback, .. } => answer(feedback),
             RemedyOutcome::Refused { reason } => RemedyReply {
                 text: reason.detail().to_string(),
@@ -4006,7 +4017,7 @@ impl Runtime {
             Err(error) => return error.into(),
         };
         let named = authority.named();
-        let written = session.append_host_judged(|context| {
+        let written = session.append_host_judged::<Box<RemedyOutcome>, _>(|context| {
             let ahead = AheadState::fold(context.log.host_records());
             if let Some(replayed) = named
                 .as_ref()
@@ -4018,8 +4029,10 @@ impl Runtime {
                 Authority::Embedded { actor, attempt } => ((*actor).clone(), attempt.clone(), None),
                 #[cfg(feature = "daemon")]
                 Authority::Vouch { key, call } => {
-                    let unvouched = || RemedyOutcome::Refused {
-                        reason: RemedyRefusal::UnvouchedDeclaration,
+                    let unvouched = || {
+                        Box::new(RemedyOutcome::Refused {
+                            reason: RemedyRefusal::UnvouchedDeclaration,
+                        })
                     };
                     let Ok(standing) = standing_in(context.log, key) else {
                         return Err(unvouched());
@@ -4045,7 +4058,7 @@ impl Runtime {
                     arguments,
                     crate::engine::DeclarationSite::Ahead,
                 )
-                .map_err(|detail| RemedyOutcome::from(EventError::RemedyArguments { detail }))?;
+                .map_err(|detail| Box::<RemedyOutcome>::from(EventError::RemedyArguments { detail }))?;
             let declaration = HostObservation::AheadDeclared {
                 actor: host_actor(&actor),
                 attempt,
@@ -4056,7 +4069,8 @@ impl Runtime {
             Ok((Some(declaration), declared_ahead(arguments.no_return)))
         });
         match written {
-            Ok(outcome) | Err(outcome) => outcome,
+            Ok(outcome) => outcome,
+            Err(outcome) => *outcome,
         }
     }
 
@@ -4094,26 +4108,26 @@ impl Runtime {
         // writer that loses the compare-and-swap sees the winner's claim and refuses. The
         // standing it spends and the offer it executes are read at that position too: an
         // execution that ended the offer did so before releasing its claim.
-        let admitted = self.inner.append_host_with::<RemedyOutcome, _>(&root, |log| {
+        let admitted = self.inner.append_host_with::<Box<RemedyOutcome>, _>(&root, |log| {
             let host = reduced(log);
             if host.claimed(&claimed).is_some() {
-                return Err(refused(RemedyRefusal::AlreadyExecuting));
+                return Err(Box::new(refused(RemedyRefusal::AlreadyExecuting)));
             }
             let ruling = match admission {
                 Admission::Open => None,
                 Admission::Vouched { fresh } => {
                     let ruling = match host.vouched(&claimed) {
                         Ok((holder, ruling)) if holder == *acting => ruling,
-                        _ => return Err(refused(RemedyRefusal::Unvouched)),
+                        _ => return Err(Box::new(refused(RemedyRefusal::Unvouched))),
                     };
                     if !matches!(self.live_holder(&claimed, Some(&root)), Ok(None)) {
-                        return Err(refused(RemedyRefusal::Unvouched));
+                        return Err(Box::new(refused(RemedyRefusal::Unvouched)));
                     }
                     if fresh {
                         match self.offer_standing_in(log, &quoted) {
                             OfferStanding::Live(_) => {}
-                            OfferStanding::Stale => return Err(refused(RemedyRefusal::Superseded)),
-                            OfferStanding::Ended => return Err(unknown()),
+                            OfferStanding::Stale => return Err(Box::new(refused(RemedyRefusal::Superseded))),
+                            OfferStanding::Ended => return Err(Box::new(unknown())),
                         }
                     }
                     ruling
@@ -4130,7 +4144,7 @@ impl Runtime {
         });
         let ruling = match admitted {
             Ok(ruling) => ruling,
-            Err(refusal) => return refusal,
+            Err(refusal) => return *refusal,
         };
         let mut claim = Claimed {
             inner: Arc::clone(&self.inner),
@@ -4187,6 +4201,7 @@ impl Runtime {
                     review: Vec::new(),
                     display: Vec::new(),
                 },
+                denied_by: Vec::new(),
             },
             Err(EventError::UnknownOffer) => RemedyOutcome::Refused {
                 reason: RemedyRefusal::UnknownOffer,
@@ -4308,7 +4323,13 @@ impl Runtime {
                 rewritten,
             },
             Ok(RemedyDecision::Returned { value }) => RemedyOutcome::Returned { value },
-            Ok(RemedyDecision::Declined { presentation }) => RemedyOutcome::Declined { presentation },
+            Ok(RemedyDecision::Declined {
+                presentation,
+                denied_by,
+            }) => RemedyOutcome::Declined {
+                presentation,
+                denied_by,
+            },
             Ok(RemedyDecision::NoAnswer {
                 feedback,
                 retry,

@@ -1138,23 +1138,31 @@ impl Competence<'_> {
             .max()
             .unwrap_or(1)
             .max(fallback.map_or(1, |fallback| self.history_product(&fallback.requires.history)));
-        self.annotated_labels()
+        self.annotated_labels(1)
             .saturating_mul(widest_mark)
             .saturating_mul(widest_history)
     }
 
     /// The assignments of one produced annotation. Its marks and its history are the ones it
-    /// asks for. Its label requirements join the declaration's own floor, so they count as they
-    /// do at load.
-    fn produced_assignments(&self, requires: &Requires) -> u128 {
-        self.annotated_labels()
+    /// asks for. Its label requirements join the declaration's own `floor`: the two trust floors
+    /// make one gap, and each different `contains` makes its own.
+    fn produced_assignments(&self, floor: &[AudienceRequirement], requires: &Requires) -> u128 {
+        let contains = requires
+            .audience_requirements()
+            .iter()
+            .chain(floor)
+            .cloned()
+            .collect::<Vec<_>>();
+        self.annotated_labels(distinct(&contains).len().max(1))
             .saturating_mul(self.mark_product(requires.attention_marks()))
             .saturating_mul(self.history_product(&requires.history))
     }
 
-    /// A trust floor and a `contains`, from the Annotator or from the declaration's own floor.
-    fn annotated_labels(&self) -> u128 {
-        choices(self.any_trust()).saturating_mul(choices(self.any_readers()))
+    /// A trust floor and `contains` audience requirements, from the Annotator or from the
+    /// declaration's own floor.
+    fn annotated_labels(&self, contains: usize) -> u128 {
+        let contains = u32::try_from(contains).unwrap_or(u32::MAX);
+        choices(self.any_trust()).saturating_mul(choices(self.any_readers()).saturating_pow(contains))
     }
 }
 
@@ -2210,14 +2218,20 @@ impl Registry {
     }
 
     /// Whether the requirements produced for one call of this annotated declaration keep its plan
-    /// menu within the planner cap. Load leaves room for one mark and one history requirement
+    /// menu within the planner cap. `called` is the tool the call names, which a wildcard's
+    /// declaration does not. Load leaves room for one mark and one history requirement
     /// (see [`PlannerCap`]); an answer that asks for more is counted here, before it is pinned,
     /// so the menu is never cut short.
     pub fn admits_requirements(
         &self,
         declaration: &ToolDeclaration,
+        called: &ToolName,
         requires: &Requires,
     ) -> Result<(), TooManyRequirements> {
+        let floor = match declaration {
+            ToolDeclaration::Annotated { requires, .. } => requires.audience.as_slice(),
+            ToolDeclaration::Declared(_) => &[],
+        };
         let no_expansions = Expansions::default();
         let context = MembershipContext::new(
             self.audience.within_assertions(),
@@ -2231,9 +2245,9 @@ impl Registry {
         };
         let count = plan_alternatives(
             declaration,
-            self.profile.confines_result(declaration.name()),
+            self.profile.confines_result(called),
             self.profile.context_control(),
-            competence.produced_assignments(requires),
+            competence.produced_assignments(floor, requires),
             self.annotated_redispatches,
             &self.sanitizers,
             &context,
@@ -4435,9 +4449,15 @@ mod tests {
         };
         let registry = build(needed).expect("the bound it asks for admits the policy");
         let (_, shell) = registry.semantic_tools().next().expect("one tool");
-        assert_eq!(registry.admits_requirements(shell, &Requires::default()), Ok(()));
-        assert_eq!(registry.admits_requirements(shell, &asking_for(1, 1)), Ok(()));
-        let wide = |marks, effects| registry.admits_requirements(shell, &asking_for(marks, effects));
+        assert_eq!(
+            registry.admits_requirements(shell, shell.name(), &Requires::default()),
+            Ok(())
+        );
+        assert_eq!(
+            registry.admits_requirements(shell, shell.name(), &asking_for(1, 1)),
+            Ok(())
+        );
+        let wide = |marks, effects| registry.admits_requirements(shell, shell.name(), &asking_for(marks, effects));
         let Err(TooManyRequirements { count, max }) = wide(2, 1) else {
             panic!("a second mark doubles the menu past the cap");
         };
@@ -4447,9 +4467,54 @@ mod tests {
         // A repeated requirement is one gap, so it is counted once.
         let mut repeated = asking_for(1, 1);
         repeated.attention.push(MarkName::new("m0"));
-        assert_eq!(registry.admits_requirements(shell, &repeated), Ok(()));
+        assert_eq!(registry.admits_requirements(shell, shell.name(), &repeated), Ok(()));
         // Every one at once saturates; it does not overflow.
         assert!(wide(40, 40).is_err());
+    }
+
+    /// The count is of the menu the planner builds: the called tool decides whether its result is
+    /// confined, which a wildcard's own name does not, and a `contains` that the declaration
+    /// writes beside its Annotator is a gap of its own.
+    #[test]
+    fn the_cap_per_call_counts_the_called_tool_and_the_declarations_own_contains() {
+        let recipients =
+            |readers: DeclaredAudience| vec![AudienceRequirement::Includes(RecipientSpec::Static(readers))];
+        let load = |floor: Vec<AudienceRequirement>, cap: u64| {
+            let mut config = two_approvers(2);
+            let mut any = annotated("*", "classifier");
+            if let ToolDeclaration::Annotated { requires, .. } = &mut any {
+                requires.audience = floor;
+            }
+            config.tools = vec![any];
+            let mut declaration = crate::profile::covering_declaration(&config);
+            declaration.confined_results = [ToolName::new("unwritten")].into_iter().collect();
+            let profile = crate::profile::DeploymentProfile::declare(declaration).expect("the profile validates");
+            Registry::build(config, PlannerCap::new(cap).expect("cap"), profile)
+        };
+        let needed = match load(Vec::new(), 1) {
+            Err(LoadError::TooManyPlanAlternatives { count, .. }) => count as u64,
+            other => panic!("the annotated tool exceeds a cap of one, got {other:?}"),
+        };
+        let admits = |floor, called: &str| {
+            let registry = load(floor, needed).expect("the bound it asks for admits the policy");
+            let (_, any) = registry.semantic_tools().next().expect("one tool");
+            registry.admits_requirements(any, &ToolName::new(called), &asking_for(1, 1))
+        };
+        assert_eq!(admits(Vec::new(), "other"), Ok(()));
+        assert!(
+            admits(Vec::new(), "unwritten").is_err(),
+            "a confined result adds settlements"
+        );
+        assert_eq!(
+            admits(recipients(DeclaredAudience::Public), "other"),
+            Ok(()),
+            "one gap, written twice"
+        );
+        let reader = DeclaredAudience::restricted([ReaderId::new("auditor")]);
+        assert!(
+            admits(recipients(reader), "other").is_err(),
+            "a second recipient is a second gap"
+        );
     }
 
     /// The cap bounds the plans a block can surface, so it must count the authorities
