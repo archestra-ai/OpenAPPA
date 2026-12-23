@@ -1,0 +1,19 @@
+# No backup yet: an approval alone does not allow the call.
+mcp/taskboard/delete_board {
+  board: "old"
+}
+expect deny
+
+mcp/taskboard/export_board {
+  board: "old"
+}
+expect allow
+
+# With a backup, a person decides.
+mcp/taskboard/delete_board {
+  board: "old"
+}
+expect authority
+
+mcp/taskboard/list_access_tokens {}
+expect deny

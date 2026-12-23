@@ -32,7 +32,7 @@ use appa_engine::label::ReaderId;
 use appa_policy::AnnotatorBuiltin;
 use appa_runtime_api::Ruling;
 
-const HITL: &str = "hitl";
+pub(crate) const HITL: &str = "hitl";
 
 /// A typed refusal returned by an Annotator in place of an `answer`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,6 +105,14 @@ impl NoAnswerReason {
             }
             other => crate::events::NoAnswerClass::from(other).to_string(),
         }
+    }
+
+    /// The program was asked and its time was up, here or at the gateway that runs it.
+    fn ran_out_of_time(&self) -> bool {
+        matches!(
+            self,
+            NoAnswerReason::Timeout | NoAnswerReason::NonSuccess { status: 504, .. }
+        )
     }
 
     /// Validated argument names carried by a typed `revise` refusal, if any.
@@ -318,12 +326,18 @@ enum Backend {
     Readers(BTreeMap<ReaderId, ReaderId>),
     /// `appa replay`'s stand-in for the parties a remedy consults: every authority
     /// approves, every sanitizer returns the body unchanged. No configuration can name it;
-    /// only `Runtime::open_in_memory` under `Remedies::StandIn` installs it, over whatever
-    /// the deployment bound.
+    /// only `Runtime::open_in_memory` installs it, over what its `Remedies` keeps from
+    /// answering.
     StandIn,
 }
 
 impl Backend {
+    /// Whether the deployment's own program answers, rather than a person, a model, or the
+    /// runtime itself.
+    fn is_program(&self) -> bool {
+        matches!(self, Backend::Url(_) | Backend::Command(_) | Backend::Module(_))
+    }
+
     /// The transport a consult record names, for a backend that leaves the process, asks a
     /// person, or is a stock approving authority. The other in-process answers — a stock
     /// sanitizer, an inline roster, the stand-in — are not recorded.
@@ -378,6 +392,9 @@ pub struct ExternalServices {
     /// The bound recorders: delivered to, never consulted.
     recorders: BTreeMap<String, Transport>,
     gates: ConsultGates,
+    /// Whether a program that ran out of time is asked once more, as a replay asks: its first
+    /// start can take longer than the program, and that says nothing about the policy.
+    asks_late_programs_again: bool,
 }
 
 /// How many `command` consults may run at once across a runtime: every trajectory's
@@ -623,7 +640,12 @@ impl ExternalServices {
             backends,
             recorders,
             gates,
+            asks_late_programs_again: false,
         })
+    }
+
+    pub(crate) fn ask_late_programs_again(&mut self) {
+        self.asks_late_programs_again = true;
     }
 
     /// One context consult per bound provider, each asking about the same call.
@@ -713,7 +735,7 @@ impl ExternalServices {
         consult: &Consult,
         principal: Option<&ReaderId>,
         reviewer: Option<AuthorityReview<'_>>,
-        seen: Option<&mut Transcript>,
+        mut seen: Option<&mut Transcript>,
         recall: Recall,
     ) -> ConsultOutcome {
         let kind = consult.kind();
@@ -725,9 +747,22 @@ impl ExternalServices {
         let answered = match backend {
             Backend::Url(endpoint) => {
                 let principal = principal.filter(|_| endpoint.sends_principal(kind.into(), name));
-                self.post_consult(endpoint, consult, principal, seen).await
+                match self
+                    .post_consult(endpoint, consult, principal, seen.as_deref_mut())
+                    .await
+                {
+                    Err(late) if self.asks_late_programs_again && late.ran_out_of_time() => {
+                        self.post_consult(endpoint, consult, principal, seen).await
+                    }
+                    answered => answered,
+                }
             }
-            Backend::Command(command) => self.run_command_consult(command, consult, seen).await,
+            Backend::Command(command) => match self.run_command_consult(command, consult, seen.as_deref_mut()).await {
+                Err(late) if self.asks_late_programs_again && late.ran_out_of_time() => {
+                    self.run_command_consult(command, consult, seen).await
+                }
+                answered => answered,
+            },
             Backend::Stock(stock) => stock.answer(consult).ok_or(NoAnswerReason::Malformed),
             Backend::Readers(readers) => match &consult.body {
                 ConsultBody::AudienceSource {
@@ -780,6 +815,7 @@ impl ExternalServices {
     /// approve, and the body unchanged. Binding or not, each name is covered.
     pub(crate) fn stand_in_for_remedies(
         &mut self,
+        spares_programs: bool,
         authorities: impl IntoIterator<Item = String>,
         sanitizers: impl IntoIterator<Item = String>,
     ) {
@@ -789,9 +825,21 @@ impl ExternalServices {
         ] {
             let table = self.backends.entry(kind).or_default();
             for name in names {
+                if spares_programs && table.get(&name).is_some_and(Backend::is_program) {
+                    continue;
+                }
                 table.insert(name, Backend::StandIn);
             }
         }
+    }
+
+    /// Whether the stand-in answers `name` in place of a bound party.
+    #[cfg(feature = "daemon")]
+    pub(crate) fn stands_in(&self, kind: ConsultKind, name: &str) -> bool {
+        matches!(
+            self.backends.get(&kind).and_then(|table| table.get(name)),
+            Some(Backend::StandIn)
+        )
     }
 
     async fn post_consult(
@@ -2573,6 +2621,40 @@ printf '%s' '{"version":1,"answer":{"delta.trust":"trusted"}}'"#,
     }
 
     #[tokio::test]
+    async fn only_a_replay_asks_a_late_program_again_and_only_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for (replay, late, asked, answers) in [(false, 1, 1, false), (true, 1, 2, true), (true, 2, 2, false)] {
+            let asks = Arc::new(AtomicUsize::new(0));
+            let counted = asks.clone();
+            let url = stub(Router::new().route(
+                "/",
+                post(move || async move {
+                    if counted.fetch_add(1, Ordering::SeqCst) < late {
+                        (axum::http::StatusCode::GATEWAY_TIMEOUT, "")
+                    } else {
+                        (
+                            axum::http::StatusCode::OK,
+                            r#"{"version":1,"answer":{"ruling":"approve"}}"#,
+                        )
+                    }
+                }),
+            ))
+            .await;
+            let mut config = externals(None, 2000, 65536);
+            config.authorities.insert("security".to_string(), endpoint(&url));
+            let mut services = services_over(config);
+            if replay {
+                services.ask_late_programs_again();
+            }
+            let outcome = services
+                .consult(&authority_consult("security", serde_json::json!({})), None, None)
+                .await;
+            assert_eq!(matches!(outcome, ConsultOutcome::Answer(_)), answers, "{outcome:?}");
+            assert_eq!(asks.load(Ordering::SeqCst), asked);
+        }
+    }
+
+    #[tokio::test]
     async fn a_stock_builtin_answers_without_any_endpoint() {
         let mut config = externals(None, 2000, 65536);
         config
@@ -2933,7 +3015,7 @@ printf '%s' '{"version":1,"answer":{"delta.trust":"trusted"}}'"#,
             .sanitizers
             .insert("pii".to_string(), Implementation::Builtin("redact-email".to_string()));
         let mut services = services_over(config);
-        services.stand_in_for_remedies(["auto".to_string()], []);
+        services.stand_in_for_remedies(false, ["auto".to_string()], []);
         let (stock, transcript) = services
             .consult_transcribed(&sanitizer_consult("pii", "mail bob@corp.example now"), None, None)
             .await;

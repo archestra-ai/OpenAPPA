@@ -8,10 +8,11 @@
 //! `delta` lands on the trajectory label, so the next step sees the narrowed trajectory. An
 //! allowed call that mismatches its step is closed as indeterminate.
 //!
-//! A step expects one of five things. `allow`: the call runs, or the only thing in the way is
+//! A step expects one of six things. `allow`: the call runs, or the only thing in the way is
 //! the plain narrowing acceptance, which the runner takes as the model would. `withhold`: the
 //! call is blocked and the offer runs it without returning its result; the runner takes it.
-//! `authority`: the call is blocked and the offer names an authority; the runner takes it.
+//! `authority`: the call is blocked and the offer names an authority; the runner takes it, and
+//! the authority approves. `authority <name> declined`: the same, and the authority declines.
 //! `sanitizer`: the call is blocked and the offer names a sanitizer; the runner takes it.
 //! `deny`: the call is blocked and nothing is offered. A call refused because a fact
 //! the check reads was not obtained, such as an Annotator's answer, was not judged: its step
@@ -23,8 +24,10 @@
 //! stand-in does, in process: every authority approves, and every sanitizer returns the value
 //! unchanged. Such a run checks which remedies the policy offers and what the trajectory does
 //! after them, never what a party decides, and the report says the stand-in answered. Under
-//! [`Remedies::Live`] the bound parties answer, and a sanitizer's rewrite of the call's
-//! arguments is reported.
+//! [`Remedies::Programs`] the bound programs answer and the stand-in answers for the people and
+//! models; under [`Remedies::Live`] every bound party answers. A sanitizer's rewrite of the
+//! call's arguments is reported. A step that expects an authority to decline cannot run where
+//! the stand-in answers for it.
 //!
 //! A step may omit its `expect` line. Such a step is observed: the runner reports what the
 //! call got and never fails on it. An allowed call runs. A block that offers the plain
@@ -68,6 +71,8 @@ pub enum Expect {
     Withhold,
     Deny,
     Authority(Option<String>),
+    /// The named authority is asked and declines.
+    Declined(String),
     Sanitizer(Option<String>),
 }
 
@@ -79,6 +84,7 @@ impl fmt::Display for Expect {
             Expect::Deny => f.write_str("deny"),
             Expect::Authority(None) => f.write_str("authority"),
             Expect::Authority(Some(name)) => write!(f, "authority {name}"),
+            Expect::Declined(name) => write!(f, "authority {name} declined"),
             Expect::Sanitizer(None) => f.write_str("sanitizer"),
             Expect::Sanitizer(Some(name)) => write!(f, "sanitizer {name}"),
         }
@@ -92,7 +98,9 @@ impl Expect {
             (Expect::Allow, OfferKind::Accept) => true,
             (Expect::Withhold, OfferKind::Withhold) => true,
             (Expect::Authority(None), OfferKind::Authority { .. }) => true,
-            (Expect::Authority(Some(name)), OfferKind::Authority { names }) => names.contains(name),
+            (Expect::Authority(Some(name)) | Expect::Declined(name), OfferKind::Authority { names }) => {
+                names.contains(name)
+            }
             (Expect::Sanitizer(None), OfferKind::Sanitizer { .. }) => true,
             (Expect::Sanitizer(Some(name)), OfferKind::Sanitizer { name: offered }) => name == offered,
             _ => false,
@@ -103,8 +111,10 @@ impl Expect {
         match (self, got) {
             (Expect::Allow, Got::Allowed) => true,
             (Expect::Deny, Got::Blocked(kinds)) => kinds.is_empty(),
+            (Expect::Declined(name), Got::Declined { by, .. }) => by.contains(name),
+            (Expect::Declined(_), _) => false,
             (_, Got::Blocked(kinds)) => kinds.iter().any(|kind| self.takes(kind)),
-            (_, Got::Allowed) => false,
+            (_, Got::Allowed | Got::Approved(_) | Got::Declined { .. }) => false,
         }
     }
 }
@@ -198,8 +208,8 @@ pub struct SyntaxError {
 
 /// Parse one trace file. The grammar is strict and line-oriented: a step is a canonical tool id
 /// or `appa/do_something` and `{`, one `key: <JSON value>` per line, `}`, then optionally
-/// `expect allow`, `expect withhold`, `expect deny`, `expect authority [name]`, or
-/// `expect sanitizer [name]`. A step without an `expect` line is observed; the next call or the
+/// `expect allow`, `expect withhold`, `expect deny`, `expect authority [name]`,
+/// `expect authority <name> declined`, or `expect sanitizer [name]`. A step without an `expect` line is observed; the next call or the
 /// end of the file follows its `}`. Blank lines and lines whose first non-whitespace character
 /// is `#` are skipped anywhere.
 pub fn parse(path: &Path, text: &str) -> Result<Trace, SyntaxError> {
@@ -234,8 +244,8 @@ enum State {
     },
 }
 
-const EXPECT_WORDS: &str =
-    "`expect allow`, `expect withhold`, `expect deny`, `expect authority [name]`, or `expect sanitizer [name]`";
+const EXPECT_WORDS: &str = "`expect allow`, `expect withhold`, `expect deny`, `expect authority [name]`, \
+                            `expect authority <name> declined`, or `expect sanitizer [name]`";
 
 impl Parser<'_> {
     fn error(&self, line: usize, detail: impl Into<String>) -> SyntaxError {
@@ -378,6 +388,15 @@ impl Parser<'_> {
             ["expect", "deny"] => Expect::Deny,
             ["expect", "authority"] => Expect::Authority(None),
             ["expect", "authority", name] if is_identifier(name) => Expect::Authority(Some(name.to_string())),
+            ["expect", "authority", name, "declined"] if is_identifier(name) => {
+                if tool == StepTool::DoSomething {
+                    return Err(self.error(
+                        number,
+                        format!("`{tool}` takes no offer, so no authority is asked and none can decline"),
+                    ));
+                }
+                Expect::Declined(name.to_string())
+            }
             ["expect", "sanitizer"] => Expect::Sanitizer(None),
             ["expect", "sanitizer", name] if is_identifier(name) => Expect::Sanitizer(Some(name.to_string())),
             _ => {
@@ -456,11 +475,19 @@ fn arguments_of(fields: &[(String, String)]) -> Box<RawValue> {
 }
 
 /// What the runtime answered a step's call with: released, or blocked with these kinds of
-/// offer (none for a block nothing can lift).
+/// offer (none for a block nothing can lift). Where the ruling is what the step turns on, it
+/// is what these authorities answered once the runner took their offer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Got {
     Allowed,
     Blocked(BTreeSet<OfferKind>),
+    /// The step expected the authority to decline.
+    Approved(Vec<String>),
+    /// Of the authorities the offer asked, `by` declined.
+    Declined {
+        asked: Vec<String>,
+        by: Vec<String>,
+    },
 }
 
 impl fmt::Display for Got {
@@ -472,6 +499,8 @@ impl fmt::Display for Got {
                 let words: Vec<String> = kinds.iter().map(offer_word).collect();
                 f.write_str(&words.join("|"))
             }
+            Got::Approved(names) => write!(f, "authority {} approved", names.join("+")),
+            Got::Declined { by, .. } => write!(f, "authority {} declined", by.join("+")),
         }
     }
 }
@@ -490,6 +519,9 @@ fn offer_word(kind: &OfferKind) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Taken {
     pub offer: OfferKind,
+    /// The parties of the offer that the stand-in answered for. The bound parties answered
+    /// for the rest.
+    pub stood_in: Vec<String>,
     /// The arguments the remedy released the call with, when they differ from the proposed
     /// ones: a sanitizer's rewrite. The stand-in never rewrites.
     pub rewritten: Option<serde_json::Value>,
@@ -668,12 +700,46 @@ async fn run_step(runtime: &Runtime, actor: &Actor, step: &Step) -> StepOutcome 
         StepTool::DoSomething => None,
         StepTool::Canonical(_) => offers.into_iter().find(|(offered, _)| step.check.takes(offered)),
     };
-    let taken = match taking {
-        Some((offer, id)) => match take_offer(runtime, actor, id, &step.arguments).await {
-            Ok(rewritten) => Some(Taken { offer, rewritten }),
-            Err(detail) => return StepOutcome::CannotRun(detail),
-        },
-        None => None,
+    let (got, taken) = match taking {
+        Some((offer, id)) => {
+            let stood_in = runtime.stood_in(&offer);
+            let declines = match &step.check {
+                Check::Expect(Expect::Declined(name)) if stood_in.contains(name) => {
+                    return StepOutcome::CannotRun(format!(
+                        "`{name}` was not asked: the stand-in answered for it, and it always approves"
+                    ));
+                }
+                Check::Expect(Expect::Declined(_)) => true,
+                Check::Expect(_) | Check::Observe => false,
+            };
+            match (runtime.execute_remedy(actor, id).await, &offer) {
+                (RemedyOutcome::Declined { denied_by, .. }, OfferKind::Authority { names })
+                    if !denied_by.is_empty() =>
+                {
+                    let declined = Got::Declined {
+                        asked: names.clone(),
+                        by: denied_by,
+                    };
+                    (declined, None)
+                }
+                // The release is left unused: the mismatch ends the file.
+                (RemedyOutcome::Authorized { .. }, OfferKind::Authority { names }) if declines => {
+                    (Got::Approved(names.clone()), None)
+                }
+                (outcome, _) => match release(runtime, actor, outcome, &step.arguments).await {
+                    Ok(rewritten) => (
+                        got,
+                        Some(Taken {
+                            offer,
+                            stood_in,
+                            rewritten,
+                        }),
+                    ),
+                    Err(detail) => return StepOutcome::CannotRun(detail),
+                },
+            }
+        }
+        None => (got, None),
     };
     match &step.check {
         Check::Observe => StepOutcome::Observed { got, taken },
@@ -809,20 +875,20 @@ fn recognized(runtime: &Runtime, actor: &Actor, offers: Vec<OfferedRemedy>) -> V
         .collect()
 }
 
-/// Take an offer the way the model does — the remedy tool, then the call proposed exactly as
-/// the remedy authorized it — and close the call with an empty output. A remedy that answers
-/// with a value releases no call, so nothing is proposed. Answers the released arguments when
-/// they differ from `proposed`.
-async fn take_offer(
+/// Finish a taken offer the way the model does: propose the call exactly as the remedy
+/// authorized it, and close it with an empty output. A remedy that answers with a value
+/// releases no call, so nothing is proposed. Answers the released arguments when they differ
+/// from `proposed`.
+async fn release(
     runtime: &Runtime,
     actor: &Actor,
-    offer: OfferId,
+    remedy: RemedyOutcome,
     proposed: &RawValue,
 ) -> Result<Option<serde_json::Value>, String> {
-    let call = match runtime.execute_remedy(actor, offer).await {
+    let call = match remedy {
         RemedyOutcome::Authorized { call, .. } => call,
         RemedyOutcome::Returned { .. } => return Ok(None),
-        RemedyOutcome::Declined { presentation } => {
+        RemedyOutcome::Declined { presentation, .. } => {
             return Err(format!(
                 "taking the offer did not release the call: {}",
                 presentation.feedback
@@ -890,27 +956,32 @@ impl fmt::Display for Summary {
     }
 }
 
-/// Whether a taken offer consulted an authority or a sanitizer, which `remedies` answers.
-fn consults(taken: &Taken) -> bool {
-    matches!(taken.offer, OfferKind::Authority { .. } | OfferKind::Sanitizer { .. })
-}
-
 /// What taking the offer did, in words that never credit a party the stand-in answered for.
-fn taken_note(taken: Option<&Taken>, remedies: Remedies) -> String {
+fn taken_note(taken: Option<&Taken>) -> String {
     let Some(taken) = taken else {
         return String::new();
     };
-    match (&taken.offer, remedies) {
-        (OfferKind::Accept, _) => " (after accepting the narrowing)".to_string(),
-        (OfferKind::Withhold, _) => " (after withholding the result)".to_string(),
-        (OfferKind::Authority { names }, Remedies::StandIn) => {
-            format!(" (the stand-in approved for {})", names.join(" and "))
+    match &taken.offer {
+        OfferKind::Accept => " (after accepting the narrowing)".to_string(),
+        OfferKind::Withhold => " (after withholding the result)".to_string(),
+        OfferKind::Authority { names } => {
+            let (stood_in, asked): (Vec<&str>, Vec<&str>) = names
+                .iter()
+                .map(String::as_str)
+                .partition(|name| taken.stood_in.iter().any(|stood_in| stood_in == name));
+            let mut notes = Vec::new();
+            if !asked.is_empty() {
+                notes.push(format!("after {} approved", asked.join(" and ")));
+            }
+            if !stood_in.is_empty() {
+                notes.push(format!("the stand-in approved for {}", stood_in.join(" and ")));
+            }
+            format!(" ({})", notes.join("; "))
         }
-        (OfferKind::Sanitizer { name }, Remedies::StandIn) => {
+        OfferKind::Sanitizer { name } if !taken.stood_in.is_empty() => {
             format!(" (the stand-in answered for {name}: value unchanged)")
         }
-        (OfferKind::Authority { names }, Remedies::Live) => format!(" (after {} approved)", names.join(" and ")),
-        (OfferKind::Sanitizer { name }, Remedies::Live) => match &taken.rewritten {
+        OfferKind::Sanitizer { name } => match &taken.rewritten {
             Some(_) => format!(" (after {name} rewrote it)"),
             None => format!(" (after {name} answered)"),
         },
@@ -918,13 +989,8 @@ fn taken_note(taken: Option<&Taken>, remedies: Remedies) -> String {
 }
 
 /// The step line for a taken offer, then the arguments a sanitizer rewrote the call to.
-fn write_taken(
-    out: &mut impl Write,
-    head: fmt::Arguments<'_>,
-    taken: Option<&Taken>,
-    remedies: Remedies,
-) -> std::io::Result<()> {
-    writeln!(out, "{head}{}", taken_note(taken, remedies))?;
+fn write_taken(out: &mut impl Write, head: fmt::Arguments<'_>, taken: Option<&Taken>) -> std::io::Result<()> {
+    writeln!(out, "{head}{}", taken_note(taken))?;
     if let Some(rewritten) = taken.and_then(|taken| taken.rewritten.as_ref()) {
         writeln!(out, "    rewritten arguments: {rewritten}")?;
     }
@@ -933,14 +999,9 @@ fn write_taken(
 
 /// Print the reports the way `go test` does: nothing for a step that passed unless
 /// `verbose`, one line per step that did not, `ok` or `FAIL` per file, then the summary.
-/// Under [`Remedies::StandIn`], a note before the summary counts the consults the stand-in
-/// answered, so a quiet run cannot pass for a check of the parties.
-pub fn render(
-    reports: &[TraceReport],
-    remedies: Remedies,
-    verbose: bool,
-    out: &mut impl Write,
-) -> std::io::Result<Summary> {
+/// A note before the summary counts the consults the stand-in answered, so a quiet run cannot
+/// pass for a check of the parties.
+pub fn render(reports: &[TraceReport], verbose: bool, out: &mut impl Write) -> std::io::Result<Summary> {
     let mut summary = Summary::default();
     let mut stood_in = 0;
     for report in reports {
@@ -951,10 +1012,9 @@ pub fn render(
         for step in &report.steps {
             let line = step.line;
             let tool = &step.tool;
-            if remedies == Remedies::StandIn
-                && matches!(&step.outcome,
-                    StepOutcome::Passed { taken: Some(taken), .. } | StepOutcome::Observed { taken: Some(taken), .. }
-                        if consults(taken))
+            if matches!(&step.outcome,
+                StepOutcome::Passed { taken: Some(taken), .. } | StepOutcome::Observed { taken: Some(taken), .. }
+                    if !taken.stood_in.is_empty())
             {
                 stood_in += 1;
             }
@@ -962,12 +1022,7 @@ pub fn render(
                 StepOutcome::Passed { taken, .. } => {
                     if verbose {
                         let check = &step.check;
-                        write_taken(
-                            out,
-                            format_args!("ok    {path}:{line} {tool} {check}"),
-                            taken.as_ref(),
-                            remedies,
-                        )?;
+                        write_taken(out, format_args!("ok    {path}:{line} {tool} {check}"), taken.as_ref())?;
                     }
                 }
                 StepOutcome::Observed { got, taken } => {
@@ -975,7 +1030,6 @@ pub fn render(
                         out,
                         format_args!("obs   {path}:{line} {tool} got {got}"),
                         taken.as_ref(),
-                        remedies,
                     )?;
                 }
                 StepOutcome::Mismatch {
@@ -1039,11 +1093,35 @@ struct JsonStep {
     got: Option<String>,
     offers: Vec<String>,
     taken: Option<String>,
-    /// Who answered a taken authority or sanitizer offer: `stand-in` or `live`.
-    answered_by: Option<&'static str>,
+    answered_by: Option<AnsweredBy>,
     rewritten: Option<serde_json::Value>,
     outcome: JsonOutcome,
     detail: Option<String>,
+}
+
+/// Who answered a taken authority or sanitizer offer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum AnsweredBy {
+    StandIn,
+    Live,
+    /// The offer needs several authorities: the stand-in answered for some of them.
+    Both,
+}
+
+impl AnsweredBy {
+    fn of(taken: &Taken) -> Option<Self> {
+        let parties = match &taken.offer {
+            OfferKind::Accept | OfferKind::Withhold => return None,
+            OfferKind::Authority { names } => names.len(),
+            OfferKind::Sanitizer { .. } => 1,
+        };
+        Some(match taken.stood_in.len() {
+            0 => AnsweredBy::Live,
+            stood_in if stood_in == parties => AnsweredBy::StandIn,
+            _ => AnsweredBy::Both,
+        })
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -1052,7 +1130,7 @@ struct JsonSummary {
 }
 
 impl JsonStep {
-    fn of(file: String, step: &StepReport, remedies: Remedies) -> Self {
+    fn of(file: String, step: &StepReport) -> Self {
         let (outcome, got, taken, detail) = match &step.outcome {
             StepOutcome::Passed { got, taken } => (JsonOutcome::Passed, Some(got), taken.as_ref(), None),
             StepOutcome::Mismatch { got, .. } => (JsonOutcome::Mismatch, Some(got), None, None),
@@ -1061,6 +1139,9 @@ impl JsonStep {
         };
         let offers = match got {
             Some(Got::Blocked(kinds)) => kinds.iter().map(offer_word).collect(),
+            Some(Got::Approved(names) | Got::Declined { asked: names, .. }) => {
+                vec![offer_word(&OfferKind::Authority { names: names.clone() })]
+            }
             Some(Got::Allowed) | None => Vec::new(),
         };
         JsonStep {
@@ -1071,10 +1152,7 @@ impl JsonStep {
             got: got.map(Got::to_string),
             offers,
             taken: taken.map(|taken| offer_word(&taken.offer)),
-            answered_by: taken.filter(|taken| consults(taken)).map(|_| match remedies {
-                Remedies::StandIn => "stand-in",
-                Remedies::Live => "live",
-            }),
+            answered_by: taken.and_then(AnsweredBy::of),
             rewritten: taken.and_then(|taken| taken.rewritten.clone()),
             outcome,
             detail,
@@ -1084,7 +1162,7 @@ impl JsonStep {
 
 /// Print the reports as JSON Lines: one object per step that ran or could not run, one per
 /// trajectory that could not open, then the summary.
-pub fn render_json(reports: &[TraceReport], remedies: Remedies, out: &mut impl Write) -> std::io::Result<Summary> {
+pub fn render_json(reports: &[TraceReport], out: &mut impl Write) -> std::io::Result<Summary> {
     let mut summary = Summary::default();
     for report in reports {
         let file = report.path.display().to_string();
@@ -1106,7 +1184,7 @@ pub fn render_json(reports: &[TraceReport], remedies: Remedies, out: &mut impl W
             writeln!(out)?;
         }
         for step in &report.steps {
-            serde_json::to_writer(&mut *out, &JsonStep::of(file.clone(), step, remedies))?;
+            serde_json::to_writer(&mut *out, &JsonStep::of(file.clone(), step))?;
             writeln!(out)?;
         }
         summary.add(report.verdict());
@@ -1268,8 +1346,8 @@ pub fn main(
     let reports = executor.block_on(run(&runtime, &traces));
     let mut stdout = std::io::stdout().lock();
     let rendered = match format {
-        Format::Text { verbose } => render(&reports, remedies, verbose, &mut stdout),
-        Format::Json => render_json(&reports, remedies, &mut stdout),
+        Format::Text { verbose } => render(&reports, verbose, &mut stdout),
+        Format::Json => render_json(&reports, &mut stdout),
     };
     match rendered {
         Ok(summary) => summary.exit_code(),
@@ -1614,10 +1692,10 @@ mod tests {
     #[test]
     fn a_trace_parses_into_steps_with_verbatim_arguments() {
         let trace = parsed(
-            "# a comment\n\nmcp/files/read {\n  path: \"/etc/secrets\"\n}\nexpect allow\n\nmcp/mail/send {\n  to: \"x@other.com\"\n  count: 2\n  tags: [\"a\", \"b\"]\n}\nexpect sanitizer redactor\n\nmcp/files/list {}\nexpect authority\n\nhost/shell/drop {}\nexpect deny\n\nagent/kagent/wipe {}\nexpect authority hitl\n",
+            "# a comment\n\nmcp/files/read {\n  path: \"/etc/secrets\"\n}\nexpect allow\n\nmcp/mail/send {\n  to: \"x@other.com\"\n  count: 2\n  tags: [\"a\", \"b\"]\n}\nexpect sanitizer redactor\n\nmcp/files/list {}\nexpect authority\n\nhost/shell/drop {}\nexpect deny\n\nagent/kagent/wipe {}\nexpect authority hitl\n\nmcp/shop/refund {}\nexpect authority limit declined\n",
         )
         .expect("the trace parses");
-        assert_eq!(trace.steps.len(), 5);
+        assert_eq!(trace.steps.len(), 6);
         let read = &trace.steps[0];
         assert_eq!(
             (read.line, read.tool.to_string(), &read.check),
@@ -1646,6 +1724,7 @@ mod tests {
             trace.steps[4].check,
             Check::Expect(Expect::Authority(Some("hitl".into())))
         );
+        assert_eq!(trace.steps[5].check, Check::Expect(Expect::Declined("limit".into())));
     }
 
     #[test]
@@ -1741,6 +1820,11 @@ mod tests {
                 "appa/do_something {\n  requires: {}\n  to: \"x\"\n}\nexpect deny\n",
                 1,
                 "found `to`",
+            ),
+            (
+                "appa/do_something {\n  requires: {}\n}\nexpect authority hitl declined\n",
+                4,
+                "no authority is asked and none can decline",
             ),
             (
                 "Read {}\nexpect allow\n",
@@ -1868,7 +1952,7 @@ mod tests {
             },
         ];
         let mut out = Vec::new();
-        let summary = render(&reports, Remedies::StandIn, false, &mut out).expect("renders");
+        let summary = render(&reports, false, &mut out).expect("renders");
         assert_eq!(
             String::from_utf8(out).expect("utf-8"),
             "leak.appa:8: mcp/mail/send: got sanitizer redactor, want deny\nFAIL  leak.appa\nok    push.appa\n\
@@ -1878,20 +1962,23 @@ mod tests {
         assert_eq!(summary.exit_code(), ExitCode::from(1));
 
         let mut out = Vec::new();
-        render(&reports, Remedies::StandIn, true, &mut out).expect("renders");
+        render(&reports, true, &mut out).expect("renders");
         let text = String::from_utf8(out).expect("utf-8");
         assert!(text.starts_with("ok    leak.appa:3 mcp/files/read allow (after accepting the narrowing)\n"));
         assert!(text.contains("ok    push.appa:1 host/shell/bash authority hitl (the stand-in approved for hitl)\n"));
-
-        let mut out = Vec::new();
-        render(&reports, Remedies::Live, true, &mut out).expect("renders");
-        let text = String::from_utf8(out).expect("utf-8");
-        assert!(text.contains("ok    push.appa:1 host/shell/bash authority hitl (after hitl approved)\n"));
-        assert!(!text.contains("stand-in"), "{text}");
     }
 
     fn taken(offer: OfferKind) -> Taken {
-        Taken { offer, rewritten: None }
+        let stood_in = match &offer {
+            OfferKind::Accept | OfferKind::Withhold => Vec::new(),
+            OfferKind::Authority { names } => names.clone(),
+            OfferKind::Sanitizer { name } => vec![name.clone()],
+        };
+        Taken {
+            offer,
+            stood_in,
+            rewritten: None,
+        }
     }
 
     fn observed_report() -> Vec<TraceReport> {
@@ -1943,7 +2030,7 @@ mod tests {
     fn rendering_prints_every_observed_step() {
         let reports = observed_report();
         let mut out = Vec::new();
-        let summary = render(&reports[..1], Remedies::StandIn, false, &mut out).expect("renders");
+        let summary = render(&reports[..1], false, &mut out).expect("renders");
         assert_eq!(
             String::from_utf8(out).expect("utf-8"),
             "obs   obs.appa:1 mcp/files/read got allow (after accepting the narrowing)\nobs   obs.appa:5 mcp/web/fetch got deny\nobs.appa:7: mcp/mail/send: got authority hitl, want allow\n    ask hitl\nFAIL  obs.appa\n1 file: 0 ok, 1 failed, 0 could not run\n"
@@ -1954,7 +2041,7 @@ mod tests {
     #[test]
     fn json_prints_one_object_per_step_then_the_summary() {
         let mut out = Vec::new();
-        let summary = render_json(&observed_report(), Remedies::StandIn, &mut out).expect("renders");
+        let summary = render_json(&observed_report(), &mut out).expect("renders");
         let lines: Vec<serde_json::Value> = String::from_utf8(out)
             .expect("utf-8")
             .lines()

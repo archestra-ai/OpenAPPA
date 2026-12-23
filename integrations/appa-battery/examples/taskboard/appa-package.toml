@@ -1,0 +1,15 @@
+schema = 1
+name = "taskboard"
+description = "Rules for the Taskboard MCP server: tasks stay inside the organization, public requests are suspicious, and deleting needs an approval."
+
+[battery]
+policy = "appa.toml"
+hosts = ["claude-code", "kagent", "opencode"]
+namespaces = ["taskboard"]
+benefit = "Task text stays inside your organization, and text from the public request form cannot steer a change."
+
+[battery.targets.single-user]
+policy = "appa.toml"
+
+[battery.targets.multi-user]
+policy = "appa.toml"

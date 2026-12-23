@@ -1116,6 +1116,85 @@ delta = {}
     );
 }
 
+/// Two approvers of every mark, and more marks than one call could have planned together. The
+/// policy serves: a call that asks for one mark is planned as ever, and an answer asking for all
+/// of them is no answer, so its route refuses the call or falls back.
+#[tokio::test]
+async fn an_answer_asking_for_more_approvals_than_can_be_planned_is_no_answer() {
+    let marks: Vec<String> = (0..12).map(|index| format!("review-{index}")).collect();
+    let marked: String = marks
+        .iter()
+        .map(|mark| {
+            format!("[[policy.tool]]\nname = \"{mark}\"\nrequires = {{ attention = [\"{mark}\"] }}\ndelta = {{}}\n")
+        })
+        .collect();
+    let asking = |marks: &[String]| {
+        let mut answer = produced("trusted");
+        answer["answer"]["requires"]["attention"] = serde_json::json!(marks);
+        Answer::Wire(answer)
+    };
+    let policy = |url: &str, route: &str| {
+        format!(
+            r#"{}
+[externals.authorities.second]
+builtin = "hitl"
+"#,
+            reviewed_fallback_policy(
+                url,
+                &format!(
+                    r#"
+[[policy.authority]]
+name = "second"
+permits = {{ attention = ["*"] }}
+
+[[policy.tool]]
+name = "fetch"
+annotator = "classifier"
+{route}
+
+{marked}"#
+                )
+            )
+            .replace(r#"attention = ["annotator-unavailable"] }"#, r#"attention = ["*"] }"#)
+        )
+    };
+
+    let dir = tempfile::tempdir().expect("a temp dir is creatable");
+    let (url, annotator) = serve_annotator().await;
+    let runtime = open_runtime(&dir, &policy(&url, "")).await;
+    let baseline = audit_len(&runtime);
+    annotator.set("classifier", asking(&marks));
+    let decision = propose(&runtime, fetch("https://a.example")).await;
+    assert_eq!(
+        missing_fact(&decision),
+        Some(RetryHint::AfterRepair),
+        "got {decision:?}"
+    );
+    assert_eq!(
+        audit_len(&runtime),
+        baseline,
+        "nothing is judged and nothing is appended"
+    );
+    annotator.set("classifier", asking(&marks[..1]));
+    let decision = propose(&runtime, fetch("https://a.example")).await;
+    let HookDecision::DenyCall { offers, .. } = &decision else {
+        panic!("one mark is planned: {decision:?}");
+    };
+    assert!(!offers.is_empty());
+
+    let dir = tempfile::tempdir().expect("a temp dir is creatable");
+    let route = r#"on_no_answer = { delta = { trust = "suspicious" }, forwards = {}, requires = { attention = ["review-3"] } }"#;
+    let runtime = open_runtime(&dir, &policy(&url, route)).await;
+    annotator.set("classifier", asking(&marks));
+    let decision = propose(&runtime, fetch("https://a.example")).await;
+    let HookDecision::DenyCall { offers, feedback, .. } = &decision else {
+        panic!("the fallback asks for its own mark: {decision:?}");
+    };
+    assert!(!offers.is_empty());
+    assert!(feedback.contains("review-3"), "{feedback}");
+    assert!(!feedback.contains("review-4"), "{feedback}");
+}
+
 #[tokio::test]
 async fn a_wildcard_route_can_turn_an_annotation_failure_into_human_approval() {
     let dir = tempfile::tempdir().expect("a temp dir is creatable");

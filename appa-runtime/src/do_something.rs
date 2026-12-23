@@ -124,6 +124,12 @@ pub(crate) fn pin(registry: &Registry, call: &ResolvedCall) -> Result<PinnedAnno
     {
         return Err(format!("{NAME}: the policy declares no effect {}", kind.as_str()));
     }
+    let declaration = registry
+        .declaration(call)
+        .expect("a resolved call names its registered declaration");
+    registry
+        .admits_requirements(declaration, call.tool(), &requires)
+        .map_err(|wide| format!("{NAME}: {wide}"))?;
     let produced = ProducedAnnotation {
         evidence: None,
         delta: Delta::NONE.into(),

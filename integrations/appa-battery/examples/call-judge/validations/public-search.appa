@@ -1,0 +1,5 @@
+# Before the agent read anything, a search on any server gives nothing away.
+mcp/web/search {
+  query: "public holidays"
+}
+expect allow

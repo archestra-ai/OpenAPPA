@@ -8,8 +8,8 @@ use thiserror::Error;
 use crate::audience::{AudienceConfig, AudienceRegistry, SelectorSpec, Unroutable};
 use crate::authority::{Authority, DeclaredTransition, Sanitizer};
 use crate::contract::{
-    AudienceRequirement, DeltaAudience, HistoryRequirement, RecipientSpec, SelectorPlaceholder, ToolAnnotation,
-    ToolDeclaration,
+    AudienceRequirement, DeltaAudience, HistoryRequirement, ProducedAnnotation, RecipientSpec, Requires,
+    SelectorPlaceholder, ToolAnnotation, ToolDeclaration,
 };
 use crate::fact::{EffectKind, EffectSet};
 use crate::label::{
@@ -860,7 +860,14 @@ pub enum LoadError {
 /// The planner cap: the most alternatives one current-stage plan menu may hold — per
 /// tool, the grouped-assignment product times its release paths plus its direct-redispatch
 /// candidates; per catalogue, the confined child-return menu. The bound keeps enumeration total
-/// (no runtime truncation: "every sound alternative" is literal). Deployment configuration
+/// (no runtime truncation: "every sound alternative" is literal). A declared contract is held to
+/// it at load. An annotated one has its requirements only per call: at load it must fit a call
+/// that asks for one attention mark and one history requirement, and each produced annotation is
+/// held to it when the call is checked ([`Registry::admits_requirements`]), so the marks and
+/// effects a policy names never add up against each other. An `on_no_answer` fallback is counted
+/// at load alone, with one `contains` and the confinement of the declaration's own name: with a
+/// second `contains`, or for a confined tool that only a wildcard covers, its menu can be larger
+/// than the cap, and is still listed whole. Deployment configuration
 /// sets it via `[limits] planner_cap`; omitted, the cap is 4096. The bound is a sum as much as
 /// a product: for an annotated tool every emitting tool in the catalogue counts as a
 /// redispatch candidate, so the default admits a catalogue of a few thousand tools before a
@@ -883,6 +890,15 @@ impl Default for PlannerCap {
     }
 }
 
+/// A produced annotation whose requirements open more alternative remedy plans than the planner
+/// cap admits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("its requirements give {count} alternative remedy plans, over the planner cap of {max}; it must ask for fewer")]
+pub struct TooManyRequirements {
+    pub count: u128,
+    pub max: u128,
+}
+
 /// The longest hint a registration may carry. OpenAPPA includes Authority and Sanitizer hints in
 /// remedy offers and embeds component hints in model consult system prompts. Bounding the hint
 /// length prevents trusted configuration from flooding either context. A sentence or two is the
@@ -893,13 +909,12 @@ pub const MAX_HINT_CHARS: usize = 512;
 /// deployment's. It describes an environment rather than one component, so it may run longer.
 pub const MAX_CONTEXT_HINT_CHARS: usize = 2048;
 
-/// The remedy components the planner-cap lint counts against: every registered authority and
-/// sanitizer, the policy's whole mark vocabulary, which is what a catch-all authority attends,
-/// and each Annotator's resolved mandate, which bounds the priors it may require.
+/// The remedy components the planner cap counts against: every registered authority and
+/// sanitizer, and each Annotator's resolved mandate, which bounds the marks and the history it
+/// may require.
 struct Remedies<'a> {
     authorities: &'a [Authority],
-    sanitizers: &'a [Sanitizer],
-    attention_marks: &'a BTreeSet<MarkName>,
+    sanitizers: &'a BTreeMap<SanitizerName, Sanitizer>,
     annotators: &'a BTreeMap<AnnotatorName, AnnotatorMandate>,
 }
 
@@ -948,11 +963,15 @@ impl<'a> RedispatchCandidates<'a> {
         index
     }
 
+    /// What an Annotator may require is unknown at load, so every candidate that emits at all
+    /// stays counted.
+    fn annotated_redispatches(&self) -> usize {
+        self.annotated + self.emitting
+    }
+
     fn redispatches(&self, declaration: &ToolDeclaration) -> usize {
         let tool = match declaration {
-            // What the Annotator may require is unknown at load, so every candidate that emits
-            // at all stays counted.
-            ToolDeclaration::Annotated { .. } => return self.annotated + self.emitting,
+            ToolDeclaration::Annotated { .. } => return self.annotated_redispatches(),
             ToolDeclaration::Declared(tool) => tool,
         };
         let priors: BTreeSet<&EffectKind> = tool
@@ -989,181 +1008,199 @@ impl<'a> RedispatchCandidates<'a> {
     }
 }
 
-fn worst_case_plan_alternatives(
+/// How many authorities of one policy are competent for a requirement on a tool with these tags.
+/// The lint reads no directory, so a comparison that would need membership answers stays counted:
+/// ruling such an authority out would UNDERCOUNT, and the cap is the only bound on how many plans
+/// one block surfaces. Only a definitive non-cover drops out.
+struct Competence<'a> {
+    authorities: &'a [Authority],
+    tags: &'a [TagName],
+    context: &'a MembershipContext<'a>,
+}
+
+impl Competence<'_> {
+    fn covering(&self, gap: &crate::check::Gap) -> usize {
+        self.authorities
+            .iter()
+            .filter(|authority| crate::plan::covers_gap(authority, gap, self.tags, self.context))
+            .count()
+    }
+
+    fn mark(&self, mark: &MarkName) -> usize {
+        self.covering(&crate::check::Gap::Attention(mark.clone()))
+    }
+
+    fn history(&self, requirement: &HistoryRequirement) -> usize {
+        self.covering(&match requirement {
+            HistoryRequirement::NoPrior(kind) => crate::check::Gap::NoPrior(kind.clone()),
+            HistoryRequirement::Prior(kind) => crate::check::Gap::Prior(kind.clone()),
+        })
+    }
+
+    fn any_trust(&self) -> usize {
+        self.authorities
+            .iter()
+            .filter(|authority| authority.in_scope(self.tags) && authority.mandate.trust_ceiling.is_some())
+            .count()
+    }
+
+    fn any_readers(&self) -> usize {
+        self.authorities
+            .iter()
+            .filter(|authority| authority.in_scope(self.tags) && authority.mandate.reader_ceiling.is_some())
+            .count()
+    }
+
+    /// A static `includes` is decided at load wherever the derivability calculus settles it.
+    fn includes(&self, recipients: &DeclaredAudience) -> usize {
+        let gap = crate::check::Gap::Includes {
+            recipients: recipients.clone(),
+        };
+        self.authorities
+            .iter()
+            .filter(|authority| {
+                authority.mandate.reader_ceiling.is_some()
+                    && authority.in_scope(self.tags)
+                    && !matches!(
+                        crate::plan::gap_cover(authority, &gap, self.tags, self.context),
+                        Evaluation::Fails
+                    )
+            })
+            .count()
+    }
+
+    /// The most ways the requirements one contract writes can be assigned to authorities.
+    fn assignments(&self, requires: &Requires) -> u128 {
+        let trust = requires.trust_floor().map(|floor| {
+            self.covering(&crate::check::Gap::TrustFloor {
+                required: floor,
+                actual: floor,
+            })
+        });
+        let includes = distinct(requires.audience_requirements())
+            .into_iter()
+            .map(|requirement| match requirement {
+                AudienceRequirement::Includes(RecipientSpec::Static(recipients)) => self.includes(recipients),
+                // A placeholder's recipients come from the call, so nothing about the gap is
+                // known here.
+                AudienceRequirement::Includes(RecipientSpec::Placeholder(_) | RecipientSpec::Selector(_)) => {
+                    self.any_readers()
+                }
+            });
+        trust
+            .into_iter()
+            .chain(includes)
+            .map(choices)
+            .fold(1, u128::saturating_mul)
+            .saturating_mul(self.history_product(&requires.history))
+            .saturating_mul(self.mark_product(requires.attention_marks()))
+    }
+
+    fn history_product(&self, history: &[HistoryRequirement]) -> u128 {
+        distinct(history)
+            .into_iter()
+            .map(|requirement| choices(self.history(requirement)))
+            .fold(1, u128::saturating_mul)
+    }
+
+    fn mark_product(&self, marks: &[MarkName]) -> u128 {
+        distinct(marks)
+            .into_iter()
+            .map(|mark| choices(self.mark(mark)))
+            .fold(1, u128::saturating_mul)
+    }
+
+    /// The assignments an annotated declaration must leave room for at load. Its requirements
+    /// exist only per call, so this takes a produced floor, a produced `contains`, the mark with
+    /// the most competent authorities and the history requirement with the most waivers — or what
+    /// the route's `on_no_answer` fallback requires, where that is more. An annotation that asks
+    /// for more than one of each is held to the cap when it is produced.
+    fn annotated_assignments(&self, mandate: &AnnotatorMandate, fallback: Option<&ProducedAnnotation>) -> u128 {
+        let widest_mark = mandate
+            .marks()
+            .map(|mark| choices(self.mark(mark)))
+            .max()
+            .unwrap_or(1)
+            .max(fallback.map_or(1, |fallback| self.mark_product(fallback.requires.attention_marks())));
+        // Only an effect some authority waives can add a competent authority.
+        let waived: BTreeSet<&EffectKind> = self
+            .authorities
+            .iter()
+            .flat_map(|authority| authority.mandate.prior_waivers.iter().chain(&authority.mandate.waivers))
+            .collect();
+        let widest_history = mandate
+            .effects()
+            .filter(|effect| waived.contains(effect))
+            .flat_map(|effect| {
+                [
+                    HistoryRequirement::Prior(effect.clone()),
+                    HistoryRequirement::NoPrior(effect.clone()),
+                ]
+            })
+            .map(|requirement| choices(self.history(&requirement)))
+            .max()
+            .unwrap_or(1)
+            .max(fallback.map_or(1, |fallback| self.history_product(&fallback.requires.history)));
+        self.annotated_labels(1)
+            .saturating_mul(widest_mark)
+            .saturating_mul(widest_history)
+    }
+
+    /// The assignments of one produced annotation. Its marks and its history are the ones it
+    /// asks for. Its label requirements join the declaration's own `floor`: the two trust floors
+    /// make one gap, and each different `contains` makes its own.
+    fn produced_assignments(&self, floor: &[AudienceRequirement], requires: &Requires) -> u128 {
+        let contains = requires
+            .audience_requirements()
+            .iter()
+            .chain(floor)
+            .cloned()
+            .collect::<Vec<_>>();
+        self.annotated_labels(distinct(&contains).len().max(1))
+            .saturating_mul(self.mark_product(requires.attention_marks()))
+            .saturating_mul(self.history_product(&requires.history))
+    }
+
+    /// A trust floor and `contains` audience requirements, from the Annotator or from the
+    /// declaration's own floor.
+    fn annotated_labels(&self, contains: usize) -> u128 {
+        let contains = u32::try_from(contains).unwrap_or(u32::MAX);
+        choices(self.any_trust()).saturating_mul(choices(self.any_readers()).saturating_pow(contains))
+    }
+}
+
+/// A requirement no authority covers opens no assignment and closes none: it leaves the product.
+fn choices(competent: usize) -> u128 {
+    competent.max(1) as u128
+}
+
+fn distinct<T: PartialEq>(entries: &[T]) -> Vec<&T> {
+    entries.iter().fold(Vec::new(), |mut seen, entry| {
+        if !seen.contains(&entry) {
+            seen.push(entry);
+        }
+        seen
+    })
+}
+
+/// The most alternatives one call-stage menu of this declaration may hold when its requirements
+/// have `assignments` assignments and `redispatches` tools may meet its priors.
+fn plan_alternatives(
     declaration: &ToolDeclaration,
     confined: bool,
     context_control: bool,
-    candidates: &RedispatchCandidates<'_>,
-    remedies: &Remedies<'_>,
+    assignments: u128,
+    redispatches: usize,
+    sanitizers: &BTreeMap<SanitizerName, Sanitizer>,
     context: &MembershipContext<'_>,
 ) -> u128 {
-    use crate::check::Gap;
-    use crate::plan::{covers_gap, gap_cover};
-
-    let Remedies {
-        authorities,
-        sanitizers,
-        attention_marks,
-        annotators,
-    } = *remedies;
     let tags = declaration.tags();
-    let mut count: u128 = 1;
-    let mut multiply = |competent: usize| count = count.saturating_mul(competent.max(1) as u128);
-    // An Annotator-produced floor or requirement is unknown at load, so its competent-authority
-    // count is the mandate-dimension approximation — computed only where one may appear.
-    let covering = |gap: &Gap| {
-        authorities
-            .iter()
-            .filter(|authority| covers_gap(authority, gap, tags, context))
-            .count()
-    };
-    let trust_cap_competent = || {
-        authorities
-            .iter()
-            .filter(|authority| authority.in_scope(tags) && authority.mandate.trust_ceiling.is_some())
-            .count()
-    };
-    let reader_cap_competent = || {
-        authorities
-            .iter()
-            .filter(|authority| authority.in_scope(tags) && authority.mandate.reader_ceiling.is_some())
-            .count()
-    };
-    // A static `includes` is decided at load wherever the derivability calculus settles it.
-    // The lint reads no directory, so a comparison that would need membership answers stays
-    // counted: ruling such an authority out would UNDERCOUNT, and the cap is the only bound
-    // on how many plans one block surfaces. Only a definitive non-cover drops out.
-    let includes_competent = |recipients: &DeclaredAudience| {
-        authorities
-            .iter()
-            .filter(|authority| {
-                if authority.mandate.reader_ceiling.is_none() || !authority.in_scope(tags) {
-                    return false;
-                }
-                let gap = Gap::Includes {
-                    recipients: recipients.clone(),
-                };
-                !matches!(gap_cover(authority, &gap, tags, context), Evaluation::Fails)
-            })
-            .count()
-    };
-
-    match declaration {
-        // An Annotated declaration's requirements exist only per call: the Annotator may answer
-        // any slot its mandate allows, so the lint takes the worst case on every slot at once —
-        // a produced trust floor, a produced `contains`, any declared mark an authority
-        // covers — under a catch-all, the whole vocabulary but the reserved denial — and a
-        // `prior` and a `no_prior` on every effect the Annotator's mandate allows or the route's
-        // `on_no_answer` fallback requires.
-        ToolDeclaration::Annotated {
-            annotator,
-            on_no_answer,
-            ..
-        } => {
-            multiply(trust_cap_competent());
-            multiply(reader_cap_competent());
-            let mandate = annotators
-                .get(annotator)
-                .expect("an annotated declaration names a registered annotator");
-            // Only an effect some authority waives can add a competent authority.
-            let waived: BTreeSet<&EffectKind> = authorities
-                .iter()
-                .flat_map(|authority| authority.mandate.prior_waivers.iter().chain(&authority.mandate.waivers))
-                .collect();
-            let fallback = on_no_answer
-                .iter()
-                .flat_map(|fallback| &fallback.requires.history)
-                .map(|requirement| match requirement {
-                    HistoryRequirement::Prior(kind) | HistoryRequirement::NoPrior(kind) => kind,
-                });
-            let effects: BTreeSet<&EffectKind> = mandate.effects().chain(fallback).collect();
-            for effect in effects.into_iter().filter(|effect| waived.contains(effect)) {
-                multiply(covering(&Gap::Prior(effect.clone())));
-                multiply(covering(&Gap::NoPrior(effect.clone())));
-            }
-            let dynamic_marks: Vec<MarkName> = attention_marks
-                .iter()
-                .filter(|mark| {
-                    authorities
-                        .iter()
-                        .any(|authority| authority.mandate.attends.covers(mark))
-                })
-                .cloned()
-                .collect();
-            for mark in dynamic_marks {
-                let gap = Gap::Attention(mark);
-                multiply(
-                    authorities
-                        .iter()
-                        .filter(|authority| covers_gap(authority, &gap, tags, context))
-                        .count(),
-                );
-            }
-        }
-        ToolDeclaration::Declared(tool) => {
-            if let Some(floor) = tool.requires.trust_floor() {
-                let gap = Gap::TrustFloor {
-                    required: floor,
-                    actual: floor,
-                };
-                multiply(
-                    authorities
-                        .iter()
-                        .filter(|authority| covers_gap(authority, &gap, tags, context))
-                        .count(),
-                );
-            }
-            let mut seen_includes: Vec<&AudienceRequirement> = Vec::new();
-            for requirement in tool.requires.audience_requirements() {
-                match requirement {
-                    AudienceRequirement::Includes(spec) if !seen_includes.contains(&requirement) => {
-                        seen_includes.push(requirement);
-                        match spec {
-                            RecipientSpec::Static(recipients) => multiply(includes_competent(recipients)),
-                            // A placeholder's recipients come from the call, so nothing about
-                            // the gap is known here.
-                            RecipientSpec::Placeholder(_) | RecipientSpec::Selector(_) => {
-                                multiply(reader_cap_competent())
-                            }
-                        }
-                    }
-                    AudienceRequirement::Includes(_) => {}
-                }
-            }
-            let mut seen_history: Vec<&HistoryRequirement> = Vec::new();
-            for requirement in &tool.requires.history {
-                if seen_history.contains(&requirement) {
-                    continue;
-                }
-                seen_history.push(requirement);
-                multiply(covering(&match requirement {
-                    HistoryRequirement::NoPrior(kind) => Gap::NoPrior(kind.clone()),
-                    HistoryRequirement::Prior(kind) => Gap::Prior(kind.clone()),
-                }));
-            }
-            let mut seen_marks: Vec<&crate::names::MarkName> = Vec::new();
-            for mark in tool.requires.attention_marks() {
-                if seen_marks.contains(&mark) {
-                    continue;
-                }
-                seen_marks.push(mark);
-                let gap = Gap::Attention(mark.clone());
-                multiply(
-                    authorities
-                        .iter()
-                        .filter(|authority| covers_gap(authority, &gap, tags, context))
-                        .count(),
-                );
-            }
-        }
-    }
-
     let applicable = match declaration {
         _ if !confined => 0,
         // A produced output label exists only per call, so no load-time `may_admit` filter can
         // rule a sanitizer out.
         ToolDeclaration::Annotated { .. } => sanitizers
-            .iter()
+            .values()
             .filter(|sanitizer| !sanitizer.name.is_attest_schema())
             .filter(|sanitizer| sanitizer.on.output && sanitizer.applies_to(tags))
             .count(),
@@ -1171,7 +1208,7 @@ fn worst_case_plan_alternatives(
             if tool.delta.symbolic_atoms().next().is_some() || tool.delta.selector_placeholder().is_some() =>
         {
             sanitizers
-                .iter()
+                .values()
                 .filter(|sanitizer| !sanitizer.name.is_attest_schema())
                 .filter(|sanitizer| sanitizer.on.output && sanitizer.applies_to(tags))
                 .count()
@@ -1179,7 +1216,7 @@ fn worst_case_plan_alternatives(
         ToolDeclaration::Declared(tool) => {
             let output = tool.output_label();
             sanitizers
-                .iter()
+                .values()
                 .filter(|sanitizer| !sanitizer.name.is_attest_schema())
                 .filter(|sanitizer| {
                     sanitizer.on.output
@@ -1195,40 +1232,83 @@ fn worst_case_plan_alternatives(
         ToolDeclaration::Annotated { .. } => true,
         ToolDeclaration::Declared(tool) => !tool.emits.is_empty(),
     };
-    multiply(applicable + 1 + usize::from(confined && may_emit));
+    let settlements = applicable + 1 + usize::from(confined && may_emit);
     // Under context control any call may be a marked spawn, whose every plan ends in one of the
     // return declarations: the bare floor, or the floor behind an untagged output sanitizer.
-    if context_control {
-        multiply(worst_case_return_options(sanitizers));
-    }
-
-    let redispatches = candidates.redispatches(declaration) as u128;
+    let returns = match context_control {
+        true => worst_case_return_options(sanitizers),
+        false => 1,
+    };
     let input_hops = sanitizers
-        .iter()
+        .values()
         .filter(|sanitizer| sanitizer.on.input && sanitizer.applies_to(tags))
-        .count() as u128;
-    count
-        .saturating_add(redispatches)
-        .saturating_add(input_hops)
+        .count();
+    assignments
+        .saturating_mul(settlements as u128)
+        .saturating_mul(returns as u128)
+        .saturating_add(redispatches as u128)
+        .saturating_add(input_hops as u128)
         .max(worst_case_confined_stage(sanitizers, confined, tags))
 }
 
-fn worst_case_confined_stage(sanitizers: &[Sanitizer], confined: bool, tags: &[TagName]) -> u128 {
+fn worst_case_plan_alternatives(
+    declaration: &ToolDeclaration,
+    confined: bool,
+    context_control: bool,
+    candidates: &RedispatchCandidates<'_>,
+    remedies: &Remedies<'_>,
+    context: &MembershipContext<'_>,
+) -> u128 {
+    let competence = Competence {
+        authorities: remedies.authorities,
+        tags: declaration.tags(),
+        context,
+    };
+    let assignments = match declaration {
+        ToolDeclaration::Declared(tool) => competence.assignments(&tool.requires),
+        ToolDeclaration::Annotated {
+            annotator,
+            on_no_answer,
+            ..
+        } => competence.annotated_assignments(
+            remedies
+                .annotators
+                .get(annotator)
+                .expect("an annotated declaration names a registered annotator"),
+            on_no_answer.as_ref(),
+        ),
+    };
+    plan_alternatives(
+        declaration,
+        confined,
+        context_control,
+        assignments,
+        candidates.redispatches(declaration),
+        remedies.sanitizers,
+        context,
+    )
+}
+
+fn worst_case_confined_stage(
+    sanitizers: &BTreeMap<SanitizerName, Sanitizer>,
+    confined: bool,
+    tags: &[TagName],
+) -> u128 {
     if !confined {
         return 1;
     }
     1u128.saturating_add(
         sanitizers
-            .iter()
+            .values()
             .filter(|sanitizer| !sanitizer.name.is_attest_schema())
             .filter(|sanitizer| sanitizer.on.output && sanitizer.applies_to(tags))
             .count() as u128,
     )
 }
 
-fn worst_case_return_options(sanitizers: &[Sanitizer]) -> usize {
+fn worst_case_return_options(sanitizers: &BTreeMap<SanitizerName, Sanitizer>) -> usize {
     1 + sanitizers
-        .iter()
+        .values()
         .filter(|sanitizer| sanitizer.on.output && sanitizer.applies_to(&[]))
         .count()
 }
@@ -1288,6 +1368,9 @@ pub struct Registry {
     /// the validated registry beside it is derived and never serialized.
     audience_config: crate::audience::AudienceConfig,
     profile: crate::profile::DeploymentProfile,
+    planner_cap: PlannerCap,
+    /// The tools a blocked annotated call may redispatch through, counted at load.
+    annotated_redispatches: usize,
 }
 
 impl Registry {
@@ -1693,7 +1776,6 @@ impl Registry {
         let membership_context =
             MembershipContext::new(audience.within_assertions(), audience.providers(), &no_expansions);
 
-        let sanitizer_list: Vec<Sanitizer> = sanitizers.values().cloned().collect();
         let checkable_tools: Vec<&ToolDeclaration> = tools
             .iter()
             .filter(|(name, _)| !name.is_name_selector())
@@ -1701,6 +1783,7 @@ impl Registry {
             .map(|(_, d)| d)
             .collect();
         let redispatch_candidates = RedispatchCandidates::new(&checkable_tools);
+        let annotated_redispatches = redispatch_candidates.annotated_redispatches();
         for declaration in tools.values().flatten().map(|(_, d)| d).chain(wildcard.as_ref()) {
             let count = worst_case_plan_alternatives(
                 declaration,
@@ -1709,8 +1792,7 @@ impl Registry {
                 &redispatch_candidates,
                 &Remedies {
                     authorities: &config.authorities,
-                    sanitizers: &sanitizer_list,
-                    attention_marks: &attention_marks,
+                    sanitizers: &sanitizers,
                     annotators: &annotators,
                 },
                 &membership_context,
@@ -1763,6 +1845,8 @@ impl Registry {
             audience,
             audience_config: config.audience,
             profile,
+            planner_cap,
+            annotated_redispatches,
         })
     }
 
@@ -2043,6 +2127,15 @@ impl Registry {
             .chain(self.wildcard.iter().filter(move |_| fallback))
     }
 
+    /// The variants some call to this tool can select: those up to the first that matches every
+    /// call. [`Registry::select_tool`] takes the first match, so no call reaches a later one.
+    pub(crate) fn reachable_variants(&self, name: &ToolName) -> impl Iterator<Item = &ToolDeclaration> {
+        let always = self
+            .matching_variants(name.clone())
+            .position(|(matcher, _)| matches!(matcher, ToolMatcher::Bare));
+        self.variants(name).take(always.map_or(usize::MAX, |first| first + 1))
+    }
+
     fn matching_variants(&self, name: ToolName) -> impl Iterator<Item = &(ToolMatcher, ToolDeclaration)> {
         let overlap = name
             .as_str()
@@ -2125,6 +2218,50 @@ impl Registry {
 
     pub fn annotator_mandate(&self, name: &AnnotatorName) -> Option<&AnnotatorMandate> {
         self.annotators.get(name)
+    }
+
+    /// Whether the requirements produced for one call of this annotated declaration keep its plan
+    /// menu within the planner cap. `called` is the tool the call names, which a wildcard's
+    /// declaration does not. Load leaves room for one mark and one history requirement
+    /// (see [`PlannerCap`]); an answer that asks for more is counted here, before it is pinned,
+    /// so the menu is never cut short.
+    pub fn admits_requirements(
+        &self,
+        declaration: &ToolDeclaration,
+        called: &ToolName,
+        requires: &Requires,
+    ) -> Result<(), TooManyRequirements> {
+        let floor = match declaration {
+            ToolDeclaration::Annotated { requires, .. } => requires.audience.as_slice(),
+            ToolDeclaration::Declared(_) => &[],
+        };
+        let no_expansions = Expansions::default();
+        let context = MembershipContext::new(
+            self.audience.within_assertions(),
+            self.audience.providers(),
+            &no_expansions,
+        );
+        let competence = Competence {
+            authorities: &self.authorities,
+            tags: declaration.tags(),
+            context: &context,
+        };
+        let count = plan_alternatives(
+            declaration,
+            self.profile.confines_result(called),
+            self.profile.context_control(),
+            competence.produced_assignments(floor, requires),
+            self.annotated_redispatches,
+            &self.sanitizers,
+            &context,
+        );
+        match count <= self.planner_cap.0 {
+            true => Ok(()),
+            false => Err(TooManyRequirements {
+                count,
+                max: self.planner_cap.0,
+            }),
+        }
     }
 
     pub fn annotators(&self) -> impl Iterator<Item = (&AnnotatorName, &AnnotatorMandate)> {
@@ -4084,6 +4221,37 @@ mod tests {
         ));
     }
 
+    /// Every mark a policy declares is one an unbounded Annotator may require, so each one a
+    /// deployment adds would double the bound under two approvers. One call asks for few of them,
+    /// so the marks a policy declares never decide whether it loads.
+    #[test]
+    fn a_policy_loads_however_many_marks_its_annotators_may_require() {
+        let approver = |name: &str| Authority {
+            except: Vec::new(),
+            name: AuthorityName::new(name),
+            mandate: Mandate {
+                attends: Attends::Any,
+                waivers: (0..40).map(|index| EffectKind::new(format!("e{index}"))).collect(),
+                ..Mandate::default()
+            },
+            scope: Scope::default(),
+            hint: None,
+        };
+        let mut cfg = base();
+        cfg.annotators = vec![annotator("classifier")];
+        cfg.tools = (0..40)
+            .map(|index| {
+                let mut marked = tool(&format!("t{index}"));
+                marked.requires.attention = vec![MarkName::new(format!("m{index}"))];
+                marked.emits = EffectSet::new([EffectKind::new(format!("e{index}"))]).expect("one kind");
+                ToolDeclaration::Declared(marked)
+            })
+            .chain([annotated("shell", "classifier")])
+            .collect();
+        cfg.authorities = vec![approver("person"), approver("observer")];
+        assert_eq!(Registry::build_covered(cfg).err(), None);
+    }
+
     #[test]
     fn the_cap_counts_the_authorities_that_waive_a_required_prior() {
         let waiving = |n: usize, kind: &str| {
@@ -4114,11 +4282,11 @@ mod tests {
         assert!(Registry::build_covered_with_cap(waiving(65, "approved"), cap()).is_ok());
     }
 
-    /// An Annotator may require a prior on any effect its mandate allows, so each such effect
-    /// multiplies the bound by the authorities that waive it; an omitted bound is the whole
-    /// effect vocabulary.
+    /// An Annotator may require a prior on any effect its mandate allows, so the load bound
+    /// leaves room for the one with the most waivers; an omitted bound is the whole effect
+    /// vocabulary.
     #[test]
-    fn the_cap_counts_prior_waivers_for_every_effect_an_annotator_may_require() {
+    fn the_cap_counts_the_waivers_of_one_history_requirement_an_annotator_may_produce() {
         let effects = ["e0", "e1"];
         let count = |bound: Option<&[&str]>, waived: &[&str], authorities: usize| {
             let mut cfg = base();
@@ -4153,10 +4321,10 @@ mod tests {
         let one = count(Some(&effects), &effects[..1], 3) - unwaived;
         let both = count(Some(&effects), &effects, 3) - unwaived;
         assert!(one > 0, "three waivers of one required prior multiply the menu");
-        assert_eq!(both, 4 * one, "(3 × 3 − 1) = 4 × (3 − 1)");
+        assert_eq!(both, one, "a second effect adds no room: one call asks for one of them");
         assert_eq!(count(None, &effects, 3), count(Some(&effects), &effects, 3));
 
-        // A `no_prior` waiver on the same effects is an independent dimension.
+        // A `no_prior` on the same effect is another requirement, so the wider of the two counts.
         let mixed = |no_prior_waivers: usize| {
             let mut cfg = base();
             cfg.tools = vec![annotated("lookup", "classifier")];
@@ -4185,8 +4353,7 @@ mod tests {
                 other => panic!("the annotated tool exceeds a cap of one, got {other:?}"),
             }
         };
-        assert!(mixed(3) > mixed(1), "no_prior waivers widen the bound");
-        assert_eq!(mixed(3) - mixed(1), 2 * (mixed(2) - mixed(1)));
+        assert_eq!(mixed(3), mixed(1), "three prior waivers already leave room for it");
 
         // A fallback's required prior outside the Annotator's bound is counted too.
         let fallback = |waived: &str| {
@@ -4228,29 +4395,129 @@ mod tests {
             fallback("e1") > fallback("unrelated"),
             "the fallback's prior widens the bound"
         );
+    }
 
+    /// Two approvers of every mark and every effect, one annotated tool, and the policy's
+    /// vocabulary of `names` marks and effects.
+    fn two_approvers(names: usize) -> RegistryConfig {
+        let approver = |name: &str| Authority {
+            except: Vec::new(),
+            name: AuthorityName::new(name),
+            mandate: Mandate {
+                attends: Attends::Any,
+                waivers: (0..names).map(|index| EffectKind::new(format!("e{index}"))).collect(),
+                prior_waivers: (0..names).map(|index| EffectKind::new(format!("e{index}"))).collect(),
+                trust_ceiling: Some(Trust::new(1)),
+                reader_ceiling: Some(DeclaredAudience::literal(Audience::public())),
+            },
+            scope: Scope::default(),
+            hint: None,
+        };
         let mut cfg = base();
-        cfg.tools = vec![annotated("lookup", "classifier")];
         cfg.annotators = vec![AnnotatorDeclaration {
-            effects: Some(effects.map(EffectKind::new).into()),
+            marks: Some((0..names).map(|index| MarkName::new(format!("m{index}"))).collect()),
+            effects: Some((0..names).map(|index| EffectKind::new(format!("e{index}"))).collect()),
             ..annotator("classifier")
         }];
-        cfg.authorities = (0..9)
-            .map(|index| Authority {
-                except: Vec::new(),
-                name: AuthorityName::new(format!("a{index}")),
-                mandate: Mandate {
-                    prior_waivers: effects.map(EffectKind::new).to_vec(),
-                    ..Mandate::default()
-                },
-                scope: Scope::default(),
-                hint: None,
-            })
-            .collect();
-        assert!(matches!(
-            Registry::build_covered_with_cap(cfg, PlannerCap::new(64).expect("nonzero")),
-            Err(LoadError::TooManyPlanAlternatives { ref tool, count, .. }) if tool == "lookup" && count >= 81
-        ));
+        cfg.tools = vec![annotated("shell", "classifier")];
+        cfg.authorities = vec![approver("person"), approver("observer")];
+        cfg
+    }
+
+    /// The widest answer over `marks` marks and `effects` history requirements.
+    fn asking_for(marks: usize, effects: usize) -> Requires {
+        Requires {
+            label: LabelRequirements {
+                trust_floor: Some(Trust::new(1)),
+                audience: vec![AudienceRequirement::Includes(RecipientSpec::Static(
+                    DeclaredAudience::Public,
+                ))],
+            },
+            attention: (0..marks).map(|index| MarkName::new(format!("m{index}"))).collect(),
+            history: (0..effects)
+                .map(|index| HistoryRequirement::NoPrior(EffectKind::new(format!("e{index}"))))
+                .collect(),
+        }
+    }
+
+    /// What load no longer multiplies is held per call: a policy that loads admits every answer
+    /// asking for one mark and one history requirement, and refuses one whose requirements
+    /// together exceed the cap rather than cutting its menu short.
+    #[test]
+    fn an_annotation_is_held_to_the_cap_by_what_it_requires_together() {
+        let build = |cap: u64| Registry::build_covered_with_cap(two_approvers(40), PlannerCap::new(cap).expect("cap"));
+        let needed = match build(1) {
+            Err(LoadError::TooManyPlanAlternatives { count, .. }) => count as u64,
+            other => panic!("the annotated tool exceeds a cap of one, got {other:?}"),
+        };
+        let registry = build(needed).expect("the bound it asks for admits the policy");
+        let (_, shell) = registry.semantic_tools().next().expect("one tool");
+        assert_eq!(
+            registry.admits_requirements(shell, shell.name(), &Requires::default()),
+            Ok(())
+        );
+        assert_eq!(
+            registry.admits_requirements(shell, shell.name(), &asking_for(1, 1)),
+            Ok(())
+        );
+        let wide = |marks, effects| registry.admits_requirements(shell, shell.name(), &asking_for(marks, effects));
+        let Err(TooManyRequirements { count, max }) = wide(2, 1) else {
+            panic!("a second mark doubles the menu past the cap");
+        };
+        assert_eq!(max, needed as u128);
+        assert!(count > max);
+        assert!(wide(1, 2).is_err());
+        // A repeated requirement is one gap, so it is counted once.
+        let mut repeated = asking_for(1, 1);
+        repeated.attention.push(MarkName::new("m0"));
+        assert_eq!(registry.admits_requirements(shell, shell.name(), &repeated), Ok(()));
+        // Every one at once saturates; it does not overflow.
+        assert!(wide(40, 40).is_err());
+    }
+
+    /// The count is of the menu the planner builds: the called tool decides whether its result is
+    /// confined, which a wildcard's own name does not, and a `contains` that the declaration
+    /// writes beside its Annotator is a gap of its own.
+    #[test]
+    fn the_cap_per_call_counts_the_called_tool_and_the_declarations_own_contains() {
+        let recipients =
+            |readers: DeclaredAudience| vec![AudienceRequirement::Includes(RecipientSpec::Static(readers))];
+        let load = |floor: Vec<AudienceRequirement>, cap: u64| {
+            let mut config = two_approvers(2);
+            let mut any = annotated("*", "classifier");
+            if let ToolDeclaration::Annotated { requires, .. } = &mut any {
+                requires.audience = floor;
+            }
+            config.tools = vec![any];
+            let mut declaration = crate::profile::covering_declaration(&config);
+            declaration.confined_results = [ToolName::new("unwritten")].into_iter().collect();
+            let profile = crate::profile::DeploymentProfile::declare(declaration).expect("the profile validates");
+            Registry::build(config, PlannerCap::new(cap).expect("cap"), profile)
+        };
+        let needed = match load(Vec::new(), 1) {
+            Err(LoadError::TooManyPlanAlternatives { count, .. }) => count as u64,
+            other => panic!("the annotated tool exceeds a cap of one, got {other:?}"),
+        };
+        let admits = |floor, called: &str| {
+            let registry = load(floor, needed).expect("the bound it asks for admits the policy");
+            let (_, any) = registry.semantic_tools().next().expect("one tool");
+            registry.admits_requirements(any, &ToolName::new(called), &asking_for(1, 1))
+        };
+        assert_eq!(admits(Vec::new(), "other"), Ok(()));
+        assert!(
+            admits(Vec::new(), "unwritten").is_err(),
+            "a confined result adds settlements"
+        );
+        assert_eq!(
+            admits(recipients(DeclaredAudience::Public), "other"),
+            Ok(()),
+            "one gap, written twice"
+        );
+        let reader = DeclaredAudience::restricted([ReaderId::new("auditor")]);
+        assert!(
+            admits(recipients(reader), "other").is_err(),
+            "a second recipient is a second gap"
+        );
     }
 
     /// The cap bounds the plans a block can surface, so it must count the authorities

@@ -372,17 +372,28 @@ impl Session {
                     review: Vec::new(),
                     display: Vec::new(),
                 },
+                denied_by: Vec::new(),
             }),
-            Next::PresentToModel(Presentation::NoAnswer { feedback, retry }) => {
-                Ok(RemedyDecision::NoAnswer { feedback, retry })
-            }
+            Next::PresentToModel(Presentation::NoAnswer {
+                feedback,
+                retry,
+                offers,
+                review,
+            }) => Ok(RemedyDecision::NoAnswer {
+                feedback,
+                retry,
+                offers,
+                review: reviews(&review, &self.deployment().externals),
+            }),
             Next::PresentToModel(Presentation::Blocked {
                 feedback,
+                denied_by,
                 outcomes,
                 offers,
                 review,
                 display,
             }) => Ok(RemedyDecision::Declined {
+                denied_by,
                 presentation: remedy_presentation(
                     feedback,
                     Some(outcomes),

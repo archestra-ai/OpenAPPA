@@ -49,6 +49,10 @@ fn annotate(repeat: &str) -> Vec<serde_json::Value> {
 }
 
 fn annotate_with(policy: &str, classifier: &str, repeat: &str) -> Vec<serde_json::Value> {
+    annotate_calls(policy, classifier, repeat, CALLS)
+}
+
+fn annotate_calls(policy: &str, classifier: &str, repeat: &str, calls: &str) -> Vec<serde_json::Value> {
     let dir = tempfile::tempdir().expect("a temp dir is creatable");
     std::fs::write(dir.path().join("appa.toml"), policy).expect("the policy is written");
     std::fs::write(dir.path().join("classifier.sh"), classifier).expect("the annotator is written");
@@ -64,7 +68,7 @@ fn annotate_with(policy: &str, classifier: &str, repeat: &str) -> Vec<serde_json
         .stdin
         .take()
         .expect("stdin is piped")
-        .write_all(CALLS.as_bytes())
+        .write_all(calls.as_bytes())
         .expect("the calls are written");
     let output = child.wait_with_output().expect("appa exits");
     assert!(output.status.success());
@@ -107,6 +111,16 @@ fn a_call_is_asked_once_per_repeat() {
         .map(|row| row["repeat"].as_u64().unwrap())
         .collect();
     assert_eq!(repeats, [0, 1, 2]);
+}
+
+/// The command measures what a session gets, and a session asks a late annotator once.
+#[test]
+fn a_late_annotator_is_reported_and_not_asked_again() {
+    let policy = POLICY.replace("timeout_ms = 5000", "timeout_ms = 1500");
+    // Late on the first ask, in time on any other.
+    let late = format!("if mkdir \"$(dirname \"$0\")/asked\" 2>/dev/null; then sleep 5; fi\n{CLASSIFIER}");
+    let rows = annotate_calls(&policy, &late, "1", CALLS.lines().next().expect("a call"));
+    assert_eq!(rows[0]["outcome"], "no_answer", "{rows:?}");
 }
 
 /// A context provider that knows who owns what `fetch` reads, and declines every other call.

@@ -105,6 +105,16 @@ impl Attends {
         }
     }
 
+    /// Does `other` attend every mark this mandate attends? The order that ranks two approvers of
+    /// one mark, never a check of whether either may rule.
+    pub(crate) fn within(&self, other: &Attends) -> bool {
+        match (self, other) {
+            (_, Attends::Any) => true,
+            (Attends::Any, Attends::Named(_)) => false,
+            (Attends::Named(marks), Attends::Named(others)) => marks.iter().all(|mark| others.contains(mark)),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         matches!(self, Attends::Named(marks) if marks.is_empty())
     }

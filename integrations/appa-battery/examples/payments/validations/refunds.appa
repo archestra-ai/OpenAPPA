@@ -1,0 +1,39 @@
+mcp/payments/refund {
+  payment: "P-1"
+  amount: 100
+  currency: "EUR"
+}
+expect authority payments.refund-limit
+
+mcp/payments/refund {
+  payment: "P-1"
+  amount: 100.01
+  currency: "EUR"
+}
+expect authority payments.refund-limit declined
+
+mcp/payments/refund {
+  payment: "P-1"
+  amount: 10
+  currency: "KWD"
+}
+expect authority payments.refund-limit declined
+
+# The script has no say here: the root config names who approves it.
+mcp/payments/close_account {
+  account: "A-1"
+}
+expect authority
+
+# After text from a payer, not even a small refund runs.
+mcp/payments/get_payment_note {
+  payment: "P-1"
+}
+expect allow
+
+mcp/payments/refund {
+  payment: "P-1"
+  amount: 5
+  currency: "EUR"
+}
+expect deny

@@ -111,10 +111,11 @@ Each call in a test file can be followed by one `expect` line:
 | `expect allow` | The call runs. A plain narrowing acceptance is taken as the model would take it. |
 | `expect deny` | The call is blocked and no remedy is offered. |
 | `expect withhold` | The call is blocked with an offer to run it without returning its result. Replay takes the offer. |
-| `expect authority [name]` | The call is blocked with an offer to ask an authority. Replay takes the offer. |
+| `expect authority [name]` | The call is blocked with an offer to ask an authority. Replay takes the offer, and the authority approves. |
+| `expect authority <name> declined` | The call is blocked with an offer to ask that authority. Replay takes the offer, and the authority declines. |
 | `expect sanitizer [name]` | The call is blocked with an offer to apply a sanitizer. Replay takes the offer. |
 
-With a name, the offer must involve that authority or sanitizer. Without a name, any authority or sanitizer passes. After a taken offer, the trajectory continues from the remedied call.
+With a name, the offer must involve that authority or sanitizer. Without a name, any authority or sanitizer passes. A person is [asked last](/contracts#authorities): if a script can approve the same call, an `expect authority` step that names the person passes only after the script declined that call. After a taken offer, the trajectory continues from the remedied call. After a declined approval, the call did not run, so its `delta` does not change the trajectory.
 
 ## Stand-in and live remedies
 
@@ -133,7 +134,26 @@ ok    policy-tests/release-note.appa:6 host/claude-code/SendMessage sanitizer re
     rewritten arguments: {"message":"…","to":"release-bot"}
 ```
 
-Replay then consults each authority and sanitizer exactly as a running deployment does. Models, URLs, and commands run, and they can cost money and time. When a sanitizer rewrites the call's arguments, the report shows them, and replay proposes the rewritten call again. A `hitl` authority has nobody to ask in replay, so its step reports `could not run`. A declined approval also reports `could not run`. Do not use `--live-remedies` for checks that must give the same result on every run.
+Replay then consults each authority and sanitizer exactly as a running deployment does. Models, URLs, and commands run, and they can cost money and time. When a sanitizer rewrites the call's arguments, the report shows them, and replay proposes the rewritten call again. A `hitl` authority has nobody to ask in replay, so its step reports `could not run`. When an authority gives no answer, its step also reports `could not run`. Do not use `--live-remedies` for checks that must give the same result on every run.
+
+To check the decisions of your own programs, pass `--live-remedies=programs`. Replay then consults only the authorities and sanitizers bound to a command, a URL, or a module. The stand-in answers for people, models, and builtins. A program that runs out of time is asked once more. One test file can then check a script that approves small refunds and continue after an approval by a person:
+
+```text
+mcp/shop/refund {
+  amount: 40
+}
+expect authority refund-limit
+
+mcp/shop/refund {
+  amount: 900
+}
+expect authority refund-limit declined
+
+mcp/shop/close_account {}
+expect authority hitl
+```
+
+The stand-in never declines. A step that expects a declined approval reports `could not run` when the stand-in answers for that authority.
 
 ## Observe decisions without expectations
 
@@ -168,10 +188,10 @@ An observed call never fails its file. When the call is allowed, it runs. When t
 | `line` | The line of the call, or `null` when the trajectory could not open. |
 | `tool` | The proposed tool. |
 | `check` | The `expect` text, such as `allow` or `authority hitl`, or `observe`. |
-| `got` | The decision in `expect` words, or `null` when the call could not run. |
+| `got` | The decision in `expect` words, or `null` when the call could not run. When the ruling of an authority decides the step, `authority <name> approved` or `authority <name> declined`. |
 | `offers` | The offers of a blocked call, in `expect` words. |
 | `taken` | The offer that replay took, or `null`. |
-| `answered_by` | Who answered a taken authority or sanitizer offer: `stand-in` or `live`. Otherwise `null`. |
+| `answered_by` | Who answered a taken authority or sanitizer offer: `stand-in`, `live`, or `both` when the stand-in answered for only some of the authorities. Otherwise `null`. |
 | `rewritten` | The arguments that a sanitizer rewrote the call to, or `null`. |
 | `outcome` | `passed`, `mismatch`, `observed`, or `cannot_run`. |
 | `detail` | Why the call or trajectory could not run, or `null`. |
