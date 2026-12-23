@@ -21,7 +21,7 @@ label = "Google login"
 
 [battery.credentials.APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY]
 label = "Google service account key"
-description = "Used for people without their own Google login. Checks only the files you share with the service account's address as Editor. In a company, a Google administrator can give it access to everyone's files instead."
+description = "Used for people without their own Google login. Agents can then save private data only to files and folders shared with the service account's address as Editor."
 
 [battery.readiness]
 command = ["python3", "check.py"]
