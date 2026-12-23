@@ -3,226 +3,139 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 
+FOLDER = Path(__file__).resolve().parent
+sys.path.insert(0, str(FOLDER))
+from test_fake_google import ALICE, Google, domain, group, link, user  # noqa: E402
+from google_client import NotFound  # noqa: E402
 
-SCRIPT = Path(__file__).with_name("audience-source.py")
-SPEC = importlib.util.spec_from_file_location("audience_source", SCRIPT)
-AUDIENCE_SOURCE = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(AUDIENCE_SOURCE)
+SPEC = importlib.util.spec_from_file_location("audience_source", FOLDER / "audience-source.py")
+SOURCE = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(SOURCE)
 
-USERINFO = AUDIENCE_SOURCE.USERINFO_URL
-DIRECTORY = AUDIENCE_SOURCE.DIRECTORY_ROOT
+TOKEN = "APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN"
+DIRECTORY = "APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY"
+GMAIL = {"users": None, "me": "ann@gmail.com", "hd": None}
 
 
-def fixture_api(responses):
-    """A call answering from recorded Google API payloads, in order."""
+def request(artifact, templates=SOURCE.SINGLE_USER, **overrides):
+    return {
+        "version": 1,
+        "kind": "audience",
+        "name": "google-workspace",
+        "declaration": {"templates": templates},
+        "artifact": artifact,
+        **overrides,
+    }
 
-    remaining = list(responses)
 
-    def call(url, **params):
-        for index, (fixture_url, fixture_params, response) in enumerate(remaining):
-            if fixture_url == url and fixture_params == params:
-                remaining.pop(index)
-                if isinstance(response, Exception):
-                    raise response
-                return response
-        raise AssertionError(f"unexpected call {url} {params}")
-
-    return call
+def ask(google, **artifact):
+    return SOURCE.respond(request(artifact), {TOKEN: "ya29.fixture"}, lambda *_: google)
 
 
 class SelectorTests(unittest.TestCase):
-    def test_viewer_is_its_email_only_when_verified(self):
-        call = fixture_api([(USERINFO, {}, {"email": "alice@corp.com", "email_verified": True})])
-        self.assertEqual(AUDIENCE_SOURCE.answer(call, {"selector": "viewer"}), {"members": ["alice@corp.com"]})
+    def test_viewer_is_the_person_who_signed_in(self):
+        self.assertEqual(ask(Google({}), selector="viewer"), {"members": [ALICE]})
+        self.assertEqual(ask(Google({}, **GMAIL), selector="viewer"), {"members": ["ann@gmail.com"]})
 
-        call = fixture_api([(USERINFO, {}, {"email": "alice@corp.com", "email_verified": False})])
-        self.assertEqual(
-            AUDIENCE_SOURCE.answer(call, {"selector": "viewer"}),
-            {"members": ["google-workspace:alice@corp.com"]},
-        )
+    def test_full_members_are_the_active_accounts(self):
+        users = {ALICE: {}, "gone@corp.com": {"suspended": True}, "old@corp.com": {"archived": True}, "bob@corp.com": {}}
+        self.assertEqual(ask(Google({}, users=users), selector="full-members"), {"members": [ALICE, "bob@corp.com"]})
+        with self.assertRaises(RuntimeError):
+            ask(Google({}, users={"gone@corp.com": {"suspended": True}}), selector="full-members")
 
-    def test_full_members_excludes_suspended_and_archived_accounts(self):
-        users_url = f"{DIRECTORY}/users"
-        page_one = {
-            "users": [
-                {"primaryEmail": "alice@corp.com"},
-                {"primaryEmail": "gone@corp.com", "suspended": True},
+    def test_a_group_expands_nested_groups_and_keeps_outsiders(self):
+        groups = {
+            "finance@corp.com": [
+                {"type": "USER", "email": ALICE, "status": "ACTIVE"},
+                {"type": "USER", "email": "auditor@consulting.com"},
+                {"type": "USER", "email": "gone@corp.com", "status": "SUSPENDED"},
+                {"type": "GROUP", "email": "leads@corp.com"},
             ],
-            "nextPageToken": "page-2",
+            "leads@corp.com": [{"type": "USER", "email": "bob@corp.com"}, {"type": "GROUP", "email": "finance@corp.com"}],
+            "empty@corp.com": [],
+            "all@corp.com": [{"type": "CUSTOMER", "id": "C1"}],
         }
-        page_two = {
-            "users": [
-                {"primaryEmail": "old@corp.com", "archived": True},
-                {"primaryEmail": "bob@corp.com"},
-            ]
-        }
-        call = fixture_api(
-            [
-                (users_url, {"customer": "my_customer", "maxResults": 500}, page_one),
-                (users_url, {"customer": "my_customer", "maxResults": 500, "pageToken": "page-2"}, page_two),
-            ]
-        )
+        google = Google({}, groups=groups)
         self.assertEqual(
-            AUDIENCE_SOURCE.answer(call, {"selector": "full-members"}),
-            {"members": ["alice@corp.com", "bob@corp.com"]},
+            ask(google, selector="group/finance@corp.com"), {"members": [ALICE, "auditor@consulting.com", "bob@corp.com"]}
         )
-
-    def test_a_workspace_without_active_users_is_no_answer(self):
-        page = {"users": [{"primaryEmail": "gone@corp.com", "suspended": True}]}
-        call = fixture_api([(f"{DIRECTORY}/users", {"customer": "my_customer", "maxResults": 500}, page)])
+        self.assertEqual(ask(google, selector="group/empty@corp.com"), {"members": []})
+        # A list that is not whole is no answer.
         with self.assertRaises(RuntimeError):
-            AUDIENCE_SOURCE.answer(call, {"selector": "full-members"})
+            ask(google, selector="group/all@corp.com")
+        with self.assertRaises(NotFound):
+            ask(google, selector="group/typo@corp.com")
 
-    def test_a_group_expands_nested_groups_and_keeps_outside_members_as_listed(self):
-        finance_url = f"{DIRECTORY}/groups/finance%40corp.com/members"
-        leads_url = f"{DIRECTORY}/groups/leads%40corp.com/members"
-        call = fixture_api(
-            [
-                (
-                    finance_url,
-                    {"maxResults": 200},
-                    {
-                        "members": [
-                            {"type": "USER", "email": "alice@corp.com", "status": "ACTIVE"},
-                            # Google's own EXTERNAL type is documented as unused,
-                            # so an outside member arrives as an ordinary USER.
-                            {"type": "USER", "email": "auditor@consulting.com"},
-                            {"type": "USER", "email": "gone@corp.com", "status": "SUSPENDED"},
-                            {"type": "GROUP", "email": "leads@corp.com"},
-                        ]
-                    },
-                ),
-                (
-                    leads_url,
-                    {"maxResults": 200},
-                    {
-                        "members": [
-                            {"type": "USER", "email": "bob@corp.com", "status": "ACTIVE"},
-                            {"type": "USER", "email": "alice@corp.com", "status": "ACTIVE"},
-                            {"type": "GROUP", "email": "finance@corp.com"},
-                        ]
-                    },
-                ),
-            ]
-        )
-        self.assertEqual(
-            AUDIENCE_SOURCE.answer(call, {"selector": "group/finance@corp.com"}),
-            {"members": ["alice@corp.com", "auditor@consulting.com", "bob@corp.com"]},
-        )
+    def test_the_readers_of_a_file_are_the_people_and_links_it_is_shared_with(self):
+        me = user("ann@gmail.com", "owner")
+        google = Google({"F": [me, user("sam@example.com")], "L": [me, link()], "H": None}, **GMAIL)
+        self.assertEqual(sorted(ask(google, selector="file/F")["members"]), ["ann@gmail.com", "sam@example.com"])
+        self.assertEqual(sorted(ask(google, selector="file/L")["members"]), ["ann@gmail.com", "google-workspace:link-L"])
+        # Drive no longer lists this file's readers, so only the person is sure.
+        self.assertEqual(ask(google, selector="file/H"), {"members": ["ann@gmail.com"]})
 
-    def test_an_unexpandable_group_member_is_a_failure_not_an_under_report(self):
-        url = f"{DIRECTORY}/groups/everyone%40corp.com/members"
-        call = fixture_api([(url, {"maxResults": 200}, {"members": [{"type": "CUSTOMER", "id": "C123"}]})])
-        with self.assertRaises(RuntimeError):
-            AUDIENCE_SOURCE.answer(call, {"selector": "group/everyone@corp.com"})
-
-    def test_an_unknown_group_is_a_failure_not_an_empty_answer(self):
-        url = f"{DIRECTORY}/groups/typo%40corp.com/members"
-        call = fixture_api([(url, {"maxResults": 200}, AUDIENCE_SOURCE.NotFound(url))])
-        with self.assertRaises(AUDIENCE_SOURCE.NotFound):
-            AUDIENCE_SOURCE.answer(call, {"selector": "group/typo@corp.com"})
-
-    def test_an_empty_group_is_an_empty_answer(self):
-        url = f"{DIRECTORY}/groups/empty%40corp.com/members"
-        call = fixture_api([(url, {"maxResults": 200}, {"members": []})])
-        self.assertEqual(AUDIENCE_SOURCE.answer(call, {"selector": "group/empty@corp.com"}), {"members": []})
+    def test_a_company_and_an_outside_group_are_readers_of_a_file(self):
+        grants = [user(ALICE, "owner"), domain("corp.com"), domain("partner.com"), group("crew@partner.com")]
+        members = ask(Google({"F": grants}), selector="file/F")["members"]
+        for expected in [ALICE, "bob@corp.com", "carol@corp.com", "google-workspace:domain-partner.com", "google-workspace:group-crew@partner.com"]:
+            self.assertIn(expected, members)
 
     def test_an_unserved_selector_is_refused(self):
-        call = fixture_api([])
-        for selector in ["members", "group/", "viewer/extra", ""]:
-            with self.assertRaises(ValueError):
-                AUDIENCE_SOURCE.answer(call, {"selector": selector})
+        for selector in ["members", "group/", "file/", "viewer/extra", ""]:
+            with self.subTest(selector=selector), self.assertRaises(ValueError):
+                ask(Google({}), selector=selector)
 
 
-class MemberLookupTests(unittest.TestCase):
-    def test_a_known_member_resolves_to_the_accounts_primary_address(self):
-        url = f"{DIRECTORY}/users/alias%40corp.com"
-        call = fixture_api([(url, {}, {"primaryEmail": "alice@corp.com"})])
-        self.assertEqual(
-            AUDIENCE_SOURCE.answer(call, {"member": "google-workspace:alias@corp.com"}),
-            {"principal": "alice@corp.com"},
-        )
+class MemberTests(unittest.TestCase):
+    def test_a_member_resolves_to_the_accounts_primary_address(self):
+        google = Google({})
+        self.assertEqual(ask(google, member=f"google-workspace:{ALICE}"), {"principal": ALICE})
+        self.assertEqual(ask(google, member="google-workspace:ghost@partner.com"), {"principal": None})
+        # A link is no user, so nobody is asked about it.
+        google.asked.clear()
+        self.assertEqual(ask(google, member="google-workspace:link-F"), {"principal": None})
+        self.assertEqual(google.asked, [])
 
-    def test_an_unknown_member_is_a_definitive_null(self):
-        url = f"{DIRECTORY}/users/ghost%40corp.com"
-        call = fixture_api([(url, {}, AUDIENCE_SOURCE.NotFound(url))])
-        self.assertEqual(
-            AUDIENCE_SOURCE.answer(call, {"member": "google-workspace:ghost@corp.com"}),
-            {"principal": None},
-        )
-
-    def test_a_foreign_or_bare_member_spelling_is_refused(self):
-        call = fixture_api([])
-        for member in ["slack:U1", "google-workspace:", "alice@corp.com", ""]:
-            with self.assertRaises(ValueError):
-                AUDIENCE_SOURCE.answer(call, {"member": member})
+    def test_a_foreign_or_bare_member_is_refused(self):
+        for member in ["slack:U1", "google-workspace:", ALICE, ""]:
+            with self.subTest(member=member), self.assertRaises(ValueError):
+                ask(Google({}), member=member)
 
 
-class EnvelopeTests(unittest.TestCase):
-    def run_script(self, request, env, script=SCRIPT):
-        return subprocess.run(
-            [sys.executable, str(script)],
-            input=json.dumps(request),
-            capture_output=True,
-            text=True,
-            env=env,
-        )
-
-    def envelope(self, **overrides):
-        return {
-            "version": 1,
-            "kind": "audience",
-            "name": "google-workspace",
-            "declaration": {"templates": ["viewer", "full-members", "group/<group-address>"]},
-            "artifact": {"selector": "viewer"},
-            **overrides,
-        }
+class ScriptTests(unittest.TestCase):
+    def run_script(self, body, script="audience-source.py", **environ):
+        with tempfile.TemporaryDirectory() as home:
+            environ = {"HOME": home, "PATH": home, "PYTHONDONTWRITEBYTECODE": "1", **environ}
+            return subprocess.run([sys.executable, str(FOLDER / script)], input=json.dumps(body), capture_output=True, text=True, env=environ)
 
     def test_a_foreign_envelope_is_refused(self):
-        env = {"PATH": "/usr/bin:/bin", "APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN": "ya29-fixture"}
-        for request in [
-            self.envelope(version=2),
-            self.envelope(kind="annotation"),
-            self.envelope(name="slack"),
-        ]:
-            result = self.run_script(request, env)
-            self.assertEqual(result.returncode, 1, result.stderr)
-            self.assertEqual(result.stdout, "")
+        for changed in [{"version": 2}, {"kind": "annotation"}, {"name": "slack"}]:
+            result = self.run_script(request({"selector": "viewer"}, **changed), **{TOKEN: "ya29-fixture"})
+            self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)
 
-    def test_a_missing_token_is_a_failure_before_any_network(self):
-        result = self.run_script(self.envelope(), {"PATH": "/usr/bin:/bin"})
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN", result.stderr)
+    def test_a_foreign_declaration_is_refused_before_the_credential_is_read(self):
+        served = SOURCE.SINGLE_USER
+        for templates in [served + ["channel/<id>"], served[1:], [], served[::-1]]:
+            result = self.run_script(request({"selector": "viewer"}, templates))
+            self.assertEqual((result.returncode, result.stdout), (2, ""), result.stderr)
 
-    def test_directory_never_becomes_the_viewer_or_falls_back_to_a_personal_token(self):
-        script = SCRIPT.with_name("audience-source-multi-user.py")
-        env = {"APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN": "personal-fixture"}
-        request = self.envelope(
-            declaration={"templates": ["full-members", "group/<group-address>", "file/<file-id>"]}
-        )
-        result = self.run_script(request, env, script)
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("no viewer", result.stderr)
-        request["artifact"] = {"selector": "full-members"}
-        result = self.run_script(request, env, script)
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY", result.stderr)
-        # The Directory credential opens no Drive, so only a host can list a file's readers.
-        env["APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY"] = "directory-fixture"
-        request["artifact"] = {"selector": "file/F"}
-        result = self.run_script(request, env, script)
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("names no collection", result.stderr)
-        self.assertEqual(self.run_script(self.envelope(), env, script).returncode, 2)
+    def test_without_a_sign_in_nobody_is_listed(self):
+        result = self.run_script(request({"selector": "viewer"}))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("sign_in.py", result.stderr)
 
-    def test_a_foreign_declaration_is_refused_before_the_token_is_read(self):
-        declared = self.envelope()["declaration"]["templates"]
-        for templates in [declared + ["channel/<id>"], declared[1:], [], list(reversed(declared))]:
-            result = self.run_script(self.envelope(declaration={"templates": templates}), {"PATH": "/usr/bin:/bin"})
-            self.assertEqual(result.returncode, 2, result.stderr)
-            self.assertEqual(result.stdout, "")
+    def test_a_shared_host_names_the_person_and_keeps_the_two_keys_apart(self):
+        script = "audience-source-multi-user.py"
+        ask = lambda selector, **environ: self.run_script(request({"selector": selector}, SOURCE.MULTI_USER), script, **environ)  # noqa: E731
+        self.assertIn("names no collection", ask("viewer", **{TOKEN: "x", "APPA_PRINCIPAL": ALICE}).stderr)
+        # A person's own sign-in does not stand in for the company's key, or the other way round.
+        self.assertIn(DIRECTORY, ask("full-members", **{TOKEN: "x", "APPA_PRINCIPAL": ALICE}).stderr)
+        self.assertIn("nobody signed in", ask("file/F", **{DIRECTORY: "x", "APPA_PRINCIPAL": ALICE}).stderr)
+        self.assertIn("names no person", ask("file/F", **{TOKEN: "x"}).stderr)
+        self.assertEqual(self.run_script(request({"selector": "viewer"}), script).returncode, 2)
 
 
 if __name__ == "__main__":

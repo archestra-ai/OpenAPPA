@@ -1,0 +1,324 @@
+"""Who can open a Google Drive file, asked with the person's own sign-in.
+
+Drive shows a file's sharing to the people who may change it. Readers that it
+will not list could be anyone for a write, and could be the person alone for a
+read.
+"""
+
+from google_client import CLOSED, GoogleError, each, paginated, quote
+from workspace_directory import Once
+
+DRIVE = "https://www.googleapis.com/drive/v3"
+USERINFO = "https://openidconnect.googleapis.com/v1/userinfo"
+DOCS = "https://docs.googleapis.com/v1/documents"
+SOURCE = "google-workspace"
+PERSONAL_DOMAINS = ("gmail.com", "googlemail.com")
+
+SELF = "self"
+COMPANY = "company"
+PUBLIC = "public"
+# From the fewest readers to the most.
+CHAIN = [SELF, COMPANY, PUBLIC]
+
+# The id that Drive accepts for the root of My Drive.
+ROOT = "root"
+DOCUMENT = "application/vnd.google-apps.document"
+SHORTCUT = "application/vnd.google-apps.shortcut"
+PERMISSION_FIELDS = "nextPageToken,permissions(type,role,emailAddress,domain,allowFileDiscovery,deleted,view)"
+FILE_FIELDS = "mimeType,parents,owners(emailAddress),capabilities(canReadLabels),copyRequiresWriterPermission"
+
+
+def widest(*levels):
+    return max(levels, key=CHAIN.index)
+
+
+class Person:
+    """Whose Drive the scripts read. `email` is the name that a session knows
+    them by; their Drive account can have another address."""
+
+    def __init__(self, email, drive_email, domain):
+        self.email = email
+        self.drive_email = drive_email.lower()
+        self.addresses = {email.lower(), self.drive_email}
+        # The Workspace's domain. Empty for a personal account.
+        self.domain = domain.lower()
+
+
+def signed_in_person(call, principal=None):
+    """The person whose sign-in the scripts use. A host that serves many people
+    names each of them in `principal`; the account itself says who one person is."""
+    try:
+        info = call(USERINFO)
+    except GoogleError:
+        # A sign-in for Drive alone does not open the profile.
+        info = {}
+    address = info.get("email")
+    if address and not principal:
+        email = address if info.get("email_verified") else f"{SOURCE}:{address}"
+        return Person(email, address, info.get("hd") or "")
+    drive_email = drive_address(call)
+    if address and address.lower() == drive_email.lower():
+        domain = info.get("hd") or ""
+    else:
+        # Without the profile, only these addresses are surely personal.
+        domain = drive_email.rpartition("@")[2]
+        domain = "" if domain.lower() in PERSONAL_DOMAINS else domain
+    return Person(principal or drive_email, drive_email, domain)
+
+
+def drive_address(call):
+    address = (call(f"{DRIVE}/about", fields="user(emailAddress)").get("user") or {}).get("emailAddress")
+    if not address:
+        raise GoogleError("Drive does not say whose account it is")
+    return address
+
+
+class Drive:
+    """Drive as one check sees it. Each file is looked up once."""
+
+    def __init__(self, call, person, directory):
+        self.call = call
+        self.person = person
+        self.directory = directory
+        self._permissions = Once(self._list_permissions)
+        self._file = Once(self._look_up_file)
+        self._people = Once(self._list_people)
+        self._suggested = Once(self._look_for_suggestions)
+
+    # --- levels ---
+
+    def readers(self, file_id, beyond_view=False):
+        """The narrowest level that holds everyone who can read a write's
+        target. `beyond_view` leaves out those who can only view it."""
+        if file_id == ROOT:
+            # Nobody can share the root of My Drive.
+            return SELF
+        listed = self._permissions(file_id)
+        if listed is None:
+            return PUBLIC
+        grants = [grant for grant in listed if not beyond_view or grant.get("role") != "reader"]
+        if any(grant.get("type") == "anyone" for grant in grants):
+            return PUBLIC
+        return widest(SELF, *each(self._level, grants))
+
+    def content_readers(self, file_id, comments=False, suggestions=False):
+        """The widest level of which everyone can already open the content."""
+        file, listed = self._file(file_id), self._permissions(file_id)
+        # A shortcut has its own sharing, not that of the file it opens.
+        if file is None or listed is None or file.get("mimeType") == SHORTCUT:
+            return SELF
+        unseen = self._roles_not_shown(file_id, file, comments, suggestions)
+        # A published or metadata view does not read the content.
+        grants = [grant for grant in listed if not grant.get("view") and grant.get("role") not in unseen]
+        links = [grant for grant in grants if grant.get("type") == "anyone"]
+        if any(grant.get("allowFileDiscovery") for grant in links):
+            return PUBLIC
+        # Only people who were given the link can open such a file.
+        if any(self._is_company_domain(grant) for grant in grants) or (links and self.directory.known):
+            return COMPANY
+        return SELF
+
+    def content(self, file_id, comments=False, suggestions=False):
+        """Everyone who can already open what a read of the file returns: a
+        level, or the file itself where its sharing list names them."""
+        level = self.content_readers(file_id, comments, suggestions)
+        file = self._file(file_id)
+        # The list also counts viewers who are added later, and they do not see
+        # all that such a read returns.
+        if file is None or self._roles_not_shown(file_id, file, comments, suggestions):
+            return level
+        return self.named_readers(file_id) or level
+
+    def named_readers(self, file_id):
+        """`file/<id>`, or None where a level says it as well or nobody can."""
+        if self.content_readers(file_id) == self.readers(file_id):
+            return None
+        return f"file/{file_id}" if self._people(file_id) else None
+
+    def people(self, file_id):
+        """Everyone who can open one file, for the audience that names them.
+        Where Drive does not say, the person is the only one it can vouch for:
+        an error here would stop every later call of the session."""
+        return self._people(file_id) or [self.person.email]
+
+    # --- places ---
+
+    def new_file(self, folder, private_by_default):
+        """Everyone who can read a file that is made in a folder. A Workspace
+        can open each new file to the whole company, and Drive's MCP server has
+        no way to turn that off for one file."""
+        level = self.readers(folder)
+        if private_by_default or not self.person.domain:
+            return level
+        return widest(level, COMPANY if self.directory.known else PUBLIC)
+
+    def copy_folder(self, file_id):
+        """Where a copy lands when the call names no folder. A folder that the
+        person cannot add to puts it in their own root."""
+        file = self._file(file_id) or {}
+        for parent in (file.get("parents") or [])[:1]:
+            try:
+                folder = self.call(f"{DRIVE}/files/{quote(parent)}", supportsAllDrives="true", fields="capabilities(canAddChildren)")
+            except CLOSED:
+                return ROOT
+            if (folder.get("capabilities") or {}).get("canAddChildren"):
+                return parent
+        return ROOT
+
+    def inherited(self, file_id):
+        """The readers that a folder gains when it takes its parent's sharing
+        again. A parent that the person cannot see could be open to anyone."""
+        parents = (self._file(file_id) or {}).get("parents")
+        return widest(*map(self.readers, parents)) if parents else PUBLIC
+
+    # --- sensitivity labels ---
+
+    def labels(self, file_id):
+        """The labels on a file, each with its choices, or None where Drive
+        does not show them."""
+        file = self._file(file_id)
+        if not file or not (file.get("capabilities") or {}).get("canReadLabels"):
+            return None
+        found = set()
+        try:
+            for label in paginated(self.call, f"{DRIVE}/files/{quote(file_id)}/listLabels", "labels", maxResults=100):
+                found.add(label["id"])
+                for field in (label.get("fields") or {}).values():
+                    found.update(f"{label['id']}/{choice}" for choice in field.get("selection") or [])
+        except CLOSED:
+            return None
+        return found
+
+    def owned_outside(self, file_id):
+        """True where another company owns the file, so it has that company's labels."""
+        owners = [owner.get("emailAddress") for owner in (self._file(file_id) or {}).get("owners") or []]
+        return bool(owners) and all(
+            owner and owner.rpartition("@")[2].lower() != self.person.domain and not self.directory.is_account(owner)
+            for owner in owners
+        )
+
+    # --- what Drive says, each asked once ---
+
+    def _list_permissions(self, file_id):
+        """Every live permission, published views included. None where Drive
+        does not list them for this person."""
+        try:
+            listing = paginated(
+                self.call,
+                f"{DRIVE}/files/{quote(file_id)}/permissions",
+                "permissions",
+                supportsAllDrives="true",
+                includePermissionsForView="published",
+                pageSize=100,
+                fields=PERMISSION_FIELDS,
+            )
+            # A deleted account reads nothing.
+            return [grant for grant in listing if not grant.get("deleted")]
+        except CLOSED:
+            return None
+
+    def _look_up_file(self, file_id):
+        try:
+            return self.call(f"{DRIVE}/files/{quote(file_id)}", supportsAllDrives="true", fields=FILE_FIELDS)
+        except CLOSED:
+            return None
+
+    def _is_company_domain(self, grant):
+        return (
+            grant.get("type") == "domain"
+            and bool(self.person.domain)
+            and (grant.get("domain") or "").lower() == self.person.domain
+            and self.directory.known
+        )
+
+    def _level(self, grant):
+        """The narrowest level that holds everyone one permission lets in."""
+        address = (grant.get("emailAddress") or "").lower()
+        kind = grant.get("type")
+        if self._is_company_domain(grant):
+            return COMPANY
+        if kind == "user" and address:
+            if address in self.person.addresses:
+                return SELF
+            if self.directory.active_user(address):
+                return COMPANY
+        if kind == "group" and address and self.directory.active_members(address):
+            return COMPANY
+        return PUBLIC
+
+    def _list_people(self, file_id):
+        file, listed = self._file(file_id), self._permissions(file_id)
+        if (
+            file is None
+            or listed is None
+            or file.get("mimeType") == SHORTCUT
+            # Its owner lets only editors pass the content on.
+            or file.get("copyRequiresWriterPermission")
+            # A published copy has readers of its own.
+            or any(grant.get("view") for grant in listed)
+        ):
+            return None
+        found = {self.person.email}
+        for readers in each(lambda grant: self._readers(grant, file_id), listed):
+            if readers is None:
+                return None
+            found.update(readers)
+        return sorted(found)
+
+    def _readers(self, grant, file_id):
+        """The readers that one permission adds, or None where it does not say.
+
+        A group, a domain or a link outside the Workspace counts as one reader:
+        who is behind it is unknown, but it is the same people each time."""
+        kind = grant.get("type")
+        address = (grant.get("emailAddress") or "").lower()
+        if kind == "anyone":
+            if grant.get("allowFileDiscovery"):
+                return None
+            return [f"{SOURCE}:link-{file_id}", *self.directory.everyone()]
+        if kind == "domain":
+            if self._is_company_domain(grant):
+                return self.directory.everyone()
+            domain = (grant.get("domain") or "").lower()
+            return [f"{SOURCE}:domain-{domain}"] if domain else None
+        if kind == "user" and address:
+            if address in self.person.addresses:
+                return [self.person.email]
+            return [self.directory.active_user(address) or address]
+        if kind == "group" and address:
+            return self.directory.active_members(address) or [f"{SOURCE}:group-{address}"]
+        return None
+
+    def _roles_not_shown(self, file_id, file, comments, suggestions):
+        """The roles that do not see all that a read of the file returns."""
+        if file.get("copyRequiresWriterPermission"):
+            # Only editors may pass the content on.
+            return ("reader", "commenter")
+        if comments or (suggestions and file.get("mimeType") == DOCUMENT and self._suggested(file_id)):
+            return ("reader",)
+        return ()
+
+    def _look_for_suggestions(self, file_id):
+        """Whether a Google Doc has pending suggestions, which its viewers do
+        not see. True where Google does not say."""
+        try:
+            document = self.call(
+                f"{DOCS}/{quote(file_id)}", suggestionsViewMode="SUGGESTIONS_INLINE", includeTabsContent="true"
+            )
+        except GoogleError:
+            return True
+        return holds_suggestion(document)
+
+
+def holds_suggestion(document):
+    """Every kind of suggestion sits under a `suggested...` name."""
+    waiting = [document]
+    while waiting:
+        value = waiting.pop()
+        if isinstance(value, dict):
+            if any(name.startswith("suggested") and inner for name, inner in value.items()):
+                return True
+            waiting.extend(value.values())
+        elif isinstance(value, list):
+            waiting.extend(value)
+    return False

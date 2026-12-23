@@ -4,369 +4,356 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
+try:
+    import tomllib
+except ImportError:  # Python before 3.11
+    tomllib = None
 import unittest
-import urllib.error
 
+FOLDER = Path(__file__).resolve().parent
+sys.path.insert(0, str(FOLDER))
+from test_fake_google import ALICE, Google, doc, domain, group, link, user  # noqa: E402
+from google_client import GoogleError  # noqa: E402
 
-SCRIPT = Path(__file__).with_name("drive-readers.py")
-SPEC = importlib.util.spec_from_file_location("drive_readers", SCRIPT)
-ANNOTATOR = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(ANNOTATOR)
-SOURCE = ANNOTATOR.SOURCE
+SPEC = importlib.util.spec_from_file_location("drive_readers", FOLDER / "drive-readers.py")
+SCRIPT = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(SCRIPT)
 
-USERINFO = SOURCE.USERINFO_URL
-DIRECTORY = SOURCE.DIRECTORY_ROOT
-DRIVE = ANNOTATOR.DRIVE_ROOT
-LIST = {
-    "supportsAllDrives": "true",
-    "includePermissionsForView": "published",
-    "pageSize": 100,
-    "fields": "nextPageToken,permissions(type,emailAddress,domain,deleted,view)",
+GMAIL = {"users": None, "me": "ann@gmail.com", "hd": None}
+COMPANY = ["@google-workspace:full-members"]
+READS = {"read_file_content", "download_file_content"}
+ANNOTATOR = {
+    **dict.fromkeys(["read_file_content", "download_file_content", "update_file", "upload_file_revision"], SCRIPT.FILE),
+    **dict.fromkeys(["create_file", "copy_file"], SCRIPT.TARGET),
+    "search_files": SCRIPT.SEARCH,
 }
-VIEWER = {"email": "alice@corp.com", "email_verified": True, "hd": "corp.com"}
-FORBIDDEN = SOURCE.Forbidden("403")
 
 
-def permissions(file_id, *grants):
-    return (f"{DRIVE}/files/{file_id}/permissions", LIST, {"permissions": list(grants)})
+def consult(tool, arguments, hint=None, audiences=None):
+    name = ANNOTATOR.get(tool, SCRIPT.ACCOUNT)
+    file_id = arguments.get("fileId")
+    allowed = ["self"] if name == SCRIPT.SEARCH else ["self", *COMPANY, f"@google-workspace:file/{file_id}"]
+    return {
+        "version": 1,
+        "kind": "annotation",
+        "name": name,
+        "declaration": {"audiences": audiences or allowed, **({"hint": hint} if hint else {})},
+        "artifact": {"args": {"name": f"mcp/google-workspace/{tool}", "arguments": arguments}, "context": {}},
+    }
 
 
-def user(email, **extra):
-    return {"type": "user", "emailAddress": email, **extra}
+def ask(google, tool, arguments, hint=None, audiences=None, shared=False, **environ):
+    environ = {SCRIPT_TOKEN: "ya29.fixture", **environ}
+    return SCRIPT.respond(consult(tool, arguments, hint, audiences), environ, lambda *_: google, shared)
 
 
-def drive(*responses):
-    """A Drive answering from recorded API payloads; an unexpected call fails."""
-    remaining = [(USERINFO, {}, VIEWER), *responses]
-
-    def call(url, **params):
-        for index, (fixture_url, fixture_params, response) in enumerate(remaining):
-            if fixture_url == url and fixture_params == params:
-                remaining.pop(index)
-                if isinstance(response, Exception):
-                    raise response
-                return response
-        raise AssertionError(f"unexpected call {url} {params}")
-
-    return ANNOTATOR.Drive(call)
+SCRIPT_TOKEN = "APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN"
 
 
-def required(answer):
+def read(google, file_id="F", tool="read_file_content", **arguments):
+    return ask(google, tool, {"fileId": file_id, **arguments})["delta"]["audience"]
+
+
+def needed(answer):
     return answer["requires"]["audience"]["contains"]
 
 
-class TargetTests(unittest.TestCase):
-    def test_a_file_created_in_a_folder_anyone_with_the_link_reads_needs_public_data(self):
-        # Issue #747: the folder's sharing reaches the new file.
-        answer = ANNOTATOR.answer(
-            drive(permissions("F", user("alice@corp.com"), {"type": "anyone"})),
-            "create_file",
-            {"title": "diff", "textContent": "...", "parentId": "F"},
-        )
-        self.assertEqual(required(answer), "public")
-        self.assertEqual(answer["requires"]["trust"], "trusted")
-        self.assertEqual(answer["emits"], ["google-workspace.changed"])
-        self.assertNotIn("forwards", answer)
+def file(name):
+    return [f"@google-workspace:file/{name}"]
 
-    def test_a_folder_the_workspace_domain_reads_needs_internal_data(self):
-        answer = ANNOTATOR.answer(
-            drive(permissions("F", user("alice@corp.com"), {"type": "domain", "domain": "corp.com"})),
-            "create_file",
-            {"parentId": "F"},
-        )
-        self.assertEqual(required(answer), ["internal"])
 
-    def test_another_domain_or_an_outside_account_needs_public_data(self):
-        for grant, lookups in [
-            ({"type": "domain", "domain": "partner.com"}, []),
-            (user("bob@partner.com"), [(f"{DIRECTORY}/users/bob%40partner.com", {}, SOURCE.NotFound("404"))]),
-            (user("ex@corp.com"), [(f"{DIRECTORY}/users/ex%40corp.com", {}, {"suspended": True})]),
+class ReadTests(unittest.TestCase):
+    def test_a_file_enters_at_the_people_who_can_open_it(self):
+        me = user(ALICE, "owner")
+        for grants, expected in [
+            ([me], ["self"]),
+            ([me, user("bob@corp.com")], file("F")),
+            ([me, user("guest@partner.com", "reader")], file("F")),
+            ([me, group("team@corp.com")], file("F")),
+            ([me, domain("corp.com")], COMPANY),
+            ([me, domain("partner.com")], file("F")),
+            ([me, link()], file("F")),
+            ([me, link(allowFileDiscovery=True)], "public"),
+            ([me, user("gone@partner.com", deleted=True)], ["self"]),
+            # Drive lists sharing to those who may change it.
+            (None, ["self"]),
         ]:
-            with self.subTest(grant=grant):
-                answer = ANNOTATOR.answer(drive(permissions("F", grant), *lookups), "create_file", {"parentId": "F"})
-                self.assertEqual(required(answer), "public")
+            with self.subTest(grants=grants):
+                self.assertEqual(read(Google({"F": grants})), expected)
 
-    def test_a_folder_shared_with_an_active_colleague_needs_internal_data(self):
-        answer = ANNOTATOR.answer(
-            drive(
-                permissions("F", user("alice@corp.com"), user("Carol@corp.com")),
-                (f"{DIRECTORY}/users/carol%40corp.com", {}, {"primaryEmail": "carol@corp.com"}),
-            ),
-            "create_file",
-            {"parentId": "F"},
-        )
-        self.assertEqual(required(answer), ["internal"])
+    def test_a_personal_account_needs_no_company(self):
+        me = user("ann@gmail.com", "owner")
+        for grants, expected in [
+            ([me], ["self"]),
+            ([me, user("sam@example.com")], file("F")),
+            ([me, link()], file("F")),
+            ([me, link(allowFileDiscovery=True)], "public"),
+            # A file in somebody else's Drive that she may edit.
+            ([user("ann@gmail.com"), user("sam@example.com", "owner")], file("F")),
+            (None, ["self"]),
+        ]:
+            with self.subTest(grants=grants):
+                google = Google({"F": grants}, **GMAIL)
+                self.assertEqual(read(google), expected)
+                self.assertFalse([url for url in google.asked if "admin.googleapis.com" in url])
 
-    def test_a_folder_only_the_viewer_reads_needs_self_data(self):
-        answer = ANNOTATOR.answer(drive(permissions("F", user("alice@corp.com"))), "create_file", {"parentId": "F"})
-        self.assertEqual(required(answer), ["self"])
-        # No parent is the viewer's My Drive root, which nobody else reads.
-        self.assertEqual(required(ANNOTATOR.answer(drive(), "create_file", {"title": "x"})), ["self"])
+    def test_a_company_account_without_the_directory_counts_colleagues_as_outsiders(self):
+        google = Google({"F": [user(ALICE, "owner"), domain("corp.com")]}, users=None)
+        self.assertEqual(read(google), file("F"))
+        self.assertEqual(needed(ask(google, "create_file", {"parentId": "F"})), "public")
 
-    def test_a_deleted_grantee_reads_nothing(self):
-        answer = ANNOTATOR.answer(
-            drive(permissions("F", user("alice@corp.com"), {"type": "anyone", "deleted": True})),
-            "create_file",
-            {"parentId": "F"},
-        )
-        self.assertEqual(required(answer), ["self"])
+    def test_viewers_do_not_count_for_what_they_do_not_see(self):
+        grants = [user(ALICE, "owner"), link()]
+        clean, open_suggestion = {"body": {"content": [{"textRun": {"content": "a"}}]}}, {
+            "tabs": [{"body": [{"textRun": {"suggestedInsertionIds": ["s1"]}}]}]
+        }
+        for case, facts, documents, arguments, expected in [
+            ("comments", {}, {}, {"includeComments": True}, COMPANY),
+            ("a document without suggestions", doc(), {"F": clean}, {}, file("F")),
+            ("a document with a suggestion", doc(), {"F": open_suggestion}, {}, COMPANY),
+            ("a document that Google does not check", doc(), {}, {}, COMPANY),
+            ("copying is turned off", {"copyRequiresWriterPermission": True}, {}, {}, COMPANY),
+        ]:
+            with self.subTest(case):
+                # The link lets in viewers only; the company's domain may comment.
+                google = Google({"F": [*grants, domain("corp.com", "commenter")]}, facts={"F": facts}, documents=documents)
+                hidden = "copyRequiresWriterPermission" in facts
+                self.assertEqual(read(google, **arguments), ["self"] if hidden else expected)
 
-    def test_a_group_is_internal_only_when_every_member_is(self):
-        group = f"{DIRECTORY}/groups/eng%40corp.com/members"
-        leads = f"{DIRECTORY}/groups/leads%40corp.com/members"
-        internal = drive(
-            permissions("F", {"type": "group", "emailAddress": "eng@corp.com"}),
-            (group, {"maxResults": 200}, {"members": [
-                {"type": "USER", "email": "alice@corp.com"},
-                {"type": "GROUP", "email": "leads@corp.com"},
-            ]}),
-            (leads, {"maxResults": 200}, {"members": [{"type": "USER", "email": "alice@corp.com"}]}),
-        )
-        self.assertEqual(required(ANNOTATOR.answer(internal, "create_file", {"parentId": "F"})), ["internal"])
+    def test_a_download_without_suggestions_counts_the_viewers(self):
+        google = Google({"F": [user(ALICE, "owner"), link()]}, facts={"F": doc()})
+        self.assertEqual(read(google, tool="download_file_content"), file("F"))
+        self.assertEqual(read(google, tool="download_file_content", exportMimeType="text/html"), file("F"))
+        self.assertEqual(read(google, tool="download_file_content", exportMimeType="application/pdf"), ["self"])
+        self.assertEqual(read(google, tool="download_file_content", revisionId="3"), ["self"])
 
-        outside = drive(
-            permissions("F", {"type": "group", "emailAddress": "eng@corp.com"}),
-            (group, {"maxResults": 200}, {"members": [{"type": "USER", "email": "bob@partner.com"}]}),
-            (f"{DIRECTORY}/users/bob%40partner.com", {}, SOURCE.NotFound("404")),
-        )
-        self.assertEqual(required(ANNOTATOR.answer(outside, "create_file", {"parentId": "F"})), "public")
+    def test_everything_else_stays_with_the_person(self):
+        google = Google({"F": [user(ALICE), link(allowFileDiscovery=True)]}, facts={"S": {"mimeType": "application/vnd.google-apps.shortcut"}})
+        google.files["S"] = google.files["F"]
+        self.assertEqual(read(google, "S"), ["self"])
+        # An argument that this script does not know may add something to the result.
+        self.assertEqual(read(google, includeHistory=True), ["self"])
+        for tool in ["get_file_metadata", "get_file_permissions", "list_recent_files", "list_shared_drives"]:
+            self.assertEqual(ask(google, tool, {})["delta"], {"audience": ["self"]})
+        self.assertEqual(ask(google, "search_files", {"query": "x"})["delta"], {"audience": ["self"], "trust": "suspicious"})
 
-        hidden = drive(
-            permissions("F", {"type": "group", "emailAddress": "eng@corp.com"}),
-            (group, {"maxResults": 200}, FORBIDDEN),
-        )
-        self.assertEqual(required(ANNOTATOR.answer(hidden, "create_file", {"parentId": "F"})), "public")
+    def test_an_outage_is_no_answer(self):
+        class Down(Google):
+            def __call__(self, url, **params):
+                if url.endswith("/permissions"):
+                    raise GoogleError("503")
+                return super().__call__(url, **params)
 
-    def test_readers_the_token_may_not_list_could_be_anyone(self):
-        answer = ANNOTATOR.answer(
-            drive((f"{DRIVE}/files/F/permissions", LIST, FORBIDDEN)), "create_file", {"parentId": "F"}
-        )
-        self.assertEqual(required(answer), "public")
-
-    def test_any_other_api_error_refuses_the_call(self):
-        with self.assertRaises(RuntimeError):
-            ANNOTATOR.answer(
-                drive((f"{DRIVE}/files/F/permissions", LIST, RuntimeError("500"))), "create_file", {"parentId": "F"}
-            )
-
-
-class SourceTests(unittest.TestCase):
-    def test_a_copy_forwards_who_reads_the_source(self):
-        # A source the viewer alone reads, copied into a folder the
-        # Workspace reads: the copy needs `internal`, the content is `self`,
-        # so the engine refuses it.
-        answer = ANNOTATOR.answer(
-            drive(
-                permissions("S", user("alice@corp.com")),
-                permissions("F", {"type": "domain", "domain": "corp.com"}),
-            ),
-            "copy_file",
-            {"fileId": "S", "parentId": "F"},
-        )
-        self.assertEqual(answer["forwards"], {"audience": ["self"]})
-        self.assertEqual(required(answer), ["internal"])
-
-    def test_a_source_shared_with_one_outsider_forwards_the_viewer_not_everyone(self):
-        answer = ANNOTATOR.answer(
-            drive(
-                permissions("S", user("alice@corp.com"), user("bob@partner.com")),
-                permissions("F", user("alice@corp.com")),
-            ),
-            "copy_file",
-            {"fileId": "S", "parentId": "F"},
-        )
-        self.assertEqual(answer["forwards"], {"audience": ["self"]})
-
-    def test_a_domain_or_public_source_forwards_that_audience(self):
-        for grant, forwarded in [({"type": "domain", "domain": "corp.com"}, ["internal"]), ({"type": "anyone"}, "public")]:
-            with self.subTest(grant=grant):
-                answer = ANNOTATOR.answer(
-                    drive(permissions("S", grant), permissions("F", user("alice@corp.com"))),
-                    "copy_file",
-                    {"fileId": "S", "parentId": "F"},
-                )
-                self.assertEqual(answer["forwards"], {"audience": forwarded})
-
-    def test_a_source_whose_readers_are_hidden_stays_with_the_viewer(self):
-        answer = ANNOTATOR.answer(
-            drive((f"{DRIVE}/files/S/permissions", LIST, FORBIDDEN), permissions("F", user("alice@corp.com"))),
-            "copy_file",
-            {"fileId": "S", "parentId": "F"},
-        )
-        self.assertEqual(answer["forwards"], {"audience": ["self"]})
-
-    def test_a_copy_without_a_parent_lands_beside_the_original(self):
-        answer = ANNOTATOR.answer(
-            drive(
-                (f"{DRIVE}/files/S", {"supportsAllDrives": "true", "fields": "parents"}, {"parents": ["P"]}),
-                permissions("S", {"type": "anyone"}),
-                permissions("P", {"type": "anyone"}),
-            ),
-            "copy_file",
-            {"fileId": "S"},
-        )
-        self.assertEqual(required(answer), "public")
-
-    def test_a_rename_reaches_the_file_readers_and_forwards_nothing(self):
-        answer = ANNOTATOR.answer(
-            drive(permissions("S", {"type": "domain", "domain": "corp.com"})),
-            "update_file",
-            {"fileId": "S", "title": "Q3 layoffs"},
-        )
-        self.assertEqual(required(answer), ["internal"])
-        self.assertNotIn("forwards", answer)
-
-    def test_a_move_adds_the_folder_readers_and_forwards_the_file(self):
-        answer = ANNOTATOR.answer(
-            drive(permissions("S", user("alice@corp.com")), permissions("F", {"type": "anyone"})),
-            "update_file",
-            {"fileId": "S", "parentId": "F"},
-        )
-        self.assertEqual(required(answer), "public")
-        self.assertEqual(answer["forwards"], {"audience": ["self"]})
+        with self.assertRaises(GoogleError):
+            read(Down({"F": []}))
 
 
-PARENTS = {"supportsAllDrives": "true", "fields": "parents"}
+class WriteTests(unittest.TestCase):
+    def test_a_target_needs_data_that_its_readers_may_see(self):
+        me = user(ALICE, "owner")
+        crew = {"team@corp.com": [{"type": "USER", "email": "bob@corp.com"}, {"type": "GROUP", "email": "in@corp.com"}],
+                "in@corp.com": [{"type": "USER", "email": "carol@corp.com"}, {"type": "GROUP", "email": "team@corp.com"}],
+                "mixed@corp.com": [{"type": "USER", "email": "guest@partner.com"}],
+                "all@corp.com": [{"type": "CUSTOMER"}]}
+        for grants, expected in [
+            ([me], ["self"]),
+            ([me, user("Bob@corp.com")], COMPANY),
+            ([me, domain("corp.com")], COMPANY),
+            ([me, group("team@corp.com")], COMPANY),
+            ([me, group("mixed@corp.com")], "public"),
+            ([me, group("all@corp.com")], "public"),
+            ([me, user("guest@partner.com")], "public"),
+            ([me, user("left@corp.com")], "public"),
+            ([me, domain("partner.com")], "public"),
+            ([me, link()], "public"),
+            ([me, link(view="published")], "public"),
+            ([me, link(deleted=True)], ["self"]),
+            (None, "public"),
+        ]:
+            with self.subTest(grants=grants):
+                users = {ALICE: {}, "bob@corp.com": {}, "carol@corp.com": {}, "left@corp.com": {"suspended": True}}
+                answer = ask(Google({"F": grants}, users=users, groups=crew), "create_file", {"parentId": "F"}, "new files: private")
+                self.assertEqual(needed(answer), expected)
+                # Nobody but the person is reached through their own files.
+                self.assertEqual("trust" in answer["requires"], expected != ["self"])
+                self.assertEqual(answer["emits"], ["google-workspace.changed"])
+                self.assertNotIn("forwards", answer)
 
+    def test_a_company_can_open_new_files_to_everyone_in_it(self):
+        self.assertEqual(needed(ask(Google({}), "create_file", {})), COMPANY)
+        self.assertEqual(needed(ask(Google({}, users=None), "create_file", {})), "public")
+        self.assertEqual(needed(ask(Google({}), "create_file", {}, "new files: private")), ["self"])
+        self.assertEqual(needed(ask(Google({}, **GMAIL), "create_file", {})), ["self"])
 
-class UpdateTests(unittest.TestCase):
-    def test_re_enabling_inheritance_adds_the_parent_readers_and_forwards_the_folder(self):
-        for grant, expected in [({"type": "anyone"}, "public"), ({"type": "domain", "domain": "corp.com"}, ["internal"])]:
-            with self.subTest(grant=grant):
-                answer = ANNOTATOR.answer(
-                    drive(
-                        permissions("D", user("alice@corp.com")),
-                        (f"{DRIVE}/files/D", PARENTS, {"parents": ["P"]}),
-                        permissions("P", grant),
-                    ),
-                    "update_file",
-                    {"fileId": "D", "inheritedPermissionsDisabled": False},
-                )
-                self.assertEqual(required(answer), expected)
+    def test_a_change_to_a_file_needs_its_own_readers(self):
+        me = user(ALICE, "owner")
+        for grants, expected in [([me], ["self"]), ([me, user("guest@partner.com")], file("F")), ([me, link()], file("F")), (None, "public")]:
+            for tool in ["update_file", "upload_file_revision"]:
+                with self.subTest(tool=tool, grants=grants):
+                    self.assertEqual(needed(ask(Google({"F": grants}), tool, {"fileId": "F"})), expected)
+
+    def test_a_copy_and_a_move_forward_who_reads_the_source(self):
+        me = user(ALICE, "owner")
+        for tool in ["copy_file", "update_file"]:
+            for source, forwarded in [
+                ([me], ["self"]),
+                ([me, user("guest@partner.com")], ["self"]),
+                ([me, domain("corp.com")], COMPANY),
+                ([me, link(allowFileDiscovery=True)], "public"),
+                ([me, link(view="published")], ["self"]),
+                (None, ["self"]),
+            ]:
+                with self.subTest(tool=tool, source=source):
+                    google = Google({"S": source, "F": [me, domain("corp.com")]})
+                    answer = ask(google, tool, {"fileId": "S", "parentId": "F"})
+                    self.assertEqual(answer["forwards"], {"audience": forwarded})
+                    if tool == "copy_file":
+                        self.assertEqual(needed(answer), COMPANY)
+
+    def test_a_copy_without_a_folder_lands_beside_the_original(self):
+        files = {"S": [user("ann@gmail.com")], "P": [user("ann@gmail.com"), link()]}
+        beside = Google(files, facts={"S": {"parents": ["P"]}}, **GMAIL)
+        self.assertEqual(needed(ask(beside, "copy_file", {"fileId": "S"})), "public")
+        closed = {"S": {"parents": ["P"]}, "P": {"capabilities": {"canAddChildren": False}}}
+        self.assertEqual(needed(ask(Google(files, facts=closed, **GMAIL), "copy_file", {"fileId": "S"})), ["self"])
+
+    def test_turning_inheritance_on_adds_the_parents_readers(self):
+        files = {"D": [user(ALICE)], "P": [user(ALICE), link()]}
+        arguments = {"fileId": "D", "inheritedPermissionsDisabled": False}
+        for parents in (["P"], None, ["hidden"]):
+            with self.subTest(parents=parents):
+                answer = ask(Google(files, facts={"D": {"parents": parents}}), "update_file", arguments)
+                self.assertEqual(needed(answer), "public")
                 self.assertEqual(answer["forwards"], {"audience": ["self"]})
-
-    def test_re_enabling_inheritance_under_a_parent_the_token_cannot_see_needs_public_data(self):
-        # Unlike a copy, whose hidden parent sends it to the viewer's root.
-        answer = ANNOTATOR.answer(
-            drive(permissions("D", user("alice@corp.com")), (f"{DRIVE}/files/D", PARENTS, {})),
-            "update_file",
-            {"fileId": "D", "inheritedPermissionsDisabled": False},
-        )
-        self.assertEqual(required(answer), "public")
-
-    def test_disabling_inheritance_only_narrows_and_asks_for_no_parent(self):
-        answer = ANNOTATOR.answer(
-            drive(permissions("D", user("alice@corp.com"))),
-            "update_file",
-            {"fileId": "D", "inheritedPermissionsDisabled": True},
-        )
-        self.assertEqual(required(answer), ["self"])
-        self.assertNotIn("forwards", answer)
+        answer = ask(Google(files), "update_file", {**arguments, "inheritedPermissionsDisabled": True})
+        self.assertEqual(needed(answer), ["self"])
 
     def test_letting_writers_share_needs_public_data(self):
-        for value, expected in [(True, "public"), (False, ["self"])]:
-            with self.subTest(writersCanShare=value):
-                answer = ANNOTATOR.answer(
-                    drive(permissions("D", user("alice@corp.com"))),
-                    "update_file",
-                    {"fileId": "D", "writersCanShare": value},
-                )
-                self.assertEqual(required(answer), expected)
+        google = Google({"D": [user(ALICE)]})
+        self.assertEqual(needed(ask(google, "update_file", {"fileId": "D", "writersCanShare": True})), "public")
+        self.assertEqual(needed(ask(google, "update_file", {"fileId": "D", "writersCanShare": False})), ["self"])
 
-    def test_an_unknown_argument_or_a_non_boolean_flag_refuses_the_call(self):
-        for arguments in [
-            {"fileId": "D", "copyRequiresWriterPermission": False},
-            {"fileId": "D", "inheritedPermissionsDisabled": "false"},
-        ]:
-            with self.subTest(arguments=arguments), self.assertRaises(ValueError):
-                ANNOTATOR.answer(drive(permissions("D", user("alice@corp.com"))), "update_file", arguments)
-
-
-class ArgumentTests(unittest.TestCase):
-    def test_a_name_the_annotator_does_not_read_refuses_the_call(self):
-        # The connector accepts snake_case names, so `parent_id` would put the
-        # file in a folder this script never asked Drive about.
+    def test_an_argument_that_the_script_does_not_know_refuses_the_call(self):
         for tool, arguments in [
-            ("create_file", {"title": "diff", "parent_id": "PUB"}),
-            ("create_file", {"parentId": "root", "parent_id": "PUB"}),
-            ("copy_file", {"fileId": "S", "parent_id": "PUB"}),
-            ("copy_file", {"fileId": "DECOY", "file_id": "S", "parentId": "F"}),
-            ("update_file", {"fileId": "D", "parent_id": "PUB"}),
-            ("update_file", {"fileId": "D", "downloadRestriction": {}}),
+            ("create_file", {"parentId": "root", "parent_id": "F"}),
+            ("copy_file", {"fileId": "F", "file_id": "S"}),
+            ("update_file", {"fileId": "F", "downloadRestriction": {}}),
+            ("update_file", {"fileId": "F", "inheritedPermissionsDisabled": "false"}),
+            ("update_file", {}),
         ]:
             with self.subTest(tool=tool, arguments=arguments), self.assertRaises(ValueError):
-                ANNOTATOR.answer(drive(), tool, arguments)
-
-    def test_arguments_that_change_no_readers_are_admitted(self):
-        answer = ANNOTATOR.answer(
-            drive(permissions("F", user("alice@corp.com"))),
-            "create_file",
-            {"title": "x", "textContent": "y", "contentMimeType": "text/plain", "disableConversionToGoogleType": True, "parentId": "F"},
-        )
-        self.assertEqual(required(answer), ["self"])
-        answer = ANNOTATOR.answer(
-            drive(permissions("D", user("alice@corp.com"))),
-            "update_file",
-            {"fileId": "D", "description": "d", "starred": True, "folderColorRgb": "#ff0000", "readOnly": False, "readOnlyReason": "r"},
-        )
-        self.assertEqual(required(answer), ["self"])
+                ask(Google({"F": [user(ALICE)]}), tool, arguments)
 
 
-class ViewTests(unittest.TestCase):
-    def test_a_view_grant_counts_for_the_target_but_not_for_the_content(self):
-        # A published or metadata view reads no content, so it widens what a
-        # write into the item reaches but never what the item forwards.
-        published = {"type": "anyone", "view": "published"}
-        answer = ANNOTATOR.answer(
-            drive(permissions("S", user("alice@corp.com"), published), permissions("F", user("alice@corp.com"))),
-            "copy_file",
-            {"fileId": "S", "parentId": "F"},
-        )
-        self.assertEqual(answer["forwards"], {"audience": ["self"]})
+class LabelTests(unittest.TestCase):
+    HINT = "label secret: self\nlabel level/high: blocked\nlabel level/mid: review\nlabel team: company"
 
-        limited = {"type": "domain", "domain": "corp.com", "view": "metadata"}
-        answer = ANNOTATOR.answer(
-            drive(
-                permissions("D", user("alice@corp.com"), limited),
-                (f"{DRIVE}/files/D", PARENTS, {"parents": ["P"]}),
-                permissions("P", {"type": "anyone"}),
-            ),
-            "update_file",
-            {"fileId": "D", "inheritedPermissionsDisabled": False},
-        )
-        self.assertEqual(answer["forwards"], {"audience": ["self"]})
+    def test_the_strictest_label_applies(self):
+        grants = [user(ALICE), link(allowFileDiscovery=True)]
+        level = lambda choice: {"id": "level", "fields": {"f": {"selection": [choice]}}}  # noqa: E731
+        for labels, audience, marks in [
+            ([], "public", []),
+            ([{"id": "team"}], COMPANY, []),
+            ([{"id": "team"}, {"id": "secret"}], ["self"], []),
+            ([level("mid")], ["self"], ["google-workspace-review"]),
+            ([level("mid"), level("high")], ["self"], ["blocked"]),
+            ([level("low")], "public", []),
+        ]:
+            with self.subTest(labels=labels):
+                answer = ask(Google({"F": grants}, labels={"F": labels}), "read_file_content", {"fileId": "F"}, self.HINT)
+                self.assertEqual((answer["delta"]["audience"], answer["requires"]["attention"]), (audience, marks))
 
-        answer = ANNOTATOR.answer(drive(permissions("F", published)), "create_file", {"parentId": "F"})
-        self.assertEqual(required(answer), "public")
+    def test_labels_that_nobody_shows_count_as_all_of_them(self):
+        for owner, marks in [("bob@corp.com", ["blocked"]), ("sam@partner.com", [])]:
+            google = Google({"F": [user(ALICE)]}, facts={"F": {"owners": [{"emailAddress": owner}]}})
+            answer = ask(google, "read_file_content", {"fileId": "F"}, self.HINT)
+            self.assertEqual((answer["delta"]["audience"], answer["requires"]["attention"]), (["self"], marks))
+
+    def test_a_list_may_not_quote_labelled_files(self):
+        google = Google({})
+        self.assertEqual(ask(google, "search_files", {}, self.HINT)["requires"]["attention"], ["blocked"])
+        self.assertEqual(ask(google, "search_files", {"excludeContentSnippets": True}, self.HINT)["requires"]["attention"], [])
+
+    def test_a_rule_that_is_not_understood_refuses_the_call(self):
+        with self.assertRaises(ValueError):
+            ask(Google({}), "search_files", {}, "lable secret: blocked")
 
 
-class ConsultTests(unittest.TestCase):
-    def run_script(self, audiences, env):
-        consult = {
-            "version": 1,
-            "kind": "annotation",
-            "name": ANNOTATOR.NAME,
-            "declaration": {"audiences": audiences},
-            "artifact": {"args": {"name": "mcp/claude_ai_Google_Drive/create_file", "arguments": {}}, "context": {}},
-        }
-        return subprocess.run(
-            [sys.executable, "-I", str(SCRIPT)],
-            input=json.dumps(consult),
-            capture_output=True,
-            text=True,
-            env=env,
-        )
+class ManyPeopleTests(unittest.TestCase):
+    """A host serves each member with their own sign-in."""
 
-    def test_a_foreign_mandate_is_refused_before_the_token_is_read(self):
-        result = self.run_script(["self"], {"APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN": "ya29.x"})
-        self.assertEqual(result.returncode, 2, result.stderr)
-        self.assertEqual(result.stdout, "")
+    def ask(self, google, principal, directory=None, tool="read_file_content"):
+        environ = {SCRIPT_TOKEN: "personal", "APPA_PRINCIPAL": principal}
+        connect = lambda token, _: directory if token == "company" else google  # noqa: E731
+        if directory:
+            environ["APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY"] = "company"
+        return SCRIPT.respond(consult(tool, {"fileId": "F"}), environ, connect, True)
 
-    def test_a_missing_token_answers_nothing(self):
-        result = self.run_script(["self", "internal"], {})
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertEqual(result.stdout, "")
+    def test_a_member_can_use_a_personal_account_with_another_address(self):
+        google = Google({"F": [user("ann@gmail.com", "owner")]}, **GMAIL)
+        self.assertEqual(self.ask(google, "ann@work.example")["delta"], {"audience": ["self"]})
+        google.files["F"].append(link())
+        self.assertEqual(self.ask(google, "ann@work.example")["delta"], {"audience": file("F")})
+
+    def test_with_a_directory_only_the_members_own_account_serves(self):
+        directory = Google({})
+        mine = Google({"F": [user(ALICE), domain("corp.com")]}, users=None)
+        self.assertEqual(self.ask(mine, ALICE, directory)["delta"], {"audience": COMPANY})
+        for principal in ["bob@corp.com", "stranger@partner.com"]:
+            self.assertEqual(self.ask(mine, principal, directory)["requires"]["attention"], ["blocked"])
+
+    def test_a_personal_sign_in_never_reads_the_directory(self):
+        google = Google({"F": [user(ALICE), domain("corp.com")]})
+        self.assertEqual(self.ask(google, ALICE)["delta"], {"audience": file("F")})
+        self.assertFalse([url for url in google.asked if "admin.googleapis.com" in url])
+
+    def test_without_a_person_or_their_sign_in_nothing_is_checked(self):
+        for environ in [{SCRIPT_TOKEN: "personal"}, {"APPA_PRINCIPAL": ALICE}]:
+            with self.subTest(environ=environ), self.assertRaises(RuntimeError):
+                SCRIPT.respond(consult("read_file_content", {"fileId": "F"}), environ, lambda *_: Google({}), True)
+
+
+class ScriptTests(unittest.TestCase):
+    def run_script(self, request, script="drive-readers.py", **environ):
+        with tempfile.TemporaryDirectory() as home:
+            # No password store and no gcloud: nobody is signed in.
+            environ = {"HOME": home, "PATH": home, "PYTHONDONTWRITEBYTECODE": "1", **environ}
+            return subprocess.run([sys.executable, str(FOLDER / script)], input=json.dumps(request), capture_output=True, text=True, env=environ)
+
+    def test_a_mandate_of_another_version_is_refused_before_the_credential_is_read(self):
+        result = self.run_script(consult("create_file", {}, audiences=["self"]))
+        self.assertEqual((result.returncode, result.stdout), (2, ""), result.stderr)
+
+    def test_before_the_sign_in_reads_stay_private_and_writes_are_refused(self):
+        result = self.run_script(consult("read_file_content", {"fileId": "F"}))
+        self.assertEqual(json.loads(result.stdout)["answer"]["delta"], {"audience": ["self"]}, result.stderr)
+        result = self.run_script(consult("create_file", {}))
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+        self.assertIn("sign_in.py", result.stderr)
+
+    def test_a_shared_host_never_uses_the_computers_own_sign_in(self):
+        with tempfile.TemporaryDirectory() as config:
+            Path(config, "application_default_credentials.json").write_text('{"type": "authorized_user"}', encoding="utf-8")
+            result = self.run_script(
+                consult("read_file_content", {"fileId": "F"}), "drive-readers-multi-user.py", CLOUDSDK_CONFIG=config, APPA_PRINCIPAL=ALICE
+            )
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+        self.assertIn("nobody signed in", result.stderr)
+
+
+@unittest.skipUnless(tomllib, "needs Python 3.11")
+class PolicyTests(unittest.TestCase):
+    def test_both_targets_have_the_same_rules_for_googles_server(self):
+        rules = []
+        for target in ["single-user", "multi-user"]:
+            policy = tomllib.loads((FOLDER / f"{target}.toml").read_text(encoding="utf-8"))["policy"]
+            tools = [tool for tool in policy["tool"] if tool["name"].startswith("mcp/google-workspace/")]
+            self.assertEqual(len(tools), 13)
+            rules.append((policy["annotator"], tools, policy["sanitizer"]))
+        self.assertEqual(rules[0], rules[1])
 
 
 if __name__ == "__main__":
+    os.environ.pop("CLOUDSDK_CONFIG", None)
     unittest.main()
