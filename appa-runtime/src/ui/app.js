@@ -70,13 +70,15 @@ function credentialField(b, c) {
   const label = el('label');
   label.htmlFor = id;
   // The heading names the battery; the variable only tells two tokens apart.
-  if (b.credentials.length === 1) label.append('Token');
+  if (c.note) label.append(c.note.optional ? `${c.note.label} (optional)` : c.note.label);
+  else if (b.credentials.length === 1) label.append('Token');
   else label.append('Token ', el('code', c.variable));
   const input = el('input');
   input.type = 'password'; input.id = id; input.name = c.variable;
   input.autocomplete = 'new-password'; input.spellcheck = false; input.maxLength = 16384;
   input.placeholder = c.saved ? 'Replace the saved token' : 'Enter token';
   field.append(label, input);
+  if (c.note?.description) field.append(el('small', c.note.description));
   if (c.source === 'environment') field.append(el('small', 'An environment variable overrides a saved token.'));
   return field;
 }

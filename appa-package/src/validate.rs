@@ -66,6 +66,8 @@ pub enum PackageError {
     PolicyField { policy: PathBuf, field: String },
     #[error("{policy} confines the results of `{tool}`, a tool it does not declare")]
     PolicyConfinesForeignTool { policy: PathBuf, tool: String },
+    #[error("`battery.credentials.{variable}` describes a variable that no binding of the battery reads")]
+    UnreadCredential { variable: String },
     #[error("{policy} declares a `policy.{kind}` without a name")]
     PolicyUnnamedDeclaration { policy: PathBuf, kind: &'static str },
     #[error(
@@ -262,6 +264,16 @@ pub fn validate_package(dir: &Path) -> Result<Package, PackageError> {
             }
             battery.credentials = base.credentials.shared;
             battery.principal_credentials = base.credentials.principal;
+            if let Some(variable) = battery.credential_notes.keys().find(|variable| {
+                !BatteryTarget::ALL.into_iter().any(|target| {
+                    battery.credentials_for(target).contains(&variable.as_str())
+                        || battery.principal_credentials_for(target).contains(&variable.as_str())
+                })
+            }) {
+                return Err(PackageError::UnreadCredential {
+                    variable: variable.clone(),
+                });
+            }
             let runs_a_helper = |command: &[String]| {
                 runs_a_declared_helper(
                     &command.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -1537,6 +1549,28 @@ mod tests {
         // The providers the policy binds are read from it, for the marketplace's ownership check.
         assert_eq!(package.battery().unwrap().audiences, vec!["github"]);
         assert!(package.battery().unwrap().credentials.is_empty());
+    }
+
+    #[test]
+    fn a_credential_note_describes_a_variable_the_battery_reads() {
+        let policy = format!(
+            "{BATTERY_POLICY}\n[externals.annotators.readers]\ncommand = [\"python3\", \"audience-source.py\"]\ntoken_env = \"APPA_PROVIDER_GITHUB_TOKEN\"\n"
+        );
+        for (variable, known) in [
+            ("APPA_PROVIDER_GITHUB_TOKEN", true),
+            ("APPA_PROVIDER_GITHUB_TOKNE", false),
+        ] {
+            let directory = battery(&policy);
+            let note = format!("\n[battery.credentials.{variable}]\nlabel = \"GitHub token\"\n");
+            fs::write(
+                directory.path().join("appa-package.toml"),
+                format!("{BATTERY_MANIFEST}{note}"),
+            )
+            .unwrap();
+            let checked = validate_package(directory.path());
+            assert_eq!(checked.is_ok(), known, "{checked:?}");
+            assert!(known || matches!(checked, Err(PackageError::UnreadCredential { .. })));
+        }
     }
 
     /// Only the multi-user policy may act for a person, and its credentials are reported apart

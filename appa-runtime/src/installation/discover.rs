@@ -341,6 +341,7 @@ mod tests {
                 audiences: vec![],
                 credentials: vec![],
                 principal_credentials: vec![],
+                credential_notes: Default::default(),
                 benefit: None,
                 setup: vec![],
                 readiness: None,

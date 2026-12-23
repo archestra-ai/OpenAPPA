@@ -16,6 +16,15 @@ setup = [
   "An app in Testing has to sign in again after 7 days. Publish the app, or make it Internal in a company, to avoid that.",
 ]
 
+[battery.credentials.APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN]
+label = "Google sign-in"
+description = "Reads who can open your Google Drive files. A personal or a company account works."
+
+[battery.credentials.APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY]
+label = "Company directory key"
+description = "Reads who works at your company. Without it, colleagues count as outsiders. Personal accounts do not need it."
+optional = true
+
 [battery.readiness]
 command = ["python3", "check.py"]
 required_executables = ["python3"]

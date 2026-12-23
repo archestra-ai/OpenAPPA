@@ -275,6 +275,11 @@ impl Local {
             let alternatives: Vec<_> = entry.cli_alternatives(self.target).into_iter()
                 .map(|alt| json!({"executable": alt.executable, "credential": alt.credential,
                     "login_hint": alt.login_hint, "installed": runtime_info.as_ref().and_then(|r| r["prerequisites"]["executables"][&alt.executable].as_bool()).unwrap_or_else(|| readiness::executable_available(&alt.executable))})).collect();
+            let credentials: Vec<_> = credentials.into_iter().map(|mut credential| {
+                let note = credential["variable"].as_str().and_then(|variable| battery.credential_notes.get(variable));
+                credential["note"] = json!(note);
+                credential
+            }).collect();
             json!({"name": entry.name, "description": entry.package.description,
                 "benefit": battery.benefit, "setup": battery.setup_steps(self.target),
                 "included": active.contains(&entry.name), "configured": configured.contains(&entry.name),

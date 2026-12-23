@@ -1689,6 +1689,7 @@ mod tests {
             audiences: vec![],
             credentials: credentials.iter().map(|variable| variable.to_string()).collect(),
             principal_credentials: vec![],
+            credential_notes: Default::default(),
             benefit: benefit.map(str::to_owned),
             setup: setup.iter().map(|step| step.to_string()).collect(),
             readiness: None,
@@ -1742,6 +1743,7 @@ mod tests {
             audiences: vec![],
             credentials: vec![],
             principal_credentials: vec![],
+            credential_notes: Default::default(),
             readiness: None,
             setup: setup.map(|step| vec![step.to_owned()]),
         };
@@ -1757,6 +1759,7 @@ mod tests {
             audiences: vec![],
             credentials: vec![],
             principal_credentials: vec![],
+            credential_notes: Default::default(),
             benefit: None,
             setup: vec!["Make a token.".to_owned()],
             readiness: None,
