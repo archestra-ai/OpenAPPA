@@ -111,9 +111,19 @@ get the strict rules. Write a `multi-user.toml` without a lookup:
 version = 2
 ```
 
+Name it in `appa-package.toml`. The check refuses the battery without this target. The two empty lists
+replace the check and the setup steps in `[battery]`, which are about a key that this variant does not
+have:
+
+```toml
+[battery.targets.multi-user]
+policy = "multi-user.toml"
+readiness = []
+setup = []
+```
+
+- If a script in this file needs a key of its own, give the target its own `readiness` and `setup`.
 - Scripts that need no key, such as one that approves small refunds, still go into this file.
-- Keep `[battery.targets.multi-user]` in `appa-package.toml`, with this file as its `policy`. The check
-  refuses the battery without it.
 - Never use a person's key here in place of the missing one.
 
 Tell the user before you write it, and say it in the README: what a person reads stays with that person.

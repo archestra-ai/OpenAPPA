@@ -116,8 +116,12 @@ fn a_battery_without_a_shared_key_still_serves_many_people() {
     let (_, section) = page
         .split_once("Write a `multi-user.toml` without a lookup:")
         .expect("the page shows the file");
-    let policy = section.split("```").nth(1).expect("a code block");
-    let policy = policy.strip_prefix("toml\n").expect("the block is TOML");
+    let mut blocks = section.split("```toml\n").skip(1).map(|block| {
+        let (block, _) = block.split_once("```").expect("the block ends");
+        block
+    });
+    let policy = blocks.next().expect("the page shows the policy");
+    let target = blocks.next().expect("the page shows the target");
 
     let folder = tempfile::tempdir().expect("a temporary folder");
     let battery = folder.path().join("tickets");
@@ -128,7 +132,6 @@ fn a_battery_without_a_shared_key_still_serves_many_people() {
     let (kept, _) = text
         .split_once("[battery.targets.multi-user]")
         .expect("the example declares the target");
-    let target = "[battery.targets.multi-user]\npolicy = \"multi-user.toml\"\n";
     fs::write(&manifest, format!("{kept}{target}")).expect("the manifest is written");
 
     let output = Command::new(env!("CARGO_BIN_EXE_appa"))
@@ -139,4 +142,13 @@ fn a_battery_without_a_shared_key_still_serves_many_people() {
     let report = String::from_utf8_lossy(&output.stdout);
     assert_eq!(output.status.code(), Some(0), "{report}");
     assert!(report.contains("multi-user: credentials: none"), "{report}");
+
+    // The person's key check and setup steps are not this variant's: nobody could pass them.
+    let package = appa_package::validate_package(&battery).expect("the battery is valid");
+    let appa_package::Role::Battery(declared) = &package.role else {
+        panic!("the package is a battery");
+    };
+    let many = appa_package::BatteryTarget::MultiUser;
+    assert!(declared.readiness_command(many).is_empty());
+    assert!(declared.setup_steps(many).is_empty());
 }

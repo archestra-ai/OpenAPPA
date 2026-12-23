@@ -186,7 +186,10 @@ target refuses the battery. Leave out
 because the provider shows each person only what that person can read.
 
 When a target needs other helpers, `policy` names that target's own file,
-such as `multi-user.toml`. That file loads before the base.
+such as `multi-user.toml`. That file loads before the base. If one target has
+its own file, the other target must have its own file too. A target file that
+binds no helper leaves every decision to the base, so a battery can serve
+`multi-user` without a token.
 
 A battery without `[battery.targets]` supports both targets.
 

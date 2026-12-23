@@ -37,8 +37,9 @@ If you cannot download it, get only the references that you need and the closest
    ask them to revoke it.
 3. **When you do not know, choose the stricter rule and say so.** Write what you could not
    confirm in the README. Never present a guess as a fact. If the stricter rule stops something
-   that the user asked for, ask them. If you cannot ask, do what they asked for, and say in the
-   summary and the README what can go wrong.
+   that the user asked for, ask them. If you cannot ask, keep the stricter rule. Say in the
+   summary and the README what it stops, and what would allow it: a looser rule, or an approval
+   by a person. Loosen it without asking only if the user named that call and said that it may run.
 4. **Change nothing outside the battery folder without asking.** Only the copies of its validations
    in step 5 belong to it too. Do not commit, push, or open a pull request until the user says so.
 
