@@ -97,13 +97,23 @@ pub(super) struct Person<'a> {
     pub credentials: &'a BTreeMap<String, String>,
 }
 
+/// What presence alone can say: a set variable is not a verified one.
+fn configured(complete: bool) -> CheckResult {
+    if complete {
+        CheckResult::new(Status::Ready, Reason::Configured)
+    } else {
+        CheckResult::new(Status::NeedsConfiguration, Reason::MissingCredential)
+    }
+}
+
 /// Ready means nothing the battery declares is missing: its executables, the values of the
 /// variables its policies bind as `token_env` for a deployment of `target`, and, when it
 /// declares a check, the check's verdict.
 ///
 /// A battery that reads each person's own credentials is checked for one `person` at a time,
 /// and only its check can say whose credential it was given. Without a person only its
-/// executables are knowable: the shared credentials beside personal ones may be optional.
+/// executables and the shared credentials it needs are knowable. A battery that reads no
+/// personal credential is checked the same way whoever asks.
 pub(super) async fn check(
     dir: &Path,
     battery: &appa_package::Battery,
@@ -121,9 +131,7 @@ pub(super) async fn check(
     {
         return CheckResult::new(Status::NeedsConfiguration, Reason::MissingExecutable);
     }
-    if person.is_none() && !personal.is_empty() {
-        return CheckResult::new(Status::Ready, Reason::Configured);
-    }
+    let person = person.filter(|_| !personal.is_empty());
     let mut environment = BTreeMap::new();
     for &variable in &credentials {
         match resolve(Some(store), variable) {
@@ -133,6 +141,13 @@ pub(super) async fn check(
             Ok(_) => (),
             Err(_) => return CheckResult::new(Status::Unavailable, Reason::CheckFailed),
         }
+    }
+    let optional = battery.optional_credentials_for(target);
+    let complete = credentials
+        .iter()
+        .all(|&variable| environment.contains_key(variable) || optional.iter().any(|name| name == variable));
+    if person.is_none() && !personal.is_empty() {
+        return configured(complete);
     }
     if let Some(person) = &person {
         for &variable in &personal {
@@ -154,16 +169,7 @@ pub(super) async fn check(
         );
     }
     let [program, arguments @ ..] = battery.readiness_command(target) else {
-        // Without a check, only presence is knowable: a set variable is not a verified one.
-        let optional = battery.optional_credentials_for(target);
-        return if credentials
-            .iter()
-            .all(|&variable| environment.contains_key(variable) || optional.iter().any(|name| name == variable))
-        {
-            CheckResult::new(Status::Ready, Reason::Configured)
-        } else {
-            CheckResult::new(Status::NeedsConfiguration, Reason::MissingCredential)
-        };
+        return configured(complete);
     };
     let mut command = tokio::process::Command::new(program);
     command

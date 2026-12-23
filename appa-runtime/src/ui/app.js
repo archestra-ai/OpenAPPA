@@ -83,6 +83,9 @@ function credentialField(b, c) {
   return field;
 }
 
+// The page for what everyone shares, of a battery that also reads each person's own token.
+function isShared(b) { return !state.principal && b.principal_credentials.length > 0; }
+
 function render() {
   content.replaceChildren();
   const b = state.batteries.find(item => item.name === batteryName);
@@ -91,6 +94,10 @@ function render() {
     return;
   }
   const name = displayName(b.name);
+  if (b.check?.status === 'ready' && isShared(b)) {
+    content.append(el('h1', `${name}: shared values are set`), el('p', 'Each person now adds their own token. You can close this tab.', 'description'));
+    return;
+  }
   if (b.check?.status === 'ready') {
     content.append(el('h1', `${name} is connected`), el('p', 'Go back to Claude Code. You can close this tab.', 'description'));
     return;
@@ -100,6 +107,12 @@ function render() {
   state.errors.forEach(error => content.append(el('p', error, 'notice error')));
   const reason = reasons[b.check?.reason];
   if (reason) content.append(el('p', reason.replaceAll('{name}', name).replaceAll('{principal}', state.principal ?? 'the right person'), 'notice error'));
+  if (b.check && b.missing_shared.length && (state.principal || isShared(b))) {
+    const needs = `${name} needs ${b.missing_shared.join(' and ')}, which everyone shares.`;
+    content.append(el('p', state.principal
+      ? `${needs} Set it in the environment of this command, or save it with the same command without --principal. Then add your token.`
+      : needs, 'notice error'));
+  }
   const form = el('form');
   form.setAttribute('aria-label', `${name} token`);
   b.credentials.forEach(c => form.append(credentialField(b, c)));
@@ -126,6 +139,12 @@ function render() {
 function check() { return work('Checking…', () => api('check', { batteries: [batteryName] })); }
 
 (async () => {
-  try { state = await api('state'); render(); await check(); }
+  try {
+    state = await api('state'); render();
+    // A check that finds nothing missing ends the command, before anybody could add a
+    // shared token that the battery can also work without.
+    const b = state.batteries.find(item => item.name === batteryName);
+    if (!b || !isShared(b)) await check();
+  }
   catch (error) { content.replaceChildren(el('h1', 'Connection needed'), el('p', error.message, 'description')); }
 })();

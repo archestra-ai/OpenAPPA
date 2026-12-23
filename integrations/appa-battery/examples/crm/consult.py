@@ -24,7 +24,8 @@ STARTED = time.monotonic()
 class CannotAnswer(Exception):
     """The reason goes to the operator's log: no key, name, or response body in it.
 
-    A script that labels a call can also tell the agent what to do, with `retry`: "revise" to
+    A script that labels a call can also tell the agent what to do, with `retry`. Without it,
+    the agent reads that the same call will not help until a person fixes something. "revise" to
     change the call, and `arguments` names what is wrong in it; "later" to try the same call
     again; "after_repair" when a person must fix something first."""
 
@@ -93,14 +94,17 @@ class Api:
         except urllib.error.HTTPError as error:
             if error.code == 404:
                 raise NotFound("the service has no such record") from None
-            raise CannotAnswer(f"the service answered HTTP {error.code}") from None
-        except (OSError, ValueError):
-            raise CannotAnswer("the service did not answer with JSON in time") from None
+            later = "later" if error.code == 429 or error.code >= 500 else None
+            raise CannotAnswer(f"the service answered HTTP {error.code}", retry=later) from None
+        except OSError:
+            raise CannotAnswer("the service did not answer in time", retry="later") from None
+        except ValueError:
+            raise CannotAnswer("the service did not answer with JSON") from None
 
 
 def remaining_seconds():
     budget = float(os.environ.get("APPA_CONSULT_TIMEOUT_MS", "5000")) / 1000
     left = budget - MARGIN_SECONDS - (time.monotonic() - STARTED)
     if left <= 0:
-        raise CannotAnswer("no time is left to ask the service")
+        raise CannotAnswer("no time is left to ask the service", retry="later")
     return left

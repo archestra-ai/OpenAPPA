@@ -28,6 +28,12 @@ class Planner:
         return answer
 
 
+def reader(planner, address):
+    """One reader. The person keeps the name that OpenAPPA uses, which can hold capitals."""
+    address = address.lower()
+    return planner.person if address == planner.person.lower() else address
+
+
 def answer(request):
     planner = Planner()
     templates = ["event/<id>/readers"] if planner.person else ["viewer", "event/<id>/readers"]
@@ -43,7 +49,7 @@ def answer(request):
     if len(parts) != 3 or parts[0] != "event" or parts[2] != "readers":
         raise CannotAnswer("the policy asked for readers this script does not serve")
     event = planner.get(f"/api/events/{segment(parts[1], 'the event id')}")
-    return {"members": sorted({person["email"].lower() for person in event["invited"]})}
+    return {"members": sorted({reader(planner, person["email"]) for person in event["invited"]})}
 
 
 if __name__ == "__main__":

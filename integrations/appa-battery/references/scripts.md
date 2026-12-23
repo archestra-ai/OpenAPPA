@@ -74,10 +74,11 @@ return {
   `emits`, and `requires` must have `history`. All three can be empty lists.
 - Answer only with what the annotator lists. `declaration` holds those lists, with the real id in a
   lookup.
-- **Say what the agent can do.** Without an answer, the agent reads that the call may work later. When that is
-  not true, raise `CannotAnswer(reason, retry="revise", arguments=["id"])` for a wrong argument, such as
-  a record that does not exist, or `retry="after_repair"` for a key that a person must fix. Only a script
-  that labels a call can do this.
+- **Say what the agent can do.** Without an answer, the agent reads that the same call will not help until a
+  person fixes something. Where that is not true, raise `CannotAnswer(reason, retry="revise",
+  arguments=["id"])` for a wrong argument, such as a record that does not exist, or `retry="later"` when the
+  service is busy or slow. `consult.py` already does the second one. Only a script that labels a call can do
+  this.
 - `context` holds the facts, by name: `{"tickets": {"answer": …}}` or `{"tickets": {"error": "…"}}`. A
   missing or failed fact means "unknown": use the stricter label.
 

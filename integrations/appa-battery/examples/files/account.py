@@ -22,13 +22,14 @@ class Account:
         me = self.service.get("/api/me")
         self.address = me["email"].lower()
         # One person: the account is all that says who they are.
-        self.person = os.environ.get(PRINCIPAL_VARIABLE, "").lower() or self.address
+        # The rules compare this name with the one OpenAPPA uses, so it stays as it is given.
+        self.person = os.environ.get(PRINCIPAL_VARIABLE, "") or self.address
         # A kind that this script does not know counts as a company account.
-        if self.person != self.address and me["kind"] != "personal":
+        if self.person.lower() != self.address and me["kind"] != "personal":
             raise OtherAccount("the key opens the company account of another person")
 
     def reader(self, address):
         """One reader. The account's own address becomes the person, else they are a
         stranger in their own files."""
         address = address.lower()
-        return self.person if address == self.address else address
+        return self.person if address in (self.address, self.person.lower()) else address

@@ -61,6 +61,9 @@ fn parse_target(value: &str) -> Result<BatteryTarget, String> {
     BatteryTarget::parse(value).ok_or_else(|| "expected single-user or multi-user".to_owned())
 }
 
+/// Why a deployment for one person refuses `--principal`.
+pub(crate) const PRINCIPAL_NEEDS_MULTI_USER: &str = "--principal names one of many people, and this deployment serves one person. Set APPA_BATTERY_TARGET=multi-user, as the deployment for many people does.";
+
 pub fn parse_principal(value: &str) -> Result<ReaderId, String> {
     appa_engine::audience::session_principal(value).ok_or_else(|| "expected an address, such as a@corp.com".to_owned())
 }
