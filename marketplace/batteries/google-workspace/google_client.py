@@ -6,9 +6,10 @@ A credential is one of these, and the scripts tell them apart:
   a person's sign-in      the JSON that `sign_in.py` or
                           `gcloud auth application-default login` writes, with
                           a refresh token. Works for any Google account.
-  a service account key   a company's key that acts as one of its people, which
-                          takes domain-wide delegation. It never acts for an
-                          account outside that company's Workspace.
+  a service account key   from any Google Cloud project. With domain-wide
+                          delegation it acts as the people of one company.
+                          Without it, it acts as itself: it sees the files that
+                          someone shared with its own address.
 
 Only Google's own addresses get a credential, whatever a key file says.
 """
@@ -133,9 +134,18 @@ def each(look, keys):
 # --- credentials ---
 
 
+def service_account(credential):
+    """The key's fields, or None for another kind of credential."""
+    try:
+        key = json.loads(credential or "")
+    except ValueError:
+        return None
+    return key if isinstance(key, dict) and key.get("type") == "service_account" else None
+
+
 def access_token(credential, scopes, principal=None, timeout=TIMEOUT_SECONDS, open_url=OPENER.open):
     """An access token for one credential. A service account acts as `principal`,
-    or as the `subject` that its JSON names."""
+    or as itself without one."""
     credential = credential.strip()
     if not credential.startswith("{"):
         return credential
@@ -170,7 +180,7 @@ def exchange(grant, timeout, open_url):
             reason = None
         if reason == "invalid_grant":
             raise SignInRefused("the Google sign-in expired or was revoked. Sign in again") from error
-        if reason == "unauthorized_client":
+        if reason in ("unauthorized_client", "access_denied"):
             raise SignInRefused("the service account may not act for this person: check its domain-wide delegation") from error
         raise GoogleError(f"Google issued no access token: {error.code}") from error
     except (OSError, ValueError) as error:
@@ -181,13 +191,10 @@ def exchange(grant, timeout, open_url):
 
 
 def service_account_grant(key, scopes, principal):
-    subject = principal or key.get("subject")
-    if not subject:
-        raise GoogleError("the service account key names nobody to act for")
     now = int(time.time())
     claims = {
         "iss": key["client_email"],
-        "sub": subject,
+        **({"sub": principal} if principal else {}),
         "scope": " ".join(scopes),
         "aud": TOKEN_URL,
         "iat": now,

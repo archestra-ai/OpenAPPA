@@ -18,8 +18,8 @@ Google's own verified flag, and without it the viewer stays the qualified
 lists, whatever the member's domain. The lookup answers the account's primary
 address, so an alias resolves to the same reader as the account.
 
-A file's sharing is asked with the person's own sign-in, and the Directory with
-the company's key where the deployment has one. Any API error exits nonzero:
+A file's sharing is asked with the person's own sign-in, or with the
+deployment's one key for everyone, which also reads the Directory where it can. Any API error exits nonzero:
 the runtime treats that as no answer and refuses the operation.
 """
 
@@ -28,7 +28,7 @@ import os
 import sys
 
 from connections import DIRECTORY_VAR, Connections
-from drive_sharing import SOURCE, signed_in_person
+from drive_sharing import SOURCE
 from google_client import CLOSED, MissingCredential, quote, rest_api
 from workspace_directory import ROOT, active_users, group_members
 
@@ -40,7 +40,7 @@ MULTI_USER = SINGLE_USER[1:]
 def required_directory(connections):
     call = connections.directory_call()
     if call is None:
-        raise MissingCredential(f"{DIRECTORY_VAR} is not set, so nobody can list these people")
+        raise MissingCredential(f"no {DIRECTORY_VAR} opens a company's Directory, so nobody can list these people")
     return call
 
 
@@ -63,7 +63,7 @@ def member_principal(connections, member):
 def members_of(connections, selector, served):
     kind, _, name = selector.partition("/")
     if selector == "viewer" and "viewer" in served:
-        return [signed_in_person(connections.person_call()).email]
+        return [connections.person().email]
     if selector == "full-members":
         return active_users(required_directory(connections))
     if kind == "group" and name:

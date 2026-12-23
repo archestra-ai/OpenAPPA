@@ -1,4 +1,5 @@
-"""Who can open a Google Drive file, asked with the person's own sign-in.
+"""Who can open a Google Drive file, asked with the person's own sign-in or with
+a service account that the file is shared with.
 
 Drive shows a file's sharing to the people who may change it. Readers that it
 will not list could be anyone for a write, and could be the person alone for a
@@ -22,6 +23,8 @@ CHAIN = [SELF, COMPANY, PUBLIC]
 
 # The id that Drive accepts for the root of My Drive.
 ROOT = "root"
+# A folder that the check cannot see. Anyone could read it.
+UNSEEN = object()
 DOCUMENT = "application/vnd.google-apps.document"
 SHORTCUT = "application/vnd.google-apps.shortcut"
 PERMISSION_FIELDS = "nextPageToken,permissions(type,role,emailAddress,domain,allowFileDiscovery,deleted,view)"
@@ -42,6 +45,13 @@ class Person:
         self.addresses = {email.lower(), self.drive_email}
         # The Workspace's domain. Empty for a personal account.
         self.domain = domain.lower()
+
+
+def named_person(email):
+    """A person that a service account checks files for as itself. Their address
+    is all that it knows of them."""
+    domain = email.rpartition("@")[2].lower()
+    return Person(email, email, "" if domain in PERSONAL_DOMAINS else domain)
 
 
 def signed_in_person(call, principal=None):
@@ -74,10 +84,19 @@ def drive_address(call):
 
 
 class Drive:
-    """Drive as one check sees it. Each file is looked up once."""
+    """Drive as one check sees it. Each file is looked up once.
 
-    def __init__(self, call, person, directory):
+    `keys` are the addresses of the service accounts that the checks use: a file
+    is shared with one only to be checked, so it is no reader. `as_key` says that
+    `call` asks as such an account, which sees less than the person does.
+    Without `own`, the checks have no sign-in of the person, so nobody says that
+    the Drive tools use the person's account and not one that others share."""
+
+    def __init__(self, call, person, directory, keys=(), as_key=False, own=True):
+        self.own = own
         self.call = call
+        self.keys = keys
+        self.as_key = as_key
         self.person = person
         self.directory = directory
         self._permissions = Once(self._list_permissions)
@@ -90,9 +109,11 @@ class Drive:
     def readers(self, file_id, beyond_view=False):
         """The narrowest level that holds everyone who can read a write's
         target. `beyond_view` leaves out those who can only view it."""
+        if file_id is UNSEEN:
+            return PUBLIC
         if file_id == ROOT:
             # Nobody can share the root of My Drive.
-            return SELF
+            return SELF if self.own else self._company_or_anyone()
         listed = self._permissions(file_id)
         if listed is None:
             return PUBLIC
@@ -150,12 +171,19 @@ class Drive:
         level = self.readers(folder)
         if private_by_default or not self.person.domain:
             return level
-        return widest(level, COMPANY if self.directory.known else PUBLIC)
+        return widest(level, self._company_or_anyone())
+
+    def _company_or_anyone(self):
+        """Readers of whom only their company is known."""
+        return COMPANY if self.directory.known else PUBLIC
 
     def copy_folder(self, file_id):
         """Where a copy lands when the call names no folder. A folder that the
         person cannot add to puts it in their own root."""
         file = self._file(file_id) or {}
+        if self.as_key or not self.own:
+            # Google says what the key may do there, not what the tools may.
+            return next(iter(file.get("parents") or []), UNSEEN)
         for parent in (file.get("parents") or [])[:1]:
             try:
                 folder = self.call(f"{DRIVE}/files/{quote(parent)}", supportsAllDrives="true", fields="capabilities(canAddChildren)")
@@ -213,7 +241,10 @@ class Drive:
                 fields=PERMISSION_FIELDS,
             )
             # A deleted account reads nothing.
-            return [grant for grant in listing if not grant.get("deleted")]
+            grants = [grant for grant in listing if not grant.get("deleted")]
+            people = [grant for grant in grants if (grant.get("emailAddress") or "").lower() not in self.keys]
+            # A file of the key's own names nobody who reads it through the key.
+            return None if self.as_key and not people else people
         except CLOSED:
             return None
 

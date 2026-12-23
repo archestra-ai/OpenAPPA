@@ -1,7 +1,7 @@
-# Multi-user target: one deployment serves many people. Each person supplies
-# their own Google sign-in, and a check without it has no answer, so the call is
-# refused. The Directory key is the company's and optional: with it, the checks
-# know who works there. Without it, colleagues count as outsiders.
+# Multi-user target: one deployment serves many people. It needs each person's
+# own Google sign-in, or one service account key for everyone, or both. A
+# person's own sign-in comes first, and the key checks files for people without
+# one. With neither, a check has no answer, so the call is refused.
 [policy]
 version = 2
 
@@ -9,6 +9,7 @@ version = 2
 command = ["python3", "audience-source-multi-user.py"]
 principal_token_env = ["APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN"]
 token_env = "APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY"
+principal_token_fallback = "APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY"
 selectors = [
   { template = "full-members", feeds = "internal" },
   { template = "group/<group-address>" },
@@ -19,21 +20,25 @@ selectors = [
 command = ["python3", "drive-readers-multi-user.py"]
 principal_token_env = ["APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN"]
 token_env = "APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY"
+principal_token_fallback = "APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY"
 
 [externals.annotators."google-workspace.drive-search"]
 command = ["python3", "drive-readers-multi-user.py"]
 principal_token_env = ["APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN"]
 token_env = "APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY"
+principal_token_fallback = "APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY"
 
 [externals.annotators."google-workspace.file-readers"]
 command = ["python3", "drive-readers-multi-user.py"]
 principal_token_env = ["APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN"]
 token_env = "APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY"
+principal_token_fallback = "APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY"
 
 [externals.annotators."google-workspace.drive-readers"]
 command = ["python3", "drive-readers-multi-user.py"]
 principal_token_env = ["APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN"]
 token_env = "APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY"
+principal_token_fallback = "APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY"
 
 # === Google's Drive MCP server: the same rules in both targets ===
 

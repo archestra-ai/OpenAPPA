@@ -279,7 +279,11 @@ impl Local {
                 let note = credential["variable"].as_str().and_then(|variable| battery.credential_notes.get(variable));
                 credential["note"] = json!(note);
                 let variable = credential["variable"].as_str().unwrap_or_default().to_owned();
-                credential["optional"] = json!(battery.optional_credentials_for(self.target).contains(&variable));
+                let stands_in = battery.principal_fallback_for(self.target, &variable).is_some_and(|shared| {
+                    std::env::var_os(shared).is_some_and(|value| !value.is_empty()) || saved.contains_key(shared)
+                });
+                credential["optional"] =
+                    json!(stands_in || battery.optional_credentials_for(self.target).contains(&variable));
                 credential
             }).collect();
             json!({"name": entry.name, "description": entry.package.description,

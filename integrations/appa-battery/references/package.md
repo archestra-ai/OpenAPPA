@@ -76,14 +76,16 @@ token_env = ["APPA_PROVIDER_TICKETS_URL", "APPA_PROVIDER_TICKETS_SHARED_TOKEN"]
   that variable, so the same code serves one person and many. `APPA_PRINCIPAL` holds that person's email
   address.
 - If that person supplied no key, or nobody knows who the person is, the script does not run and the
-  call stops. OpenAPPA tells the agent that the person must connect their account. It never takes a
-  shared key or a key of the environment in its place.
+  call stops. OpenAPPA tells the agent that the person must connect their account. It takes a
+  shared key in its place only if `principal_token_fallback` names that key.
+- `principal_token_fallback` names one variable of `token_env`. Use it when the shared key can tell who
+  may read a record without the person's own key. A person's own key still comes first.
 - `token_env` here holds what everyone shares: the address, and a shared key when there is one. A
   variable cannot be in both lists.
 - `principal = true` gives the script only `APPA_PRINCIPAL`, and no key. Use it for a shared key that the
   service lets act for a named person.
 
-These two fields, and `optional_credentials` below, need OpenAPPA 0.52.0 or later, and an Archestra release that contains it. An older one
+These fields, and `optional_credentials` below, need OpenAPPA 0.52.0 or later, and an Archestra release that contains it. An older one
 refuses the battery. They are not allowed in `appa.toml` or `single-user.toml`.
 
 ## One person and many people

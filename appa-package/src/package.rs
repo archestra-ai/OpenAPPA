@@ -126,6 +126,8 @@ pub struct TargetPolicy {
     pub credentials: Vec<String>,
     /// The variables its bindings name as `principal_token_env`.
     pub principal_credentials: Vec<String>,
+    /// The `credentials` variable that stands in for a principal's own, by the principal's.
+    pub principal_fallbacks: BTreeMap<String, String>,
     /// The `credentials` that the battery works without.
     pub optional_credentials: Vec<String>,
     /// The readiness command a deployment of this target runs in place of the
@@ -226,6 +228,9 @@ pub struct Battery {
     /// The variables the policy's bindings name as `principal_token_env`, read from the
     /// policy like `credentials`: each person a deployment serves supplies their own value.
     pub principal_credentials: Vec<String>,
+    /// The `credentials` variable that stands in for a person's own when they supply none, by
+    /// the person's variable. Read from the policy like `credentials`.
+    pub principal_fallbacks: BTreeMap<String, String>,
     /// What the battery says about its credentials, by variable. A variable without an entry
     /// has only its name. Whose value it is comes from the policy's bindings, not from here.
     pub credential_notes: BTreeMap<String, CredentialNote>,
@@ -268,6 +273,16 @@ impl Battery {
             .policies()
             .map(|targets| &targets.get(target).principal_credentials);
         each_once(of_target, &self.principal_credentials)
+    }
+
+    /// The shared variable with which a deployment of `target` serves a person who supplied no
+    /// value of their own for `variable`.
+    pub fn principal_fallback_for(&self, target: BatteryTarget, variable: &str) -> Option<&str> {
+        self.targets
+            .policies()
+            .and_then(|targets| targets.get(target).principal_fallbacks.get(variable))
+            .or_else(|| self.principal_fallbacks.get(variable))
+            .map(String::as_str)
     }
 
     /// The variables of [`Battery::credentials_for`] that a deployment of `target` works without.
@@ -562,6 +577,7 @@ impl RawBattery {
                 audiences: Vec::new(),
                 credentials: Vec::new(),
                 principal_credentials: Vec::new(),
+                principal_fallbacks: BTreeMap::new(),
                 optional_credentials: target_policy.optional_credentials,
                 readiness: target_policy.readiness,
                 setup: target_policy
@@ -689,6 +705,7 @@ impl RawBattery {
             audiences: Vec::new(),
             credentials: Vec::new(),
             principal_credentials: Vec::new(),
+            principal_fallbacks: BTreeMap::new(),
             credential_notes,
             benefit,
             setup,
@@ -862,6 +879,7 @@ mod tests {
                 audiences: vec![],
                 credentials: vec![],
                 principal_credentials: vec![],
+                principal_fallbacks: BTreeMap::new(),
                 credential_notes: BTreeMap::new(),
                 benefit: None,
                 setup: vec![],

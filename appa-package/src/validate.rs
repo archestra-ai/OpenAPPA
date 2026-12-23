@@ -94,6 +94,10 @@ pub enum PackageError {
     )]
     PolicyPrincipal { policy: PathBuf, external: String },
     #[error(
+        "{policy}: `{external}.principal_token_fallback` is not a variable of its `token_env` that stands in for its one `principal_token_env` variable, the same in every binding"
+    )]
+    PolicyPrincipalFallback { policy: PathBuf, external: String },
+    #[error(
         "{policy}: `optional_credentials` lists `{variable}`, which no binding of this policy names in `token_env`"
     )]
     UnreadOptionalCredential { policy: PathBuf, variable: String },
@@ -270,6 +274,7 @@ pub fn validate_package(dir: &Path) -> Result<Package, PackageError> {
                     target_policy.audiences = bindings.audiences;
                     target_policy.credentials = bindings.credentials.shared;
                     target_policy.principal_credentials = bindings.credentials.principal;
+                    target_policy.principal_fallbacks = bindings.credentials.fallbacks;
                 }
             }
             battery.audiences = base.audiences;
@@ -278,6 +283,7 @@ pub fn validate_package(dir: &Path) -> Result<Package, PackageError> {
             }
             battery.credentials = base.credentials.shared;
             battery.principal_credentials = base.credentials.principal;
+            battery.principal_fallbacks = base.credentials.fallbacks;
             if let Some(variable) = battery.credential_notes.keys().find(|variable| {
                 !BatteryTarget::ALL.into_iter().any(|target| {
                     battery.credentials_for(target).contains(&variable.as_str())
@@ -750,6 +756,8 @@ struct PolicyCredentials {
     shared: Vec<String>,
     /// Each `principal_token_env` variable once, in name order.
     principal: Vec<String>,
+    /// The shared variable that stands in for a principal's own, by the principal's variable.
+    fallbacks: BTreeMap<String, String>,
     /// The first binding that acts for the session principal.
     acts_for_principal: Option<String>,
 }
@@ -943,6 +951,7 @@ fn check_externals(
     };
     let mut shared = std::collections::BTreeSet::new();
     let mut principal = std::collections::BTreeSet::new();
+    let mut fallbacks: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut acts_for_principal = None;
     for (kind, value) in table {
         if kind == JEV_PROFILE {
@@ -964,6 +973,17 @@ fn check_externals(
             let credentials = check_binding(policy, binding, &external, name, helpers)?;
             shared.extend(credentials.shared);
             if let Some(variables) = credentials.principal {
+                for variable in &variables {
+                    let agreed = fallbacks
+                        .entry(variable.clone())
+                        .or_insert_with(|| credentials.fallback.clone());
+                    if *agreed != credentials.fallback {
+                        return Err(PackageError::PolicyPrincipalFallback {
+                            policy: policy.to_path_buf(),
+                            external,
+                        });
+                    }
+                }
                 principal.extend(variables);
                 acts_for_principal.get_or_insert(external);
             }
@@ -972,6 +992,10 @@ fn check_externals(
     Ok(PolicyCredentials {
         shared: shared.into_iter().collect(),
         principal: principal.into_iter().collect(),
+        fallbacks: fallbacks
+            .into_iter()
+            .filter_map(|(own, shared)| Some((own, shared?)))
+            .collect(),
         acts_for_principal,
     })
 }
@@ -1021,6 +1045,8 @@ struct BindingCredentials {
     /// `None` for a binding that does not act for the session principal. One that reads only
     /// the principal's address names no variable.
     principal: Option<Vec<String>>,
+    /// The `shared` variable that stands in for the principal's one variable.
+    fallback: Option<String>,
 }
 
 /// One binding of one external. A battery runs the programs it ships and
@@ -1050,6 +1076,7 @@ fn check_binding(
     let mut stock = false;
     let mut shared = Vec::new();
     let mut principal: Option<Vec<String>> = None;
+    let mut fallback = None;
     for (key, value) in table {
         match key.as_str() {
             "command" if string_argv(value).is_some_and(|argv| runs_a_declared_helper(&argv, helpers)) => {
@@ -1087,6 +1114,7 @@ fn check_binding(
                     }
                 }
             }
+            "principal_token_fallback" if value.is_str() => fallback = value.as_str().map(str::to_owned),
             "principal" if value.as_bool() == Some(true) => principal = Some(principal.unwrap_or_default()),
             // An audience source declares the selector templates it serves
             // beside its binding; the loader parses the templates themselves.
@@ -1103,8 +1131,20 @@ fn check_binding(
     }
     let reads_nothing = shared.is_empty() && principal.is_none();
     let twice = principal.iter().flatten().any(|variable| shared.contains(variable));
+    if let Some(variable) = &fallback
+        && (!shared.contains(variable) || principal.as_ref().is_none_or(|own| own.len() != 1))
+    {
+        return Err(PackageError::PolicyPrincipalFallback {
+            policy: policy.to_path_buf(),
+            external: external.to_owned(),
+        });
+    }
     match transports {
-        1 if (!stock || reads_nothing) && !twice => Ok(BindingCredentials { shared, principal }),
+        1 if (!stock || reads_nothing) && !twice => Ok(BindingCredentials {
+            shared,
+            principal,
+            fallback,
+        }),
         _ => Err(refuse()),
     }
 }
@@ -1640,7 +1680,35 @@ mod tests {
             }
         }
 
-        // Only a shared credential can be optional: a person's own is never done without.
+        // A shared credential may stand in for the person's one variable.
+        const EITHER: &str = "principal_token_fallback = \"APPA_PROVIDER_GITHUB_ORG_TOKEN\"\n";
+        let package = validate_package(targeted(SHARED, &format!("{SHARED}{OWN}{EITHER}")).path()).unwrap();
+        assert_eq!(
+            package
+                .battery()
+                .unwrap()
+                .principal_fallback_for(BatteryTarget::MultiUser, "APPA_PROVIDER_GITHUB_PERSON"),
+            Some("APPA_PROVIDER_GITHUB_ORG_TOKEN")
+        );
+        let apart = format!(
+            "{SHARED}{OWN}{EITHER}[externals.annotators.others]\ncommand = [\"python3\", \"audience-source.py\"]\n{SHARED}{OWN}"
+        );
+        for fields in [
+            format!("{OWN}{EITHER}"),
+            format!("{SHARED}{EITHER}"),
+            format!("{SHARED}principal = true\n{EITHER}"),
+            apart,
+        ] {
+            assert!(
+                matches!(
+                    validate_package(targeted(SHARED, &fields).path()),
+                    Err(PackageError::PolicyPrincipalFallback { .. })
+                ),
+                "{fields}"
+            );
+        }
+
+        // Only a shared credential can be listed as optional: a person's own has a fallback.
         let optional = |variable: &str| {
             let directory = targeted(SHARED, &format!("{SHARED}{OWN}"));
             let manifest = directory.path().join("appa-package.toml");

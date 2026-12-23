@@ -81,8 +81,9 @@ class CredentialTests(unittest.TestCase):
             body.write_text(signed)
             signature.write_bytes(decode(sealed))
             self.assertIn("Verified OK", run("dgst", "-sha256", "-verify", public, "-signature", signature, body).stdout)
-            with self.assertRaises(client.GoogleError):
-                client.access_token(json.dumps(account), ["scope"], open_url=open_url)
+            # Without a person it acts as itself, also where its JSON names one.
+            client.access_token(json.dumps({**account, "subject": "admin@corp.com"}), ["scope"], open_url=open_url)
+            self.assertNotIn("sub", json.loads(decode(asked[1][1]["assertion"].split(".")[1])))
 
 
 class ApiTests(unittest.TestCase):

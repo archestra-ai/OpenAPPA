@@ -923,7 +923,12 @@ impl ExternalServices {
         let transcript = seen.as_deref().map(|seen| Transcript::of(seen.backend));
         let mut credentials = self.command_credentials(command)?;
         if let Some(access) = &command.principal {
-            credentials.append(&mut self.principal_credentials(access, principal)?);
+            let falls_back = access.fallback.as_ref().is_some_and(|shared| {
+                credentials
+                    .iter()
+                    .any(|(variable, _)| variable.to_str() == Some(shared))
+            });
+            credentials.append(&mut self.principal_credentials(access, principal, falls_back)?);
         }
         let CommandRun { output, transcript } =
             run_command(command, input, deadline, self.max_body_bytes, transcript, credentials).await;
@@ -953,11 +958,13 @@ impl ExternalServices {
     /// What a command that acts for the session principal reads: the principal's address and
     /// the principal's own credentials. A credential comes only from what was saved for that
     /// person. The process environment and the shared credentials name no person, so they
-    /// never stand in for one.
+    /// never stand in for one. Where the binding names a shared credential that can act for
+    /// people, `falls_back` lets the command start without a personal one.
     fn principal_credentials(
         &self,
         access: &PrincipalAccess,
         principal: Option<&ReaderId>,
+        falls_back: bool,
     ) -> Result<Vec<(std::ffi::OsString, std::ffi::OsString)>, NoAnswerReason> {
         let principal = principal.ok_or(NoAnswerReason::NoPrincipal)?;
         let mut variables = vec![(PRINCIPAL_VARIABLE.into(), principal.as_str().into())];
@@ -972,10 +979,15 @@ impl ExternalServices {
                     .map(std::ffi::OsString::from),
                 None => None,
             };
-            let value = value.ok_or_else(|| NoAnswerReason::PrincipalCredentialMissing {
-                variable: variable.clone(),
-            })?;
-            variables.push((variable.into(), value));
+            match value {
+                Some(value) => variables.push((variable.into(), value)),
+                None if falls_back => {}
+                None => {
+                    return Err(NoAnswerReason::PrincipalCredentialMissing {
+                        variable: variable.clone(),
+                    });
+                }
+            }
         }
         Ok(variables)
     }
@@ -1757,6 +1769,7 @@ mod tests {
             command.token_env = vec![shared.into()];
             command.principal = Some(PrincipalAccess {
                 token_env: vec![personal.into()],
+                fallback: None,
             });
         }
         let mut services = services_over(config);
@@ -1788,6 +1801,39 @@ mod tests {
             matches!(of_nobody, ConsultOutcome::NoAnswer(NoAnswerReason::NoPrincipal)),
             "{of_nobody:?}"
         );
+
+        // A shared credential that the binding names stands in, only for a person without their
+        // own, and only while it has a value.
+        let mut config = command_config(dir.path(), script, budget_ms(), 1024);
+        if let Transport::Command(command) = config.annotators.get_mut("classifier").unwrap() {
+            command.token_env = vec![shared.into()];
+            command.principal = Some(PrincipalAccess {
+                token_env: vec![personal.into()],
+                fallback: Some(shared.into()),
+            });
+        }
+        let mut services = services_over(config);
+        let store = crate::credentials::CredentialStore::for_config(&dir.path().join("appa.toml")).unwrap();
+        services.credential_store = Some(store.clone());
+        for (who, expected) in [
+            (&alice, "alice@corp.example of-alice team"),
+            (&carol, "carol@corp.example  team"),
+        ] {
+            let outcome = services.consult(&consult, Some(who), None).await;
+            let ConsultOutcome::Answer(answer) = outcome else {
+                panic!("the command answers: {outcome:?}");
+            };
+            assert_eq!(answer["read"], expected);
+        }
+        assert!(matches!(
+            services.consult(&consult, None, None).await,
+            ConsultOutcome::NoAnswer(NoAnswerReason::NoPrincipal)
+        ));
+        store.update(&BTreeMap::from([(shared.to_string(), None)])).unwrap();
+        assert!(matches!(
+            services.consult(&consult, Some(&carol), None).await,
+            ConsultOutcome::NoAnswer(NoAnswerReason::PrincipalCredentialMissing { .. })
+        ));
         unsafe { std::env::remove_var(personal) };
     }
 

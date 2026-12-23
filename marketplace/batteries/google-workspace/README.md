@@ -11,7 +11,7 @@ ask Google. They need no other service.
 | Target | Use | Whose sign-in |
 |---|---|---|
 | `single-user` | One person at their own computer | Their own |
-| `multi-user` | One deployment for many people | Each person's own |
+| `multi-user` | One deployment for many people | Each person's own, or one key for everyone |
 
 Both targets cover Google's Drive MCP server,
 `https://drivemcp.googleapis.com/mcp/v1`. `single-user` also covers the
@@ -19,17 +19,20 @@ claude.ai Google Drive connector.
 
 ## Credentials
 
-| Variable | Whose | Necessary | Use |
-|---|---|---|---|
-| `APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN` | Each person's own | Yes | Reads who can open that person's files |
-| `APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY` | The company's | No | Reads who works at the company |
+| Variable | Whose | Use |
+|---|---|---|
+| `APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN` | Each person's own | Checks that person's files |
+| `APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY` | One for everyone | Checks files for people without a sign-in, and reads who works at a company |
 
-Without a person's sign-in, `single-user` keeps each read private and refuses
-each write. `multi-user` refuses both.
+`single-user` uses your own sign-in. `multi-user` needs one of the two, and can
+use both: a person's own sign-in comes first.
 
-Without the Directory key, the battery does not know who works at the company.
-It then counts colleagues as outsiders. A personal account has no company, so
-it does not need this key.
+With neither, `multi-user` refuses each call. `single-user` keeps each read
+private and refuses each write.
+
+The battery knows who works at a company only if one of them can read its
+Directory. Otherwise it counts colleagues as outsiders. A personal account has
+no company, so it needs no Directory.
 
 ### Your own sign-in
 
@@ -59,22 +62,47 @@ set the variable.
 
 ### Many people
 
-Each person supplies their own sign-in, and the runtime gives it only to the
-checks of that person's sessions. The value is one of these:
+**Each person's own sign-in.** The runtime gives it only to the checks of that
+person's sessions. The value is one of these:
 
 - An access token with the `drive.readonly` scope. A host that refreshes tokens
   can supply this.
 - The JSON of a sign-in with a refresh token (`"type": "authorized_user"`).
-- The JSON key of a service account with domain-wide delegation. A company can
-  use one such key for all its people. The key acts as the person of the
-  session, and only for accounts of that company.
 
 A person can use a personal account whose address is not their work address.
-With the Directory key, the account must be the person's own company account.
+With a Directory, a company account must be the person's own.
 
-The Directory key needs `admin.directory.user.readonly` and
-`admin.directory.group.member.readonly`. Do not give it access to Drive. For a
-service account, add a `subject` to its JSON: the administrator that it acts as.
+**One key for everyone.** The value is the JSON key of a service account. Any
+Google Cloud project can create it, also the project of a personal account.
+Enable the Google Drive API and the Google Docs API in that project. The key
+works in one of two ways. The battery tries the first, and Google's answer
+decides:
+
+| | It acts as each person | It acts as itself |
+|---|---|---|
+| Set up by | An administrator of the company's Google Workspace, with domain-wide delegation of `drive.readonly` | Anyone: share files or folders with the service account's address, as *Editor* |
+| Works for | Accounts of that company | Any account, also a personal one |
+| Checks | Each file that the person can open | Each file that is shared with it |
+
+The service account's address is not counted as a reader. As *Viewer* it cannot
+see who else can open a file. A file that it cannot check stays `self` when it
+is read, and needs `public` data when it is written.
+
+As itself, the key does not know which Google account the person uses. If their
+address in the deployment is another one, their private files count as shared
+with that account. Such a file enters as `@google-workspace:file/<file-id>`.
+
+In both ways, nobody tells the battery which account the Drive tools use. It can
+be one that several people share. A new file or a copy without a named folder
+therefore needs `@google-workspace:full-members` data, or `public` data without
+a Directory. To save private data, name a folder that the key can check.
+
+To let the key read a company's Directory, delegate
+`admin.directory.user.readonly` and `admin.directory.group.member.readonly` too.
+Add a `subject` to its JSON: the administrator that it acts as for this.
+
+A key that is not a service account, such as an access token, reads only the
+Directory.
 
 Add `except_tags = ["google-workspace"]` to each Authority that can waive
 audience requirements. If your deployment gives the server another name, map it:

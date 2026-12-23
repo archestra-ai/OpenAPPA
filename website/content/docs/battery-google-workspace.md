@@ -2,7 +2,7 @@
 title: Google Workspace battery
 category: Batteries
 order: 6.65
-description: Checks who can open each Google Drive file, with each person's own Google sign-in, for personal and company accounts.
+description: Checks who can open each Google Drive file, with a person's own Google sign-in or one shared key, for personal and company accounts.
 sidebar: false
 breadcrumb: Google Workspace
 ---
@@ -13,14 +13,16 @@ It works with personal Google accounts and company accounts. Use `single-user` f
 
 ## Credentials
 
-| Variable | Whose | Necessary | Use |
-|---|---|---|---|
-| `APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN` | Each person's own | Yes | Reads who can open that person's files |
-| `APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY` | The company's | No | Reads who works at the company |
+| Variable | Whose | Use |
+|---|---|---|
+| `APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN` | Each person's own | Checks that person's files |
+| `APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY` | One for everyone | Checks files for people without a sign-in, and reads who works at a company |
 
-For one person, `python3 sign_in.py client.json` signs in with a browser and keeps the read-only sign-in in the system's password store. In a shared deployment, each person supplies their own. A company can instead use one service account key that acts as each person.
+For one person, `python3 sign_in.py client.json` signs in with a browser and keeps the read-only sign-in in the system's password store.
 
-Without the Directory key, colleagues count as outsiders. A personal account does not need it. See the [setup steps](https://github.com/archestra-ai/OpenAPPA/tree/main/marketplace/batteries/google-workspace#credentials).
+A shared deployment needs one of the two, and can use both. A person's own sign-in comes first. The key for everyone is the JSON key of a service account, from any Google Cloud project. It checks the files that are shared with its address as *Editor*. In a company, an administrator can let it act as each person instead, and then nobody shares files with it.
+
+Without access to a company's Directory, colleagues count as outsiders. See the [setup steps](https://github.com/archestra-ai/OpenAPPA/tree/main/marketplace/batteries/google-workspace#credentials).
 
 ## What a read returns
 

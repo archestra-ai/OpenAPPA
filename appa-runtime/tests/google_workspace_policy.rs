@@ -72,7 +72,15 @@ fn replace_bindings(dir: &tempfile::TempDir, target: &str, header: &str, count: 
             within = line.starts_with(header);
         }
         let key = line.split(" = ").next().unwrap();
-        if within && ["command", "token_env", "principal_token_env"].contains(&key) {
+        if within
+            && [
+                "command",
+                "token_env",
+                "principal_token_env",
+                "principal_token_fallback",
+            ]
+            .contains(&key)
+        {
             if key == "command" {
                 text.push_str(binding);
                 replaced += 1;

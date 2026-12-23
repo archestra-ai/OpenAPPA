@@ -237,6 +237,17 @@ policy = "multi-user.toml"
 optional_credentials = ["APPA_PROVIDER_TICKETS_SHARED_TOKEN"]
 ```
 
+If a shared token can also answer for a person, name it as the fallback:
+
+```toml
+principal_token_fallback = "APPA_PROVIDER_TICKETS_SHARED_TOKEN"
+```
+
+The helper then also runs for a person who supplied no token. It reads the
+person's address from `APPA_PRINCIPAL`, and must answer only what the provider
+says about that person. A person's own token always comes first. With neither
+token, the call is refused.
+
 The helper must compare the token's owner with `APPA_PRINCIPAL`. If they
 differ, it must give no answer.
 

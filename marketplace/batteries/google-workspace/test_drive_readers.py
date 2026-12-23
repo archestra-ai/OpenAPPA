@@ -10,11 +10,13 @@ try:
 except ImportError:  # Python before 3.11
     tomllib = None
 import unittest
+import unittest.mock
 
 FOLDER = Path(__file__).resolve().parent
 sys.path.insert(0, str(FOLDER))
 from test_fake_google import ALICE, Google, doc, domain, group, link, user  # noqa: E402
-from google_client import GoogleError  # noqa: E402
+from check import check_shared  # noqa: E402
+from google_client import GoogleError, SignInRefused  # noqa: E402
 
 SPEC = importlib.util.spec_from_file_location("drive_readers", FOLDER / "drive-readers.py")
 SCRIPT = importlib.util.module_from_spec(SPEC)
@@ -302,6 +304,9 @@ class ManyPeopleTests(unittest.TestCase):
         self.assertEqual(self.ask(mine, ALICE, directory)["delta"], {"audience": COMPANY})
         for principal in ["bob@corp.com", "stranger@partner.com"]:
             self.assertEqual(self.ask(mine, principal, directory)["requires"]["attention"], ["blocked"])
+        # A personal account belongs to no company, so it can have any address.
+        google = Google({"F": [user("ann@gmail.com", "owner")]}, **GMAIL)
+        self.assertEqual(self.ask(google, ALICE, directory)["delta"], {"audience": ["self"]})
 
     def test_a_personal_sign_in_never_reads_the_directory(self):
         google = Google({"F": [user(ALICE), domain("corp.com")]})
@@ -312,6 +317,119 @@ class ManyPeopleTests(unittest.TestCase):
         for environ in [{SCRIPT_TOKEN: "personal"}, {"APPA_PRINCIPAL": ALICE}]:
             with self.subTest(environ=environ), self.assertRaises(RuntimeError):
                 SCRIPT.respond(consult("read_file_content", {"fileId": "F"}), environ, lambda *_: Google({}), True)
+
+
+KEY = "checks@any-project.iam.gserviceaccount.com"
+KEY_VAR = "APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY"
+
+
+class OneKeyTests(unittest.TestCase):
+    """One service account checks files for people who supplied no sign-in."""
+
+    def ask(self, tool, arguments, files, principal="ann@gmail.com", delegated=None, own=None, subject=None, facts=None, hint=None):
+        """`delegated` is Google as the person, where the key may act as them."""
+        key = json.dumps({"type": "service_account", "client_email": KEY, "private_key": "", **({"subject": subject} if subject else {})})
+        self.signed_in = []
+
+        def access_token(credential, scopes, who=None, timeout=None):
+            if credential == "personal":
+                return "own"
+            self.signed_in.append(who)
+            if who and not delegated:
+                raise SignInRefused("may not act for this person")
+            return who or "itself"
+
+        itself = Google(files, me=KEY, hd=None, users=None, facts=facts or {})
+        google = {"itself": itself, "own": own}
+        connect = lambda token, _: google.get(token, delegated)  # noqa: E731
+        environ = {KEY_VAR: key, "APPA_PRINCIPAL": principal, **({SCRIPT_TOKEN: "personal"} if own else {})}
+        with unittest.mock.patch("connections.access_token", access_token):
+            return SCRIPT.respond(consult(tool, arguments, hint), environ, connect, True)
+
+    def test_a_key_of_any_project_checks_the_files_shared_with_it(self):
+        me, key = user("ann@gmail.com", "owner"), user(KEY)
+        for grants, read_as, needs in [
+            ([me, key], ["self"], ["self"]),
+            ([me, key, user("sam@partner.com")], file("F"), file("F")),
+            ([me, key, link()], file("F"), file("F")),
+            # Drive does not list the readers to a key that may only view.
+            (None, ["self"], "public"),
+            # The key's own file names nobody who would read it through the key.
+            ([key], ["self"], "public"),
+        ]:
+            with self.subTest(grants=grants):
+                self.assertEqual(self.ask("read_file_content", {"fileId": "F"}, {"F": grants})["delta"]["audience"], read_as)
+                answer = self.ask("upload_file_revision", {"fileId": "F", "textContent": "x"}, {"F": grants})
+                self.assertEqual(needed(answer), needs)
+        self.assertEqual(self.signed_in, ["ann@gmail.com", None])
+
+    def test_what_is_not_shared_with_the_key_reads_as_private_and_takes_no_private_write(self):
+        self.assertEqual(self.ask("read_file_content", {"fileId": "F"}, {})["delta"]["audience"], ["self"])
+        self.assertEqual(needed(self.ask("upload_file_revision", {"fileId": "F", "textContent": "x"}, {})), "public")
+        self.assertEqual(needed(self.ask("create_file", {"title": "x", "parentId": "D"}, {})), "public")
+
+    def test_a_copy_lands_where_the_person_and_not_the_key_can_add(self):
+        me, key = user("ann@gmail.com", "owner"), user(KEY)
+        shared = {"F": [me, key], "D": [me, key, link()]}
+        for facts, needs in [
+            # The key cannot add to the folder, and the person perhaps can.
+            ({"F": {"parents": ["D"]}, "D": {"capabilities": {"canAddChildren": False}}}, "public"),
+            # A folder that the key cannot see.
+            ({}, "public"),
+        ]:
+            self.assertEqual(needed(self.ask("copy_file", {"fileId": "F"}, shared, facts=facts)), needs)
+        private = {**shared, "D": [me, key]}
+        self.assertEqual(needed(self.ask("copy_file", {"fileId": "F"}, private, facts={"F": {"parents": ["D"]}})), ["self"])
+
+    def test_a_companys_key_acts_as_the_person_and_reads_the_directory(self):
+        google = Google({"F": [user(ALICE), user("bob@corp.com")]})
+        answer = self.ask("upload_file_revision", {"fileId": "F", "textContent": "x"}, {}, ALICE, google, subject="admin@corp.com")
+        self.assertEqual(needed(answer), file("F"))
+        self.assertEqual(self.signed_in, [ALICE, "admin@corp.com"])
+        self.assertTrue([url for url in google.asked if "admin.googleapis.com" in url])
+
+    def test_nobody_knows_whose_my_drive_a_new_file_lands_in(self):
+        # The Drive tools may use an account that several people share.
+        self.assertEqual(needed(self.ask("create_file", {"title": "x"}, {})), "public")
+        google = Google({"F": [user(ALICE)]})
+        private = "new files: private"
+        for tool, arguments, needs in [("create_file", {"title": "x"}, COMPANY), ("copy_file", {"fileId": "F"}, "public")]:
+            answer = self.ask(tool, arguments, {}, ALICE, google, subject="admin@corp.com", hint=private)
+            self.assertEqual(needed(answer), needs)
+        folder = {"D": [user("ann@gmail.com", "owner"), user(KEY)]}
+        self.assertEqual(needed(self.ask("create_file", {"title": "x", "parentId": "D"}, folder)), ["self"])
+
+    def test_a_persons_own_sign_in_comes_first(self):
+        mine = Google({"F": [user("ann@gmail.com", "owner"), user(KEY)]}, **GMAIL)
+        self.assertEqual(self.ask("read_file_content", {"fileId": "F"}, {}, own=mine)["delta"]["audience"], ["self"])
+        self.assertEqual(self.signed_in, [])
+
+
+class CheckTests(unittest.TestCase):
+    def check(self, google, delegated=False, **environ):
+        def access_token(credential, scopes, who=None, timeout=None):
+            if who and credential.startswith("{") and not delegated:
+                raise SignInRefused("may not act for this person")
+            return "token"
+
+        with unittest.mock.patch("connections.access_token", access_token):
+            return check_shared(environ, lambda *_: google)["reason"]
+
+    def test_the_readiness_check_names_what_is_missing(self):
+        key = json.dumps({"type": "service_account", "client_email": KEY})
+        person = {"APPA_PRINCIPAL": ALICE}
+        for environ, me, reason in [
+            ({}, ALICE, "missing_credential"),
+            (person, ALICE, "missing_credential"),
+            # A token for everyone cannot say who opens one person's files.
+            ({**person, KEY_VAR: "ya29"}, ALICE, "missing_credential"),
+            ({**person, SCRIPT_TOKEN: "ya29"}, ALICE, "verified"),
+            ({**person, SCRIPT_TOKEN: "ya29"}, "bob@corp.com", "other_account"),
+            ({**person, KEY_VAR: key}, KEY, "verified"),
+            ({KEY_VAR: key}, KEY, "verified"),
+        ]:
+            with self.subTest(environ=environ, me=me):
+                self.assertEqual(self.check(Google({}, me=me), **environ), reason)
 
 
 class ScriptTests(unittest.TestCase):

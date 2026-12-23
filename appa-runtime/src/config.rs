@@ -776,10 +776,13 @@ pub struct ResolverCommand {
 /// A command that acts for the session principal: its child reads the principal's address in
 /// [`PRINCIPAL_VARIABLE`], and in each `token_env` variable the principal's own credential.
 /// The command runs only for a session that has a principal, and only when every credential
-/// is saved for that principal.
+/// is saved for that principal or `fallback` has a value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrincipalAccess {
     pub token_env: Vec<String>,
+    /// The shared variable, one of the command's own `token_env`, with which the child can act
+    /// for a principal who saved no credential. The child then reads no personal one.
+    pub fallback: Option<String>,
 }
 
 /// Where a command that acts for the session principal reads the principal's address.
@@ -1358,6 +1361,7 @@ struct RawBinding {
     command: Option<Vec<String>>,
     principal: Option<bool>,
     principal_token_env: Option<RawTokenEnv>,
+    principal_token_fallback: Option<String>,
 }
 
 /// A context provider's binding and the deployer's `hint` on reading its answers. Only this
@@ -1371,6 +1375,7 @@ struct RawContextBinding {
     command: Option<Vec<String>>,
     principal: Option<bool>,
     principal_token_env: Option<RawTokenEnv>,
+    principal_token_fallback: Option<String>,
     hint: Option<String>,
 }
 
@@ -1383,6 +1388,7 @@ impl RawContextBinding {
             command,
             principal,
             principal_token_env,
+            principal_token_fallback,
             hint,
         } = self;
         let binding = RawBinding {
@@ -1392,6 +1398,7 @@ impl RawContextBinding {
             command,
             principal,
             principal_token_env,
+            principal_token_fallback,
         };
         (binding, hint)
     }
@@ -1405,6 +1412,7 @@ struct RawAudienceBinding {
     command: Option<Vec<String>>,
     principal: Option<bool>,
     principal_token_env: Option<RawTokenEnv>,
+    principal_token_fallback: Option<String>,
     readers: Option<BTreeMap<String, String>>,
     lookup: Option<String>,
     /// The selector templates this source serves, with what each may feed.
@@ -3095,8 +3103,16 @@ fn resolve_binding(
         command,
         principal,
         principal_token_env,
+        principal_token_fallback,
     } = entry;
-    let acts_for = resolve_principal(section, name, command.is_some(), principal, principal_token_env)?;
+    let acts_for = resolve_principal(
+        section,
+        name,
+        command.is_some(),
+        principal,
+        principal_token_env,
+        principal_token_fallback,
+    )?;
     match (url, builtin, command) {
         (Some(url), None, None) => {
             let url = validated_url(section.name(), name, url)?;
@@ -3141,11 +3157,19 @@ fn resolve_audience_bindings(
             command,
             principal,
             principal_token_env,
+            principal_token_fallback,
             readers,
             lookup: redirect,
             selectors,
         } = entry;
-        let acts_for = resolve_principal(section, &name, command.is_some(), principal, principal_token_env)?;
+        let acts_for = resolve_principal(
+            section,
+            &name,
+            command.is_some(),
+            principal,
+            principal_token_env,
+            principal_token_fallback,
+        )?;
         let templates = match &selectors {
             None => Vec::new(),
             Some(selectors) => declare_templates(&name, selectors)?,
@@ -3286,6 +3310,15 @@ fn resolve_command(
             reason: format!("names {var} in both token_env and principal_token_env"),
         });
     }
+    if let Some(var) = principal.iter().find_map(|principal| principal.fallback.as_ref())
+        && !token_env.contains(var)
+    {
+        return Err(ConfigError::PrincipalBinding {
+            section: section.name(),
+            name: name.to_string(),
+            reason: format!("falls back to {var}, which its token_env does not name"),
+        });
+    }
     Ok(ResolverCommand {
         argv,
         cwd: origins
@@ -3331,12 +3364,20 @@ fn resolve_principal(
     is_command: bool,
     principal: Option<bool>,
     token_env: Option<RawTokenEnv>,
+    fallback: Option<String>,
 ) -> Result<Option<PrincipalAccess>, ConfigError> {
     let refused = |reason: &str| ConfigError::PrincipalBinding {
         section: section.name(),
         name: name.to_string(),
         reason: reason.to_string(),
     };
+    let one = matches!(&token_env, Some(RawTokenEnv::One(_)))
+        || matches!(&token_env, Some(RawTokenEnv::Many(vars)) if vars.len() == 1);
+    if fallback.is_some() && !one {
+        return Err(refused(
+            "sets principal_token_fallback, which stands in for exactly one principal_token_env variable",
+        ));
+    }
     match (principal, &token_env) {
         (None | Some(false), None) => return Ok(None),
         (Some(false), Some(_)) => return Err(refused("sets principal = false beside principal_token_env")),
@@ -3352,6 +3393,7 @@ fn resolve_principal(
     }
     Ok(Some(PrincipalAccess {
         token_env: command_credentials(section, name, token_env)?,
+        fallback,
     }))
 }
 
@@ -3872,6 +3914,7 @@ mod tests {
         let own = |variables: &[&str]| {
             Some(PrincipalAccess {
                 token_env: variables.iter().map(|variable| variable.to_string()).collect(),
+                fallback: None,
             })
         };
         assert_eq!(bound("").unwrap(), (vec![], None));
@@ -3889,7 +3932,16 @@ mod tests {
                 own(&["APPA_PROVIDER_DESK_ID", "APPA_PROVIDER_DESK_TOKEN"])
             )
         );
+        let either =
+            "token_env = \"APPA_PROVIDER_DESK_SHARED\"\nprincipal_token_fallback = \"APPA_PROVIDER_DESK_SHARED\"";
+        let (_, access) = bound(&format!("principal_token_env = \"APPA_PROVIDER_DESK_TOKEN\"\n{either}")).unwrap();
+        assert_eq!(access.unwrap().fallback.as_deref(), Some("APPA_PROVIDER_DESK_SHARED"));
         for refused in [
+            // The fallback is one of the command's shared variables, for one variable of the person's.
+            "principal_token_env = \"APPA_PROVIDER_DESK_TOKEN\"\nprincipal_token_fallback = \"APPA_PROVIDER_DESK_SHARED\"",
+            &format!("principal_token_env = [\"APPA_PROVIDER_DESK_ID\", \"APPA_PROVIDER_DESK_TOKEN\"]\n{either}"),
+            &format!("principal = true\n{either}"),
+            either,
             "principal = false\nprincipal_token_env = \"APPA_PROVIDER_DESK_TOKEN\"",
             "principal_token_env = []",
             // One variable cannot hold the shared value and the person's.

@@ -1,6 +1,6 @@
 """The audience source for a host that serves many people. The host says who a session
-acts for and gives the script that person's own sign-in. A sign-in saved on the
-host's computer is never used."""
+acts for and gives the script that person's own sign-in, or else one key for
+everyone. A sign-in saved on the host's computer is never used."""
 
 from pathlib import Path
 import runpy
