@@ -45,7 +45,11 @@ def link_of(account, file_id):
 
 
 def file_of(account, file_id):
-    """A file or a folder. Files says the same about both."""
+    """A file or a folder. Files says the same about both.
+
+    The `link` that Files gives is the one that counts: when the link of the folder opens the file
+    too, it says so here. If a service tells only the file's own setting, ask about the folder as
+    well, and add the link of the folder as a reader."""
     file = account.service.get(f"/api/files/{segment(file_id, 'the file id')}")
     if file["link"] not in ("off", "open", "listed"):
         raise CannotAnswer("the file is open in a way this script does not know")

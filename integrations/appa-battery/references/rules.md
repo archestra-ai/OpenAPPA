@@ -93,6 +93,12 @@ the whole value and is case-sensitive. Only strings and lists of strings can be 
 that follows gets every other call, also one with a missing argument or `Roadmap` in capitals: make
 sure that it is the stricter one, or list every value that needs the narrow rule.
 
+Sometimes the last rule must be looser, for example when a call without a folder saves for the user
+only. A folder that is a number or an object then ends up in that looser rule too. Give the last rule
+`parameters`, a schema of the arguments, so that OpenAPPA refuses every other kind. List each
+argument of the tool there, because one that is not listed is refused too. `create_file` in
+`examples/files` does this, and its tests show what to prove.
+
 ## Rules about what happened before
 
 `effects` records that a call succeeded. A later rule can require it or exclude it:
@@ -384,7 +390,8 @@ Six more things to look at:
 - **The id of a new record.** A write that makes a record in a place open by link returns an id that can be a
   link too. Limit the result of that write to the readers of the place, as `create_file` in
   `examples/files` does.
-- **A link of a folder** opens what is in the folder too. If the service says which folder a link comes from,
+- **A link of a folder** opens what is in the folder too. Find out if the service counts it in the setting
+  of the file. If it does not, ask about the folder as well. If the service says which folder a link comes from,
   use the id of that folder for the link reader of everything in it. Text can then go from one
   file of the folder into the next. If the service does not say, use the id of the record. That is only
   stricter.

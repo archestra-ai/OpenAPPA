@@ -25,9 +25,11 @@ name = "mcp/files/create_file(folder:*)"
 requires = { trust = "trusted", audience = { contains = ["public"] } }
 delta = {}
 
-# Without a folder, only the user can open the new file.
+# Without a folder, only the user can open the new file. The rules before this one select a folder
+# that is text. `parameters` stops any other kind, such as a number, which would end up here.
 [[policy.tool]]
 name = "mcp/files/create_file"
+parameters = { type = "object", properties = { folder = { type = "string" }, title = { type = "string" }, text = { type = "string" } } }
 requires = { trust = "trusted" }
 delta = {}
 

@@ -239,7 +239,8 @@ def writes(file_id, verdict):
 
 
 def creates(folder, verdict):
-    return f'mcp/files/create_file {{\n  folder: "{folder}"\n}}\nexpect {verdict}\n\n'
+    given = "" if folder is None else f"  folder: {json.dumps(folder)}\n"
+    return f"mcp/files/create_file {{\n{given}}}\nexpect {verdict}\n\n"
 
 
 def copies(file_id, to, verdict):
@@ -260,10 +261,11 @@ class ThroughTheEngine(StandIn):
         with tempfile.TemporaryDirectory() as folder:
             battery = Path(folder, "files")
             shutil.copytree(HERE, battery, ignore=shutil.ignore_patterns("__pycache__"))
-            policy = battery / "multi-user.toml"
-            text, rules = re.subn(r'(?m)^(requires = \{.*?) trust = "trusted",?', r"\1", policy.read_text())
-            self.assertEqual(rules, 3)
-            policy.write_text(text)
+            for name, writes in (("multi-user.toml", 3), ("appa.toml", 4)):
+                policy = battery / name
+                text, rules = re.subn(r'(?m)^(requires = \{.*?) trust = "trusted",?', r"\1", policy.read_text())
+                self.assertEqual(rules, writes)
+                policy.write_text(text)
             sessions = battery / "validations" / "multi-user"
             sessions.mkdir()
             (sessions / "session.appa").write_text("".join(steps))
@@ -309,6 +311,14 @@ class ThroughTheEngine(StandIn):
     def test_a_file_is_made_only_where_the_readers_may_have_the_text(self):
         self.check(reads("F-1"), creates("F-1", "allow"), creates("F-LINK", "deny"), creates("F-LISTED", "deny"))
         self.check(creates("F-LISTED", "allow"), publishes("allow"))
+
+    def test_private_text_needs_a_folder_that_the_rules_can_read(self):
+        # Without a folder, only the person can open the new file. A folder of another kind than
+        # text matches no rule for folders, and must not count as "without a folder".
+        self.check(reads("F-1"), creates(None, "allow"))
+        for folder in (5, True, ["F-LINK"], {"id": "F-LINK"}, ""):
+            with self.subTest(folder):
+                self.check(reads("F-1"), creates(folder, "deny"))
 
     def test_the_id_of_a_file_made_under_a_link_goes_to_nobody_else(self):
         self.check(creates("F-1", "allow"), publishes("allow"))
