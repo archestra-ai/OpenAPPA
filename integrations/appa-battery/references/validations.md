@@ -36,6 +36,11 @@ If a script and a person can approve the same call, write the call with `decline
 stop there. The battery does not know the person, so only the copy in `traces/` can show the person's
 approval. "In an Archestra repository" below says how.
 
+A validation runs with empty results, so it shows that the cleaning is offered, and not what is left. Prove
+that in `test_<battery>.py`, with a real answer of the service. If the result is both suspicious and
+private, one cleaning settles only one of them. The file must then end at that line: a further call
+fails with "already outstanding".
+
 Your scripts that approve or clean run for real. A stand-in approves in place of a person or a model,
 and it never declines. If a script runs out of time, it is asked once more; if it still gives no answer, the line fails with "cannot run".
 
@@ -129,6 +134,9 @@ the command again until all files pass.
 Files in `validations/` run for both variants, and without a key. A call that needs a lookup then
 fails with "cannot run". So use calls here that need none. No lookup runs while the session holds nothing
 private, or when the rule names the same lookup as everything that the session read.
+
+A script that labels a call is different: it runs for every such call, also in an empty session. If it asks the
+service, the call cannot run here at all. Prove it in the test below.
 
 Prove the rules with a lookup in `test_<battery>.py`, against the stand-in for the service. A script's own
 test shows the list of readers, and not what that list allows. `ThroughTheEngine` in

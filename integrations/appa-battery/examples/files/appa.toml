@@ -18,3 +18,10 @@ delta = { trust = "suspicious", audience = ["self"] }
 name = "mcp/files/update_file"
 requires = { trust = "trusted", audience = { contains = ["public"] } }
 delta = {}
+
+# Copies stored text. Without a lookup, nobody but the user may be known to read it.
+[[policy.tool]]
+name = "mcp/files/copy_text"
+requires = { trust = "trusted", audience = { contains = ["public"] } }
+forwards = { audience = ["self"] }
+delta = {}

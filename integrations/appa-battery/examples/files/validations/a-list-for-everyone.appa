@@ -1,0 +1,4 @@
+# Without names, and without the id of any file open by link, a list may go to everyone. It is still
+# suspicious then, so the agent has a second choice to make, and a validation has to end here.
+mcp/files/list_files {}
+expect sanitizer files.list-for-everyone

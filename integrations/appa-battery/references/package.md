@@ -86,8 +86,34 @@ token_env = ["APPA_PROVIDER_TICKETS_URL", "APPA_PROVIDER_TICKETS_SHARED_TOKEN"]
 - `principal = true` gives the script only `APPA_PRINCIPAL`, and no key. Use it for a shared key that the
   service lets act for a named person, as `examples/planner` does.
 
-These fields, and `optional_credentials` below, need OpenAPPA 0.52.0 or later, and an Archestra release that contains it. An older one
-refuses the battery. They are not allowed in `appa.toml` or `single-user.toml`.
+These fields, and `optional_credentials` below, are newer than the released OpenAPPA 0.51.0, and Archestra
+needs a release that contains them. An older one refuses the battery. Do not go by the version number: run
+`appa battery check examples/files` in the folder of this skill. If it passes, this `appa` knows them. The
+fields are not allowed in `appa.toml` or `single-user.toml`.
+
+### Keys that expire
+
+Many services give a token that ends after an hour. A script keeps no state, so it must get a fresh one.
+
+- **In Archestra,** a person who signs in to the MCP server connects a token that Archestra renews. The script
+  reads it as it is.
+- **For one person,** let the variable hold one JSON object with the client id, the client secret, and the
+  refresh token. The script exchanges it with one `POST` to the service's token address. Accept a plain token
+  in the same variable too, so the same script serves both. Tell the user how to get the object.
+- **A service account** often signs its request with an RSA key, and Python's standard library cannot do
+  that. First look for a kind of key that needs no signature. If there is none, sign with `pow()` as
+  RFC 8017 says for RSASSA-PKCS1-v1_5, and test it against a signature from `openssl dgst -sha256 -sign`.
+- The exchange costs one more request for each question, so count it in the time limit.
+- A refused exchange is a wrong key: `check.py` answers `invalid_credential`.
+
+## Settings that are not secret
+
+Some answers come from the company and not from the service: its own domains, or what a label means. Put them
+as constants with a comment into `settings.py`, list that file in `helpers`, and name it in the README. Start
+with values that are strict, so the battery is safe before anyone edits it. A strict value can stop ordinary
+work, such as saving a private note as a new file. Tell the user which work each one stops, and what they must
+know before they change it. In Archestra, a change to this file goes through a pull request, as any rule does.
+Never put a key there.
 
 ## One person and many people
 
@@ -246,7 +272,7 @@ It prints nothing else, and ends with exit code 0. `examples/tickets/check.py` i
 
 ## What the root policy adds
 
-A battery leaves two things to the root policy. Check that they are there, and offer to add them.
+A battery leaves some things to the root policy. Check that they are there, and offer to add them.
 
 A person who approves the battery's marks:
 
@@ -269,7 +295,22 @@ self = ["tickets:viewer"]             # one person only
 internal = ["tickets:full-members"]
 ```
 
+`self` for one person is also needed when a script answers `self` in `forwards` or `requires`. Without it,
+OpenAPPA cannot compare `self` with that person's address, and blocks the call. Say so in the README.
+
 A root policy can have this from another service already. Do not replace it without asking.
+
+The model that cleans results, when the battery has a sanitizer with a `hint`. Until it is there, OpenAPPA
+does not offer that sanitizer:
+
+```toml
+[externals.sanitizers."tickets.strip-instructions"]
+builtin = "claude-code"
+```
+
+Archestra uses the organization's own model for it. On its own, OpenAPPA needs the `claude` program for
+`claude-code`; the other choice is `builtin = "llm"` with a model in `[externals.llm]`. A cleaned text counts as
+trusted, so ask the user before you add this.
 
 ## README.md
 

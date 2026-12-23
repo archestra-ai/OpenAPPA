@@ -64,6 +64,8 @@ return {
 }
 ```
 
+- `forwards` says who may read stored text that the call sends, in the same form as `delta`. Leave it out when
+  the call sends only its arguments.
 - `delta` and `requires` take what a rule takes. For everyone, write `"public"` as a string and not in a
   list: `"audience": {"contains": "public"}`.
 - Leave out `trust` when nothing suspicious is in the result. `trusted` cannot raise the session.
@@ -72,6 +74,10 @@ return {
   `emits`, and `requires` must have `history`. All three can be empty lists.
 - Answer only with what the annotator lists. `declaration` holds those lists, with the real id in a
   lookup.
+- **Say what the agent can do.** Without an answer, the agent reads that the call may work later. When that is
+  not true, raise `CannotAnswer(reason, retry="revise", arguments=["id"])` for a wrong argument, such as
+  a record that does not exist, or `retry="after_repair"` for a key that a person must fix. Only a script
+  that labels a call can do this.
 - `context` holds the facts, by name: `{"tickets": {"answer": …}}` or `{"tickets": {"error": "…"}}`. A
   missing or failed fact means "unknown": use the stricter label.
 
@@ -106,7 +112,8 @@ return {
   possible.
 - **Python only,** with the standard library. Nothing gets installed. Write code that Python 3.9 runs:
   no `match`, and no `X | None` in annotations.
-- **Read only.** Use `GET`, or a query that changes nothing.
+- **Read only.** Use `GET`, or a query that changes nothing. The one other call is the exchange of a key for a
+  short-lived token: see "Keys that expire" in [package.md](package.md).
 - **Keep no state.** Each question starts a new process, and files do not stay.
 - **Print nothing private.** Errors go to a log: no key, name, address, or response body.
 - **Keys** come only from the variables in `token_env` and `principal_token_env`. The service's address is
@@ -126,10 +133,14 @@ script as OpenAPPA does, against a small stand-in for the service. Test at least
 - a record that does not exist, a wrong key, and a response of another shape: no answer;
 - every page is read, and people who left are gone;
 - for `multi-user.toml`: two people, each with their own key, get their own answers; the key of a
-  colleague is refused; a personal account counts as the person, where the service has them; the shared key opens no record for a person who has a key; with
-  `principal_token_fallback`, a record that does not list a person without a key is never called theirs;
-  a shared key that is a person's is
-  refused; a shared key that acts for people never asks without one;
+  colleague is refused; a personal account counts as the person, where the service has them;
+- for a shared key: it opens no record for a person who has a key; with `principal_token_fallback`, a record
+  that does not list a person without a key is never called theirs; one that belongs to a person is refused; one
+  that acts for people never asks without a person;
+- for a label: a wrong id answers with `"revise"`;
+- for a copy: it reaches only people who can read the record, also when the session has read nothing;
 - a record open by link has the link as a reader, and only a record that anyone can find is `public`;
 - for an approval: the limit itself, just above it, a wrong type, and a second broken rule;
-- for cleaning: a new field that nobody listed is gone.
+- for cleaning: a new field that nobody listed is gone;
+- for cleaning a list for more readers: no id or address of a record that is open by link is left, and none
+  where the service does not say. Look for them in the whole answer, also after two cleanings in either order.

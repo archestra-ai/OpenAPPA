@@ -34,3 +34,56 @@ delta = { trust = "suspicious" }
 name = "mcp/files/update_file(id:*)"
 annotator = "files.file-label"
 requires = { trust = "trusted" }
+
+# Puts the text of the file `id` into the file `to`. A rule can look up one file, and this needs two.
+[[policy.annotator]]
+name = "files.copy-label"
+ranks = ["suspicious"]
+audiences = ["@files:file/$id/readers", "@files:file/$to/readers"]
+marks = []
+effects = []
+
+[externals.annotators."files.copy-label"]
+command = ["python3", "label_file.py"]
+token_env = ["APPA_PROVIDER_FILES_URL", "APPA_PROVIDER_FILES_TOKEN"]
+
+[[policy.tool]]
+name = "mcp/files/copy_text(id:*,to:*)"
+annotator = "files.copy-label"
+requires = { trust = "trusted" }
+
+# --- What cleans a list before the agent reads it ---
+
+# `appa.toml` has this rule too. It is here again, because `confined_results` can name only a tool
+# of the same file, and `appa.toml` cannot run a script.
+[[policy.tool]]
+name = "mcp/files/list_files"
+tags = ["files-list"]
+delta = { trust = "suspicious", audience = ["self"] }
+
+# One script serves both. A sanitizer can change who may read a result or whether it is trusted,
+# and not both, so there are two, and the agent can use one after the other.
+[[policy.sanitizer]]
+name = "files.list-for-everyone"
+on = ["tool_output"]
+tags = ["files-list"]
+
+[policy.sanitizer.permits]
+audience = { from = ["self"], to = ["public"] }
+
+[externals.sanitizers."files.list-for-everyone"]
+command = ["python3", "clean_list.py"]
+
+[[policy.sanitizer]]
+name = "files.list-no-text"
+on = ["tool_output"]
+tags = ["files-list"]
+
+[policy.sanitizer.permits]
+trust = { from = "suspicious", to = "trusted" }
+
+[externals.sanitizers."files.list-no-text"]
+command = ["python3", "clean_list.py"]
+
+[policy.deployment]
+confined_results = ["mcp/files/list_files"]
