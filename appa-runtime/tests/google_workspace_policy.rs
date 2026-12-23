@@ -6,7 +6,11 @@ use appa_package::BatteryTarget;
 use appa_runtime::api::{AuditEvent, ExternalRole, OpenError, RemedyOutcome, Runtime};
 use appa_runtime::{config::Config, hooks};
 use appa_runtime_api::{HookDecision, HookEvent, Outcome, OutcomeBody, ProposedCall, ToolOutcome};
-use axum::{Json, Router, http::HeaderMap, routing::post};
+use axum::{
+    Json, Router,
+    http::{HeaderMap, StatusCode},
+    routing::post,
+};
 use serde_json::json;
 
 use crate::common::{actor, last_offer, propose, ran, raw, repo_root, root, serve, unsanitized_offer_of};
@@ -462,6 +466,9 @@ async fn the_content_of_a_file_can_go_back_to_its_readers_only() {
                     json!(["full-members", "group/<group-address>", "file/<file-id>"])
                 );
                 let guest = "guest@outside.example";
+                if request["artifact"]["selector"] == "file/unlisted" {
+                    return Err(StatusCode::SERVICE_UNAVAILABLE);
+                }
                 let members = match request["artifact"]["selector"].as_str().unwrap() {
                     "full-members" => vec![ALICE, "bob@corp.example", "carol@corp.example"],
                     "file/partner" => vec![ALICE, guest],
@@ -502,7 +509,7 @@ async fn the_content_of_a_file_can_go_back_to_its_readers_only() {
                     }),
                 }
             };
-            Json(json!({"version": 1, "answer": answer}))
+            Ok(Json(json!({"version": 1, "answer": answer})))
         }),
     ))
     .await;
@@ -553,6 +560,9 @@ async fn the_content_of_a_file_can_go_back_to_its_readers_only() {
         (vec![read("colleague")], "handbook", false),
         (vec![read("handbook")], "partner", false),
         (vec![read("handbook")], "linked", false),
+        // The host cannot say who would see it.
+        (vec![read("plan")], "unlisted", false),
+        (vec![named(), read("partner")], "unlisted", false),
         // A private source closes every shared file, whatever else the session read.
         (vec![named(), read("plan")], "partner", false),
         (vec![named(), read("partner"), read("plan")], "partner", false),

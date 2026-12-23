@@ -79,6 +79,11 @@ open, once its instructions are removed (see
 else reads. A copy or a move also forwards the audience that can already open
 the source.
 
+The trust check does not cover the text that a copy or a move carries. The
+session never sees that text, so it cannot steer the session, but the target's
+readers get it as it is. When one of them reads the file through this battery,
+it is `suspicious`, like any Drive read.
+
 Sharing, access requests, comment replies, resolving comments and trashing
 stay blocked. An argument that can change a file's readers, such as
 `writersCanShare`, refuses the call.
@@ -99,15 +104,19 @@ builtin = "archestra"
 
 ### Follow sensitivity labels
 
-Repeat the account check in the root and add a `hint` with one rule on each
-line. For `review` rules, also add `google-workspace-review` to `marks`, and
-have an Authority permit it. Copy the other fields as they are.
+Repeat all four Annotators of `multi-user.toml` in the root, and add the same
+`hint` to each, with one rule on each line. Each Annotator checks other tools
+and sees only its own `hint`, so rules on one of them leave the others open.
+For `review` rules, also add `google-workspace-review` to the `marks` of each,
+and have an Authority permit it. Copy the other fields as they are. This is the
+one that checks the content of a file:
 
 ```toml
 [[policy.annotator]]
-name = "google-workspace.drive-account"
-ranks = []
-audiences = ["self", "@google-workspace:full-members"]
+name = "google-workspace.file-readers"
+ranks = ["trusted"]
+audiences = ["self", "@google-workspace:full-members", "@google-workspace:file/$fileId"]
+effects = ["google-workspace.changed"]
 marks = ["blocked", "google-workspace-review"]
 hint = """
 label <label ID>/<choice ID>: self
@@ -200,8 +209,15 @@ that has the label.
    content of one file by its readers, list its Drive permissions with the same
    grant and answer `google-workspace.file-readers` as the table above says.
    Answer `@google-workspace:file/<file-id>` only where the list says exactly
-   who can open the content. Name the same people when OpenAPPA asks for that
-   audience. If the list is not available then, name the member alone.
+   who can open the content. Do not answer it for content that viewers of the
+   file do not see, such as comments: the list also counts viewers who are
+   added later.
+
+   Name the same people when OpenAPPA asks for that audience. If Drive no
+   longer shows the list to the member, name the member alone: what the session
+   read from the file then goes to nobody else. For a write into the file, too
+   few readers would let data out. Keep the list behind each answer in step 6,
+   and return an error if this one differs from it.
 
    To let a search look up a name, answer it with an empty `delta`. Then run
    the lookup in place of Drive MCP and return one ID at most. Accept only a
@@ -233,8 +249,7 @@ that has the label.
    or `"public"`. The second is only for a change to that file without a move. For a copy or a move,
    add `forwards` with the audience that reads the source. Block the same
    grants as in step 5.
-   Copies, moves and changes follow the same label rules as reads. Give the
-   other Annotators the same `hint` and `marks` as the account check.
+   Copies, moves and changes follow the same label rules as reads.
 7. Check again right before a call runs. Refuse a write whose readers grew, a
    read or copy whose source has fewer readers, and a file with a stricter
    label. For `@google-workspace:file/<file-id>`, refuse any change to the list.

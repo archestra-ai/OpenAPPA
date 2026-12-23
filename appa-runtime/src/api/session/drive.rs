@@ -705,8 +705,8 @@ impl Decided<'_> {
     }
 
     /// Whether an open dispatch's result can wait for the agent past the turn it was made in.
-    /// The user answers the root's agent in a later turn, so a result staged there keeps its
-    /// offers. A call the host did not identify is not kept, because it would refuse the host's
+    /// The user answers the root's agent in a later turn, so a result staged there keeps the
+    /// offers that still stand. A call the host did not identify is not kept, because it would refuse the host's
     /// next one; nor is a child's, because a child returns only once nothing of it is open.
     pub(super) fn waits_past_the_turn(&self, open: &OpenDispatch) -> bool {
         self.session.trajectory == self.session.root
@@ -714,7 +714,7 @@ impl Decided<'_> {
             && self
                 .view
                 .views(&self.session.trajectory)
-                .is_some_and(|views| views.awaits_acceptance(&open.id))
+                .is_some_and(|views| views.is_acceptable(&open.id))
     }
 
     pub(super) fn parent_of(&self, child: &TrajectoryId) -> Option<TrajectoryId> {

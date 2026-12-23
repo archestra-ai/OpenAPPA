@@ -19,9 +19,9 @@ selectors = [
 
 # Whose Drive a read uses. A verified personal connection answers
 # delta.audience = ["self"]. The host refuses an absent or ambiguous account.
-# There is no fallback. A root that repeats this Annotator can add a hint with
-# rules for sensitivity labels, and the mark `google-workspace-review` for
-# rules that ask for a review.
+# There is no fallback. A root that repeats all four Annotators can add the same
+# hint with rules for sensitivity labels to each, and the mark
+# `google-workspace-review` for rules that ask for a review.
 [[policy.annotator]]
 name = "google-workspace.drive-account"
 ranks = []
@@ -50,9 +50,10 @@ effects = ["google-workspace.changed"]
 # Who can see what a new file or a copy lands in. The host lists the folder's
 # Drive permissions with the member's own grant and answers `self`, the company
 # or `public`. As for a write into a file, only a target the member alone can
-# see takes untrusted data: nobody else can be reached through it. The account
-# check answers for no write, so a host that implements only that one releases
-# none.
+# see takes untrusted data: nobody else can be reached through it. A copy or a
+# move is the exception for the text it carries, which the session never sees:
+# a session that reads the copy gets it as `suspicious`. The account check
+# answers for no write, so a host that implements only that one releases none.
 [[policy.annotator]]
 name = "google-workspace.drive-readers"
 ranks = ["trusted"]

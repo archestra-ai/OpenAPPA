@@ -6247,7 +6247,9 @@ fn no_remedy_feedback(reasons: &[String]) -> String {
 /// Why nothing lifts a block, for the user the agent reports to. An agent that can act on none
 /// of the terms [`cause_reasons`] uses reads them as a malfunction. Each sentence is fixed: it
 /// names no reader, group, mark or effect, because the model must not learn those from a block.
-fn plain_reasons(planned: &PlannedBlock) -> Vec<String> {
+/// Of several gaps only one needs to be without a remedy, so a sentence rules out an approval or
+/// an earlier action only where that is known.
+fn plain_reasons(planned: &PlannedBlock, registry: &Registry) -> Vec<String> {
     use appa_engine::check::Gap;
     if planned.raw.is_hard() {
         return vec!["A policy rule forbids this action or its target.".to_string()];
@@ -6263,7 +6265,11 @@ fn plain_reasons(planned: &PlannedBlock) -> Vec<String> {
             Gap::Includes { .. } if unanswerable => continue,
             Gap::Includes { .. } => "This action could show data from this session to people who may not see it.",
             Gap::TrustFloor { .. } => "This session has read content that is not trusted enough for this action.",
+            Gap::Attention(mark) if is_attended(mark, registry) => {
+                "This action needs an approval that it does not have."
+            }
             Gap::Attention(_) => "This action needs an approval that nobody can give here.",
+            Gap::Prior(_) if planned.raw.requirement_gaps.len() > 1 => "Another action must come first.",
             Gap::Prior(_) => "Another action must come first, and no available tool can do it.",
             Gap::NoPrior(_) => "An earlier action in this session rules this one out.",
         });
@@ -6274,6 +6280,14 @@ fn plain_reasons(planned: &PlannedBlock) -> Vec<String> {
     let mut seen = std::collections::BTreeSet::new();
     reasons.retain(|reason| seen.insert(*reason));
     reasons.into_iter().map(str::to_string).collect()
+}
+
+/// Whether some authority can give the approval that this mark asks for.
+fn is_attended(mark: &appa_engine::names::MarkName, registry: &Registry) -> bool {
+    registry
+        .authorities()
+        .iter()
+        .any(|authority| authority.mandate.attends.covers(mark))
 }
 
 struct RenderedBlock {
@@ -6313,10 +6327,7 @@ pub(crate) fn cause_reasons(
         )
     });
     let fresh_review_available = gaps.iter().any(|gap| match gap {
-        appa_engine::check::Gap::Attention(mark) => registry
-            .authorities()
-            .iter()
-            .any(|authority| authority.mandate.attends.covers(mark)),
+        appa_engine::check::Gap::Attention(mark) => is_attended(mark, registry),
         _ => false,
     });
     let public_expansion_reviewable = registry.authorities().iter().any(|authority| {
@@ -6454,7 +6465,7 @@ fn block_feedback(
     let mut lines = Vec::new();
     if no_continuation {
         // An empty plan list proves no action of the agent's lifts the block.
-        reasons = plain_reasons(planned);
+        reasons = plain_reasons(planned, registry);
         lines.push(format!("[appa] Blocked: {} cannot run.", terminal_safe(target)));
         lines.push(String::new());
         lines.push(no_remedy_feedback(&reasons));
@@ -8411,7 +8422,16 @@ mod tests {
         narrowing: Option<appa_engine::check::Narrowing>,
         unanswerable: Vec<appa_engine::label::ChainAudience>,
     ) -> super::RenderedBlock {
-        let policy = appa_policy::Config::from_toml_str("version = 2").expect("the policy compiles");
+        block_with_no_remedy_under("version = 2", gaps, narrowing, unanswerable)
+    }
+
+    fn block_with_no_remedy_under(
+        policy: &str,
+        gaps: Vec<Gap>,
+        narrowing: Option<appa_engine::check::Narrowing>,
+        unanswerable: Vec<appa_engine::label::ChainAudience>,
+    ) -> super::RenderedBlock {
+        let policy = appa_policy::Config::from_toml_str(policy).expect("the policy compiles");
         let planned = PlannedBlock {
             unanswerable,
             raw: RawBlock {
@@ -8529,6 +8549,43 @@ mod tests {
         let limits = block_with_no_remedy(vec![], Some(narrowing), vec![]);
         assert_eq!(limits.display.reasons.len(), 1);
         assert!(!limits.text.contains("alice"), "{}", limits.text);
+    }
+
+    /// One gap without a remedy leaves the block without a plan, so the others can still have
+    /// one: no sentence says that nobody can approve, or that no tool can go first.
+    #[test]
+    fn a_reason_does_not_rule_out_what_only_another_gap_prevents() {
+        let policy =
+            "version = 2\n[[authority]]\nname = \"reviewer\"\n[authority.permits]\nattention = [\"signoff\"]\n";
+        let reasons = |mark: &str, others: Vec<Gap>| {
+            let gaps = [vec![Gap::Attention(MarkName::new(mark))], others].concat();
+            block_with_no_remedy_under(policy, gaps, None, vec![]).display.reasons
+        };
+        let public = || Gap::Includes {
+            recipients: DeclaredAudience::Public,
+        };
+        let prior = || Gap::Prior(EffectKind::new("logged"));
+        assert_eq!(
+            reasons("signoff", vec![public(), prior()]),
+            [
+                "This action needs an approval that it does not have.",
+                "This action could show data from this session to people who may not see it.",
+                "Another action must come first.",
+            ]
+        );
+        // A person denied the call: the reviewer exists, and is not asked again.
+        assert_eq!(
+            reasons("signoff", vec![]),
+            ["This action needs an approval that it does not have."]
+        );
+        assert_eq!(
+            reasons("audit", vec![public()])[0],
+            "This action needs an approval that nobody can give here."
+        );
+        assert_eq!(
+            block_with_no_remedy(vec![prior()], None, vec![]).display.reasons,
+            ["Another action must come first, and no available tool can do it."]
+        );
     }
 
     const TRUST_CHAIN: &str = "version = 2\ntrust_chain = [\"untrusted\", \"vendor\", \"internal\"]\n";

@@ -4174,12 +4174,16 @@ async fn accepting_one_staged_result_leaves_the_other_with_a_stale_offer() {
         quote_offer(&runtime, &staged[0]).await,
         crate::api::RemedyOutcome::Returned { .. }
     ));
-    assert_eq!(
-        quote_offer(&runtime, &staged[1]).await,
-        crate::api::RemedyOutcome::Refused {
-            reason: crate::api::RemedyRefusal::StaleResult
-        }
-    );
+    let stale = crate::api::RemedyOutcome::Refused {
+        reason: crate::api::RemedyRefusal::StaleResult,
+    };
+    assert_eq!(quote_offer(&runtime, &staged[1]).await, stale);
+
+    // Nobody can accept it anymore, so the turn end drops it, and the answer stays the same.
+    assert_eq!(runtime.open_dispatches(&root(), &root()).len(), 1);
+    next_turn(&runtime).await;
+    assert!(runtime.open_dispatches(&root(), &root()).is_empty());
+    assert_eq!(quote_offer(&runtime, &staged[1]).await, stale);
 }
 
 /// A host that does not identify its calls runs one at a time, so a staged result left open

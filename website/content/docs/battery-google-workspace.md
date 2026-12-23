@@ -37,7 +37,7 @@ Four writes run after the host checks who can read their target: creating, copyi
 
 For example, Claude reads a private launch plan. It can save a summary to a private folder. It cannot add the launch date to a file shared with a partner. If it only finds and reads the partner's file, and removes its instructions, it can change that file.
 
-Text in a file can still steer a write to a private target, but nobody else can read the result. Sharing, access requests, comments and trashing stay blocked.
+Text in a file can still steer a write to a private target, but nobody else can read the result. A copy or a move carries the text of its source as it is, instructions included. The session never sees that text, and a session that reads the copy gets it as `suspicious`. Sharing, access requests, comments and trashing stay blocked.
 
 ### Remove instructions
 
@@ -45,7 +45,7 @@ Bind `google-workspace.strip-instructions` under `[externals.sanitizers]` to off
 
 ### Follow sensitivity labels
 
-Rules in the `hint` of the `google-workspace.drive-account` Annotator make the check follow Google Drive labels. For a file with a label, a rule can keep the content `self`, ask for a person's review, or block every call. A label only makes a check stricter. See the [rule format](https://github.com/archestra-ai/OpenAPPA/tree/main/marketplace/batteries/google-workspace#follow-sensitivity-labels).
+Rules in the `hint` of the battery's four Annotators make the checks follow Google Drive labels. Give all four the same `hint`, because each one checks other tools. For a file with a label, a rule can keep the content `self`, ask for a person's review, or block every call. A label only makes a check stricter. See the [rule format](https://github.com/archestra-ai/OpenAPPA/tree/main/marketplace/batteries/google-workspace#follow-sensitivity-labels).
 
 ### Accounts
 

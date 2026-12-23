@@ -1319,16 +1319,28 @@ impl Projection {
     }
 
     /// Nothing the family started is still in flight or owed: no open dispatch (a spawn in
-    /// flight holds its dispatch open), no unsettled reservation, and every bound child has
-    /// ended or answered its latest errand.
+    /// flight holds its dispatch open) but one whose result only waits to be accepted, no
+    /// unsettled reservation, and every bound child has ended or answered its latest errand.
     pub(crate) fn is_quiescent(&self) -> bool {
-        self.open.is_empty()
+        self.open.iter().all(|dispatch| self.awaits_acceptance(dispatch))
             && self.origin_reservations.is_empty()
             && self.reservations.values().all(EffectSet::is_empty)
             && self.bound.values().all(|child| {
                 self.ended.contains(child)
                     || (self.returns_by.contains_key(child) && !self.resumed_since_return.contains(child))
             })
+    }
+
+    /// An open dispatch whose tool reported its success and whose sanitized result waits for the
+    /// agent to accept the narrowing it leaves: nothing of the call is still in flight.
+    fn awaits_acceptance(&self, dispatch: &DispatchId) -> bool {
+        self.open.contains(dispatch)
+            && matches!(
+                self.candidates
+                    .get(&SubjectKey::ConfinedResult(dispatch.clone()))
+                    .map(|held| &held.derived),
+                Some(DerivedCandidate::Result { residual: Some(_), .. })
+            )
     }
 
     /// Which trajectory surfaced this offer. Family-wide, because the caller that
@@ -1940,14 +1952,16 @@ impl<'a> Views<'a> {
             })
     }
 
-    /// An open dispatch whose tool reported its success and whose sanitized result waits for the
-    /// agent to accept the narrowing it leaves: nothing of the call is still in flight.
-    pub fn awaits_acceptance(&self, dispatch: &DispatchId) -> bool {
-        self.is_open(dispatch)
-            && matches!(
-                self.candidate(&crate::basis::SubjectKey::ConfinedResult(dispatch.clone())),
-                Some(DerivedCandidate::Result { residual: Some(_), .. })
-            )
+    /// An open dispatch whose sanitized result the agent can still accept. One offer of it stands
+    /// at the current basis: once the session has moved on, nothing takes that result anymore.
+    pub fn is_acceptable(&self, dispatch: &DispatchId) -> bool {
+        let subject = SubjectKey::ConfinedResult(dispatch.clone());
+        self.projection.awaits_acceptance(dispatch)
+            && self
+                .projection
+                .offers
+                .values()
+                .any(|open| open.subject == subject && self.is_pending(open))
     }
 
     pub(crate) fn is_open(&self, dispatch: &DispatchId) -> bool {
