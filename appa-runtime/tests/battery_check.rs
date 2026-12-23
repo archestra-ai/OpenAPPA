@@ -249,6 +249,34 @@ fn a_battery_may_not_cover_the_server_of_one_beside_it() {
     assert_eq!(shown.matches("both cover the namespace `shop`").count(), 2, "{shown}");
 }
 
+/// A battery whose validations never run must not look proven.
+#[test]
+fn a_battery_is_warned_about_validations_that_never_run() {
+    let root = tempfile::tempdir().expect("a temp dir");
+    let dir = battery(root.path(), "shop", |dir| {
+        let validations = dir.join("validations");
+        fs::create_dir(validations.join("single-user")).expect("the folder is created");
+        fs::create_dir(validations.join("multi_user")).expect("the folder is created");
+        fs::rename(
+            validations.join("refunds.appa"),
+            validations.join("single-user/refunds.appa"),
+        )
+        .expect("the trace moves");
+        fs::write(validations.join("multi_user/refunds.appa"), VALIDATIONS).expect("the trace writes");
+        fs::write(validations.join("README.md"), "What each file proves.").expect("the note writes");
+    });
+    let shown = stdout(&check(&[&dir, "--validations"]));
+    assert!(
+        shown.contains("no `.appa` file in validations/ runs for multi-user"),
+        "{shown}"
+    );
+    assert!(shown.contains("validations/multi_user does not run"), "{shown}");
+    assert!(!shown.contains("README"), "{shown}");
+    // A target that is not checked is not warned about.
+    let shown = stdout(&check(&[&dir, "--validations", "--target", "single-user"]));
+    assert!(!shown.contains("runs for"), "{shown}");
+}
+
 /// An approval or a cleaned result that reaches another server's calls is not this battery's to
 /// give, and nothing in the battery's own validations would show it.
 #[test]

@@ -60,7 +60,7 @@ fn parse_target(value: &str) -> Result<BatteryTarget, String> {
 #[derive(Debug, thiserror::Error)]
 enum CheckError {
     #[error("{0}")]
-    Package(#[from] appa_package::PackageError),
+    Package(Box<appa_package::PackageError>),
     #[error("{name} is a plugin, not a battery")]
     Plugin { name: PackageName },
     #[error("the battery is named {name}, so its folder must be `{name}`, not `{folder}`")]
@@ -95,6 +95,12 @@ enum CheckError {
     Read { path: PathBuf, source: std::io::Error },
     #[error("{0}")]
     Traces(String),
+}
+
+impl From<appa_package::PackageError> for CheckError {
+    fn from(source: appa_package::PackageError) -> CheckError {
+        CheckError::Package(Box::new(source))
+    }
 }
 
 fn read_error(path: &Path) -> impl FnOnce(std::io::Error) -> CheckError {
@@ -383,6 +389,7 @@ fn check(
             .collect(),
     };
     let documents = policy_documents(&dir, battery)?;
+    let warnings = warnings(&dir, battery, &documents, &tool_names(&documents), &targets);
     let mut checked = Vec::new();
     for target in targets {
         checked.push(CheckedTarget {
@@ -396,7 +403,7 @@ fn check(
     Ok(Checked {
         name: package.name.to_string(),
         servers: servers(battery, &tools),
-        warnings: warnings(&dir, battery, &documents, &tools),
+        warnings,
         tools,
         targets: checked,
     })
@@ -465,7 +472,13 @@ fn servers(battery: &Battery, tools: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn warnings(dir: &Path, battery: &Battery, documents: &[toml::Table], tools: &[String]) -> Vec<String> {
+fn warnings(
+    dir: &Path,
+    battery: &Battery,
+    documents: &[toml::Table],
+    tools: &[String],
+    targets: &[BatteryTarget],
+) -> Vec<String> {
     let mut warnings = Vec::new();
     if !battery.targets.supports(BatteryTarget::MultiUser) {
         warnings.push(
@@ -483,12 +496,53 @@ fn warnings(dir: &Path, battery: &Battery, documents: &[toml::Table], tools: &[S
         );
     }
     warnings.extend(reaches_beyond(documents));
-    if !dir.join(VALIDATIONS_DIR).is_dir() {
+    let validations = dir.join(VALIDATIONS_DIR);
+    if !validations.is_dir() {
         warnings.push(format!(
             "it has no {VALIDATIONS_DIR}/ folder, so nothing checks what its rules decide"
         ));
+        return warnings;
+    }
+    let unproven: Vec<&str> = targets
+        .iter()
+        .filter(|target| trace_files(&validations, **target).is_empty())
+        .map(|target| target.as_str())
+        .collect();
+    if !unproven.is_empty() {
+        warnings.push(format!(
+            "no `.appa` file in {VALIDATIONS_DIR}/ runs for {}, so nothing checks what its rules decide there",
+            unproven.join(" or ")
+        ));
+    }
+    for stray in stray_entries(&validations) {
+        warnings.push(format!(
+            "{VALIDATIONS_DIR}/{stray} does not run: only `.appa` files do, in {VALIDATIONS_DIR}/ itself or in its folders single-user and multi-user"
+        ));
     }
     warnings
+}
+
+/// What a `validations/` folder holds that no target runs, such as a folder whose name is
+/// misspelled. A README explains the files, and a hidden one is not the author's.
+fn stray_entries(validations: &Path) -> Vec<String> {
+    let runs = |path: &Path, name: &str| match path.is_dir() {
+        true => BatteryTarget::parse(name).is_some(),
+        false => is_trace(path) || name.starts_with("README"),
+    };
+    let mut stray: Vec<String> = fs::read_dir(validations)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| (entry.path(), entry.file_name().to_string_lossy().into_owned()))
+        .filter(|(path, name)| !name.starts_with('.') && !runs(path, name))
+        .map(|(_, name)| name)
+        .collect();
+    stray.sort();
+    stray
+}
+
+fn is_trace(path: &Path) -> bool {
+    path.is_file() && path.extension().is_some_and(|extension| extension == "appa")
 }
 
 fn check_target(
@@ -521,7 +575,7 @@ fn check_target(
     if !validations {
         return Ok(None);
     }
-    let files = trace_files(&dir.join(VALIDATIONS_DIR), target)?;
+    let files = trace_files(&dir.join(VALIDATIONS_DIR), target);
     if files.is_empty() {
         return Ok(None);
     }
@@ -585,7 +639,7 @@ fn root_policy(name: &PackageName, documents: &[toml::Table]) -> String {
 }
 
 /// The trace files of one target: those every target shares, then its own.
-fn trace_files(validations: &Path, target: BatteryTarget) -> Result<Vec<PathBuf>, CheckError> {
+fn trace_files(validations: &Path, target: BatteryTarget) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for dir in [validations.to_path_buf(), validations.join(target.as_str())] {
         let Ok(found) = fs::read_dir(&dir) else {
@@ -594,12 +648,12 @@ fn trace_files(validations: &Path, target: BatteryTarget) -> Result<Vec<PathBuf>
         let mut found: Vec<PathBuf> = found
             .filter_map(Result::ok)
             .map(|entry| entry.path())
-            .filter(|path| path.is_file() && path.extension().is_some_and(|extension| extension == "appa"))
+            .filter(|path| is_trace(path))
             .collect();
         found.sort();
         files.append(&mut found);
     }
-    Ok(files)
+    files
 }
 
 fn replay_files(dir: &Path, config: Config, files: &[PathBuf]) -> Result<Validations, CheckError> {
