@@ -62,8 +62,65 @@ battery's name in capitals with `_` for `-`: `APPA_PROVIDER_TICKETS_TOKEN`. Use 
 token_env = ["APPA_PROVIDER_TICKETS_URL", "APPA_PROVIDER_TICKETS_TOKEN"]
 ```
 
-Put the service's address there too when it differs from company to company. Archestra passes a script
-nothing else. Never write a key in a file.
+Put the service's address there too when it differs from company to company. A variable that is not set
+is not there for the script. Never write a key in a file.
+
+In `multi-user.toml`, a script can also ask with the key of the person whose agent makes the call:
+
+```toml
+principal_token_env = "APPA_PROVIDER_TICKETS_TOKEN"
+token_env = ["APPA_PROVIDER_TICKETS_URL", "APPA_PROVIDER_TICKETS_SHARED_TOKEN"]
+```
+
+- `principal_token_env` names the key that each person supplies for themselves. The script reads it from
+  that variable, so the same code serves one person and many. `APPA_PRINCIPAL` holds that person's email
+  address.
+- If that person supplied no key, or nobody knows who the person is, the script does not run. OpenAPPA never
+  takes a key of the environment in its place, and takes a shared key only if `principal_token_fallback`
+  names it. For a lookup, a label, or a cleaning script,
+  the call then stops, and the agent reads that the person must connect their account. A rule with
+  `on_no_answer` uses its fallback, a script that approves gives no approval, and a script that only gives
+  facts lets the call go on without them: the label must treat a missing fact as "unknown".
+- Compare the owner of the key with `APPA_PRINCIPAL` without regard to capitals, and answer with
+  `APPA_PRINCIPAL` exactly as it is. `Ana@` and `ana@` are two readers for OpenAPPA.
+- `principal_token_fallback` names one variable of `token_env`. Use it when the shared key can tell who
+  may read a record without the person's own key. A person's own key still comes first. See "A shared key
+  for people without their own" below.
+- `token_env` here holds what everyone shares: the address, and a shared key when there is one. A
+  variable cannot be in both lists.
+- `principal = true` gives the script only `APPA_PRINCIPAL`, and no key. Use it for a shared key that the
+  service lets act for a named person, as `examples/planner` does.
+
+These fields, and `optional_credentials` below, are newer than the released OpenAPPA 0.51.0, and Archestra
+needs a release that contains them. An older one refuses the battery. Do not go by the version number: run
+`appa battery check examples/files` in the folder of this skill. If it passes, this `appa` knows them. The
+fields are not allowed in `appa.toml` or `single-user.toml`.
+
+### Keys that expire
+
+Many services give a token that ends after an hour. A script keeps no state, so it must get a fresh one.
+
+- **In Archestra,** a person who signs in to the MCP server connects a token that Archestra renews. The script
+  reads it as it is.
+- **For one person,** let the variable hold one JSON object with the client id, the client secret, and the
+  refresh token. The script exchanges it with one `POST` to the service's token address. Accept a plain token
+  in the same variable too, so the same script serves both. Tell the user how to get the object. This works
+  only when the refresh token stays valid after each use. If the service gives a new one each time, a script
+  cannot keep it: ask for a key that does not expire, or say that this variant is not possible.
+- **A service account** often signs its request with an RSA key, and Python's standard library cannot do
+  that. First look for a kind of key that needs no signature. If there is none, sign with `pow()` as
+  RFC 8017 says for RSASSA-PKCS1-v1_5, and test it against a signature from `openssl dgst -sha256 -sign`.
+- The exchange costs one more request for each question, so count it in the time limit.
+- A refused exchange is a wrong key: `check.py` answers `invalid_credential`.
+
+## Settings that are not secret
+
+Some answers come from the company and not from the service: its own domains, or what a label means. Put them
+as constants with a comment into `settings.py`, list that file in `helpers`, and name it in the README. Start
+with values that are strict, so the battery is safe before anyone edits it. A strict value can stop ordinary
+work, such as saving a private note as a new file. Tell the user which work each one stops, and what they must
+know before they change it. In Archestra, a change to this file goes through a pull request, as any rule does.
+Never put a key there.
 
 ## One person and many people
 
@@ -83,7 +140,7 @@ policy = "appa.toml"
 |---|---|
 | `appa.toml` | A rule for every tool that is safe without a lookup. It binds no script and names no lookup. |
 | `single-user.toml` | The lookup with the user's own key, with `viewer`. The rules that use the lookup. |
-| `multi-user.toml` | The lookup with a service account's key, without `viewer`. The same rules. |
+| `multi-user.toml` | The lookup with each person's own key, without `viewer`. The same rules. |
 
 OpenAPPA puts the variant in front of `appa.toml`, so its rules decide first. From this follows:
 
@@ -95,15 +152,119 @@ OpenAPPA puts the variant in front of `appa.toml`, so its rules decide first. Fr
 - A variant's rule without a selector hides all rules for that tool in `appa.toml`. When `appa.toml`
   has rules with selectors for the tool, use a selector in the variant too: `get_ticket(id:*)`.
 
-The script for many people must check that its key is a service account's, and refuse a person's key.
-The deployment says who each session acts for, so there is no `viewer`.
+The deployment says who each session acts for, so `multi-user.toml` has no `viewer`. Choose its keys:
 
-A variant can have its own `setup` and its own check, `readiness = ["python3", "check-multi-user.py"]`.
-Give it both when the two keys differ. Keep the code that both share in one file. `examples/tickets`
-shows all of this.
+| Keys | When | In both bindings |
+|---|---|---|
+| Each person's own, and an optional shared one | The usual choice. The service gives people keys. | `principal_token_env` for the person's key, `token_env` for the shared one |
+| Each person's own, or a shared one for people without it | The shared key can tell who may read each record. | As above, and `principal_token_fallback` with the shared key's variable |
+| A shared key that acts for each person | An administrator can let one key ask as any person in the company, and the service then answers as it would to that person. | `principal = true`, and `token_env` with the address and the shared key |
+| A shared key alone | People cannot make keys, or nobody should have to connect one. A service account can tell who may read each record. | Only `token_env`, with the address and the shared key |
+| None | Neither kind of key can tell who may read a record. | No lookup: see below |
 
-If a service has no service accounts, leave out `[battery.targets.multi-user]`. Archestra then refuses
-the battery, so tell the user before you write it.
+`examples/tickets` has the first form, with the optional shared key. `examples/files` has it without one,
+for a service where people also have personal accounts. `examples/planner` has the second form. For a
+shared key alone, start from `examples/tickets`, remove the `principal_token_env` lines and
+`optional_credentials`, and change the setup steps: its scripts then ask everything with the shared key.
+
+**Each person's own key.** The service shows a person only what that person may see, so its answer is
+right for that person and for nobody else.
+
+- Compare the owner of the key with `APPA_PRINCIPAL`, by the address that the service verified. What a
+  difference means depends on the accounts that the service has:
+  - **Only company accounts:** give no answer. Else one person could connect the key of a colleague.
+  - **Personal accounts too,** such as Gmail: the same person often has another address there. Accept a
+    personal account, and write `APPA_PRINCIPAL` in place of the account's own address in every list of
+    readers. Else the person counts as a stranger in their own files. Still give no answer for another
+    account of the same company. If the service cannot tell a personal account from a company one, give
+    no answer when the addresses differ. `account.py` in `examples/files` does this.
+- A record that the service does not show to this person has no answer. The call stops.
+
+**A shared key next to it.** Add it only for what a person's own key cannot ask, such as the list of all
+members. It is optional: without it, the script asks with the person's key. Check that it belongs to a
+service account. When the person has a key, never use the shared one for a record that their key cannot
+open, because that would tell the person about it.
+
+**A shared key for people without their own.** Name it in `principal_token_fallback`. The script then runs
+with `APPA_PRINCIPAL` and without a person's key. The shared key often sees more than the person does, so:
+
+- Look for `APPA_PRINCIPAL` in the readers that the service lists. If the person is not there, give the
+  same answer as for a record that does not exist. Else the answer tells the person about a record that
+  they cannot open. Only where people also have personal accounts, the person can be in the list under an
+  address that the key cannot match. There, you can answer with the readers exactly as the service lists
+  them. Never add the person, and never call the record theirs. Tell the user that the answer then shows
+  that the record exists.
+- If the service does not show the key who can read a record, give no answer or the strict one: `self` for
+  a read, and `public` for a write that other people read. Never let private data into such a record.
+- Do not count the key's own account as a reader.
+- Do not say what the person may change, or where their new records go. The key cannot know.
+- Use the shared key only when the person has no key. If their key fails, give no answer.
+
+**A shared key that acts for each person.** Every question must name the person, and the script must check
+that the service answered as that person. Never ask without a person: the key alone would show what
+everyone can see. The setup steps must say how much this key can read, and who may keep it.
+
+**A shared key alone.** It sees more than the person does. The script must check that the key is a
+service account's, and refuse a person's key.
+
+Say in `appa-package.toml` that the shared key is optional. Else a host waits for it before it uses the
+lookup:
+
+```toml
+[battery.targets.multi-user]
+policy = "multi-user.toml"
+optional_credentials = ["APPA_PROVIDER_TICKETS_SHARED_TOKEN"]
+```
+
+When the shared key is the only one, it is not optional: leave the line out.
+
+Each variant can have its own `setup`. In the steps for many people, say who does each one: the
+administrator sets the address and the shared key, and each person makes and connects their own key.
+
+How each person supplies their key:
+
+- **OpenAPPA on its own:** set `APPA_BATTERY_TARGET=multi-user` for the runtime and for each of these
+  commands. Without it they use the files for one person. They run on the computer that runs OpenAPPA, and
+  need the shared values in their environment too, or saved with `appa ui --battery tickets`.
+
+  ```sh
+  export APPA_BATTERY_TARGET=multi-user
+  appa ui --config appa.toml --battery tickets --principal ana@example.com
+  appa battery status --config appa.toml --battery tickets --check --principal ana@example.com
+  ```
+
+  The first opens a page that tests Ana's key with `check.py`, and then saves it for Ana only. The second says
+  if her key still works. The keys of all people are in one file beside the root config, and the scripts of
+  every battery run as the user who can read it. So install only batteries that somebody has reviewed.
+- **Archestra:** each person connects their own account to the MCP server that has the battery. An
+  administrator connects the address and the shared key for everyone.
+
+Sometimes neither kind of key can tell who may read a record. Many people then get the strict rules.
+Write a `multi-user.toml` without a lookup:
+
+```toml
+# No key can tell who may read a record. The strict rules in `appa.toml` decide.
+[policy]
+version = 2
+```
+
+Name it in `appa-package.toml`. The check refuses the battery without this target. The two empty lists
+replace the check and the setup steps in `[battery]`, which are about a key that this variant does not
+have:
+
+```toml
+[battery.targets.multi-user]
+policy = "multi-user.toml"
+readiness = []
+setup = []
+```
+
+- If a script in this file needs a key of its own, give the target its own `readiness` and `setup`.
+- Scripts that need no key, such as one that approves small refunds, still go into this file.
+
+Tell the user before you write it, and say it in the README: what a person reads stays with that person.
+A write that other people can see takes only public data, unless the root policy lets a person approve
+the call.
 
 ## The connection check
 
@@ -118,13 +279,18 @@ prints one object:
 - `authentication`: `token`, `cli`, or `none`.
 - `reason`: `verified` with `ready`, and only then. Else `missing_configuration`,
   `missing_credential`, `cli_not_authenticated`, `missing_executable`, `invalid_credential`,
-  `insufficient_access`, `provider_unavailable`, or `check_failed`.
+  `other_account`, `insufficient_access`, `provider_unavailable`, or `check_failed`.
+
+When a person connects their own key, the check gets that key and `APPA_PRINCIPAL`. It must compare them
+as the scripts do, and answer `other_account` with `needs_configuration` when the scripts would refuse
+that account. The key is then not saved.
 
 It prints nothing else, and ends with exit code 0. `examples/tickets/check.py` is a complete one.
+A battery that has only `principal = true` gets no `APPA_PRINCIPAL` in this check, so test the shared key alone.
 
 ## What the root policy adds
 
-A battery leaves two things to the root policy. Check that they are there, and offer to add them.
+A battery leaves some things to the root policy. Check that they are there, and offer to add them.
 
 A person who approves the battery's marks:
 
@@ -147,7 +313,22 @@ self = ["tickets:viewer"]             # one person only
 internal = ["tickets:full-members"]
 ```
 
+`self` for one person is also needed when a script answers `self` in `forwards` or `requires`. Without it,
+OpenAPPA cannot compare `self` with that person's address, and blocks the call. Say so in the README.
+
 A root policy can have this from another service already. Do not replace it without asking.
+
+The model that cleans results, when the battery has a sanitizer with a `hint`. Until it is there, OpenAPPA
+does not offer that sanitizer:
+
+```toml
+[externals.sanitizers."tickets.strip-instructions"]
+builtin = "claude-code"
+```
+
+Archestra uses the organization's own model for it. On its own, OpenAPPA needs the `claude` program for
+`claude-code`; the other choice is `builtin = "llm"` with a model in `[externals.llm]`. A cleaned text counts as
+trusted, so ask the user before you add this.
 
 ## README.md
 

@@ -1,0 +1,28 @@
+schema = 1
+name = "files"
+description = "Rules for the Files MCP server: a file's text goes only to the people it is shared with, whether they use a personal or a company account. A file open by link is not public."
+
+[battery]
+policy = "appa.toml"
+hosts = ["claude-code", "kagent", "opencode"]
+namespaces = ["files"]
+helpers = ["account.py", "check.py", "clean_list.py", "consult.py", "label_file.py", "readers.py"]
+benefit = "OpenAPPA asks Files who each file is shared with, with the account of the person who asks, so its text goes only to those people."
+
+[battery.readiness]
+command = ["python3", "check.py"]
+required_executables = ["python3"]
+
+[battery.targets.single-user]
+policy = "single-user.toml"
+setup = [
+  "In Files, open Settings, then API keys, and create a key with the scope `files:read`. A personal and a company account both work.",
+  "Set `APPA_PROVIDER_FILES_URL` to `https://api.files.example.com`.",
+]
+
+[battery.targets.multi-user]
+policy = "multi-user.toml"
+setup = [
+  "Set `APPA_PROVIDER_FILES_URL` to `https://api.files.example.com`.",
+  "Each person: in Files, open Settings, then API keys, and create a key with the scope `files:read`. Connect it as your own key. A personal account may have another address than your work account. A company account must have the same one.",
+]

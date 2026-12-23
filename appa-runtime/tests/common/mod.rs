@@ -156,9 +156,14 @@ pub fn served_url(child: &mut Child) -> String {
 /// Start the built binary as `appa runtime` over `config` and `db`, and wait until
 /// `/health` answers.
 pub fn serve_runtime(config: &Path, db: &Path) -> ServedRuntime {
+    serve_command(Command::new(env!("CARGO_BIN_EXE_appa")).arg("runtime"), config, db)
+}
+
+/// [`serve_runtime`] over a `command` that already names `appa runtime` with its environment
+/// and its own arguments.
+pub fn serve_command(command: &mut Command, config: &Path, db: &Path) -> ServedRuntime {
     let child = appa_runtime::child_process::spawn(
-        Command::new(env!("CARGO_BIN_EXE_appa"))
-            .arg("runtime")
+        command
             .arg("--config")
             .arg(config)
             .arg("--db")

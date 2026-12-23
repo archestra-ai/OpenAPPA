@@ -124,6 +124,12 @@ pub struct TargetPolicy {
     pub policy: RelativePath,
     pub audiences: Vec<String>,
     pub credentials: Vec<String>,
+    /// The variables its bindings name as `principal_token_env`.
+    pub principal_credentials: Vec<String>,
+    /// The `credentials` variable that stands in for a principal's own, by the principal's.
+    pub principal_fallbacks: BTreeMap<String, String>,
+    /// The `credentials` that the battery works without.
+    pub optional_credentials: Vec<String>,
     /// The readiness command a deployment of this target runs in place of the
     /// base's, validated like it.
     pub readiness: Option<Vec<String>>,
@@ -219,6 +225,15 @@ pub struct Battery {
     /// manifest cannot disagree with the policy about what its helpers read.
     /// An install names each one to the person who then has to set it.
     pub credentials: Vec<String>,
+    /// The variables the policy's bindings name as `principal_token_env`, read from the
+    /// policy like `credentials`: each person a deployment serves supplies their own value.
+    pub principal_credentials: Vec<String>,
+    /// The `credentials` variable that stands in for a person's own when they supply none, by
+    /// the person's variable. Read from the policy like `credentials`.
+    pub principal_fallbacks: BTreeMap<String, String>,
+    /// What the battery says about its credentials, by variable. A variable without an entry
+    /// has only its name. Whose value it is comes from the policy's bindings, not from here.
+    pub credential_notes: BTreeMap<String, CredentialNote>,
     /// One line that tells the person what the battery's helpers ask the
     /// provider, and what APPA does better with the answer.
     pub benefit: Option<String>,
@@ -246,17 +261,35 @@ impl Battery {
     /// The variables a deployment of `target` reads: its target policy's, then the
     /// base's, each once.
     pub fn credentials_for(&self, target: BatteryTarget) -> Vec<&str> {
-        let target_credentials = match self.targets.policies() {
-            Some(targets) => &targets.get(target).credentials[..],
-            None => &[][..],
-        };
-        let mut credentials: Vec<&str> = Vec::new();
-        for variable in target_credentials.iter().chain(&self.credentials) {
-            if !credentials.contains(&variable.as_str()) {
-                credentials.push(variable);
-            }
-        }
-        credentials
+        let of_target = self.targets.policies().map(|targets| &targets.get(target).credentials);
+        each_once(of_target, &self.credentials)
+    }
+
+    /// The variables each person supplies their own value for in a deployment of `target`,
+    /// in the order of [`Battery::credentials_for`].
+    pub fn principal_credentials_for(&self, target: BatteryTarget) -> Vec<&str> {
+        let of_target = self
+            .targets
+            .policies()
+            .map(|targets| &targets.get(target).principal_credentials);
+        each_once(of_target, &self.principal_credentials)
+    }
+
+    /// The shared variable with which a deployment of `target` serves a person who supplied no
+    /// value of their own for `variable`.
+    pub fn principal_fallback_for(&self, target: BatteryTarget, variable: &str) -> Option<&str> {
+        self.targets
+            .policies()
+            .and_then(|targets| targets.get(target).principal_fallbacks.get(variable))
+            .or_else(|| self.principal_fallbacks.get(variable))
+            .map(String::as_str)
+    }
+
+    /// The variables of [`Battery::credentials_for`] that a deployment of `target` works without.
+    pub fn optional_credentials_for(&self, target: BatteryTarget) -> &[String] {
+        self.targets
+            .policies()
+            .map_or(&[][..], |targets| &targets.get(target).optional_credentials)
     }
 
     /// The readiness command a deployment of `target` runs: its target policy's,
@@ -279,6 +312,26 @@ impl Battery {
             None => &self.setup,
         }
     }
+}
+
+/// The target policy's variables, then the base's, each once.
+fn each_once<'a>(target: Option<&'a Vec<String>>, base: &'a [String]) -> Vec<&'a str> {
+    let mut variables: Vec<&str> = Vec::new();
+    for variable in target.into_iter().flatten().chain(base) {
+        if !variables.contains(&variable.as_str()) {
+            variables.push(variable);
+        }
+    }
+    variables
+}
+
+/// What a battery says about one of its credentials to the person who supplies it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CredentialNote {
+    /// What the person knows the credential as, such as `Google sign-in`.
+    pub label: String,
+    /// What the helpers do with it, and what they cannot do without it.
+    pub description: Option<String>,
 }
 
 /// Optional, bounded, read-only battery authentication check.
@@ -486,6 +539,8 @@ struct RawBattery {
     benefit: Option<String>,
     #[serde(default)]
     setup: Vec<String>,
+    #[serde(default)]
+    credentials: BTreeMap<String, RawCredentialNote>,
     readiness: Option<Readiness>,
     #[serde(default)]
     detect: Vec<String>,
@@ -493,8 +548,17 @@ struct RawBattery {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RawCredentialNote {
+    label: String,
+    description: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawTargetPolicy {
     policy: String,
+    #[serde(default)]
+    optional_credentials: Vec<String>,
     readiness: Option<Vec<String>>,
     setup: Option<Vec<String>>,
 }
@@ -512,6 +576,9 @@ impl RawBattery {
                 policy: relative(&target_policy.policy, parsed.policy_field(), path)?,
                 audiences: Vec::new(),
                 credentials: Vec::new(),
+                principal_credentials: Vec::new(),
+                principal_fallbacks: BTreeMap::new(),
+                optional_credentials: target_policy.optional_credentials,
                 readiness: target_policy.readiness,
                 setup: target_policy
                     .setup
@@ -526,10 +593,11 @@ impl RawBattery {
         let targets = if declared.is_empty() {
             Targets::Base(BatteryTarget::ALL.to_vec())
         } else if declared.values().all(|target_policy| target_policy.policy == base) {
-            if let Some((target, _)) = declared
-                .iter()
-                .find(|(_, target_policy)| target_policy.readiness.is_some() || target_policy.setup.is_some())
-            {
+            if let Some((target, _)) = declared.iter().find(|(_, target_policy)| {
+                target_policy.readiness.is_some()
+                    || target_policy.setup.is_some()
+                    || !target_policy.optional_credentials.is_empty()
+            }) {
                 return Err(ManifestError::BaseTargetSettings {
                     path: path.to_path_buf(),
                     target: *target,
@@ -599,6 +667,21 @@ impl RawBattery {
             }
         };
         let setup = setup_steps(&self.setup, "battery.setup", path)?;
+        let mut credential_notes = BTreeMap::new();
+        for (variable, note) in self.credentials {
+            let line = |field: &'static str, text: &str| {
+                one_line(text).ok_or_else(|| ManifestError::CredentialNote {
+                    path: path.to_path_buf(),
+                    variable: variable.clone(),
+                    field,
+                })
+            };
+            let note = CredentialNote {
+                label: line("label", &note.label)?,
+                description: note.description.map(|text| line("description", &text)).transpose()?,
+            };
+            credential_notes.insert(variable, note);
+        }
         let mut detect = Vec::new();
         for program in self.detect {
             let parsed = ExecutableName::parse(&program).ok_or_else(|| ManifestError::Detect {
@@ -621,6 +704,9 @@ impl RawBattery {
             helpers,
             audiences: Vec::new(),
             credentials: Vec::new(),
+            principal_credentials: Vec::new(),
+            principal_fallbacks: BTreeMap::new(),
+            credential_notes,
             benefit,
             setup,
             readiness: self.readiness,
@@ -792,6 +878,9 @@ mod tests {
                 namespaces: vec![Namespace::parse("github").unwrap()],
                 audiences: vec![],
                 credentials: vec![],
+                principal_credentials: vec![],
+                principal_fallbacks: BTreeMap::new(),
+                credential_notes: BTreeMap::new(),
                 benefit: None,
                 setup: vec![],
                 readiness: None,
@@ -865,6 +954,32 @@ mod tests {
                 step: 1,
                 ..
             })
+        ));
+    }
+
+    #[test]
+    fn a_credential_note_is_one_line_each() {
+        let with = |note: &str| manifest(&format!("{BATTERY}\n[battery.credentials.APPA_PROVIDER_A]\n{note}\n"));
+        let package = with("label = \" GitHub token \"").unwrap();
+        assert_eq!(
+            package.battery().unwrap().credential_notes["APPA_PROVIDER_A"],
+            CredentialNote {
+                label: "GitHub token".into(),
+                description: None,
+            }
+        );
+        for (note, wrong) in [
+            ("label = \" \"", "label"),
+            ("label = \"Token\"\ndescription = \"one\\ntwo\"", "description"),
+        ] {
+            assert!(
+                matches!(with(note), Err(ManifestError::CredentialNote { field, .. }) if field == wrong),
+                "{note}"
+            );
+        }
+        assert!(matches!(
+            with("description = \"no label\""),
+            Err(ManifestError::Syntax { .. })
         ));
     }
 

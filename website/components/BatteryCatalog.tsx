@@ -33,7 +33,7 @@ const BATTERIES = [
   },
   {
     name: "Google Workspace",
-    description: "Nine private reads on Google's Drive MCP server for teams, or 11 claude.ai Drive tools with reviewed sharing for one user.",
+    description: "Prevents data leaks from files accessed by agents using Google Drive file permissions and sharing settings.",
     href: "/battery-google-workspace",
     logo: "/images/batteries/google-workspace.svg",
   },

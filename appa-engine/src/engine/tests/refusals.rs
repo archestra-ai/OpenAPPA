@@ -360,6 +360,36 @@ fn a_staged_confined_result_closes_only_with_the_admission_that_takes_it() {
     );
 }
 
+/// An abandoned close needs no acceptance because nothing crosses with it: a log that admits
+/// the staged candidate after one is refused.
+#[test]
+fn an_abandoned_stage_admits_nothing() {
+    let e = staged_engine();
+    let (log, dispatch, derived, staged) = staged_candidate(&e);
+    let candidate = match &staged.follow_up {
+        FollowUp::Outcome(crate::transition::OutcomeFollowUp::Staged(confined)) => confined.candidate.clone(),
+        other => panic!("a residual-bearing derivation stages, got {other:?}"),
+    };
+    assert_eq!(candidate.body, derived);
+    let abandoned = Fact::DispatchClosed {
+        trajectory: traj(),
+        dispatch: dispatch.clone(),
+        outcome: crate::fact::CloseOutcome::SuccessAbandoned,
+    };
+    let log = [log, appended_facts(staged), vec![abandoned]].concat();
+    assert_eq!(e.validate_replay(&log), Ok(()));
+
+    let admitted = Fact::ValueAdmitted {
+        trajectory: traj(),
+        value: candidate,
+        provenance: Provenance::ToolResult { dispatch },
+    };
+    assert_eq!(
+        e.validate_replay(&[log, vec![admitted]].concat()),
+        Err(TransitionRefusal::DispatchNotOpen)
+    );
+}
+
 #[test]
 fn a_second_approval_of_one_offer_is_refused() {
     let e = engine(vec![crm_tool()]);

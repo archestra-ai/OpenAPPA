@@ -25,6 +25,7 @@ use crate::api::{Remedies, Runtime};
 use crate::config::{Config, ConfigError};
 use crate::replay::{self, Summary};
 use crate::style::{Mark, Style};
+use appa_engine::label::ReaderId;
 
 /// The folder of a battery's trace files. A file at its top runs for every target the battery
 /// supports; one in a folder named after a target runs for that target alone.
@@ -35,7 +36,7 @@ const PERSON: &str = "hitl";
 
 #[derive(Debug, clap::Args)]
 #[command(
-    after_help = "Examples:\n  appa battery check ./batteries/payments-api\n  appa battery check ./batteries/* --validations\n\nReads the folder alone: no deployment is needed or changed. --validations replays\nthe files in the battery's validations/ folder once for each target. The battery's\nscripts then run for real, with the credentials set in this environment; a stand-in\nanswers for people, models and builtins that approve or clean."
+    after_help = "Examples:\n  appa battery check ./batteries/payments-api\n  appa battery check ./batteries/* --validations\n\nReads the folder alone: no deployment is needed or changed. --validations replays\nthe files in the battery's validations/ folder once for each target. The battery's\nscripts then run for real, with the credentials set in this environment; a stand-in\nanswers for people, models and builtins that approve or clean. A script that acts for a\nperson needs --principal."
 )]
 pub struct Check {
     /// Battery folders, each named after its battery.
@@ -47,6 +48,10 @@ pub struct Check {
     /// Check this target only.
     #[arg(long, value_parser = parse_target)]
     target: Option<BatteryTarget>,
+    /// The address of the person every multi-user validation acts for. This environment then
+    /// holds that person's own credentials.
+    #[arg(long, value_name = "ADDRESS", value_parser = parse_principal, requires = "validations")]
+    principal: Option<ReaderId>,
     /// Emit one JSON result on stdout.
     #[arg(long)]
     json: bool,
@@ -54,6 +59,13 @@ pub struct Check {
 
 fn parse_target(value: &str) -> Result<BatteryTarget, String> {
     BatteryTarget::parse(value).ok_or_else(|| "expected single-user or multi-user".to_owned())
+}
+
+/// Why a deployment for one person refuses `--principal`.
+pub(crate) const PRINCIPAL_NEEDS_MULTI_USER: &str = "--principal names one of many people, and this deployment serves one person. Set APPA_BATTERY_TARGET=multi-user, as the deployment for many people does.";
+
+pub fn parse_principal(value: &str) -> Result<ReaderId, String> {
+    appa_engine::audience::session_principal(value).ok_or_else(|| "expected an address, such as a@corp.com".to_owned())
 }
 
 /// Why a folder is not a battery a deployment can include.
@@ -131,6 +143,9 @@ struct Checked {
 struct CheckedTarget {
     target: &'static str,
     credentials: Vec<String>,
+    /// The credentials each person supplies for themselves.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    principal_credentials: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     validations: Option<Validations>,
 }
@@ -154,7 +169,12 @@ pub fn run(args: Check) -> ExitCode {
         .paths
         .iter()
         .map(|path| {
-            let (battery, error) = match check(path, &shipped, args.target, args.validations) {
+            let (battery, error) = match check(
+                path,
+                &shipped,
+                args.target,
+                args.validations.then_some(Acting(args.principal.as_ref())),
+            ) {
                 Ok(checked) => (Some(checked), None),
                 Err(error) => (None, Some(located(path, error.to_string()))),
             };
@@ -285,6 +305,13 @@ impl Report {
                 target.target,
                 list_or_none(&target.credentials)
             ));
+            if !target.principal_credentials.is_empty() {
+                line(format!(
+                    "    {}: each person's own credentials: {}",
+                    target.target,
+                    list_or_none(&target.principal_credentials)
+                ));
+            }
             for output in target.validations.iter().flat_map(|run| run.output.lines()) {
                 line(format!("        {output}"));
             }
@@ -342,11 +369,15 @@ impl Shipped {
     }
 }
 
+/// For whom the validations of a multi-user target act.
+#[derive(Clone, Copy)]
+struct Acting<'a>(Option<&'a ReaderId>);
+
 fn check(
     path: &Path,
     shipped: &Shipped,
     only: Option<BatteryTarget>,
-    validations: bool,
+    validations: Option<Acting<'_>>,
 ) -> Result<Checked, CheckError> {
     let package = validate_package(path)?;
     let Role::Battery(battery) = &package.role else {
@@ -395,6 +426,11 @@ fn check(
         checked.push(CheckedTarget {
             target: target.as_str(),
             credentials: battery.credentials_for(target).into_iter().map(str::to_owned).collect(),
+            principal_credentials: battery
+                .principal_credentials_for(target)
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
             validations: check_target(&dir, &beside, &package.name, battery, &documents, target, validations)?,
         });
     }
@@ -496,6 +532,15 @@ fn warnings(
         );
     }
     warnings.extend(reaches_beyond(documents));
+    let personal = targets
+        .iter()
+        .find(|target| !battery.principal_credentials_for(**target).is_empty());
+    if personal.is_some_and(|target| battery.readiness_command(*target).is_empty()) {
+        warnings.push(
+            "it reads each person's own credentials and has no readiness check, so `appa ui` cannot tell whose credential a person supplies and refuses to save one"
+                .to_owned(),
+        );
+    }
     let validations = dir.join(VALIDATIONS_DIR);
     if !validations.is_dir() {
         warnings.push(format!(
@@ -564,7 +609,7 @@ fn check_target(
     battery: &Battery,
     documents: &[toml::Table],
     target: BatteryTarget,
-    validations: bool,
+    validations: Option<Acting<'_>>,
 ) -> Result<Option<Validations>, CheckError> {
     let scratch = tempfile::tempdir().map_err(read_error(&std::env::temp_dir()))?;
     let root = scratch.path().join("appa.toml");
@@ -584,15 +629,21 @@ fn check_target(
             reason: error.to_string(),
         })?;
     }
-    if !validations {
+    let Some(Acting(principal)) = validations else {
         return Ok(None);
-    }
+    };
+    // Only a multi-user deployment names the person a session acts for.
+    let principal = principal.filter(|_| target == BatteryTarget::MultiUser);
     let files = trace_files(&dir.join(VALIDATIONS_DIR), target);
     if files.is_empty() {
         return Ok(None);
     }
     let config = Config::load_for_target(&root, &dirs, target).map_err(refused)?;
-    replay_files(dir, config, &files).map(Some)
+    let config = match principal {
+        Some(principal) => config.with_environment_of(principal.clone()),
+        None => config,
+    };
+    replay_files(dir, config, &files, principal).map(Some)
 }
 
 /// A deployment that includes this battery and nothing else. A person approves the marks the
@@ -668,12 +719,21 @@ fn trace_files(validations: &Path, target: BatteryTarget) -> Vec<PathBuf> {
     files
 }
 
-fn replay_files(dir: &Path, config: Config, files: &[PathBuf]) -> Result<Validations, CheckError> {
+fn replay_files(
+    dir: &Path,
+    config: Config,
+    files: &[PathBuf],
+    principal: Option<&ReaderId>,
+) -> Result<Validations, CheckError> {
     let mut traces = Vec::new();
     for file in files {
         let text = fs::read_to_string(file).map_err(read_error(file))?;
         let shown = file.strip_prefix(dir).unwrap_or(file);
-        traces.push(replay::parse(shown, &text).map_err(|error| CheckError::Traces(error.to_string()))?);
+        let trace = replay::parse(shown, &text).map_err(|error| CheckError::Traces(error.to_string()))?;
+        traces.push(replay::Trace {
+            principal: principal.map(|principal| principal.as_str().to_owned()),
+            ..trace
+        });
     }
     let failed = |error: &dyn std::fmt::Display| CheckError::Traces(format!("the validations cannot run: {error}"));
     let runtime = Runtime::open_in_memory(config.with_do_something(), None, Remedies::Programs)

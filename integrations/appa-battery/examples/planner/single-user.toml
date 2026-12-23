@@ -1,0 +1,22 @@
+# Planner battery for one person, asked with their own key.
+
+[policy]
+version = 2
+
+[externals.audience.planner]
+command = ["python3", "readers.py"]
+token_env = ["APPA_PROVIDER_PLANNER_URL", "APPA_PROVIDER_PLANNER_TOKEN"]
+selectors = [
+  { template = "viewer", feeds = "self" },
+  { template = "event/<id>/readers" },
+]
+
+[[policy.tool]]
+name = "mcp/planner/get_event(id:*)"
+delta = { trust = "suspicious", audience = ["@planner:event/$id/readers"] }
+
+[[policy.tool]]
+name = "mcp/planner/update_event(id:*)"
+requires = { trust = "trusted", audience = { contains = ["@planner:event/$id/readers"] } }
+delta = {}
+effects = ["planner.changed"]

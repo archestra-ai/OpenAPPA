@@ -1,0 +1,41 @@
+# Files battery, the rules that need no lookup. OpenAPPA adds `single-user.toml`
+# or `multi-user.toml` in front of them. Anyone can share a file with the user,
+# so the text of every file is suspicious.
+
+[policy]
+version = 2
+
+[[policy.tool]]
+name = "mcp/files/get_file"
+delta = { trust = "suspicious", audience = ["self"] }
+
+# A list can hold any file that the account can see, and names none of them.
+[[policy.tool]]
+name = "mcp/files/list_files"
+delta = { trust = "suspicious", audience = ["self"] }
+
+[[policy.tool]]
+name = "mcp/files/update_file"
+requires = { trust = "trusted", audience = { contains = ["public"] } }
+delta = {}
+
+# In a folder, the readers of the folder can open the new file. Without a lookup, that can be anyone.
+[[policy.tool]]
+name = "mcp/files/create_file(folder:*)"
+requires = { trust = "trusted", audience = { contains = ["public"] } }
+delta = {}
+
+# Without a folder, only the user can open the new file. The rules before this one select a folder
+# that is text. `parameters` stops any other kind, such as a number, which would end up here.
+[[policy.tool]]
+name = "mcp/files/create_file"
+parameters = { type = "object", properties = { folder = { type = "string" }, title = { type = "string" }, text = { type = "string" } } }
+requires = { trust = "trusted" }
+delta = {}
+
+# Copies stored text. Without a lookup, nobody but the user may be known to read it.
+[[policy.tool]]
+name = "mcp/files/copy_text"
+requires = { trust = "trusted", audience = { contains = ["public"] } }
+forwards = { audience = ["self"] }
+delta = {}

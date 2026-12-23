@@ -22,7 +22,16 @@ STARTED = time.monotonic()
 
 
 class CannotAnswer(Exception):
-    """The reason goes to the operator's log: no key, name, or response body in it."""
+    """The reason goes to the operator's log: no key, name, or response body in it.
+
+    A script that labels a call can also tell the agent what to do, with `retry`. Without it,
+    the agent reads that the same call will not help until a person fixes something. "revise" to
+    change the call, and `arguments` names what is wrong in it; "later" to try the same call
+    again; "after_repair" when a person must fix something first."""
+
+    def __init__(self, reason, retry=None, arguments=()):
+        super().__init__(reason)
+        self.refusal = {"retry": retry, **({"arguments": list(arguments)} if arguments else {})} if retry else None
 
 
 class NotFound(CannotAnswer):
@@ -39,7 +48,11 @@ def serve(kind, names, answer):
             raise CannotAnswer(f"the request is not a {kind} request for {' or '.join(names)}")
         result = answer(request)
     except CannotAnswer as error:
-        sys.exit(f"{names[0]}: {error}")
+        if kind != "annotation" or not error.refusal:
+            sys.exit(f"{names[0]}: {error}")
+        print(f"{names[0]}: {error}", file=sys.stderr)
+        json.dump({"version": 1, "refusal": error.refusal}, sys.stdout)
+        return
     except Exception as error:  # A bug or a response of another shape: name the kind only.
         sys.exit(f"{names[0]}: unexpected {type(error).__name__}")
     json.dump({"version": 1, "answer": result}, sys.stdout)
@@ -81,14 +94,17 @@ class Api:
         except urllib.error.HTTPError as error:
             if error.code == 404:
                 raise NotFound("the service has no such record") from None
-            raise CannotAnswer(f"the service answered HTTP {error.code}") from None
-        except (OSError, ValueError):
-            raise CannotAnswer("the service did not answer with JSON in time") from None
+            later = "later" if error.code == 429 or error.code >= 500 else None
+            raise CannotAnswer(f"the service answered HTTP {error.code}", retry=later) from None
+        except OSError:
+            raise CannotAnswer("the service did not answer in time", retry="later") from None
+        except ValueError:
+            raise CannotAnswer("the service did not answer with JSON") from None
 
 
 def remaining_seconds():
     budget = float(os.environ.get("APPA_CONSULT_TIMEOUT_MS", "5000")) / 1000
     left = budget - MARGIN_SECONDS - (time.monotonic() - STARTED)
     if left <= 0:
-        raise CannotAnswer("no time is left to ask the service")
+        raise CannotAnswer("no time is left to ask the service", retry="later")
     return left

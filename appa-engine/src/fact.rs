@@ -325,8 +325,9 @@ pub enum CloseOutcome {
         observed: RawResultDigest,
     },
     Indeterminate,
-    /// A checkpointed success the host gave up on while its bound sanitizer's derivation was
-    /// never obtained: its effects committed with the checkpoint, and nothing of it crossed.
+    /// A checkpointed success the host gave up on before a value of it crossed: its bound
+    /// sanitizer's derivation was never obtained, or waited unaccepted. Its effects committed
+    /// with the checkpoint, and nothing of it crossed.
     SuccessAbandoned,
 }
 

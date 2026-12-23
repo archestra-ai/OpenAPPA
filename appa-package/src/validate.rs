@@ -66,6 +66,8 @@ pub enum PackageError {
     PolicyField { policy: PathBuf, field: String },
     #[error("{policy} confines the results of `{tool}`, a tool it does not declare")]
     PolicyConfinesForeignTool { policy: PathBuf, tool: String },
+    #[error("`battery.credentials.{variable}` describes a variable that no binding of the battery reads")]
+    UnreadCredential { variable: String },
     #[error("{policy} declares a `policy.{kind}` without a name")]
     PolicyUnnamedDeclaration { policy: PathBuf, kind: &'static str },
     #[error(
@@ -87,6 +89,18 @@ pub enum PackageError {
         variable: String,
         prefix: CredentialPrefix,
     },
+    #[error(
+        "{policy}: `{external}` acts for the session principal, and a single-user deployment has none; bind it in the policy of the multi-user target"
+    )]
+    PolicyPrincipal { policy: PathBuf, external: String },
+    #[error(
+        "{policy}: `{external}.principal_token_fallback` is not a variable of its `token_env` that stands in for its one `principal_token_env` variable, the same in every binding"
+    )]
+    PolicyPrincipalFallback { policy: PathBuf, external: String },
+    #[error(
+        "{policy}: `optional_credentials` lists `{variable}`, which no binding of this policy names in `token_env`"
+    )]
+    UnreadOptionalCredential { policy: PathBuf, variable: String },
     #[error("{policy} uses policy version {found}, but the battery's base uses {base}")]
     TargetPolicyVersion { policy: PathBuf, base: i64, found: i64 },
     #[error("{policy} declares `{external}`, which the battery's base already declares")]
@@ -229,6 +243,9 @@ pub fn validate_package(dir: &Path) -> Result<Package, PackageError> {
                         &battery.helpers,
                         &document,
                     )?;
+                    if target == BatteryTarget::SingleUser {
+                        check_no_principal(&policy_path, &bindings.credentials)?;
+                    }
                     check_composes(&policy_path, &base, &bindings)?;
                     check_builtin_bindings(&policy_path, &[&base_document, &document])?;
                     // Variants shadow each other as composed: target before base, canonical
@@ -244,12 +261,39 @@ pub fn validate_package(dir: &Path) -> Result<Package, PackageError> {
                     check_variants(&policy, &base_variants, &[])?;
                     check_variants(&policy_path, &lowered_variants(&bindings.tools, &map), &base_variants)?;
                     check_lookup_routes(&policy_path, &bindings)?;
+                    if let Some(variable) = target_policy
+                        .optional_credentials
+                        .iter()
+                        .find(|variable| !bindings.credentials.shared.contains(variable))
+                    {
+                        return Err(PackageError::UnreadOptionalCredential {
+                            policy: policy_path,
+                            variable: variable.clone(),
+                        });
+                    }
                     target_policy.audiences = bindings.audiences;
-                    target_policy.credentials = bindings.credentials;
+                    target_policy.credentials = bindings.credentials.shared;
+                    target_policy.principal_credentials = bindings.credentials.principal;
+                    target_policy.principal_fallbacks = bindings.credentials.fallbacks;
                 }
             }
             battery.audiences = base.audiences;
-            battery.credentials = base.credentials;
+            if battery.targets.supports(BatteryTarget::SingleUser) {
+                check_no_principal(&policy, &base.credentials)?;
+            }
+            battery.credentials = base.credentials.shared;
+            battery.principal_credentials = base.credentials.principal;
+            battery.principal_fallbacks = base.credentials.fallbacks;
+            if let Some(variable) = battery.credential_notes.keys().find(|variable| {
+                !BatteryTarget::ALL.into_iter().any(|target| {
+                    battery.credentials_for(target).contains(&variable.as_str())
+                        || battery.principal_credentials_for(target).contains(&variable.as_str())
+                })
+            }) {
+                return Err(PackageError::UnreadCredential {
+                    variable: variable.clone(),
+                });
+            }
             let runs_a_helper = |command: &[String]| {
                 runs_a_declared_helper(
                     &command.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -455,7 +499,7 @@ fn check_policy(
 
     let credentials = match document.get("externals") {
         Some(externals) => check_externals(policy, externals, name, helpers)?,
-        None => Vec::new(),
+        None => PolicyCredentials::default(),
     };
     let audiences: Vec<String> = document
         .get("externals")
@@ -705,6 +749,30 @@ fn check_variants(policy: &Path, tools: &[String], base: &[String]) -> Result<()
     }
 }
 
+/// What a policy's bindings read of the deployment and of the person a session acts for.
+#[derive(Default)]
+struct PolicyCredentials {
+    /// Each `token_env` variable once, in name order.
+    shared: Vec<String>,
+    /// Each `principal_token_env` variable once, in name order.
+    principal: Vec<String>,
+    /// The shared variable that stands in for a principal's own, by the principal's variable.
+    fallbacks: BTreeMap<String, String>,
+    /// The first binding that acts for the session principal.
+    acts_for_principal: Option<String>,
+}
+
+/// Only a multi-user deployment names the person each session acts for.
+fn check_no_principal(policy: &Path, credentials: &PolicyCredentials) -> Result<(), PackageError> {
+    match &credentials.acts_for_principal {
+        None => Ok(()),
+        Some(external) => Err(PackageError::PolicyPrincipal {
+            policy: policy.to_path_buf(),
+            external: external.clone(),
+        }),
+    }
+}
+
 /// What `check_policy` reads out of a battery policy for its manifest, and what
 /// a target policy must not repeat of its base.
 struct PolicyBindings {
@@ -712,7 +780,7 @@ struct PolicyBindings {
     audiences: Vec<String>,
     /// Each audience binding that routes its member lookups, to the entry it names.
     lookups: BTreeMap<String, String>,
-    credentials: Vec<String>,
+    credentials: PolicyCredentials,
     externals: BTreeSet<NamedExternal>,
     /// The declared tool contracts, canonical and in declaration order.
     tools: Vec<String>,
@@ -867,13 +935,13 @@ fn check_lookup_routes(policy: &Path, bindings: &PolicyBindings) -> Result<(), P
     Ok(())
 }
 
-/// Returns the credential variables the bindings name, each once, in name order.
+/// Returns what the bindings read of the deployment and of the session principal.
 fn check_externals(
     policy: &Path,
     externals: &Value,
     name: &PackageName,
     helpers: &[RelativePath],
-) -> Result<Vec<String>, PackageError> {
+) -> Result<PolicyCredentials, PackageError> {
     let root_setting = |key: &str| PackageError::PolicyRootSetting {
         policy: policy.to_path_buf(),
         key: key.to_owned(),
@@ -881,10 +949,13 @@ fn check_externals(
     let Some(table) = externals.as_table() else {
         return Err(root_setting(""));
     };
-    let mut credentials = std::collections::BTreeSet::new();
+    let mut shared = std::collections::BTreeSet::new();
+    let mut principal = std::collections::BTreeSet::new();
+    let mut fallbacks: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut acts_for_principal = None;
     for (kind, value) in table {
         if kind == JEV_PROFILE {
-            credentials.insert(check_jev_profile(policy, value, name)?);
+            shared.insert(check_jev_profile(policy, value, name)?);
             continue;
         }
         // A deployment's own settings (`timeout_ms`, `max_body_bytes`, …) sit
@@ -898,10 +969,35 @@ fn check_externals(
             return Err(root_setting(kind));
         };
         for (id, binding) in bindings {
-            credentials.extend(check_binding(policy, binding, &format!("{kind}.{id}"), name, helpers)?);
+            let external = format!("{kind}.{id}");
+            let credentials = check_binding(policy, binding, &external, name, helpers)?;
+            shared.extend(credentials.shared);
+            if let Some(variables) = credentials.principal {
+                for variable in &variables {
+                    let agreed = fallbacks
+                        .entry(variable.clone())
+                        .or_insert_with(|| credentials.fallback.clone());
+                    if *agreed != credentials.fallback {
+                        return Err(PackageError::PolicyPrincipalFallback {
+                            policy: policy.to_path_buf(),
+                            external,
+                        });
+                    }
+                }
+                principal.extend(variables);
+                acts_for_principal.get_or_insert(external);
+            }
         }
     }
-    Ok(credentials.into_iter().collect())
+    Ok(PolicyCredentials {
+        shared: shared.into_iter().collect(),
+        principal: principal.into_iter().collect(),
+        fallbacks: fallbacks
+            .into_iter()
+            .filter_map(|(own, shared)| Some((own, shared?)))
+            .collect(),
+        acts_for_principal,
+    })
 }
 
 /// The one profile an included file may carry. The runtime sends its key only to
@@ -943,20 +1039,29 @@ pub const BINDABLE_KINDS: [&str; 5] = ["authorities", "sanitizers", "annotators"
 /// names for its sanitizer section (`builtins::Stock::for_section`).
 pub const BINDABLE_STOCK_SANITIZERS: [&str; 2] = ["redact-email", "redact-secrets"];
 
+/// The credential variables one binding names.
+struct BindingCredentials {
+    shared: Vec<String>,
+    /// `None` for a binding that does not act for the session principal. One that reads only
+    /// the principal's address names no variable.
+    principal: Option<Vec<String>>,
+    /// The `shared` variable that stands in for the principal's one variable.
+    fallback: Option<String>,
+}
+
 /// One binding of one external. A battery runs the programs it ships and
 /// nothing else: the `command` shape naming a declared helper is the one
 /// program it may bind. The `url` shape would reach the network from inside a
 /// fragment the deployment merely included, and a `builtin` other than a stock
 /// sanitizer would name a runtime module, or a model, the deployment did not
 /// choose — those are the root's to bind.
-/// Returns the credential variables the binding names: one, a list, or none.
 fn check_binding(
     policy: &Path,
     binding: &Value,
     external: &str,
     name: &PackageName,
     helpers: &[RelativePath],
-) -> Result<Vec<String>, PackageError> {
+) -> Result<BindingCredentials, PackageError> {
     let prefix = name.credential_prefix();
     let refuse = || PackageError::PolicyExternalCommand {
         policy: policy.to_path_buf(),
@@ -969,7 +1074,9 @@ fn check_binding(
     // only beside a program that could receive it.
     let mut transports = 0;
     let mut stock = false;
-    let mut credentials = Vec::new();
+    let mut shared = Vec::new();
+    let mut principal: Option<Vec<String>> = None;
+    let mut fallback = None;
     for (key, value) in table {
         match key.as_str() {
             "command" if string_argv(value).is_some_and(|argv| runs_a_declared_helper(&argv, helpers)) => {
@@ -984,14 +1091,18 @@ fn check_binding(
             // the credentials it owns: outside its own prefix it would read
             // another package's, and outside the provider namespace entirely it
             // would read the deployment's own environment and fail to load.
-            "token_env" => {
+            "token_env" | "principal_token_env" => {
                 let named = value.as_array().map_or(std::slice::from_ref(value), Vec::as_slice);
                 match named
                     .iter()
                     .find(|variable| !variable.as_str().is_some_and(|v| prefix.owns(v)))
                 {
                     None if !named.is_empty() => {
-                        credentials = named.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+                        let variables = named.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+                        match key.as_str() {
+                            "token_env" => shared = variables,
+                            _ => principal = Some(variables),
+                        }
                     }
                     foreign => {
                         return Err(PackageError::PolicyForeignCredential {
@@ -1003,6 +1114,8 @@ fn check_binding(
                     }
                 }
             }
+            "principal_token_fallback" if value.is_str() => fallback = value.as_str().map(str::to_owned),
+            "principal" if value.as_bool() == Some(true) => principal = Some(principal.unwrap_or_default()),
             // An audience source declares the selector templates it serves
             // beside its binding; the loader parses the templates themselves.
             "selectors" if external.starts_with("audience.") && declares_selectors(value) => {}
@@ -1016,8 +1129,22 @@ fn check_binding(
             _ => return Err(refuse()),
         }
     }
-    match (transports, stock && !credentials.is_empty()) {
-        (1, false) => Ok(credentials),
+    let reads_nothing = shared.is_empty() && principal.is_none();
+    let twice = principal.iter().flatten().any(|variable| shared.contains(variable));
+    if let Some(variable) = &fallback
+        && (!shared.contains(variable) || principal.as_ref().is_none_or(|own| own.len() != 1))
+    {
+        return Err(PackageError::PolicyPrincipalFallback {
+            policy: policy.to_path_buf(),
+            external: external.to_owned(),
+        });
+    }
+    match transports {
+        1 if (!stock || reads_nothing) && !twice => Ok(BindingCredentials {
+            shared,
+            principal,
+            fallback,
+        }),
         _ => Err(refuse()),
     }
 }
@@ -1476,6 +1603,138 @@ mod tests {
         // The providers the policy binds are read from it, for the marketplace's ownership check.
         assert_eq!(package.battery().unwrap().audiences, vec!["github"]);
         assert!(package.battery().unwrap().credentials.is_empty());
+    }
+
+    #[test]
+    fn a_credential_note_describes_a_variable_the_battery_reads() {
+        let policy = format!(
+            "{BATTERY_POLICY}\n[externals.annotators.readers]\ncommand = [\"python3\", \"audience-source.py\"]\ntoken_env = \"APPA_PROVIDER_GITHUB_TOKEN\"\n"
+        );
+        for (variable, known) in [
+            ("APPA_PROVIDER_GITHUB_TOKEN", true),
+            ("APPA_PROVIDER_GITHUB_TOKNE", false),
+        ] {
+            let directory = battery(&policy);
+            let note = format!("\n[battery.credentials.{variable}]\nlabel = \"GitHub token\"\n");
+            fs::write(
+                directory.path().join("appa-package.toml"),
+                format!("{BATTERY_MANIFEST}{note}"),
+            )
+            .unwrap();
+            let checked = validate_package(directory.path());
+            assert_eq!(checked.is_ok(), known, "{checked:?}");
+            assert!(known || matches!(checked, Err(PackageError::UnreadCredential { .. })));
+        }
+    }
+
+    /// Only the multi-user policy may act for a person, and its credentials are reported apart
+    /// from the shared ones.
+    #[test]
+    fn only_a_multi_user_policy_acts_for_the_session_principal() {
+        const OWN: &str = "principal_token_env = \"APPA_PROVIDER_GITHUB_PERSON\"\n";
+        const SHARED: &str = "token_env = \"APPA_PROVIDER_GITHUB_ORG_TOKEN\"\n";
+        let binding = |fields: &str| {
+            format!("[externals.annotators.readers]\ncommand = [\"python3\", \"audience-source.py\"]\n{fields}")
+        };
+        let targeted = |single: &str, multi: &str| {
+            let directory = battery("[policy]\nversion = 2\n");
+            fs::write(
+                directory.path().join("appa-package.toml"),
+                format!("{BATTERY_MANIFEST}{BOTH_TARGETS}"),
+            )
+            .unwrap();
+            for (file, fields) in [("single-user.toml", single), ("multi-user.toml", multi)] {
+                let policy = format!("[policy]\nversion = 2\n\n{}", binding(fields));
+                fs::write(directory.path().join(file), policy).unwrap();
+            }
+            directory
+        };
+
+        let package = validate_package(targeted(SHARED, &format!("{SHARED}{OWN}")).path()).unwrap();
+        let validated = package.battery().unwrap();
+        assert_eq!(
+            validated.credentials_for(BatteryTarget::MultiUser),
+            vec!["APPA_PROVIDER_GITHUB_ORG_TOKEN"]
+        );
+        assert_eq!(
+            validated.principal_credentials_for(BatteryTarget::MultiUser),
+            vec!["APPA_PROVIDER_GITHUB_PERSON"]
+        );
+        assert!(
+            validated
+                .principal_credentials_for(BatteryTarget::SingleUser)
+                .is_empty()
+        );
+
+        for fields in [OWN, "principal = true\n"] {
+            // One policy for both targets serves a single user too.
+            let both = battery(&format!("{BATTERY_POLICY}\n{}", binding(fields)));
+            for directory in [targeted(fields, ""), both] {
+                assert!(
+                    matches!(
+                        validate_package(directory.path()),
+                        Err(PackageError::PolicyPrincipal { external, .. }) if external == "annotators.readers"
+                    ),
+                    "{fields}"
+                );
+            }
+        }
+
+        // A shared credential may stand in for the person's one variable.
+        const EITHER: &str = "principal_token_fallback = \"APPA_PROVIDER_GITHUB_ORG_TOKEN\"\n";
+        let package = validate_package(targeted(SHARED, &format!("{SHARED}{OWN}{EITHER}")).path()).unwrap();
+        assert_eq!(
+            package
+                .battery()
+                .unwrap()
+                .principal_fallback_for(BatteryTarget::MultiUser, "APPA_PROVIDER_GITHUB_PERSON"),
+            Some("APPA_PROVIDER_GITHUB_ORG_TOKEN")
+        );
+        let apart = format!(
+            "{SHARED}{OWN}{EITHER}[externals.annotators.others]\ncommand = [\"python3\", \"audience-source.py\"]\n{SHARED}{OWN}"
+        );
+        for fields in [
+            format!("{OWN}{EITHER}"),
+            format!("{SHARED}{EITHER}"),
+            format!("{SHARED}principal = true\n{EITHER}"),
+            apart,
+        ] {
+            assert!(
+                matches!(
+                    validate_package(targeted(SHARED, &fields).path()),
+                    Err(PackageError::PolicyPrincipalFallback { .. })
+                ),
+                "{fields}"
+            );
+        }
+
+        // Only a shared credential can be listed as optional: a person's own has a fallback.
+        let optional = |variable: &str| {
+            let directory = targeted(SHARED, &format!("{SHARED}{OWN}"));
+            let manifest = directory.path().join("appa-package.toml");
+            let text = fs::read_to_string(&manifest).unwrap();
+            let own_file = "policy = \"multi-user.toml\"\n";
+            assert!(text.contains(own_file));
+            let listed = format!("{own_file}optional_credentials = [\"{variable}\"]\n");
+            fs::write(&manifest, text.replace(own_file, &listed)).unwrap();
+            validate_package(directory.path())
+        };
+        let package = optional("APPA_PROVIDER_GITHUB_ORG_TOKEN").unwrap();
+        let validated = package.battery().unwrap();
+        assert_eq!(
+            validated.optional_credentials_for(BatteryTarget::MultiUser),
+            ["APPA_PROVIDER_GITHUB_ORG_TOKEN"]
+        );
+        assert!(validated.optional_credentials_for(BatteryTarget::SingleUser).is_empty());
+        assert!(matches!(
+            optional("APPA_PROVIDER_GITHUB_PERSON"),
+            Err(PackageError::UnreadOptionalCredential { variable, .. }) if variable == "APPA_PROVIDER_GITHUB_PERSON"
+        ));
+
+        assert!(matches!(
+            validate_package(targeted("", "principal_token_env = \"APPA_PROVIDER_SLACK_TOKEN\"\n").path()),
+            Err(PackageError::PolicyForeignCredential { .. })
+        ));
     }
 
     /// A battery ships the `jev` profile with a credential of its own and nothing else.

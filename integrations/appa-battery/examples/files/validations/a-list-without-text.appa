@@ -1,0 +1,3 @@
+# Without names, a list holds nothing that could instruct the agent. It still stays with the person.
+mcp/files/list_files {}
+expect sanitizer files.list-no-text

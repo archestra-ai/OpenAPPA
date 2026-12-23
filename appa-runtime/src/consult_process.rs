@@ -433,6 +433,7 @@ mod tests {
             argv: vec!["/nonexistent/appa-test-missing-resolver".to_string()],
             cwd: std::env::temp_dir(),
             token_env: vec![],
+            principal: None,
         }
     }
 

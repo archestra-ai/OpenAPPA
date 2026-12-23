@@ -150,6 +150,7 @@ pub struct PendingReview {
     pub hint: Option<String>,
     pub scope: Vec<appa_runtime_api::ReviewScopeItem>,
     pub text: String,
+    pub arguments: serde_json::Value,
 }
 
 /// Why `appa runtime sanitize` cannot build a sanitizer consult for one value.
@@ -2671,6 +2672,7 @@ impl RuntimeEngine {
                     hint: declaration.hint.clone(),
                     scope: crate::elicit::review_scope(&artifact),
                     text: crate::elicit::review_text(requirement.authority.as_str(), &declaration, &artifact),
+                    arguments: artifact.arguments,
                 })
             })
             .collect()
@@ -2834,8 +2836,14 @@ impl RuntimeEngine {
                 sanitizer,
                 source,
                 body,
-                tool,
-            } => match self.sanitizer_derived(evidence, &sanitizer, source, body, SanitizerSubject::Output { tool })? {
+                call,
+            } => match self.sanitizer_derived(
+                evidence,
+                &sanitizer,
+                source,
+                body,
+                SanitizerSubject::result_of(call.as_ref()),
+            )? {
                 Ok(derived) => OfferOutcome::Derived(Evidence::Sanitizer {
                     sanitizer,
                     source,
@@ -3481,12 +3489,16 @@ impl RuntimeEngine {
         staged: &[(EngineOfferId, appa_engine::plan::ExecutableRemedyPlan)],
         presentation: &EmbeddedPresentationOptions,
     ) -> Presentation {
-        let offers: Vec<OfferId> = staged.iter().map(|(offer, _)| offer_id(offer)).collect();
+        let registry = self.engine.registry();
+        let offers: Vec<(OfferId, String)> = staged
+            .iter()
+            .map(|(offer, plan)| (offer_id(offer), stage_choice(plan, registry)))
+            .collect();
         let feedback = stage_feedback(
             headline,
             residual,
             &offers,
-            self.engine.registry().trust_chain(),
+            registry.trust_chain(),
             self.naming,
             presentation,
         );
@@ -3500,7 +3512,7 @@ impl RuntimeEngine {
             ),
             offers: offers
                 .into_iter()
-                .map(|offer| OfferedRemedy {
+                .map(|(offer, _)| OfferedRemedy {
                     id: offer.0,
                     returns: None,
                     input_sanitizer: None,
@@ -3972,6 +3984,7 @@ impl RuntimeEngine {
                     ValueBody::new(value),
                     SanitizerSubject::Output {
                         tool: tool.map(ToolName::new),
+                        arguments: None,
                     },
                 )
                 .expect("a freshly constructed ValueBody is inline"),
@@ -4139,22 +4152,28 @@ impl RuntimeEngine {
         let registered = registry
             .sanitizer(sanitizer)
             .expect("plans reference only registered sanitizers");
-        let (on, tool, parameters) = match subject {
+        let (on, tool, arguments, parameters) = match subject {
             SanitizerSubject::Input { call } => {
                 let declaration = registry
                     .declaration(call)
                     .expect("a resolved call names its registered declaration");
                 let parameters =
                     serde_json::to_value(declaration.parameters()).expect("a compiled parameter schema serializes");
-                (SanitizerPoint::ToolInput, Some(call.tool().clone()), Some(parameters))
+                (
+                    SanitizerPoint::ToolInput,
+                    Some(call.tool().clone()),
+                    None,
+                    Some(parameters),
+                )
             }
-            SanitizerSubject::Output { tool } => (SanitizerPoint::ToolOutput, tool, None),
+            SanitizerSubject::Output { tool, arguments } => (SanitizerPoint::ToolOutput, tool, arguments, None),
         };
         let body = self.body_text(&body)?.to_string();
         Ok((
             SanitizerDeclaration::of(registered, on, registry.trust_chain(), parameters),
             SanitizerArtifact {
                 tool: tool.map(|tool| tool.as_str().to_string()),
+                arguments,
                 body,
             },
         ))
@@ -4199,11 +4218,9 @@ impl RuntimeEngine {
                 source,
                 body,
             } => {
-                let tool = dispatch.and_then(|dispatch| {
-                    view.views(trajectory)
-                        .and_then(|views| views.dispatch_tool(dispatch).cloned())
-                });
-                let subject = SanitizerSubject::Output { tool };
+                let views = view.views(trajectory);
+                let call = dispatch.and_then(|dispatch| views.as_ref()?.dispatch_call(dispatch));
+                let subject = SanitizerSubject::result_of(call);
                 if let SanitizerAnswer::NoAnswer(class) = sanitizer_derivation(evidence, sanitizer.as_str(), &source) {
                     return Ok(withheld
                         .present(sanitizer_unobtained(sanitizer.as_str(), class, &subject))
@@ -4808,9 +4825,28 @@ impl ValueKind {
 /// What a call denied on a fact not obtained reads: which source failed, how, and the next
 /// step. Without them a model retries what only a repair fixes, or gives up on what a retry
 /// would fix. An audience source's class and hint follow which members its lookups met,
-/// directory data the model has not seen, so its text depends on its name alone.
+/// directory data the model has not seen, so its text depends on its name alone. Two classes
+/// are exceptions, since no member that a lookup met decides them: the session names no
+/// person, or that person has not supplied a credential, which only they can repair.
 pub(crate) fn unchecked_call(fact: &Unobtained, arguments: &[String]) -> String {
     let source = match fact {
+        Unobtained::Annotator {
+            name,
+            class: crate::events::NoAnswerClass::PrincipalCredentialMissing,
+        } => return unsupplied_credential(&format!("annotator {name}")),
+        Unobtained::AudienceSource {
+            name,
+            class: crate::events::NoAnswerClass::PrincipalCredentialMissing,
+        } => return unsupplied_credential(&format!("audience source {name}")),
+        Unobtained::Sanitizer {
+            name,
+            class: Some(crate::events::NoAnswerClass::PrincipalCredentialMissing),
+        } => return unsupplied_credential(&format!("sanitizer {name}")),
+        // It follows from the session alone, so it tells nothing about a lookup's members.
+        Unobtained::AudienceSource {
+            name,
+            class: crate::events::NoAnswerClass::NoPrincipal,
+        } => format!("audience source {name} acts for a person, and this session names none"),
         Unobtained::Annotator { name, class } => format!("annotator {name} gave no answer ({class})"),
         Unobtained::AudienceSource { name, .. } => {
             return format!(
@@ -4837,6 +4873,14 @@ pub(crate) fn unchecked_call(fact: &Unobtained, arguments: &[String]) -> String 
         }
     };
     format!("[appa] this call was not checked: {source}. {next}")
+}
+
+fn unsupplied_credential(external: &str) -> String {
+    format!(
+        "[appa] this call was not checked: {external} asks with the credential of the person this session acts for, \
+         and this person has not supplied one. Tell them to connect their own account for it. Making the call again \
+         will not help until they do."
+    )
 }
 
 /// What a fact not obtained withheld or left standing. The model reads one text per kind:
@@ -5115,11 +5159,15 @@ fn offer_id(offer: &EngineOfferId) -> OfferId {
 fn offer_standing_of(consult: OfferConsult) -> crate::api::OfferStanding {
     use crate::api::{OfferKind, OfferStanding};
     OfferStanding::Live(match consult {
-        // Only a call can be proposed again; a stale result, return, or approval has nothing
-        // left for a re-proposal to revive.
+        // Only a call that has not run can be proposed again as it was. A stale result's call
+        // ran, so its answer leaves running it again to the agent; a stale return or approval has
+        // nothing left for a re-proposal to revive.
         OfferConsult::Stale {
             subject: appa_engine::basis::SubjectKey::Call { .. },
         } => return OfferStanding::Stale,
+        OfferConsult::Stale {
+            subject: appa_engine::basis::SubjectKey::ConfinedResult(_),
+        } => return OfferStanding::StaleResult,
         OfferConsult::Stale { .. } | OfferConsult::Replay(_) => return OfferStanding::Ended,
         OfferConsult::Accept { sanitizer: None } => OfferKind::Accept,
         OfferConsult::Withhold => OfferKind::Withhold,
@@ -5285,8 +5333,23 @@ fn sanitizer_evidence(evidence: &[ExternalEvidence]) -> Vec<Evidence> {
 /// What a sanitizer consult judges: the arguments of the call about to run, or a value on
 /// its way in — a tool's result naming its producer, a child's return naming none.
 enum SanitizerSubject<'a> {
-    Input { call: &'a ResolvedCall },
-    Output { tool: Option<ToolName> },
+    Input {
+        call: &'a ResolvedCall,
+    },
+    Output {
+        tool: Option<ToolName>,
+        arguments: Option<serde_json::Value>,
+    },
+}
+
+impl SanitizerSubject<'_> {
+    /// The result of `call`, or a child's return where there is none.
+    fn result_of(call: Option<&ResolvedCall>) -> Self {
+        SanitizerSubject::Output {
+            tool: call.map(|call| call.tool().clone()),
+            arguments: call.map(|call| call.arguments().clone()),
+        }
+    }
 }
 
 fn sanitizer_derivation(evidence: &[ExternalEvidence], name: &str, source: &RawResultDigest) -> SanitizerAnswer {
@@ -5356,15 +5419,28 @@ fn control_spelling(naming: ToolNaming, presentation: &EmbeddedPresentationOptio
     }
 }
 
+/// What one offer on a staged value does, for a model that has to choose between them.
+fn stage_choice(plan: &ExecutableRemedyPlan, registry: &Registry) -> String {
+    let Some(sanitizer) = plan.hop() else {
+        return "Accept the change for the rest of this session.".to_string();
+    };
+    let mut choice = format!("Use sanitizer {}'s result.", terminal_safe(sanitizer.as_str()));
+    if let Some(hint) = sanitizer_hint(registry, sanitizer) {
+        choice.push_str(" The sanitizer is instructed: ");
+        choice.push_str(&hint);
+    }
+    choice
+}
+
 /// The feedback on a staged tool result or child return. Its offers follow the line
 /// `To accept this change and receive the output:`, one `  - <control>(offer_id: "<id>")`
 /// line each. That call line is part of the contract on [`remedy_lines`], and here the text
 /// is the only carrier: `HookDecision::ReplaceOutput` and `HookDecision::Block` name no
-/// offers as data.
+/// offers as data. Where the model has a choice, a further line says what each offer does.
 fn stage_feedback(
     headline: &str,
     residual: &appa_engine::check::Narrowing,
-    offers: &[OfferId],
+    offers: &[(OfferId, String)],
     chain: &TrustChain,
     naming: ToolNaming,
     presentation: &EmbeddedPresentationOptions,
@@ -5379,8 +5455,11 @@ fn stage_feedback(
         let control = control_spelling(naming, presentation);
         lines.push(String::new());
         lines.push("To accept this change and receive the output:".to_string());
-        for offer in offers {
+        for (offer, choice) in offers {
             lines.push(format!("  - {control}(offer_id: \"{}\")", terminal_safe(&offer.0)));
+            if offers.len() > 1 {
+                lines.push(format!("    {choice}"));
+            }
         }
     }
     lines.join("\n")
@@ -6225,9 +6304,73 @@ const DENIED_BY_A_PERSON: &str = "[appa] A person denied this call. The denial i
      authority is asked and the call does not run. Tell the user that it was denied.";
 
 /// The body of a block no action of the agent's can lift.
-pub(crate) const NO_REMEDY_FEEDBACK: &str = "Policy does not allow this call in this session, and there is no way to unblock \
-     it here. Do not retry it or try to work around it. Tell the user this action was blocked by policy, and continue \
-     with any permitted work.";
+fn no_remedy_feedback(reasons: &[String]) -> String {
+    let refusal = "Policy does not allow this call in this session, and there is no way to unblock it here.";
+    if reasons.is_empty() {
+        return format!(
+            "{refusal} Do not retry it or try to work around it. Tell the user this action was blocked by policy, and \
+             continue with any permitted work."
+        );
+    }
+    format!(
+        "{refusal}\n\nReason: {}\n\nDo not retry it or try to work around it. Tell the user this action was blocked by \
+         policy, give them this reason, and continue with any permitted work.",
+        reasons.join(" ")
+    )
+}
+
+/// Why nothing lifts a block, for the user the agent reports to. An agent that can act on none
+/// of the terms [`cause_reasons`] uses reads them as a malfunction. Each sentence is fixed: it
+/// names no reader, group, mark or effect, because the model must not learn those from a block.
+/// Of several gaps only one needs to be without a remedy, so a sentence rules out an approval or
+/// an earlier action only where that is known.
+fn plain_reasons(planned: &PlannedBlock, registry: &Registry) -> Vec<String> {
+    use appa_engine::check::Gap;
+    if planned.raw.is_hard() {
+        return vec!["A policy rule forbids this action or its target.".to_string()];
+    }
+    let unanswerable = !planned.unanswerable.is_empty();
+    let mut reasons = Vec::new();
+    if unanswerable {
+        reasons.push("The policy cannot check who may see the data, because a list of members is not set up.");
+    }
+    for gap in &planned.raw.requirement_gaps {
+        reasons.push(match gap {
+            // Without the members, nobody knows whether the readers may see it.
+            Gap::Includes { .. } if unanswerable => continue,
+            Gap::Includes { .. } => "This action could show data from this session to people who may not see it.",
+            Gap::TrustFloor { .. } => "This session has read content that is not trusted enough for this action.",
+            Gap::Attention(mark) if is_attended(mark, registry) => {
+                "This action needs an approval that it does not have."
+            }
+            Gap::Attention(_) => "This action needs an approval that nobody can give here.",
+            Gap::Prior(_) if planned.raw.requirement_gaps.len() > 1 => "Another action must come first.",
+            Gap::Prior(_) => "Another action must come first, and no available tool can do it.",
+            Gap::NoPrior(_) => "An earlier action in this session rules this one out.",
+        });
+    }
+    let below_floor = matches!(
+        planned.fork_advice,
+        Some(ForkAdvice::Narrowing {
+            standing: FloorStanding::Below { .. },
+            ..
+        })
+    );
+    if below_floor || (reasons.is_empty() && planned.raw.narrowing.is_some()) {
+        reasons.push("Its result would put limits on this session that this session cannot accept.");
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    reasons.retain(|reason| seen.insert(*reason));
+    reasons.into_iter().map(str::to_string).collect()
+}
+
+/// Whether some authority can give the approval that this mark asks for.
+fn is_attended(mark: &appa_engine::names::MarkName, registry: &Registry) -> bool {
+    registry
+        .authorities()
+        .iter()
+        .any(|authority| authority.mandate.attends.covers(mark))
+}
 
 struct RenderedBlock {
     text: String,
@@ -6266,10 +6409,7 @@ pub(crate) fn cause_reasons(
         )
     });
     let fresh_review_available = gaps.iter().any(|gap| match gap {
-        appa_engine::check::Gap::Attention(mark) => registry
-            .authorities()
-            .iter()
-            .any(|authority| authority.mandate.attends.covers(mark)),
+        appa_engine::check::Gap::Attention(mark) => is_attended(mark, registry),
         _ => false,
     });
     let public_expansion_reviewable = registry.authorities().iter().any(|authority| {
@@ -6406,11 +6546,11 @@ fn block_feedback(
     // Name the call the way the model spelled it, never its arguments.
     let mut lines = Vec::new();
     if no_continuation {
-        // An empty plan list proves no action of the agent's lifts the block, so it gets no reasons.
-        reasons.clear();
+        // An empty plan list proves no action of the agent's lifts the block.
+        reasons = plain_reasons(planned, registry);
         lines.push(format!("[appa] Blocked: {} cannot run.", terminal_safe(target)));
         lines.push(String::new());
-        lines.push(NO_REMEDY_FEEDBACK.to_string());
+        lines.push(no_remedy_feedback(&reasons));
     } else {
         lines.push(format!("[appa] Blocked: {} cannot run yet.", terminal_safe(target)));
         lines.push(String::new());
@@ -6703,6 +6843,28 @@ mod tests {
             "[appa] this call was not checked: annotator file-tracker gave no answer (refused retry=after_repair). \
              The deployment needs fixing, and making the call again will not help until it is fixed."
         );
+
+        // An audience source's other failures read as temporary. This one is not.
+        let nobody = Unobtained::AudienceSource {
+            name: "tickets".to_string(),
+            class: NoAnswerClass::NoPrincipal,
+        };
+        assert_eq!(nobody.retry(), RetryHint::AfterRepair);
+        assert_eq!(
+            unchecked_call(&nobody, &[]),
+            "[appa] this call was not checked: audience source tickets acts for a person, and this session names none. \
+             The deployment needs fixing, and making the call again will not help until it is fixed."
+        );
+        let unsupplied = Unobtained::AudienceSource {
+            name: "tickets".to_string(),
+            class: NoAnswerClass::PrincipalCredentialMissing,
+        };
+        assert_eq!(
+            unchecked_call(&unsupplied, &[]),
+            "[appa] this call was not checked: audience source tickets asks with the credential of the person this \
+             session acts for, and this person has not supplied one. Tell them to connect their own account for it. \
+             Making the call again will not help until they do."
+        );
     }
 
     #[test]
@@ -6814,15 +6976,23 @@ mod tests {
             }),
             OfferStanding::Stale
         );
+        assert_eq!(
+            stale(SubjectKey::ConfinedResult(DispatchId::new(
+                trajectory.clone(),
+                call.digest(),
+                1
+            ))),
+            OfferStanding::StaleResult,
+            "its call has already run"
+        );
         for subject in [
-            SubjectKey::ConfinedResult(DispatchId::new(trajectory.clone(), call.digest(), 1)),
             SubjectKey::Return(ChildReturnId::new(trajectory.clone(), 1)),
             SubjectKey::Approval(EngineOfferId::from_hex(&"07".repeat(32)).expect("a 32-byte hex id parses")),
         ] {
             assert_eq!(
                 stale(subject.clone()),
                 OfferStanding::Ended,
-                "{subject:?} has already run"
+                "{subject:?} leaves nothing to propose again"
             );
         }
     }
@@ -7012,19 +7182,27 @@ mod tests {
         assert_eq!(declaration.on, SanitizerPoint::ToolInput);
         assert_eq!(artifact.tool.as_deref(), Some("fetch"));
         assert_eq!(artifact.body, "raw");
+        assert_eq!(artifact.arguments, None, "the arguments of a rewrite are its body");
         let parameters = declaration.parameters.expect("a rewrite carries the contract's schema");
         assert_eq!(parameters["required"], serde_json::json!(["url"]));
 
-        let (declaration, artifact) = request(SanitizerSubject::Output {
-            tool: Some(ToolName::new("fetch")),
-        });
+        let (declaration, artifact) = request(SanitizerSubject::result_of(Some(&call)));
         assert_eq!(declaration.on, SanitizerPoint::ToolOutput);
         assert_eq!(artifact.tool.as_deref(), Some("fetch"));
+        assert_eq!(
+            artifact.arguments,
+            Some(serde_json::json!({"url": "https://example.test"})),
+            "a result names the call it answers"
+        );
         assert_eq!(declaration.parameters, None, "a result's schema is nobody's to satisfy");
 
-        let (declaration, artifact) = request(SanitizerSubject::Output { tool: None });
+        let (declaration, artifact) = request(SanitizerSubject::result_of(None));
         assert_eq!(declaration.on, SanitizerPoint::ToolOutput);
-        assert_eq!(artifact.tool, None, "a child return originates from no tool");
+        assert_eq!(
+            (artifact.tool, artifact.arguments),
+            (None, None),
+            "a child return originates from no tool"
+        );
     }
 
     fn opened_view(engine: &RuntimeEngine, trajectory: &TrajectoryId) -> EngineView {
@@ -7693,7 +7871,7 @@ mod tests {
             super::stage_feedback(
                 "[appa] Blocked: this result cannot be delivered yet.",
                 &residual,
-                &[OfferId("offer-1".to_string())],
+                &[(OfferId("offer-1".to_string()), "Accept the change.".to_string())],
                 &TrustChain::new(Vec::new()),
                 naming,
                 &EmbeddedPresentationOptions::default(),
@@ -8131,7 +8309,10 @@ mod tests {
         let staged = super::stage_feedback(
             "[appa] Blocked: this result cannot be delivered yet.",
             &narrowing,
-            &[OfferId("0123456789abcdef".to_string())],
+            &[(
+                OfferId("0123456789abcdef".to_string()),
+                "Accept the change.".to_string(),
+            )],
             &TrustChain::new(Vec::new()),
             ToolNaming::AsAuthored,
             &EmbeddedPresentationOptions::default(),
@@ -8351,21 +8532,39 @@ mod tests {
         )
     }
 
-    /// A block nothing the agent does can lift names no reason, to the agent or a person watching.
-    #[test]
-    fn a_block_with_no_remedy_names_no_reason() {
-        let policy = appa_policy::Config::from_toml_str("version = 2").expect("the policy compiles");
+    fn block_with_no_remedy(
+        gaps: Vec<Gap>,
+        narrowing: Option<appa_engine::check::Narrowing>,
+        unanswerable: Vec<appa_engine::label::ChainAudience>,
+    ) -> super::RenderedBlock {
+        block_with_no_remedy_under(
+            "version = 2",
+            gaps,
+            narrowing,
+            unanswerable,
+            super::ForkAdvice::SameLabel,
+        )
+    }
+
+    fn block_with_no_remedy_under(
+        policy: &str,
+        gaps: Vec<Gap>,
+        narrowing: Option<appa_engine::check::Narrowing>,
+        unanswerable: Vec<appa_engine::label::ChainAudience>,
+        fork_advice: super::ForkAdvice,
+    ) -> super::RenderedBlock {
+        let policy = appa_policy::Config::from_toml_str(policy).expect("the policy compiles");
         let planned = PlannedBlock {
-            unanswerable: vec![appa_engine::label::ChainAudience::Internal],
+            unanswerable,
             raw: RawBlock {
-                requirement_gaps: vec![Gap::Attention(MarkName::new("blocked"))],
-                narrowing: None,
+                requirement_gaps: gaps,
+                narrowing,
             },
             plans: vec![],
-            fork_advice: Some(super::ForkAdvice::SameLabel),
+            fork_advice: Some(fork_advice),
             narrowing_impact: None,
         };
-        let rendered = block_feedback(
+        block_feedback(
             &planned,
             &[],
             policy.engine().registry(),
@@ -8379,19 +8578,171 @@ mod tests {
             None,
             &EmbeddedPresentationOptions::default(),
             PriorGuidance::default(),
+        )
+    }
+
+    #[test]
+    fn a_block_with_no_remedy_gives_its_reason_to_the_agent_and_a_person_watching() {
+        let rendered = block_with_no_remedy(
+            vec![Gap::Includes {
+                recipients: DeclaredAudience::Public,
+            }],
+            None,
+            vec![],
         );
         assert_eq!(
             rendered.text,
             "[appa] Blocked: deploy cannot run.\n\nPolicy does not allow this call in this session, and there is no way \
-             to unblock it here. Do not retry it or try to work around it. Tell the user this action was blocked by \
-             policy, and continue with any permitted work."
+             to unblock it here.\n\nReason: This action could show data from this session to people who may not see \
+             it.\n\nDo not retry it or try to work around it. Tell the user this action was blocked by policy, give \
+             them this reason, and continue with any permitted work."
         );
         assert_eq!(
             rendered.display,
             super::RemedyDisplay {
-                reasons: Vec::new(),
+                reasons: vec![
+                    "This action could show data from this session to people who may not see it.".to_string()
+                ],
                 plans: Vec::new()
             }
+        );
+    }
+
+    #[test]
+    fn a_block_with_no_remedy_and_no_cause_gives_no_reason() {
+        let rendered = block_with_no_remedy(vec![], None, vec![]);
+        assert!(!rendered.text.contains("Reason:"), "{}", rendered.text);
+        assert!(rendered.display.reasons.is_empty());
+    }
+
+    /// Every gap kind has its own sentence, and none carries a name the policy or an annotator gave.
+    #[test]
+    fn the_reason_of_a_block_with_no_remedy_names_nothing_from_the_policy() {
+        use appa_engine::label::{ChainAudience, Label};
+        let readers = || DeclaredAudience::restricted([ReaderId::new("alice@corp.example")]);
+        let gaps = vec![
+            Gap::Attention(MarkName::new("signoff")),
+            Gap::TrustFloor {
+                required: Trust::new(1),
+                actual: Trust::new(0),
+            },
+            Gap::Includes { recipients: readers() },
+            Gap::Prior(EffectKind::new("logged")),
+            Gap::NoPrior(EffectKind::new("sent")),
+        ];
+        let all = block_with_no_remedy(gaps.clone(), None, vec![]);
+        let distinct = all.display.reasons.iter().collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(distinct.len(), gaps.len(), "{:?}", all.display.reasons);
+        for name in ["alice", "signoff", "logged", "sent.", "trusted ->", "audience"] {
+            assert!(!all.text.contains(name), "{name}: {}", all.text);
+        }
+
+        // The same kind of gap twice is one reason.
+        let twice = block_with_no_remedy(vec![Gap::Includes { recipients: readers() }; 2], None, vec![]);
+        assert_eq!(twice.display.reasons.len(), 1);
+
+        // `blocked` alone decides: what else is missing would not change the answer.
+        let mut hard = gaps;
+        hard.push(Gap::Attention(MarkName::new("blocked")));
+        assert_eq!(
+            block_with_no_remedy(hard, None, vec![ChainAudience::Internal])
+                .display
+                .reasons,
+            ["A policy rule forbids this action or its target."]
+        );
+
+        // An audience nothing answers is not a statement about who the readers are.
+        let unknown = block_with_no_remedy(
+            vec![Gap::Includes { recipients: readers() }],
+            None,
+            vec![ChainAudience::Internal],
+        );
+        assert_eq!(unknown.display.reasons.len(), 1);
+        assert!(
+            unknown.text.contains("a list of members is not set up"),
+            "{}",
+            unknown.text
+        );
+
+        let narrowing = appa_engine::check::Narrowing {
+            from: Label::new(Trust::new(1), Audience::public()),
+            to: Label::new(Trust::new(0), restricted(&["alice@corp.example"])),
+        };
+        let limits = block_with_no_remedy(vec![], Some(narrowing), vec![]);
+        assert_eq!(limits.display.reasons.len(), 1);
+        assert!(!limits.text.contains("alice"), "{}", limits.text);
+    }
+
+    const REVIEWED: &str =
+        "version = 2\n[[authority]]\nname = \"reviewer\"\n[authority.permits]\nattention = [\"signoff\"]\n";
+
+    /// Only the parent's floor keeps this child from the call: the reviewer could approve it. A
+    /// narrowing that the session can accept is no reason, as after a person denied the call.
+    #[test]
+    fn a_result_below_the_parents_floor_is_a_reason_beside_a_missing_approval() {
+        use super::{FloorStanding, ForkAdvice};
+        use appa_engine::label::Label;
+        let approval = "This action needs an approval that it does not have.";
+        for (standing, expected) in [
+            (
+                FloorStanding::Below { redeclare: None },
+                vec![
+                    approval,
+                    "Its result would put limits on this session that this session cannot accept.",
+                ],
+            ),
+            (FloorStanding::Within, vec![approval]),
+            (FloorStanding::Unbound, vec![approval]),
+        ] {
+            let narrowing = appa_engine::check::Narrowing {
+                from: Label::new(Trust::new(1), Audience::public()),
+                to: Label::new(Trust::new(1), restricted(&["alice@corp.example"])),
+            };
+            let advice = ForkAdvice::Narrowing {
+                standing,
+                sanitized_return: false,
+                preserving_output: false,
+            };
+            let gaps = vec![Gap::Attention(MarkName::new("signoff"))];
+            let block = block_with_no_remedy_under(REVIEWED, gaps, Some(narrowing), vec![], advice);
+            assert_eq!(block.display.reasons, expected);
+        }
+    }
+
+    /// One gap without a remedy leaves the block without a plan, so the others can still have
+    /// one: no sentence says that nobody can approve, or that no tool can go first.
+    #[test]
+    fn a_reason_does_not_rule_out_what_only_another_gap_prevents() {
+        let reasons = |mark: &str, others: Vec<Gap>| {
+            let gaps = [vec![Gap::Attention(MarkName::new(mark))], others].concat();
+            block_with_no_remedy_under(REVIEWED, gaps, None, vec![], super::ForkAdvice::SameLabel)
+                .display
+                .reasons
+        };
+        let public = || Gap::Includes {
+            recipients: DeclaredAudience::Public,
+        };
+        let prior = || Gap::Prior(EffectKind::new("logged"));
+        assert_eq!(
+            reasons("signoff", vec![public(), prior()]),
+            [
+                "This action needs an approval that it does not have.",
+                "This action could show data from this session to people who may not see it.",
+                "Another action must come first.",
+            ]
+        );
+        // A person denied the call: the reviewer exists, and is not asked again.
+        assert_eq!(
+            reasons("signoff", vec![]),
+            ["This action needs an approval that it does not have."]
+        );
+        assert_eq!(
+            reasons("audit", vec![public()])[0],
+            "This action needs an approval that nobody can give here."
+        );
+        assert_eq!(
+            block_with_no_remedy(vec![prior()], None, vec![]).display.reasons,
+            ["Another action must come first, and no available tool can do it."]
         );
     }
 

@@ -1,9 +1,13 @@
-"""Directory only. In a shared deployment the host supplies the session principal."""
+"""The audience source for a host that serves many people. The host says who a session
+acts for and gives the script that person's own sign-in, or else one key for
+everyone. A sign-in saved on the host's computer is never used."""
 
 from pathlib import Path
 import runpy
-
+import sys
 
 if __name__ == "__main__":
-    source = runpy.run_path(str(Path(__file__).with_name("audience-source.py")))
-    source["serve"](["full-members", "group/<group-address>"], "APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY")
+    folder = Path(__file__).resolve().parent
+    # The scripts load their shared modules from this folder.
+    sys.path.insert(0, str(folder))
+    runpy.run_path(str(folder / "audience-source.py"))["main"](shared=True)

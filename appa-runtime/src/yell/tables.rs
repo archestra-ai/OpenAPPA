@@ -936,6 +936,8 @@ static NO_ANSWER_CLASS: Table = Table {
     name: "NoAnswerClass",
     entries: &[
         ("unregistered", Rule::Keep),
+        ("no_principal", Rule::Keep),
+        ("principal_credential_missing", Rule::Keep),
         ("unreachable", Rule::Keep),
         ("dismissed", Rule::Keep),
         ("non_success", Rule::Table(&NON_SUCCESS)),

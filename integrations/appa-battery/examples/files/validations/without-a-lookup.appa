@@ -1,0 +1,8 @@
+# A list names no file, so no lookup runs and its result stays with the user.
+mcp/files/list_files {}
+expect allow
+
+appa/do_something {
+  requires: {"audience": {"contains": ["public"]}}
+}
+expect deny

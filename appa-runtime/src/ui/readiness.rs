@@ -34,6 +34,8 @@ pub(super) enum Reason {
     CliNotAuthenticated,
     MissingExecutable,
     InvalidCredential,
+    /// The credential works, and it is not the credential of the person it was supplied for.
+    OtherAccount,
     InsufficientAccess,
     /// A multi-user deployment's token is a person's, not an app installation's.
     NotAnInstallation,
@@ -89,16 +91,38 @@ pub(super) fn executable_available(executable: &str) -> bool {
     })
 }
 
+/// The person a check asks about, and the credentials they supplied for themselves.
+pub(super) struct Person<'a> {
+    pub principal: &'a appa_engine::label::ReaderId,
+    pub credentials: &'a BTreeMap<String, String>,
+}
+
+/// What presence alone can say: a set variable is not a verified one.
+fn configured(complete: bool) -> CheckResult {
+    if complete {
+        CheckResult::new(Status::Ready, Reason::Configured)
+    } else {
+        CheckResult::new(Status::NeedsConfiguration, Reason::MissingCredential)
+    }
+}
+
 /// Ready means nothing the battery declares is missing: its executables, the values of the
 /// variables its policies bind as `token_env` for a deployment of `target`, and, when it
 /// declares a check, the check's verdict.
+///
+/// A battery that reads each person's own credentials is checked for one `person` at a time,
+/// and only its check can say whose credential it was given. Without a person only its
+/// executables and the shared credentials it needs are knowable. A battery that reads no
+/// personal credential is checked the same way whoever asks.
 pub(super) async fn check(
     dir: &Path,
     battery: &appa_package::Battery,
     target: appa_package::BatteryTarget,
     store: &CredentialStore,
+    person: Option<Person<'_>>,
 ) -> CheckResult {
     let credentials = battery.credentials_for(target);
+    let personal = battery.principal_credentials_for(target);
     let readiness = battery.readiness.as_ref();
     if readiness
         .into_iter()
@@ -107,6 +131,7 @@ pub(super) async fn check(
     {
         return CheckResult::new(Status::NeedsConfiguration, Reason::MissingExecutable);
     }
+    let person = person.filter(|_| !personal.is_empty());
     let mut environment = BTreeMap::new();
     for &variable in &credentials {
         match resolve(Some(store), variable) {
@@ -117,13 +142,34 @@ pub(super) async fn check(
             Err(_) => return CheckResult::new(Status::Unavailable, Reason::CheckFailed),
         }
     }
+    let optional = battery.optional_credentials_for(target);
+    let complete = credentials
+        .iter()
+        .all(|&variable| environment.contains_key(variable) || optional.iter().any(|name| name == variable));
+    if person.is_none() && !personal.is_empty() {
+        return configured(complete);
+    }
+    if let Some(person) = &person {
+        for &variable in &personal {
+            let Some(value) = person.credentials.get(variable) else {
+                let shared = battery.principal_fallback_for(target, variable);
+                if shared.is_some_and(|shared| environment.contains_key(shared)) {
+                    continue;
+                }
+                return CheckResult::new(Status::NeedsConfiguration, Reason::MissingCredential);
+            };
+            environment.insert(variable.to_owned(), value.into());
+        }
+        if battery.readiness_command(target).is_empty() {
+            return CheckResult::new(Status::Unavailable, Reason::MissingConfiguration);
+        }
+        environment.insert(
+            crate::config::PRINCIPAL_VARIABLE.to_owned(),
+            person.principal.as_str().into(),
+        );
+    }
     let [program, arguments @ ..] = battery.readiness_command(target) else {
-        // Without a check, only presence is knowable: a set variable is not a verified one.
-        return if environment.len() == credentials.len() {
-            CheckResult::new(Status::Ready, Reason::Configured)
-        } else {
-            CheckResult::new(Status::NeedsConfiguration, Reason::MissingCredential)
-        };
+        return configured(complete);
     };
     let mut command = tokio::process::Command::new(program);
     command

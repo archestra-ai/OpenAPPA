@@ -37,6 +37,12 @@ pub enum ManifestError {
     RepeatedDetect { path: PathBuf, name: String },
     #[error("{path}: `battery.benefit` must be one non-empty line")]
     Benefit { path: PathBuf },
+    #[error("{path}: `battery.credentials.{variable}.{field}` must be one line of text")]
+    CredentialNote {
+        path: PathBuf,
+        variable: String,
+        field: &'static str,
+    },
     #[error("{path}: `{field}` step {step} must be one non-empty line")]
     Setup {
         path: PathBuf,
@@ -90,7 +96,7 @@ pub enum ManifestError {
     )]
     PartialTargets { path: PathBuf, missing: BatteryTarget },
     #[error(
-        "{path}: `battery.targets.{target}` uses the base policy, so it uses the base's `readiness` and `setup` too; remove them from the target"
+        "{path}: `battery.targets.{target}` uses the base policy, so it cannot set `readiness`, `setup` or `optional_credentials` of its own; remove them from the target"
     )]
     BaseTargetSettings { path: PathBuf, target: BatteryTarget },
     #[error("{path} declares neither `[battery]` nor `[plugin]`")]
