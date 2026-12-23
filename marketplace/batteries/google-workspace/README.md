@@ -1,110 +1,186 @@
 # Google Workspace battery
 
-Choose `multi-user` for Google's Drive MCP server or `single-user` for the
-claude.ai Drive connector. Both targets use Directory for people and groups.
+This battery checks Google Drive files for an agent. Before each call it asks
+Google who can open the file. What the agent reads can then go only to those
+people.
 
-## Multi-user: checked Drive reads and writes
+It works with a personal Google account and with a company account, for one
+person or for a deployment that serves many people. The battery's own scripts
+ask Google. They need no other service.
 
-One installation serves a Workspace. Each member connects their own Drive
-account. The base blocks all 18 Drive MCP tools. `multi-user.toml` enables
-nine reads: file content, downloads, metadata, permissions, search, recent
-files, revisions, shared drives and shared drive metadata. Each request must
-be allowed to reach `self`. Raw results are `suspicious`, because anyone who
-can share a file can write to the member.
+| Target | Use | Whose sign-in |
+|---|---|---|
+| `single-user` | One person at their own computer | Their own |
+| `multi-user` | One deployment for many people | Each person's own |
+
+Both targets cover Google's Drive MCP server,
+`https://drivemcp.googleapis.com/mcp/v1`. `single-user` also covers the
+claude.ai Google Drive connector.
+
+## Credentials
+
+| Variable | Whose | Necessary | Use |
+|---|---|---|---|
+| `APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN` | Each person's own | Yes | Reads who can open that person's files |
+| `APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY` | The company's | No | Reads who works at the company |
+
+Without a person's sign-in, `single-user` keeps each read private and refuses
+each write. `multi-user` refuses both.
+
+Without the Directory key, the battery does not know who works at the company.
+It then counts colleagues as outsiders. A personal account has no company, so
+it does not need this key.
+
+### Your own sign-in
+
+1. In your own Google Cloud project, enable the Google Drive API and the Google
+   Docs API.
+2. Configure the consent screen. For a personal account, select *External* and
+   add yourself as a test user. For a company account, select *Internal*.
+3. Create an OAuth client of the type *Desktop app* and download its JSON.
+4. In the battery's folder, run:
+
+   ```sh
+   python3 sign_in.py client.json
+   ```
+
+5. In the browser, sign in with the account that your Drive tools use.
+
+The sign-in is read-only. `sign_in.py` keeps it in the password store of the
+system: the Keychain on macOS, the Secret Service on Linux. On another system,
+use `gcloud auth application-default login` with the `drive.readonly` scope, or
+set the variable.
+
+- Google ends the sign-in of an *External* app in *Testing* after 7 days.
+  Publish the app to prevent this.
+- For a company account, `sign_in.py client.json --company` also reads the
+  Directory. Google can require an administrator's account for this.
+- `sign_in.py --forget` removes the sign-in.
+
+### Many people
+
+Each person supplies their own sign-in, and the runtime gives it only to the
+checks of that person's sessions. The value is one of these:
+
+- An access token with the `drive.readonly` scope. A host that refreshes tokens
+  can supply this.
+- The JSON of a sign-in with a refresh token (`"type": "authorized_user"`).
+- The JSON key of a service account with domain-wide delegation. A company can
+  use one such key for all its people. The key acts as the person of the
+  session, and only for accounts of that company.
+
+A person can use a personal account whose address is not their work address.
+With the Directory key, the account must be the person's own company account.
+
+The Directory key needs `admin.directory.user.readonly` and
+`admin.directory.group.member.readonly`. Do not give it access to Drive. For a
+service account, add a `subject` to its JSON: the administrator that it acts as.
+
+Add `except_tags = ["google-workspace"]` to each Authority that can waive
+audience requirements. If your deployment gives the server another name, map it:
+
+```toml
+include = ["batteries/google-workspace/appa.toml"]
+[policy]
+version = 2
+[aliases.mcp]
+google-workspace = ["drive"]
+```
+
+## What a read returns
 
 `read_file_content` and `download_file_content` enter at the audience that can
 already open the file:
 
 | Who can already open the file | Label |
 |---|---|
-| Only the member | `self` |
+| Only the person | `self` |
 | Named people, groups or other domains | `@google-workspace:file/<file-id>` |
-| Everyone in the Workspace's own domain | `@google-workspace:full-members` |
-| Anyone with the link | `@google-workspace:file/<file-id>`: the Workspace, and those who have the link |
+| Anyone with the link | `@google-workspace:file/<file-id>` |
+| Everyone in the company's domain | `@google-workspace:full-members` |
 | Anyone, and the file can be found in search | `public` |
 
 `@google-workspace:file/<file-id>` names exactly the people who can open that
-file. A group, a domain or a link outside the Workspace counts as one reader,
-because Google does not say who is behind it.
+file. A link, and a group or a domain outside the company, count as one reader,
+because Google does not say who is behind them.
 
-A search that only looks up one file by its name returns the file's ID and
-nothing else. It enters as trusted `public` data, so the session stays as it
-was. The host decides what such a search is (see [Host setup](#host-setup)).
+Each result is `suspicious`, because anyone can share a file with the person.
 
 These results stay `self`:
 
-- The other seven reads, and every other search. A search mixes many files, and
-  metadata also holds facts about the member.
+- Searches, metadata and the other reads. They mix many files, and they hold
+  facts about the person.
 - An earlier revision, which only editors can open.
 - A shortcut, because its sharing is not that of the file it opens.
-- A file that the member can only view or comment on. Drive shows a file's
-  sharing to editors only.
+- A file that the person can only view or comment on. Google shows a file's
+  sharing only to people who can change it.
 
 People who can only view a file do not count for what they do not see:
 
 - Comments, with `includeComments`.
-- Pending suggestions in a Google Doc. `read_file_content` returns them, and
-  so does a download, except as `text/plain` (the default) or `text/html`.
-- Any content whose owner turned off download, print and copy for viewers and
-  commenters. Commenters do not count there either.
+- Suggestions in a Google Doc. The script looks for open suggestions through
+  the Docs API. If it cannot look, it assumes that there are some.
+- Content whose owner turned off download, print and copy for viewers.
 
-Such content enters at `@google-workspace:full-members` if the whole Workspace
-can still see it, and at `self` if not.
+Such content is `@google-workspace:full-members` if the whole company can see
+it, and `self` if not.
 
-A host can read a Google Doc without its suggestions, as Archestra does. The
-people who can view it then count.
+## What a write needs
 
-Four writes run after the host checks who can read their target:
-`create_file`, `copy_file`, `update_file` and `upload_file_revision`.
+The checked writes are `create_file`, `copy_file`, `update_file` and
+`upload_file_revision`.
 
 | Who can read the target | Requirement |
 |---|---|
-| Only the member, as in their My Drive root | `self` |
-| The Workspace's own domain | trusted `@google-workspace:full-members` data |
+| Only the person | `self` |
+| Everyone in the company's domain | trusted `@google-workspace:full-members` data |
 | Other people, for a change to a file that stays in its folder | trusted `@google-workspace:file/<file-id>` data |
-| Active Workspace users or groups whose members all are, for a new file, a copy or a move | trusted `@google-workspace:full-members` data |
-| Anyone else, or readers the grant may not list | trusted `public` data |
+| Only colleagues, for a new file, a copy or a move | trusted `@google-workspace:full-members` data |
+| Anyone else, or people that Google does not list | trusted `public` data |
 
-The checks name the company as `@google-workspace:full-members`, not
-`internal`. A deployment can map `internal` to other people, such as the
-members of an app. A company file is open to more people than those.
+For example, an agent reads a private plan. It can save a summary in a private
+folder. It cannot add the plan's date to a file that is shared with a partner.
+If the agent reads only the partner's file and removes its instructions, it can
+change that file.
 
-After a `self` read, the trajectory can therefore write only to a target the
-member alone reads. That target takes untrusted data, unlike in the
-single-user target: text in a file can still steer such a write, but the
-result reaches nobody else. After it reads a file shared with a partner, the
-trajectory can change that file, or one that fewer of the same people can
-open, once its instructions are removed (see
-[Remove instructions](#remove-instructions)). It cannot write where anybody
-else reads. A copy or a move also forwards the audience that can already open
-the source.
+- A target that only the person can read takes untrusted data. Text in a file
+  can steer such a write, but no other person can read the result.
+- A copy and a move also forward the audience of the source file.
+- The trust check does not cover the text that a copy or a move carries. The
+  session does not see that text. A session that reads the copy gets it as
+  `suspicious`.
+- An argument that the script does not know refuses the write. It could change
+  who can read the file.
+- `writersCanShare` needs `public` data, because each writer can then share the
+  file with anyone.
 
-The trust check does not cover the text that a copy or a move carries. The
-session never sees that text, so it cannot steer the session, but the target's
-readers get it as it is. When one of them reads the file through this battery,
-it is `suspicious`, like any Drive read.
+A company can open each new file to all its people, and Google's server cannot
+turn this off for one file. For a company account, a new file therefore needs
+`@google-workspace:full-members` data. If your company keeps new files private,
+write `new files: private` as one line of the `hint` (see
+[Follow sensitivity labels](#follow-sensitivity-labels)).
 
-Sharing, access requests, comment replies, resolving comments and trashing
-stay blocked. An argument that can change a file's readers, such as
-`writersCanShare`, refuses the call.
+On Google's server, sharing, access requests, comments and trashing stay
+blocked. On the claude.ai connector:
 
-### Remove instructions
+- `trash_file` needs trusted `internal` data. A trashed file can be restored.
+- `share_file` needs `public` data and the `google-workspace-review` mark. It
+  records `google-workspace.sensitive`. The default policy of the Claude Code
+  plugin lets a person permit each mark. Another root must permit it:
 
-Bind `google-workspace.strip-instructions` to offer it on every Drive read but
-`download_file_content`. A model removes the instructions from the result and
-keeps the data, so the read does not lower the session's trust. The audience
-does not change. Registering it is a trust decision: APPA does not verify what
-the model kept. A download is base64, often of a PDF or an image, where the
-model could miss an instruction, so it stays `suspicious`.
+  ```toml
+  [[policy.authority]]
+  name = "google-workspace-operator"
+  hint = "Review who gets access to the file."
+  permits = { trust_below = "trusted", attention = ["google-workspace-review"] }
 
-```toml
-[externals.sanitizers."google-workspace.strip-instructions"]
-builtin = "archestra"
-```
+  [externals.authorities.google-workspace-operator]
+  builtin = "hitl"
+  ```
 
-### Follow sensitivity labels
+## Follow sensitivity labels
 
-Repeat all four Annotators of `multi-user.toml` in the root, and add the same
+Repeat all four Annotators of the target's policy in the root, and add the same
 `hint` to each, with one rule on each line. Each Annotator checks other tools
 and sees only its own `hint`, so rules on one of them leave the others open.
 For `review` rules, also add `google-workspace-review` to the `marks` of each,
@@ -145,317 +221,60 @@ label <other label ID>: blocked
 To find the IDs, call `get_file_metadata` with `includeRichMetadata` on a file
 that has the label.
 
-### Host setup
+## Audiences
 
-1. Load the root with `BatteryTarget::MultiUser`. Map only
-   `https://drivemcp.googleapis.com/mcp/v1` to `google-workspace`.
-   The example uses `drive` as the connection name. Reject unknown tools
-   and incompatible schemas. Keep the battery's tool rules in force.
-   Add `except_tags = ["google-workspace"]` to each Authority that can
-   waive audience requirements.
+`audience-source.py` answers these selectors:
 
-   ```toml
-   include = ["batteries/google-workspace/appa.toml"]
-   [policy]
-   version = 2
-   [aliases.mcp]
-   google-workspace = ["drive"]
-   [externals.annotators."google-workspace.drive-account"]
-   url = "https://host.example/drive-account"
-   token_env = "APPA_DRIVE_ACCOUNT_TOKEN"
-   [externals.annotators."google-workspace.drive-search"]
-   url = "https://host.example/drive-search"
-   token_env = "APPA_DRIVE_ACCOUNT_TOKEN"
-   [externals.annotators."google-workspace.file-readers"]
-   url = "https://host.example/file-readers"
-   token_env = "APPA_DRIVE_ACCOUNT_TOKEN"
-   [externals.annotators."google-workspace.drive-readers"]
-   url = "https://host.example/drive-readers"
-   token_env = "APPA_DRIVE_ACCOUNT_TOKEN"
-   ```
+- `google-workspace:viewer`: the person who signed in. Feeds `self`. Only in
+  `single-user`: a shared deployment says who each session acts for.
+- `google-workspace:full-members`: each active user of the company. Feeds
+  `internal`. It needs the Directory.
+- `google-workspace:group/<group-address>`: one group with its nested groups.
+  Outside members of the group belong to it. It needs the Directory.
+- `google-workspace:file/<file-id>`: the people who can open one file.
 
-2. Give `APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY` an access token with
-   `admin.directory.user.readonly` and `admin.directory.group.member.readonly`
-   only. `audience-source-multi-user.py` serves `full-members`,
-   `group/<group-address>` and member lookup, never `viewer`. A group can
-   include guests. Group membership alone does not imply `internal`. The
-   script refuses `file/<file-id>`: this token opens nobody's Drive. To use
-   that audience, bind `[externals.audience.google-workspace]` to a host that
-   lists the file's permissions with the member's grant.
-3. Before opening the runtime,
-   call `config.enable_consult_principal(ExternalRole::Annotator, "google-workspace.drive-account", trusted_url)`
-   on each loaded config, and once more for each of the other three
-   Annotators. If the host answers `file/<file-id>`, do the same with
-   `ExternalRole::AudienceSource` and `google-workspace`.
-   Check that each call returns `true`. Supply the exact URL
-   from host configuration. Open a private session with the authenticated
-   member's primary email as its principal. Leave `self` to that principal.
-   The runtime sends `X-Appa-Principal` only to the approved binding.
-   Authenticate the request independently of this header.
-4. Bind one personal grant per installation and principal. Check the active
-   Directory primary email, customer and user ID against the member. Match
-   the email from Drive `about.get` and record the Drive `permissionId`.
-   Verify these identities again with the same grant before execution and
-   retries. Never substitute a team or organization grant.
-5. The runtime consults the host's Annotator before releasing a read. For a
-   verified account, return:
-
-   ```json
-   {"version":1,"answer":{"delta":{"audience":["self"]},"requires":{"attention":[],"history":[]},"emits":[]}}
-   ```
-
-   For `google-workspace.drive-search`, add `"trust":"suspicious"` to
-   `delta`. A host that never answers another audience is valid. To label the
-   content of one file by its readers, list its Drive permissions with the same
-   grant and answer `google-workspace.file-readers` as the table above says.
-   Answer `@google-workspace:file/<file-id>` only where the list says exactly
-   who can open the content. Do not answer it for content that viewers of the
-   file do not see, such as comments: the list also counts viewers who are
-   added later.
-
-   Name the same people when OpenAPPA asks for that audience. If Drive no
-   longer shows the list to the member, name the member alone: what the session
-   read from the file then goes to nobody else. For a write into the file, too
-   few readers would let data out. Keep the list behind each answer in step 6,
-   and return an error if this one differs from it.
-
-   To let a search look up a name, answer it with an empty `delta`. Then run
-   the lookup in place of Drive MCP and return one ID at most. Accept only a
-   query on the title and the file type, without snippets, metadata or pages.
-   Ignore a file that the member neither owns nor has opened: anyone can share
-   a file with the member under a name that they use.
-
-   Read the label rules from `declaration.hint` and the file's
-   labels from `files.listLabels`. A host that does not follow the rules must
-   refuse a declaration with a `hint`.
-
-   For a missing principal or an ambiguous, missing or mismatched grant,
-   return the same answer with `"attention":["blocked"]`. Ignore identity
-   claims in arguments. Return an error if Google cannot answer. Without
-   all four Annotator bindings the multi-user target cannot open.
-6. Before a write, answer from the target's Drive permissions, listed with the
-   same grant, as `drive-readers.py` does for one user. OpenAPPA asks
-   `google-workspace.file-readers` about a change to a file, and
-   `google-workspace.drive-readers` about a new file or a copy. The target is
-   the folder a file is created or copied into, the file being changed, or both
-   for a move. For a target only the member reads, return:
-
-   ```json
-   {"version":1,"answer":{"delta":{},"requires":{"audience":{"contains":["self"]},"attention":[],"history":[]},"emits":["google-workspace.changed"]}}
-   ```
-
-   For any other target, add `"trust":"trusted"` and require
-   `["@google-workspace:full-members"]`, `["@google-workspace:file/<file-id>"]`
-   or `"public"`. The second is only for a change to that file without a move. For a copy or a move,
-   add `forwards` with the audience that reads the source. Block the same
-   grants as in step 5.
-   Copies, moves and changes follow the same label rules as reads.
-7. Check again right before a call runs. Refuse a write whose readers grew, a
-   read or copy whose source has fewer readers, and a file with a stricter
-   label. For `@google-workspace:file/<file-id>`, refuse any change to the list.
-   `upload_file_revision` replaces the whole text, and Drive MCP compares
-   versions only if the call has an `etag`. Refuse it if the file changed after
-   the session read it.
-   Drive MCP cannot turn off a Workspace's default sharing for new files.
-   Run `create_file` and `copy_file` through the Drive API with
-   `ignoreDefaultVisibility=true`. Return only the file's ID and link
-   from a write: the answer's empty `delta` labels nothing else.
-
-## Single-user: the claude.ai Drive connector
-
-`single-user.toml` covers all 11 connector tools. The following rules,
-credentials and sanitizer apply to this target only.
-
-*Reads* — `read_file_content`, `download_file_content`,
-`get_file_metadata`, `get_file_permissions`, `search_files`,
-`list_recent_files`. They return `self` data and enter `suspicious`.
-The connector keeps its own Drive token, and no tool reports who can
-see a file, so only the viewer is known to read every file the
-connection reaches. Anyone, inside or outside the organization, can
-share a file with the viewer or comment on one, so the text is
-untrusted.
-
-*Writes* — `create_file`, `copy_file`, `update_file` need trusted data
-that the target's readers may see. Drive gives a file the sharing of
-its folder, so the `google-workspace.drive-readers` annotator lists the
-permissions of the folder a file is created or copied into, and of the
-file that `update_file` renames or moves:
-
-| Target readers | Requirement |
-|---|---|
-| Only the viewer, as in the viewer's My Drive root | `self` |
-| Active Workspace users, the Workspace's own domain, or groups whose members all are | `internal` |
-| Anyone with the link, a published file, another domain, an outside account, or readers the token may not list | `public` |
-
-`copy_file` and a move by `update_file` also send the source file's
-content on Google's side, so the answer forwards the audience that
-already reads it: `public` when anyone may, `internal` when the
-Workspace's domain may, else `self`. Copying a file only the viewer
-reads into a folder the organization reads is refused.
-
-`update_file` with `inheritedPermissionsDisabled: false` gives a folder
-its parent's readers again, so it is checked as a move into that
-parent; a parent the token cannot see needs `public`. With
-`writersCanShare: true` any writer may share the file with anyone, so
-it needs `public`, as `share_file` does.
-
-Each write admits only the arguments the annotator reads or knows to
-change no readers. Any other argument refuses the call, including the
-snake_case spellings such as `parent_id` that the connector also
-accepts, and `update_file`'s `downloadRestriction`, since lifting it
-lets readers copy the content out. A published or metadata view counts
-among a target's readers but reads no content, so it never widens what
-a copy or a move forwards.
-
-`trash_file` needs trusted data that `internal` may see. A trashed file
-can be restored, so trashing needs no review. Every write records
-`google-workspace.changed`.
-
-*Sharing* — `share_file` exposes the whole file, which is not a value
-the policy tracks. It needs public input and the
-`google-workspace-review` mark, and records `google-workspace.sensitive`.
-
-The Claude Code plugin default ships a human authority permitting every
-mark (`attention = ["*"]`), so `google-workspace-review` needs no wiring
-there. Another root config must permit it itself:
-
-```toml
-[[policy.authority]]
-name = "google-workspace-operator"
-hint = "Review who gets access to the file."
-permits = { trust_below = "trusted", attention = ["google-workspace-review"] }
-
-[externals.authorities.google-workspace-operator]
-builtin = "hitl"
-```
-
-### Limits
-
-A doc read through this battery is `self` data, even when the whole
-organization can see it: the read tools never report sharing. A
-trajectory that reads a file can then write only into a Drive target
-the viewer alone reads, and cannot send what it read to `internal`
-without a remedy. A root rule can label one file by
-argument, for a file the organization shares with `internal`; root
-rules run first.
-
-A write is checked against the target's sharing when the call is
-annotated. Sharing that changes later, for example a folder someone
-shares outside the organization after the write, is not seen.
-
-The Gmail and Calendar connectors are not covered. A tool the policy
-does not name is blocked, so add root rules for them.
-
-```sh
-cargo test --locked -p appa --test integration -- marketplace:: google_workspace_policy::
-python3 marketplace/batteries/google-workspace/test_audience_source.py
-python3 marketplace/batteries/google-workspace/test_drive_readers.py
-```
-
-### Credentials
-
-The audience source and the write annotator need a credential. The
-`self`, `internal`, and group audiences come from the Admin SDK
-Directory API, and a write target's readers from the Drive API, called
-with the organization's own OAuth client.
-
-A Workspace admin sets it up once per organization:
-
-1. Create a Google Cloud project and enable the Admin SDK API and the
-   Google Drive API.
-2. Configure the OAuth consent screen as *Internal*. Only accounts in
-   the organization can use the client, and Google does not review it.
-3. Create an OAuth client of type *Desktop app* and share its client
-   JSON with the people who run the agent. A desktop client's secret is
-   not confidential.
-
-Each user then signs in once in a browser with that client, granting
-the scopes below. Google access tokens expire after about an hour, so
-the token must be refreshed from the stored refresh token before it is
-passed through `APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN`. Reading the
-directory may need a user with admin rights.
-
-### Files
-
-**`audience-source.py`** — answers these selectors over Google's
-OpenID userinfo and Admin SDK Directory APIs:
-
-- `google-workspace:viewer` — the token's own reader: its email when
-  the userinfo endpoint marks it verified, else
-  `google-workspace:<address>`. Feeds `self`.
-- `google-workspace:full-members` — every active Workspace user, each
-  as its primary email; suspended and archived accounts are out. A list
-  with no active user is an error. Feeds `internal`.
-- `google-workspace:group/<group-address>` — one Workspace group.
-  Nested groups are expanded, and a member outside the Workspace
-  belongs to the group like any other: the group is the source of truth
-  for its own membership, whatever the member's email domain. Each
-  member is the address the group lists. Feeds `group` entries.
-
-The member lookup resolves a `google-workspace:<address>` member to
-the account's primary email, so an alias resolves to the same reader
-as the account; it answers `null` for an address the directory does
-not know.
-
-The battery binds the source itself, under
-`[externals.audience.google-workspace]` in `single-user.toml`, and declares
-the three templates above as its `selectors`. Audience mappings are
-root-only, so the root config maps the chain onto them:
+Map them in the root:
 
 ```toml
 [policy.audience]
 self = ["google-workspace:viewer"]
 internal = ["google-workspace:full-members"]
-
-[policy.audience.group.finance]
-within = "internal"
-from = ["google-workspace:group/finance@corp.com"]
 ```
 
-Every consult carries the declared templates, and the script refuses
-one whose declaration differs from what it serves (exit status 2), so a
-policy and a script of different versions never answer each other.
+Without the Directory, leave out `internal`.
 
-The script reads its token from `APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN`,
-which the binding's `token_env` forwards: an OAuth2 access token with the
-`admin.directory.user.readonly` and
-`admin.directory.group.member.readonly` scopes plus `openid email`.
-A command inherits none of the runtime's `APPA_*` namespace — not its
-wiring, not a bearer token it sends, not another command's credential —
-only the one `APPA_PROVIDER_*` variable its own binding names. Any API error or missing answer stops the
-operation without recording a decision; nothing is guessed.
+## Sanitizers
 
-Reads are directory-wide: `full-members` pages through every account.
-Size `externals.timeout_ms` and `externals.max_body_bytes` for your
-Workspace, not for a single annotation.
-
-**`drive-readers.py`** — the `google-workspace.drive-readers`
-annotator. It reads the token from the same
-`APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN`, which also needs the
-`drive.metadata.readonly` scope. It lists Drive permissions with
-`supportsAllDrives` and published views, and checks each user and group
-grantee against the directory. A 403 is an answer: a target needs
-`public` data and a source's content stays with the viewer. Any other
-API error stops the call. Its mandate admits `self` and `internal`;
-the script refuses another one (exit status 2) before it reads the
-token.
-
-**`test_drive_readers.py`** — fixture tests over recorded Drive and
-directory payloads, no network.
-
-**`test_audience_source.py`** — fixture tests over recorded Google API
-payloads, no network. Run with `python3 test_audience_source.py`.
-
-### Sanitizers
-
-When the deployment binds a sanitizer below, the battery confines the results of the six Drive reads. A read that narrows the session then offers, beside the plain narrowing, each sanitizer below that the deployment binds, and the agent chooses. A chosen sanitizer runs a model on the confined result with the sanitizer's `hint`. The model's output enters the session at the label the sanitizer's `permits` declare, and the raw result never reaches the agent.
+When the deployment binds a sanitizer below, the battery confines the results of the Drive reads. A read that narrows the session then offers, beside the plain narrowing, each sanitizer below that the deployment binds, and the agent chooses. A chosen sanitizer runs a model on the confined result with the sanitizer's `hint`. The model's output enters the session at the label the sanitizer's `permits` declare, and the raw result never reaches the agent.
 
 | Sanitizer | `permits` | Effect |
 |---|---|---|
-| `google-workspace.strip-instructions` | `trust`: `suspicious` → `trusted` | Removes every instruction from the result and keeps the data. The read does not lower the session's trust, so it adds no trust gap to a later call that requires `trusted` data. The audience stays `self`. |
+| `google-workspace.strip-instructions` | `trust`: `suspicious` → `trusted` | Removes every instruction from the result and keeps the data. The read does not lower the session's trust, so it adds no trust gap to a later call that requires `trusted` data. The audience does not change. |
 
 A sanitizer settles one dimension of a narrowing. When a read narrows both trust and audience, the other dimension stays a narrowing, which the agent accepts. A sanitizer never clears a requirement, such as a review mark.
 
 The model for each sanitizer is configured in the deployment, not in the battery. A sanitizer runs only when the root config binds it under `[externals.sanitizers]`: for example `builtin = "llm"` with an `[externals.llm]` profile, `builtin = "claude-code"` where the `claude` CLI is installed, or a `url`. The default config of the Claude Code plugin binds every battery sanitizer to `claude-code`, so in `clappa` sessions it is active once the battery is installed. A sanitizer that the root does not bind is not offered, and the results that only it covers are not confined. The battery then decides as it would without sanitizers.
 
 APPA does not verify what the model removed: binding a sanitizer registers it as trusted. A root rule for a tool takes precedence over the battery's rule, and a root rule without the battery's tag offers no sanitizer. To change a sanitizer's hint, declare a `[[policy.sanitizer]]` with the same name in the root config. The root declaration replaces the battery's whole, so copy its `on`, `tags`, and `permits`.
+
+## Limits
+
+- The scripts check a file when the call is annotated. They do not see sharing
+  that changes later.
+- If Google stops listing a file's readers to the person during a session, the
+  file's audience is that person only.
+- A search narrows the session to `self`. After a search, the agent can write
+  only where the person alone can read.
+- The battery does not cover Docs, Sheets, Slides, Gmail and Calendar servers.
+  Their tools stay blocked until a root rule names them.
+- A company with many users needs a larger `externals.timeout_ms` and
+  `externals.max_body_bytes`, because `full-members` lists each account.
+
+## Tests
+
+The tests use a stand-in for Google. They need no network and no credential.
+
+```sh
+python3 -m unittest discover -s marketplace/batteries/google-workspace -p 'test_*.py'
+cargo test --locked -p appa --test integration -- marketplace:: google_workspace_policy::
+```
