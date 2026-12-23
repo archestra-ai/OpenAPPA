@@ -83,3 +83,26 @@ fn every_file_the_skill_names_exists() {
     }
     assert!(named > 10, "only {named} files are named");
 }
+
+/// The skill and the website tell people to download the skill's folder from the source archive. A
+/// moved folder makes `tar` fail, or strip the wrong number of folders.
+#[test]
+fn every_download_command_names_the_folder_of_the_skill() {
+    let folder = skill();
+    let folder = folder
+        .strip_prefix(repo_root())
+        .expect("the skill is in the repository");
+    let parents = folder.components().count();
+    let expected = format!("--strip-components={parents} OpenAPPA-main/{}\n", folder.display());
+    for document in [
+        skill().join("SKILL.md"),
+        repo_root().join("website/content/docs/write-a-battery.md"),
+    ] {
+        let text = fs::read_to_string(&document).expect("the document reads");
+        assert!(
+            text.contains(&expected),
+            "{} does not name {expected}",
+            document.display()
+        );
+    }
+}
