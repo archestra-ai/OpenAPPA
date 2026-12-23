@@ -251,11 +251,6 @@ jobs:
           cargo run --locked --quiet -p appa-package --example marketplace -- marketplace > catalog.toml
           mv catalog.toml marketplace/marketplace.toml
           tar -C marketplace -czf "dist/appa-marketplace-${VERSION}.tar.gz" .
-          # One folder that a person unpacks into their agent's skills directory. The name has no
-          # version, so the docs can link to the latest release's file.
-          mkdir -p skill
-          cp -R integrations/appa-battery skill/appa-battery
-          tar -C skill -czf dist/appa-battery-skill.tar.gz appa-battery
           digest=$(sha256sum "dist/appa-batteries-${VERSION}.tar.gz" | cut -d' ' -f1)
           echo "sha256=${digest}" >> "$GITHUB_OUTPUT"
 
@@ -274,16 +269,6 @@ jobs:
         with:
           name: appa-marketplace
           path: dist/appa-marketplace-${{ needs.release-please.outputs.version }}.tar.gz
-          archive: false
-          overwrite: true
-          if-no-files-found: error
-          retention-days: 7
-
-      - name: Upload the battery skill artifact
-        uses: actions/upload-artifact@v7.0.2
-        with:
-          name: appa-battery-skill
-          path: dist/appa-battery-skill.tar.gz
           archive: false
           overwrite: true
           if-no-files-found: error
@@ -666,7 +651,7 @@ jobs:
           TAG_NAME: ${{ needs.release-please.outputs.tag_name }}
         run: |
           test "$TAG_NAME" = "v${EXPECTED_VERSION}"
-          # Six binaries, the batteries archive, the package catalog/trees, the battery skill and both charts.
+          # Six binaries, the batteries archive, the package catalog/trees and both charts.
           expected_archives=(
             appa-x86_64-unknown-linux-gnu.tar.gz
             appa-aarch64-unknown-linux-gnu.tar.gz
@@ -676,7 +661,6 @@ jobs:
             appa-aarch64-pc-windows-msvc.zip
             "appa-batteries-${EXPECTED_VERSION}.tar.gz"
             "appa-marketplace-${EXPECTED_VERSION}.tar.gz"
-            appa-battery-skill.tar.gz
             "appa-runtime-${EXPECTED_VERSION}.tgz"
             "appa-kagent-demo-${EXPECTED_VERSION}.tgz"
           )
