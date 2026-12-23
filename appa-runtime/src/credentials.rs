@@ -137,7 +137,7 @@ impl CredentialStore {
     }
 
     /// What `principal` saved for themselves.
-    #[cfg(any(feature = "daemon", test))]
+    #[cfg(feature = "daemon")]
     pub(crate) fn values_of(&self, principal: &ReaderId) -> Result<BTreeMap<String, String>, String> {
         let Some(connection) = self.open(false)? else {
             return Ok(BTreeMap::new());

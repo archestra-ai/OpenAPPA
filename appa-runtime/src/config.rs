@@ -1811,6 +1811,7 @@ impl Config {
 
     /// This configuration reading `principal`'s own credentials from this process's
     /// environment, and nobody else's.
+    #[cfg(feature = "daemon")]
     pub(crate) fn with_environment_of(self, principal: appa_engine::label::ReaderId) -> Config {
         Config {
             environment_principal: Some(principal),
