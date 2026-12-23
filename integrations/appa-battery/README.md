@@ -11,10 +11,12 @@ that has files and a shell. The agent needs no connection to OpenAPPA or Archest
 - `references/validations.md` — the trace files that prove the rules.
 
 `examples/` holds one complete battery for each kind of part. An agent copies the closest one.
-`appa-runtime/tests/battery_skill.rs` runs `appa battery check --validations` on all of them. Run
-their Python tests with `python3 -m unittest discover -s examples/<name>`. The batteries that
-OpenAPPA ships are in `marketplace/batteries/`; see
+`appa-runtime/tests/battery_skill.rs` runs `appa battery check --validations` on all of them, and
+CI runs their Python tests, so an example cannot teach what the current version refuses. The
+batteries that OpenAPPA ships are in `marketplace/batteries/`; see
 [Create your own battery](https://openappa.com/write-a-battery) to add one there.
+
+Each release has the skill as `appa-battery-skill.tar.gz`.
 
 The skill describes only fields that every supported Archestra release reads. A deployment can run
 an older OpenAPPA than the `appa` command that checks the battery, and it refuses a field it does
