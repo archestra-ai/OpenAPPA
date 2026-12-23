@@ -220,9 +220,9 @@ that has the label.
 6. Before a write, answer from the target's Drive permissions, listed with the
    same grant, as `drive-readers.py` does for one user. OpenAPPA asks
    `google-workspace.file-readers` about a change to a file, and
-   `google-workspace.drive-readers` about a new file or a copy. The target is the folder a file is created or copied into,
-   the file being changed, or both for a move. For a target only the member
-   reads, return:
+   `google-workspace.drive-readers` about a new file or a copy. The target is
+   the folder a file is created or copied into, the file being changed, or both
+   for a move. For a target only the member reads, return:
 
    ```json
    {"version":1,"answer":{"delta":{},"requires":{"audience":{"contains":["self"]},"attention":[],"history":[]},"emits":["google-workspace.changed"]}}
