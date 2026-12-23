@@ -37,12 +37,43 @@ CHANGED = "google-workspace.changed"
 # `internal` to other people than the Workspace, so the full members go first.
 COMPANY_NAMES = ["@google-workspace:full-members", "internal"]
 
-LISTS = {"search_files", "list_recent_files"}
-# Downloads of a Google Doc that leave its suggestions out. The first is the default.
-WITHOUT_SUGGESTIONS = (None, "", "text/plain", "text/html")
 READS = {
     "read_file_content": {"fileId", "includeComments"},
     "download_file_content": {"fileId", "exportMimeType", "revisionId"},
+}
+# With rules for labels, a read may name its file and ask for quotes in no other
+# way than these: the claude.ai connector also accepts `file_id`.
+LABELLED_READS = {
+    **READS,
+    "get_file_metadata": {
+        "fileId",
+        "excludeContentSnippets",
+        "snippetVerbosity",
+        "includeRichMetadata",
+        "includeExternalityState",
+    },
+    "get_file_permissions": {"fileId"},
+    "list_file_revisions": {"fileId"},
+}
+LISTS = {
+    "search_files": {
+        "query",
+        "pageToken",
+        "pageSize",
+        "excludeContentSnippets",
+        "snippetVerbosity",
+        "orderBy",
+        "includeRichMetadata",
+        "includeExternalityState",
+    },
+    "list_recent_files": {
+        "orderBy",
+        "pageToken",
+        "pageSize",
+        "excludeContentSnippets",
+        "snippetVerbosity",
+        "includeExternalityState",
+    },
 }
 # The arguments of each write whose effect on readers this script knows. The
 # claude.ai connector also accepts snake_case spellings, such as `parent_id`,
@@ -107,7 +138,9 @@ def read_audience(drive, tool, arguments):
     if text(arguments, "revisionId"):
         # Only editors can open an earlier revision.
         return SELF
-    return drive.content(file_id, suggestions=arguments.get("exportMimeType") not in WITHOUT_SUGGESTIONS)
+    # Google does not say which formats of an export leave the comments out.
+    exported = bool(text(arguments, "exportMimeType")) or drive.is_exported(file_id)
+    return drive.content(file_id, comments=exported)
 
 
 def write_reach(drive, tool, arguments, rules):
@@ -122,7 +155,8 @@ def write_reach(drive, tool, arguments, rules):
         return drive.new_file(parent or ROOT, rules.new_files_private), None
     file_id = text(arguments, "fileId", required=True)
     if tool == "copy_file":
-        target = drive.new_file(parent or drive.copy_folder(file_id), rules.new_files_private)
+        private = rules.new_files_private
+        target = drive.new_file(parent, private) if parent else drive.copy(file_id, private)
         return target, drive.content_readers(file_id)
     if flag(arguments, "writersCanShare"):
         # Any writer may then share the file with anyone.
@@ -163,7 +197,11 @@ def answer(drive, tool, arguments, declaration):
             return [next(name for name in COMPANY_NAMES if name in names)]
         return [audience if audience == SELF else f"@google-workspace:{audience}"]
 
-    file_id = text(arguments, "fileId")
+    file_id = text(arguments, "fileId", required=bool(rules.labels) and tool in LABELLED_READS)
+    unknown = set(arguments) - LABELLED_READS.get(tool, set(arguments))
+    if rules.labels and unknown:
+        # It may name another file than the one whose labels are checked.
+        raise ValueError(f"{tool} arguments {sorted(unknown)} are not ones the label rules can check")
     level, mark = PUBLIC, None
     if rules.labels and file_id:
         applied = drive.labels(file_id)
@@ -172,9 +210,10 @@ def answer(drive, tool, arguments, declaration):
         else:
             # The company's own file could have any of the labels.
             level, mark = SELF, None if drive.owned_outside(file_id) else rules.verdict(None)[1]
-    if tool in LISTS and rules.limits_files() and arguments.get("excludeContentSnippets") is not True:
+    if tool in LISTS and rules.limits_files():
         # A list quotes the text of many files, and labels are checked file by file.
-        mark = BLOCKED
+        if arguments.get("excludeContentSnippets") is not True or set(arguments) - LISTS[tool]:
+            mark = BLOCKED
     requires = {"history": [], "attention": [mark] if mark else []}
 
     if tool not in WRITES:

@@ -495,6 +495,8 @@ async fn the_content_of_a_file_can_go_back_to_its_readers_only() {
                     "file/partners" => vec![ALICE, guest, "other@outside.example"],
                     "file/supplier" => vec![ALICE, "supplier@outside.example"],
                     "file/colleague" => vec![ALICE, "bob@corp.example"],
+                    // Google stopped listing this file's readers after the check.
+                    "file/hidden" => vec![ALICE, "google-workspace:unlisted-hidden"],
                     "file/linked" => vec![
                         ALICE,
                         "bob@corp.example",
@@ -569,6 +571,11 @@ async fn the_content_of_a_file_can_go_back_to_its_readers_only() {
         (vec![read("colleague")], "handbook", false),
         (vec![read("handbook")], "partner", false),
         (vec![read("handbook")], "linked", false),
+        (vec![read("plan")], "hidden", false),
+        (vec![read("partner")], "hidden", false),
+        (vec![read("handbook")], "hidden", false),
+        // A session that read such a file goes on.
+        (vec![read("hidden")], "plan", true),
         // The host cannot say who would see it.
         (vec![read("plan")], "unlisted", false),
         (vec![named(), read("partner")], "unlisted", false),
@@ -579,6 +586,12 @@ async fn the_content_of_a_file_can_go_back_to_its_readers_only() {
         (vec![read("plan")], "linked", false),
         (
             vec![search("fullText contains 'Partner'"), read("partner")],
+            "partner",
+            false,
+        ),
+        // A part of a title would spell out a private title letter by letter.
+        (
+            vec![search("title contains 'Partner'"), read("partner")],
             "partner",
             false,
         ),
@@ -608,6 +621,10 @@ async fn the_content_of_a_file_can_go_back_to_its_readers_only() {
             } else {
                 if let HookDecision::DenyCall { feedback, .. } = propose(&runtime, step.clone()).await {
                     assert!(!feedback.contains(ONE_FILE), "{case}: {feedback}");
+                    // What the agent reads before it accepts says how to find the file instead.
+                    if step.tool.ends_with("/search_files") {
+                        assert!(feedback.contains("search title = 'Full title'"), "{case}: {feedback}");
+                    }
                 }
                 clean(&runtime, step).await;
             }

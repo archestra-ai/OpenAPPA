@@ -25,8 +25,10 @@ CHAIN = [SELF, COMPANY, PUBLIC]
 ROOT = "root"
 # A folder that the check cannot see. Anyone could read it.
 UNSEEN = object()
-DOCUMENT = "application/vnd.google-apps.document"
-SHORTCUT = "application/vnd.google-apps.shortcut"
+# Google's own formats, such as Docs and Sheets. A download exports them.
+GOOGLE_FORMATS = "application/vnd.google-apps."
+DOCUMENT = f"{GOOGLE_FORMATS}document"
+SHORTCUT = f"{GOOGLE_FORMATS}shortcut"
 PERMISSION_FIELDS = "nextPageToken,permissions(type,role,emailAddress,domain,allowFileDiscovery,deleted,view)"
 FILE_FIELDS = "mimeType,parents,owners(emailAddress),capabilities(canReadLabels),copyRequiresWriterPermission"
 
@@ -152,15 +154,22 @@ class Drive:
 
     def named_readers(self, file_id):
         """`file/<id>`, or None where a level says it as well or nobody can."""
-        if self.content_readers(file_id) == self.readers(file_id):
+        # Whose My Drive the root is, only `readers` says.
+        if file_id == ROOT or self.content_readers(file_id) == self.readers(file_id):
             return None
         return f"file/{file_id}" if self._people(file_id) else None
 
     def people(self, file_id):
         """Everyone who can open one file, for the audience that names them.
-        Where Drive does not say, the person is the only one it can vouch for:
-        an error here would stop every later call of the session."""
-        return self._people(file_id) or [self.person.email]
+
+        Where Drive does not say, somebody else may open it too: only public data
+        and the file's own content can then go into it. An error here would stop
+        every later call of a session that read the file."""
+        return self._people(file_id) or [self.person.email, f"{SOURCE}:unlisted-{file_id}"]
+
+    def is_exported(self, file_id):
+        """Whether a download converts the file, and so can add its comments."""
+        return ((self._file(file_id) or {}).get("mimeType") or "").startswith(GOOGLE_FORMATS)
 
     # --- places ---
 
@@ -172,6 +181,13 @@ class Drive:
         if private_by_default or not self.person.domain:
             return level
         return widest(level, self._company_or_anyone())
+
+    def copy(self, file_id, private_by_default):
+        """Everyone who can read a copy for which the call names no folder."""
+        level = self.new_file(self.copy_folder(file_id), private_by_default)
+        # Tools of an account that others share may be unable to add to the
+        # person's folder. The copy then lands in that account's root.
+        return level if self.own else widest(level, self._company_or_anyone())
 
     def _company_or_anyone(self):
         """Readers of whom only their company is known."""

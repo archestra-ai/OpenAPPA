@@ -123,11 +123,23 @@ class ReadTests(unittest.TestCase):
                 hidden = "copyRequiresWriterPermission" in facts
                 self.assertEqual(read(google, **arguments), ["self"] if hidden else expected)
 
-    def test_a_download_without_suggestions_counts_the_viewers(self):
-        google = Google({"F": [user(ALICE, "owner"), link()]}, facts={"F": doc()})
+    def test_an_export_can_hold_comments_that_viewers_do_not_see(self):
+        grants = [user(ALICE, "owner"), link()]
+        sheet = {"mimeType": "application/vnd.google-apps.spreadsheet"}
+        clean = {"body": {"content": [{"textRun": {"content": "a"}}]}}
+        for facts in (doc(), sheet):
+            google = Google({"F": grants}, facts={"F": facts}, documents={"F": clean})
+            for kind in ({}, *({"exportMimeType": name} for name in ("", "text/plain", "text/html", "application/pdf"))):
+                with self.subTest(facts=facts, kind=kind):
+                    self.assertEqual(read(google, tool="download_file_content", **kind), ["self"])
+        # A commenter sees them too.
+        google = Google({"F": [user(ALICE, "owner"), domain("corp.com", "commenter")]}, facts={"F": doc()})
+        self.assertEqual(read(google, tool="download_file_content"), COMPANY)
+
+    def test_a_download_of_an_uploaded_file_counts_the_viewers(self):
+        google = Google({"F": [user(ALICE, "owner"), link()]})
         self.assertEqual(read(google, tool="download_file_content"), file("F"))
-        self.assertEqual(read(google, tool="download_file_content", exportMimeType="text/html"), file("F"))
-        self.assertEqual(read(google, tool="download_file_content", exportMimeType="application/pdf"), ["self"])
+        self.assertEqual(read(google, tool="download_file_content", exportMimeType="text/plain"), ["self"])
         self.assertEqual(read(google, tool="download_file_content", revisionId="3"), ["self"])
 
     def test_everything_else_stays_with_the_person(self):
@@ -291,6 +303,27 @@ class LabelTests(unittest.TestCase):
         self.assertEqual(ask(google, "search_files", {}, self.HINT)["requires"]["attention"], ["blocked"])
         self.assertEqual(ask(google, "search_files", {"excludeContentSnippets": True}, self.HINT)["requires"]["attention"], [])
 
+    def test_a_call_that_names_a_file_in_another_way_is_refused(self):
+        # The claude.ai connector also accepts `file_id`, which would dodge the label.
+        blocked = [{"id": "level", "fields": {"f": {"selection": ["high"]}}}]
+        google = Google({"F": [user(ALICE)], "OK": [user(ALICE)]}, labels={"F": blocked, "OK": []})
+        for tool in ["read_file_content", "download_file_content", "get_file_metadata", "get_file_permissions", "list_file_revisions"]:
+            for arguments in [{"file_id": "F"}, {"fileId": "OK", "file_id": "F"}, {}]:
+                with self.subTest(tool=tool, arguments=arguments):
+                    with self.assertRaises(ValueError):
+                        ask(google, tool, arguments, self.HINT)
+            self.assertEqual(ask(google, tool, {"fileId": "F"}, self.HINT)["requires"]["attention"], ["blocked"])
+            self.assertEqual(ask(google, tool, {"fileId": "OK"}, self.HINT)["requires"]["attention"], [])
+        rich = {"fileId": "OK", "includeRichMetadata": True, "includeExternalityState": True, "excludeContentSnippets": True, "snippetVerbosity": "x"}
+        self.assertEqual(ask(google, "get_file_metadata", rich, self.HINT)["requires"]["attention"], [])
+        # Without label rules such a read stays with the person.
+        self.assertEqual(ask(google, "get_file_metadata", {"file_id": "F"})["delta"], {"audience": ["self"]})
+
+    def test_a_list_cannot_ask_for_quotes_in_another_way(self):
+        arguments = {"excludeContentSnippets": True, "exclude_content_snippets": False}
+        for tool in ["search_files", "list_recent_files"]:
+            self.assertEqual(ask(Google({}), tool, arguments, self.HINT)["requires"]["attention"], ["blocked"])
+
     def test_a_rule_that_is_not_understood_refuses_the_call(self):
         with self.assertRaises(ValueError):
             ask(Google({}), "search_files", {}, "lable secret: blocked")
@@ -392,8 +425,12 @@ class OneKeyTests(unittest.TestCase):
             ({}, "public"),
         ]:
             self.assertEqual(needed(self.ask("copy_file", {"fileId": "F"}, shared, facts=facts)), needs)
+        # The Drive tools may use an account that several people share. It may be
+        # unable to add to the person's folder, and the copy then lands in its own root.
         private = {**shared, "D": [me, key]}
-        self.assertEqual(needed(self.ask("copy_file", {"fileId": "F"}, private, facts={"F": {"parents": ["D"]}})), ["self"])
+        beside = {"F": {"parents": ["D"]}}
+        self.assertEqual(needed(self.ask("copy_file", {"fileId": "F"}, private, facts=beside)), "public")
+        self.assertEqual(needed(self.ask("copy_file", {"fileId": "F", "parentId": "D"}, private, facts=beside)), ["self"])
 
     def test_a_companys_key_acts_as_the_person_and_reads_the_directory(self):
         google = Google({"F": [user(ALICE), user("bob@corp.com")]})
@@ -410,8 +447,18 @@ class OneKeyTests(unittest.TestCase):
         for tool, arguments, needs in [("create_file", {"title": "x"}, COMPANY), ("copy_file", {"fileId": "F"}, "public")]:
             answer = self.ask(tool, arguments, {}, ALICE, google, subject="admin@corp.com", hint=private)
             self.assertEqual(needed(answer), needs)
+        # A copy beside a private original can land in that account too.
+        google = Google({"F": [user(ALICE)], "D": [user(ALICE)]}, facts={"F": {"parents": ["D"]}})
+        copied = self.ask("copy_file", {"fileId": "F"}, {}, ALICE, google, subject="admin@corp.com", hint=private)
+        self.assertEqual(needed(copied), COMPANY)
         folder = {"D": [user("ann@gmail.com", "owner"), user(KEY)]}
         self.assertEqual(needed(self.ask("create_file", {"title": "x", "parentId": "D"}, folder)), ["self"])
+
+    def test_a_change_to_the_root_of_my_drive_needs_the_readers_of_a_new_file(self):
+        google = Google({"root": [user(ALICE, "owner")]})
+        answer = self.ask("update_file", {"fileId": "root", "title": "x"}, {}, ALICE, google, subject="admin@corp.com")
+        self.assertEqual(needed(answer), COMPANY)
+        self.assertEqual(needed(ask(Google({"root": [user(ALICE, "owner")]}), "update_file", {"fileId": "root", "title": "x"})), ["self"])
 
     def test_a_persons_own_sign_in_comes_first(self):
         mine = Google({"F": [user("ann@gmail.com", "owner"), user(KEY)]}, **GMAIL)

@@ -62,7 +62,9 @@ These results are always `self`:
 - Searches, metadata, and every read other than the content of one file.
 - A file that the person can only view or comment on. Google shows who can open a file only to people who can edit it.
 
-Viewers of a file do not count as its readers for comments, open suggestions, or content that the owner stops viewers from copying.
+Viewers of a file do not count as its readers for comments, open suggestions, or content that the owner stops viewers from copying. A download of a Google Doc, Sheet or other Google format can hold comments, so viewers do not count for it either.
+
+If the battery can read the company's Directory, the readers of a file that anyone with the link can open also include every active colleague.
 
 ## What a write needs
 
@@ -81,7 +83,7 @@ On Google's server, the battery blocks sharing, access requests, comments and mo
 
 ## Follow sensitivity labels
 
-The checks can follow your Google Drive labels. For each label, a rule can keep the content `self`, ask a person to review each call, or block every call. A label only makes a check stricter. Write the rules in the `hint` of the battery's four Annotators. See the [rule format](https://github.com/archestra-ai/OpenAPPA/tree/main/marketplace/batteries/google-workspace#follow-sensitivity-labels).
+The checks can follow your Google Drive labels. For each label, a rule can keep the content `self`, ask a person to review each call, or block the call. On the claude.ai connector, sharing a file and moving it to the trash do not check labels. A label only makes a check stricter. Write the rules in the `hint` of the battery's four Annotators. See the [rule format](https://github.com/archestra-ai/OpenAPPA/tree/main/marketplace/batteries/google-workspace#follow-sensitivity-labels).
 
 ## Sanitizers
 
@@ -91,8 +93,8 @@ When a sanitizer below is bound, the battery confines the results of the Drive r
 
 | Sanitizer | `permits` | Effect |
 |---|---|---|
-| `google-workspace.strip-instructions` | `trust`: `suspicious` → `trusted` | Removes every instruction from the result and keeps the data. The read does not lower the session's trust, so it adds no trust gap to a later call that requires `trusted` data. The audience does not change. |
-| `google-workspace.one-file` | `audience`: `self` → `public` | Reduces a search for one title to the ID of the file that it finds. Other searches cannot use it, because their answers tell what private files say. The search then does not limit who can read what the agent writes later. The result has no ID if no file matches, if more than one file matches, or if the person never opened the file. |
+| `google-workspace.strip-instructions` | `trust`: `suspicious` → `trusted` | Removes every instruction from the result and keeps the data. The read does not lower the session's trust, so it adds no trust gap to a later call that requires `trusted` data. The audience does not change. It does not apply to a download through Google's server, which is not text. |
+| `google-workspace.one-file` | `audience`: `self` → `public` | Reduces a search for one full title, `title = 'Full title'`, to the ID of the file that it finds. Other searches cannot use it, also one for a part of a title, because their answers tell what private files say. The search then does not limit who can read what the agent writes later. It looks at one page of results and only at files that the person has opened. The result has no ID if none of these files matches, or if more than one does. A file that the person never opened, or one on a later page, does not count, also if it has the same title. |
 
 A sanitizer settles one dimension of a narrowing. When a read narrows both trust and audience, the agent accepts the other dimension or applies the other sanitizer to the result. A sanitizer never clears a requirement, such as a review mark.
 

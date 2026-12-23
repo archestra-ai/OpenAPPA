@@ -101,6 +101,10 @@ Add a `subject` to its JSON: the administrator that it acts as for this.
 A key that is not a service account, such as an access token, reads only the
 Directory.
 
+A host can also answer the checks itself. Bind all four Annotators in the root,
+each with a `url`. The root's binding replaces the battery's, and the host gets
+none of the battery's credentials.
+
 Add `except_tags = ["google-workspace"]` to each Authority that can waive
 audience requirements. If your deployment gives the server another name, map it:
 
@@ -127,7 +131,8 @@ already open the file:
 
 `@google-workspace:file/<file-id>` names exactly the people who can open that
 file. A link, and a group or a domain outside the company, count as one reader,
-because Google does not say who is behind them.
+because Google does not say who is behind them. With a Directory, the readers of
+a file that anyone with the link can open also include every active colleague.
 
 Each result is `suspicious`, because anyone can share a file with the person.
 
@@ -143,6 +148,8 @@ These results stay `self`:
 People who can only view a file do not count for what they do not see:
 
 - Comments, with `includeComments`.
+- A download of a Google Doc, Sheet or other Google format. Google converts the
+  file, and the result can hold its comments.
 - Suggestions in a Google Doc. The script looks for open suggestions through
   the Docs API. If it cannot look, it assumes that there are some.
 - Content whose owner turned off download, print and copy for viewers.
@@ -231,8 +238,13 @@ label <other label ID>: blocked
 | `company` | The content stays in the Workspace: a public file counts as a company file, and a file with named readers as `self`. |
 | `self` | The content stays `self`, even when the company can open the file. |
 | `review` | As `self`, and each call needs `google-workspace-review`. |
-| `blocked` | Every call that names the file is refused. |
+| `blocked` | Every checked call that names the file is refused. |
 
+- `share_file` and `trash_file` of the claude.ai connector do not check labels.
+  They need the data and the mark that
+  [What a write needs](#what-a-write-needs) gives.
+- With a label rule, a call that names a file is refused if it has an argument
+  that the script does not know. It could name another file.
 - A label only makes a check stricter. The strictest matching rule applies.
 - A rule without a choice ID matches every use of the label.
 - If Drive does not let the member read the labels on one of the Workspace's
@@ -276,8 +288,8 @@ When a sanitizer below is bound, the battery confines the results of the Drive r
 
 | Sanitizer | `permits` | Effect |
 |---|---|---|
-| `google-workspace.strip-instructions` | `trust`: `suspicious` → `trusted` | Removes every instruction from the result and keeps the data. The read does not lower the session's trust, so it adds no trust gap to a later call that requires `trusted` data. The audience does not change. |
-| `google-workspace.one-file` | `audience`: `self` → `public` | Reduces a search for one title to the ID of the file that it finds. Other searches cannot use it, because their answers tell what private files say. The search then does not limit who can read what the agent writes later. The result has no ID if no file matches, if more than one file matches, or if the person never opened the file. |
+| `google-workspace.strip-instructions` | `trust`: `suspicious` → `trusted` | Removes every instruction from the result and keeps the data. The read does not lower the session's trust, so it adds no trust gap to a later call that requires `trusted` data. The audience does not change. It does not apply to a download through Google's server, which is not text. |
+| `google-workspace.one-file` | `audience`: `self` → `public` | Reduces a search for one full title, `title = 'Full title'`, to the ID of the file that it finds. Other searches cannot use it, also one for a part of a title, because their answers tell what private files say. The search then does not limit who can read what the agent writes later. It looks at one page of results and only at files that the person has opened. The result has no ID if none of these files matches, or if more than one does. A file that the person never opened, or one on a later page, does not count, also if it has the same title. |
 
 A sanitizer settles one dimension of a narrowing. When a read narrows both trust and audience, the agent accepts the other dimension or applies the other sanitizer to the result. A sanitizer never clears a requirement, such as a review mark.
 
@@ -290,7 +302,8 @@ APPA does not verify what the model removed: binding a sanitizer registers it as
 - The scripts check a file when the call is annotated. They do not see sharing
   that changes later.
 - If Google stops listing a file's readers to the person during a session, the
-  file's audience is that person only.
+  session can go on. It can then write only public data, or the file's own
+  content, into that file.
 - In a deployment for many people, the Google account that a person connects
   counts as that person, also when it is not their work account. An agent can
   then save private work data there. To allow only work accounts, set your

@@ -74,8 +74,17 @@ class SelectorTests(unittest.TestCase):
         google = Google({"F": [me, user("sam@example.com")], "L": [me, link()], "H": None}, **GMAIL)
         self.assertEqual(sorted(ask(google, selector="file/F")["members"]), ["ann@gmail.com", "sam@example.com"])
         self.assertEqual(sorted(ask(google, selector="file/L")["members"]), ["ann@gmail.com", "google-workspace:link-L"])
-        # Drive no longer lists this file's readers, so only the person is sure.
-        self.assertEqual(ask(google, selector="file/H"), {"members": ["ann@gmail.com"]})
+
+    def test_a_file_that_drive_stops_listing_has_a_reader_that_no_private_data_may_reach(self):
+        me, guest = user("ann@gmail.com", "owner"), user("sam@example.com")
+        files = {"H": None, "E": [], "P": [me, guest, link(view="published")], "C": [me, guest]}
+        google = Google(files, facts={"C": {"copyRequiresWriterPermission": True}}, **GMAIL)
+        for name in ["H", "E", "P", "C", "gone"]:
+            with self.subTest(name=name):
+                # The person stays a reader, so a session that read the file goes on.
+                members = ask(google, selector=f"file/{name}")["members"]
+                self.assertEqual(members, ["ann@gmail.com", f"google-workspace:unlisted-{name}"])
+        self.assertEqual(ask(google, member="google-workspace:unlisted-H"), {"principal": None})
 
     def test_a_company_and_an_outside_group_are_readers_of_a_file(self):
         grants = [user(ALICE, "owner"), domain("corp.com"), domain("partner.com"), group("crew@partner.com")]
