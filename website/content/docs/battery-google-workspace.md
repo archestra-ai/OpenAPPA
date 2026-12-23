@@ -2,43 +2,51 @@
 title: Google Workspace battery
 category: Batteries
 order: 6.65
-description: Checks who can open each Google Drive file, with a person's own Google login or one shared key, for personal and company accounts.
+description: Protects Google Drive. What an agent reads in a file can go only to people who can already open that file.
 sidebar: false
 breadcrumb: Google Workspace
 ---
 
-This battery checks Google Drive files for an agent. It does not cover the Docs, Sheets, Slides, Gmail and Calendar servers. Their tools stay blocked until root rules name them. Before each call it asks Google who can open the file. What the agent reads can then go only to those people.
+This battery protects Google Drive. Before each call it asks Google who can open the file. What the agent reads can go only to those people.
 
-It works with personal Google accounts and company accounts. Use `single-user` for one person at their own computer. Use `multi-user` for a deployment that serves many people. Both cover Google's official Drive MCP server, and `single-user` also covers the claude.ai Google Drive connector.
+It works with personal and company Google accounts, through Google's official Drive MCP server. On your own computer it also covers the claude.ai Google Drive connector. It does not cover Google Docs, Sheets, Slides, Gmail or Calendar servers.
 
 ## Credentials
 
-| Variable | Whose | Use |
-|---|---|---|
-| `APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN` | Each person's own | Checks that person's files |
-| `APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY` | One for everyone | Checks files for people without a login, and reads who works at a company |
+Use `single-user` for one person on their own computer. It needs that person's Google login: run `python3 sign_in.py client.json` in the battery's folder.
 
-For one person, `python3 sign_in.py client.json` signs in with a browser and keeps the read-only sign-in in the system's password store.
+Use `multi-user` for a deployment that serves many people. It needs at least one of these:
 
-A shared deployment needs at least one of the two. A person's own login is used first when it is set, and lets the battery do more. The key for everyone is the JSON key of a service account, from any Google Cloud project. It checks the files that are shared with its address as *Editor*. In a company, an administrator can let it act as each person instead, and then nobody shares files with it.
+| Credential | Whose | What it checks | Variable |
+|---|---|---|---|
+| Google login | Each person's own | Every file that the person can open | `APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN` |
+| Google service account key | One for everyone | Files that are shared with the service account's address as *Editor* | `APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY` |
+
+If a person has their own login, the battery uses it. The key serves everyone else.
+
+The service account can belong to any Google Cloud project. In a company, a Google administrator can give it domain-wide delegation. It then checks everyone's files, and you do not share files with it.
+
+See the [setup steps](https://github.com/archestra-ai/OpenAPPA/tree/main/marketplace/batteries/google-workspace#credentials).
 
 ### With only the shared key
 
-Without a person's own login, the battery knows less, so it is stricter:
+When a person has no login of their own, the battery blocks more actions:
 
-- **Files that the key cannot see.** A file that is not shared with the key's address stays private to the session when the agent reads it. The agent can change that file only with public data.
-- **New files.** The battery does not know whose Drive a new file goes to. To save private data, the agent names a folder that is shared with the key. Without a folder, the new file takes only data that the whole company, or everyone, can read.
-- **Another address.** The key knows people by their address in the deployment. If someone uses a Google account with another address, their private files count as shared with that account.
+| Case | What happens |
+|---|---|
+| The file is not shared with the key | The agent can read it, and the content stays private to the session. The agent can write only public data to it. |
+| The agent creates or copies a file and names no folder | Private data is blocked. To save private data, name a folder that is shared with the key. |
+| The person's Google address differs from their address in the deployment | The person's private files count as shared with someone else. |
 
-If a company lets the key act as each person, only the limit on new files applies.
+With domain-wide delegation, only the second case applies.
 
 ### Colleagues
 
-Without access to a company's Directory, colleagues count as outsiders. See the [setup steps](https://github.com/archestra-ai/OpenAPPA/tree/main/marketplace/batteries/google-workspace#credentials).
+The battery recognizes colleagues only if it can read the company's Google Directory. Without that access, colleagues count as outsiders. A personal account does not need it.
 
 ## What a read returns
 
-The content of one file enters at the audience that can already open it:
+The content of a file gets the label of the people who can already open it:
 
 | Who can already open the file | Label |
 |---|---|
@@ -47,28 +55,33 @@ The content of one file enters at the audience that can already open it:
 | Everyone in the company's domain | `@google-workspace:full-members` |
 | Anyone, and the file can be found in search | `public` |
 
-Each result is `suspicious`, because anyone can share a file with the person. Searches, metadata and the other reads stay `self`. So does a file that the person can only view or comment on, because Google shows a file's sharing only to people who can change it.
+Each result is `suspicious`, because anyone can share a file with the person.
 
-People who can only view a file do not count for comments, open suggestions, or content that its owner keeps viewers from copying.
+These results are always `self`:
+
+- Searches, metadata, and every read other than the content of one file.
+- A file that the person can only view or comment on. Google shows who can open a file only to people who can edit it.
+
+Viewers of a file do not count as its readers for comments, open suggestions, or content that the owner stops viewers from copying.
 
 ## What a write needs
 
 Before the agent creates, copies or changes a file, the battery checks who can read the target:
 
-- A target that only the person can read takes any data that the person can see.
+- A target that only the person can read accepts any data that the person can see.
 - A target that only the company can read needs trusted `@google-workspace:full-members` data.
 - A change to a file that is shared with other people needs trusted `@google-workspace:file/<file-id>` data.
 - Any other target needs trusted `public` data.
 
 For example, an agent reads a private launch plan. It can save a summary in a private folder. It cannot add the launch date to a file that is shared with a partner. If it reads only the partner's file and removes its instructions, it can change that file.
 
-A copy or a move carries the text of its source as it is, instructions included. A session that reads the copy gets it as `suspicious`.
+A copy or a move keeps all the text of its source, also any instructions in it. A session that reads the copy gets it as `suspicious`.
 
-On Google's server, sharing, access requests, comments and trashing stay blocked. On the claude.ai connector, sharing a file needs public data and the `google-workspace-review` mark.
+On Google's server, the battery blocks sharing, access requests, comments and moving files to the trash. On the claude.ai connector, sharing a file needs public data and the `google-workspace-review` mark.
 
 ## Follow sensitivity labels
 
-Rules in the `hint` of the battery's four Annotators make the checks follow Google Drive labels. For a file with a label, a rule can keep the content `self`, ask for a person's review, or block every call. A label only makes a check stricter. See the [rule format](https://github.com/archestra-ai/OpenAPPA/tree/main/marketplace/batteries/google-workspace#follow-sensitivity-labels).
+The checks can follow your Google Drive labels. For each label, a rule can keep the content `self`, ask a person to review each call, or block every call. A label only makes a check stricter. Write the rules in the `hint` of the battery's four Annotators. See the [rule format](https://github.com/archestra-ai/OpenAPPA/tree/main/marketplace/batteries/google-workspace#follow-sensitivity-labels).
 
 ## Sanitizers
 
@@ -86,6 +99,7 @@ APPA does not verify what the model removed: binding a sanitizer registers it as
 
 ## Limits
 
-A search narrows the session to `self`, so the agent can then write only where the person alone can read. The battery does not see sharing that changes after a check.
+- After a search, the agent can write only to files that nobody but the person can open.
+- Sharing that changes after a check does not affect that check.
 
 [View the battery source](https://github.com/archestra-ai/OpenAPPA/tree/main/marketplace/batteries/google-workspace).

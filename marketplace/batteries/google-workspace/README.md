@@ -1,14 +1,11 @@
 # Google Workspace battery
 
-This battery checks Google Drive files for an agent. Before each call it asks
-Google who can open the file. What the agent reads can then go only to those
-people.
+This battery protects Google Drive. Before each call it asks Google who can open
+the file. What the agent reads can go only to those people.
 
-It works with a personal Google account and with a company account, for one
-person or for a deployment that serves many people. The battery's own scripts
-ask Google. They need no other service.
+It works with personal and company Google accounts.
 
-| Target | Use | Whose sign-in |
+| Target | Use | Whose login |
 |---|---|---|
 | `single-user` | One person at their own computer | Their own |
 | `multi-user` | One deployment for many people | Each person's own, or one key for everyone |
@@ -22,10 +19,10 @@ claude.ai Google Drive connector.
 | Variable | Whose | Use |
 |---|---|---|
 | `APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN` | Each person's own | Checks that person's files |
-| `APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY` | One for everyone | Checks files for people without a sign-in, and reads who works at a company |
+| `APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY` | One for everyone | Checks files for people without their own login, and recognizes colleagues |
 
-`single-user` uses your own sign-in. `multi-user` needs one of the two, and can
-use both: a person's own sign-in comes first.
+`single-user` uses your own Google login. `multi-user` needs at least one of the
+two. If a person has their own login, the battery uses it.
 
 With neither, `multi-user` refuses each call. `single-user` keeps each read
 private and refuses each write.
@@ -34,9 +31,9 @@ The battery knows who works at a company only if one of them can read its
 Directory. Otherwise it counts colleagues as outsiders. A personal account has
 no company, so it needs no Directory.
 
-### Your own sign-in
+### Your own Google login
 
-1. In your own Google Cloud project, enable the Google Drive API and the Google
+1. In a Google Cloud project, enable the Google Drive API and the Google
    Docs API.
 2. Configure the consent screen. For a personal account, select *External* and
    add yourself as a test user. For a company account, select *Internal*.
@@ -49,30 +46,30 @@ no company, so it needs no Directory.
 
 5. In the browser, sign in with the account that your Drive tools use.
 
-The sign-in is read-only. `sign_in.py` keeps it in the password store of the
+Access is read-only. `sign_in.py` saves the login in the password store of the
 system: the Keychain on macOS, the Secret Service on Linux. On another system,
 use `gcloud auth application-default login` with the `drive.readonly` scope, or
 set the variable.
 
-- Google ends the sign-in of an *External* app in *Testing* after 7 days.
+- Google ends the login of an *External* app in *Testing* after 7 days.
   Publish the app to prevent this.
 - For a company account, `sign_in.py client.json --company` also reads the
   Directory. Google can require an administrator's account for this.
-- `sign_in.py --forget` removes the sign-in.
+- `sign_in.py --forget` removes the login.
 
 ### Many people
 
-**Each person's own sign-in.** The runtime gives it only to the checks of that
+**Each person's own Google login.** The runtime gives it only to the checks of that
 person's sessions. The value is one of these:
 
 - An access token with the `drive.readonly` scope. A host that refreshes tokens
   can supply this.
-- The JSON of a sign-in with a refresh token (`"type": "authorized_user"`).
+- The JSON of a login with a refresh token (`"type": "authorized_user"`).
 
 A person can use a personal account whose address is not their work address.
 With a Directory, a company account must be the person's own.
 
-**One key for everyone.** The value is the JSON key of a service account. Any
+**Google service account key.** The value is the JSON key of a service account. Any
 Google Cloud project can create it, also the project of a personal account.
 Enable the Google Drive API and the Google Docs API in that project. The key
 works in one of two ways. The battery tries the first, and Google's answer

@@ -170,7 +170,7 @@ class SignInTests(unittest.TestCase):
         self.assertTrue(asked[0][1]["code_verifier"])
 
     def test_a_box_left_empty_or_a_refusal_is_no_sign_in(self):
-        with self.assertRaisesRegex(client.GoogleError, "tick them all"):
+        with self.assertRaisesRegex(client.GoogleError, "tick every box"):
             self.sign_in({"refresh_token": "lasting", "scope": "openid"}, code="mine")
         with self.assertRaisesRegex(client.GoogleError, "access_denied"):
             self.sign_in({}, error="access_denied")

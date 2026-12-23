@@ -48,7 +48,7 @@ class Connections:
         if self.shared and not self.principal:
             raise MissingCredential("the session names no person")
         if not self.credential:
-            raise MissingCredential("nobody signed in to Google for this check. Run sign_in.py")
+            raise MissingCredential("no Google login is set. Run sign_in.py")
         if self._person_call is None:
             self._person_call = self._open_drive()
         return self._person_call

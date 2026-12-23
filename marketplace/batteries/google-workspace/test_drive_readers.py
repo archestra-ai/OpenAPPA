@@ -457,7 +457,7 @@ class ScriptTests(unittest.TestCase):
                 consult("read_file_content", {"fileId": "F"}), "drive-readers-multi-user.py", CLOUDSDK_CONFIG=config, APPA_PRINCIPAL=ALICE
             )
         self.assertEqual((result.returncode, result.stdout), (1, ""))
-        self.assertIn("nobody signed in", result.stderr)
+        self.assertIn("no Google login is set", result.stderr)
 
 
 @unittest.skipUnless(tomllib, "needs Python 3.11")

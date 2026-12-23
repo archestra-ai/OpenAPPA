@@ -1,13 +1,13 @@
-"""Sign in to Google once, for the battery's checks on this computer.
+"""Sign in to Google for the battery's checks on this computer.
 
     python3 sign_in.py client.json            personal and company accounts
-    python3 sign_in.py client.json --company  also read the company's Directory
-    python3 sign_in.py --forget               remove the saved sign-in
+    python3 sign_in.py client.json --company  also recognize colleagues in a company
+    python3 sign_in.py --forget               remove the saved login
 
-`client.json` is an OAuth client of the type "Desktop app" from your own Google
-Cloud project. The browser opens Google's page, and Google sends the answer back
-to this computer. The sign-in is read-only and stays in the system's password
-store. Use the same Google account as your Drive tools.
+`client.json` is the file of an OAuth client of the type "Desktop app" from a
+Google Cloud project. Your browser opens Google's sign-in page. Use the same
+Google account as your Drive tools. Access is read-only, and the login is saved
+in the system's password store.
 """
 
 import base64
@@ -45,10 +45,10 @@ class Answer(http.server.BaseHTTPRequestHandler):
         query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
         if query.get("state") == [self.server.state] and ("code" in query or "error" in query):
             self.server.answer = query
-            text = "Signed in. You can close this tab." if "code" in query else "Google did not sign you in."
+            text = "Signed in. You can close this tab." if "code" in query else "Google refused the sign-in. You can close this tab."
             self.send_response(200)
         else:
-            text = "Nothing to see here."
+            text = "Page not found."
             self.send_response(404)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.end_headers()
@@ -86,9 +86,9 @@ def ask_google(client_id, client_secret, scopes, open_browser=webbrowser.open, o
                 break
         answer = server.answer
     if not answer:
-        raise GoogleError("no sign-in arrived from the browser")
+        raise GoogleError("the sign-in was not completed in the browser. Run the command again")
     if "error" in answer:
-        raise GoogleError(f"Google did not sign you in: {answer['error'][0]}")
+        raise GoogleError(f"Google refused the sign-in ({answer['error'][0]})")
     grant = {
         "grant_type": "authorization_code",
         "code": answer["code"][0],
@@ -105,15 +105,15 @@ def ask_google(client_id, client_secret, scopes, open_browser=webbrowser.open, o
         raise GoogleError(f"Google did not accept the sign-in: {error}") from error
     missing = set(scopes) - {"openid", "email"} - set(granted.get("scope", "").split())
     if missing:
-        raise GoogleError("Google's page has a box for each permission. Sign in again and tick them all")
+        raise GoogleError("a permission is missing. Run the command again and tick every box on Google's page")
     if not granted.get("refresh_token"):
-        raise GoogleError("Google issued no lasting sign-in")
+        raise GoogleError("Google did not grant lasting access. Run the command again")
     return granted["refresh_token"]
 
 
 def main(arguments):
     if arguments == ["--forget"]:
-        print("Removed." if saved_sign_in.forget() else "No sign-in was saved.")
+        print("Google login removed." if saved_sign_in.forget() else "No Google login is saved on this computer.")
         return
     paths = [argument for argument in arguments if argument != "--company"]
     if len(paths) != 1 or paths[0].startswith("-"):
@@ -131,7 +131,7 @@ def main(arguments):
     )
     person = signed_in_person(rest_api(access_token(sign_in, SCOPES)))
     saved_sign_in.save(sign_in)
-    print(f"Signed in as {person.drive_email}. The battery can check your Google Drive files now.")
+    print(f"Signed in as {person.drive_email}. The battery can now check your Google Drive files.")
 
 
 if __name__ == "__main__":

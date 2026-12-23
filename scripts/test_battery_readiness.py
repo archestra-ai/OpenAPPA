@@ -29,6 +29,7 @@ SLACK = load("slack")
 HF = load("huggingface")
 DATABRICKS = load("databricks")
 GOOGLE = load("google-workspace")
+GOOGLE_CONNECTIONS = sys.modules["connections"]
 
 
 class ReadinessTests(unittest.TestCase):
@@ -67,7 +68,8 @@ class ReadinessTests(unittest.TestCase):
             (token, None, GOOGLE.GoogleError("503"), ("unavailable", "token", "provider_unavailable")),
         ]:
             with self.subTest(expected=expected):
-                result = GOOGLE.check(environ, google(answer), lambda _: saved)
+                with patch.object(GOOGLE_CONNECTIONS, "local_sign_in", return_value=saved):
+                    result = GOOGLE.check(environ, google(answer))
                 self.assertEqual((result["status"], result["authentication"], result["reason"]), expected)
                 self.assert_safe(result)
 
@@ -82,7 +84,7 @@ class ReadinessTests(unittest.TestCase):
             (person, google("alice@gmail.com", None), ("ready", "verified")),
             (person, google("bob@corp.example", "corp.example"), ("needs_configuration", "other_account")),
             ({**person, GOOGLE.TOKEN_VAR: ""}, None, ("needs_configuration", "missing_credential")),
-            ({GOOGLE.DIRECTORY_VAR: "fixture-secret"}, google("", None), ("ready", "verified")),
+            ({GOOGLE_CONNECTIONS.DIRECTORY_VAR: "fixture-secret"}, google("", None), ("ready", "verified")),
             ({GOOGLE.TOKEN_VAR: "fixture-secret"}, None, ("needs_configuration", "missing_credential")),
         ]:
             with self.subTest(expected=expected):

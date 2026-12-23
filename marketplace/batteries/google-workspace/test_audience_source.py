@@ -133,7 +133,7 @@ class ScriptTests(unittest.TestCase):
         self.assertIn("names no collection", ask("viewer", **{TOKEN: "x", "APPA_PRINCIPAL": ALICE}).stderr)
         # A person's own sign-in does not stand in for the company's key, or the other way round.
         self.assertIn(DIRECTORY, ask("full-members", **{TOKEN: "x", "APPA_PRINCIPAL": ALICE}).stderr)
-        self.assertIn("nobody signed in", ask("file/F", **{DIRECTORY: "x", "APPA_PRINCIPAL": ALICE}).stderr)
+        self.assertIn("no Google login is set", ask("file/F", **{DIRECTORY: "x", "APPA_PRINCIPAL": ALICE}).stderr)
         self.assertIn("names no person", ask("file/F", **{TOKEN: "x"}).stderr)
         self.assertEqual(self.run_script(request({"selector": "viewer"}), script).returncode, 2)
 
