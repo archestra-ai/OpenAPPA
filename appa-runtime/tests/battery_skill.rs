@@ -8,7 +8,7 @@ use std::process::Command;
 use crate::common::repo_root;
 
 fn skill() -> PathBuf {
-    repo_root().join("integrations/appa-battery")
+    repo_root().join(".claude/skills/appa-battery")
 }
 
 fn examples() -> Vec<PathBuf> {

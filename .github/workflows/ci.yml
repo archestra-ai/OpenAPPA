@@ -164,6 +164,7 @@ jobs:
               - 'marketplace/batteries/**'
               - 'marketplace/plugins/claude-code/**'
               - 'integrations/appa-guide/**'
+              - '.claude/skills/appa-battery/**'
               - 'marketplace/plugins/kagent/fixtures/**'
               - 'website/content/docs/contracts.md'
             plugin:
