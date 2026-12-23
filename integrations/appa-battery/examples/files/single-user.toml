@@ -1,0 +1,23 @@
+# Files battery for one person, asked with their own key. The account itself says
+# who they are, so a personal and a company account both work.
+
+[policy]
+version = 2
+
+[externals.audience.files]
+command = ["python3", "readers.py"]
+token_env = ["APPA_PROVIDER_FILES_URL", "APPA_PROVIDER_FILES_TOKEN"]
+selectors = [
+  { template = "viewer", feeds = "self" },
+  { template = "file/<id>/readers" },
+]
+
+[[policy.tool]]
+name = "mcp/files/get_file(id:*)"
+delta = { trust = "suspicious", audience = ["@files:file/$id/readers"] }
+
+[[policy.tool]]
+name = "mcp/files/update_file(id:*)"
+requires = { trust = "trusted", audience = { contains = ["@files:file/$id/readers"] } }
+delta = {}
+effects = ["files.changed"]

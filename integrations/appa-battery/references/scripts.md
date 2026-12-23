@@ -121,6 +121,6 @@ script as OpenAPPA does, against a small stand-in for the service. Test at least
 - every page is read, and people who left are gone;
 - for `multi-user.toml`: two people, each with their own key, get their own answers; the key of a
   colleague is refused; a personal account counts as the person, where the service has them; the shared key opens no record for a person; a shared key that is a person's is
-  refused;
+  refused; a shared key that acts for people never asks without one;
 - for an approval: the limit itself, just above it, a wrong type, and a second broken rule;
 - for cleaning: a new field that nobody listed is gone.

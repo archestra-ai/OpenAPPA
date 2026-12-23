@@ -1,0 +1,28 @@
+schema = 1
+name = "planner"
+description = "Rules for the Planner MCP server: an event's notes go only to the people who are invited to it. With many people, one company key asks for each of them."
+
+[battery]
+policy = "appa.toml"
+hosts = ["claude-code", "kagent", "opencode"]
+namespaces = ["planner"]
+helpers = ["consult.py", "readers.py"]
+benefit = "OpenAPPA asks Planner who is invited to each event, as the person who asks, so its notes go only to those people."
+
+[battery.readiness]
+required_executables = ["python3"]
+
+[battery.targets.single-user]
+policy = "single-user.toml"
+setup = [
+  "In Planner, open Settings, then API keys, and create a key with the scope `events:read`.",
+  "Set `APPA_PROVIDER_PLANNER_URL` to `https://api.planner.example.com`.",
+]
+
+[battery.targets.multi-user]
+policy = "multi-user.toml"
+setup = [
+  "Set `APPA_PROVIDER_PLANNER_URL` to `https://api.planner.example.com`.",
+  "A Planner administrator: in Admin, then Company keys, create a key with the scope `events:read`, and allow it to act for everyone in the company. Set it as `APPA_PROVIDER_PLANNER_COMPANY_KEY`. It can read the events of every colleague, so keep it only here.",
+  "Nobody connects a key of their own. People outside the company cannot use Planner through this battery.",
+]

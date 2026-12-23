@@ -1,0 +1,21 @@
+# Files battery, the rules that need no lookup. OpenAPPA adds `single-user.toml`
+# or `multi-user.toml` in front of them. Anyone can share a file with the user,
+# so the text of every file is suspicious.
+
+[policy]
+version = 2
+
+[[policy.tool]]
+name = "mcp/files/get_file"
+delta = { trust = "suspicious", audience = ["self"] }
+
+# A list can hold any file that the account can see, and names none of them.
+[[policy.tool]]
+name = "mcp/files/list_files"
+delta = { trust = "suspicious", audience = ["self"] }
+
+[[policy.tool]]
+name = "mcp/files/update_file"
+requires = { trust = "trusted", audience = { contains = ["public"] } }
+delta = {}
+effects = ["files.changed"]

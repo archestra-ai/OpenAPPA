@@ -83,7 +83,7 @@ token_env = ["APPA_PROVIDER_TICKETS_URL", "APPA_PROVIDER_TICKETS_SHARED_TOKEN"]
 - `token_env` here holds what everyone shares: the address, and a shared key when there is one. A
   variable cannot be in both lists.
 - `principal = true` gives the script only `APPA_PRINCIPAL`, and no key. Use it for a shared key that the
-  service lets act for a named person.
+  service lets act for a named person, as `examples/planner` does.
 
 These fields, and `optional_credentials` below, need OpenAPPA 0.52.0 or later, and an Archestra release that contains it. An older one
 refuses the battery. They are not allowed in `appa.toml` or `single-user.toml`.
@@ -123,10 +123,13 @@ The deployment says who each session acts for, so `multi-user.toml` has no `view
 | Keys | When | In both bindings |
 |---|---|---|
 | Each person's own, and an optional shared one | The usual choice. The service gives people keys. | `principal_token_env` for the person's key, `token_env` for the shared one |
+| A shared key that acts for each person | An administrator can let one key ask as any person in the company, and the service then answers as it would to that person. | `principal = true`, and `token_env` with the address and the shared key |
 | A shared key alone | People cannot make keys, or nobody should have to connect one. A service account can tell who may read each record. | Only `token_env`, with the address and the shared key |
 | None | Neither kind of key can tell who may read a record. | No lookup: see below |
 
-`examples/tickets` has the first form. For the second, remove the `principal_token_env` lines and
+`examples/tickets` has the first form, with the optional shared key. `examples/files` has it without one,
+for a service where people also have personal accounts. `examples/planner` has the second form. For a
+shared key alone, start from `examples/tickets`, remove the `principal_token_env` lines and
 `optional_credentials`, and change the setup steps: its scripts then ask everything with the shared key.
 
 **Each person's own key.** The service shows a person only what that person may see, so its answer is
@@ -139,13 +142,17 @@ right for that person and for nobody else.
     personal account, and write `APPA_PRINCIPAL` in place of the account's own address in every list of
     readers. Else the person counts as a stranger in their own files. Still give no answer for another
     account of the same company. If the service cannot tell a personal account from a company one, give
-    no answer when the addresses differ.
+    no answer when the addresses differ. `account.py` in `examples/files` does this.
 - A record that the service does not show to this person has no answer. The call stops.
 
 **A shared key next to it.** Add it only for what a person's own key cannot ask, such as the list of all
 members. It is optional: without it, the script asks with the person's key. Check that it belongs to a
 service account. Never use it for a record that the person's key cannot open, because that would tell the
 person about it.
+
+**A shared key that acts for each person.** Every question must name the person, and the script must check
+that the service answered as that person. Never ask without a person: the key alone would show what
+everyone can see. The setup steps must say how much this key can read, and who may keep it.
 
 **A shared key alone.** It sees more than the person does. The script must check that the key is a
 service account's, and refuse a person's key.
