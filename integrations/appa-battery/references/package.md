@@ -161,8 +161,8 @@ with `APPA_PRINCIPAL` and without a person's key. The shared key often sees more
   address that the key cannot match. There, you can answer with the readers exactly as the service lists
   them. Never add the person, and never call the record theirs. Tell the user that the answer then shows
   that the record exists.
-- If the service does not show the key who can read a record, give no answer. Never guess that the record
-  is private.
+- If the service does not show the key who can read a record, give no answer or the strict one: `self` for
+  a read, and `public` for a write that other people read. Never let private data into such a record.
 - Do not count the key's own account as a reader.
 - Do not say what the person may change, or where their new records go. The key cannot know.
 - Use the shared key only when the person has no key. If their key fails, give no answer.
