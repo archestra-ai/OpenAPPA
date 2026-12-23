@@ -18,7 +18,6 @@ setup = [
 
 [battery.credentials.APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN]
 label = "Google login"
-description = "Checks every file that the person can open. Works with personal and company accounts."
 
 [battery.credentials.APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY]
 label = "Google service account key"
