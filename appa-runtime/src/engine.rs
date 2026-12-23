@@ -3483,12 +3483,16 @@ impl RuntimeEngine {
         staged: &[(EngineOfferId, appa_engine::plan::ExecutableRemedyPlan)],
         presentation: &EmbeddedPresentationOptions,
     ) -> Presentation {
-        let offers: Vec<OfferId> = staged.iter().map(|(offer, _)| offer_id(offer)).collect();
+        let registry = self.engine.registry();
+        let offers: Vec<(OfferId, String)> = staged
+            .iter()
+            .map(|(offer, plan)| (offer_id(offer), stage_choice(plan, registry)))
+            .collect();
         let feedback = stage_feedback(
             headline,
             residual,
             &offers,
-            self.engine.registry().trust_chain(),
+            registry.trust_chain(),
             self.naming,
             presentation,
         );
@@ -3502,7 +3506,7 @@ impl RuntimeEngine {
             ),
             offers: offers
                 .into_iter()
-                .map(|offer| OfferedRemedy {
+                .map(|(offer, _)| OfferedRemedy {
                     id: offer.0,
                     returns: None,
                     input_sanitizer: None,
@@ -5384,15 +5388,28 @@ fn control_spelling(naming: ToolNaming, presentation: &EmbeddedPresentationOptio
     }
 }
 
+/// What one offer on a staged value does, for a model that has to choose between them.
+fn stage_choice(plan: &ExecutableRemedyPlan, registry: &Registry) -> String {
+    let Some(sanitizer) = plan.hop() else {
+        return "Accept the change for the rest of this session.".to_string();
+    };
+    let mut choice = format!("Use sanitizer {}'s result.", terminal_safe(sanitizer.as_str()));
+    if let Some(hint) = sanitizer_hint(registry, sanitizer) {
+        choice.push_str(" The sanitizer is instructed: ");
+        choice.push_str(&hint);
+    }
+    choice
+}
+
 /// The feedback on a staged tool result or child return. Its offers follow the line
 /// `To accept this change and receive the output:`, one `  - <control>(offer_id: "<id>")`
 /// line each. That call line is part of the contract on [`remedy_lines`], and here the text
 /// is the only carrier: `HookDecision::ReplaceOutput` and `HookDecision::Block` name no
-/// offers as data.
+/// offers as data. Where the model has a choice, a further line says what each offer does.
 fn stage_feedback(
     headline: &str,
     residual: &appa_engine::check::Narrowing,
-    offers: &[OfferId],
+    offers: &[(OfferId, String)],
     chain: &TrustChain,
     naming: ToolNaming,
     presentation: &EmbeddedPresentationOptions,
@@ -5407,8 +5424,11 @@ fn stage_feedback(
         let control = control_spelling(naming, presentation);
         lines.push(String::new());
         lines.push("To accept this change and receive the output:".to_string());
-        for offer in offers {
+        for (offer, choice) in offers {
             lines.push(format!("  - {control}(offer_id: \"{}\")", terminal_safe(&offer.0)));
+            if offers.len() > 1 {
+                lines.push(format!("    {choice}"));
+            }
         }
     }
     lines.join("\n")
@@ -7802,7 +7822,7 @@ mod tests {
             super::stage_feedback(
                 "[appa] Blocked: this result cannot be delivered yet.",
                 &residual,
-                &[OfferId("offer-1".to_string())],
+                &[(OfferId("offer-1".to_string()), "Accept the change.".to_string())],
                 &TrustChain::new(Vec::new()),
                 naming,
                 &EmbeddedPresentationOptions::default(),
@@ -8240,7 +8260,10 @@ mod tests {
         let staged = super::stage_feedback(
             "[appa] Blocked: this result cannot be delivered yet.",
             &narrowing,
-            &[OfferId("0123456789abcdef".to_string())],
+            &[(
+                OfferId("0123456789abcdef".to_string()),
+                "Accept the change.".to_string(),
+            )],
             &TrustChain::new(Vec::new()),
             ToolNaming::AsAuthored,
             &EmbeddedPresentationOptions::default(),

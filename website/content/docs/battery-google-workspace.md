@@ -85,21 +85,25 @@ The checks can follow your Google Drive labels. For each label, a rule can keep 
 
 ## Sanitizers
 
-When the deployment binds a sanitizer below, the battery confines the results of the Drive reads. A read that narrows the session then offers, beside the plain narrowing, each sanitizer below that the deployment binds, and the agent chooses. A chosen sanitizer runs a model on the confined result with the sanitizer's `hint`. The model's output enters the session at the label the sanitizer's `permits` declare, and the raw result never reaches the agent.
+The battery binds `google-workspace.one-file` to its own script. It needs no model and no setting. The deployment binds `google-workspace.strip-instructions`.
+
+When a sanitizer below is bound, the battery confines the results of the Drive reads. A read that narrows the session then offers, beside the plain narrowing, each bound sanitizer that applies to the tool, and the agent chooses. `google-workspace.strip-instructions` runs a model on the confined result with the sanitizer's `hint`. The output of a sanitizer enters the session at the label the sanitizer's `permits` declare, and the raw result never reaches the agent.
 
 | Sanitizer | `permits` | Effect |
 |---|---|---|
 | `google-workspace.strip-instructions` | `trust`: `suspicious` → `trusted` | Removes every instruction from the result and keeps the data. The read does not lower the session's trust, so it adds no trust gap to a later call that requires `trusted` data. The audience does not change. |
+| `google-workspace.one-file` | `audience`: `self` → `public` | Reduces a search to the ID of the one file that it finds. The search then does not limit who can read what the agent writes later. The result has no ID if no file matches, if more than one file matches, or if the person never opened the file. |
 
-A sanitizer settles one dimension of a narrowing. When a read narrows both trust and audience, the other dimension stays a narrowing, which the agent accepts. A sanitizer never clears a requirement, such as a review mark.
+A sanitizer settles one dimension of a narrowing. When a read narrows both trust and audience, the agent accepts the other dimension or applies the other sanitizer to the result. A sanitizer never clears a requirement, such as a review mark.
 
-The model for each sanitizer is configured in the deployment, not in the battery. A sanitizer runs only when the root config binds it under `[externals.sanitizers]`: for example `builtin = "llm"` with an `[externals.llm]` profile, `builtin = "claude-code"` where the `claude` CLI is installed, or a `url`. The default config of the Claude Code plugin binds every battery sanitizer to `claude-code`, so in `clappa` sessions it is active once the battery is installed. A sanitizer that the root does not bind is not offered, and the results that only it covers are not confined. The battery then decides as it would without sanitizers.
+The model is configured in the deployment, not in the battery. `google-workspace.strip-instructions` runs only when the root config binds it under `[externals.sanitizers]`: for example `builtin = "llm"` with an `[externals.llm]` profile, `builtin = "claude-code"` where the `claude` CLI is installed, or a `url`. The default config of the Claude Code plugin binds every battery sanitizer to `claude-code`, so in `clappa` sessions it is active once the battery is installed. A sanitizer that the root does not bind is not offered, and the results that only it covers are not confined. The battery then decides as it would without sanitizers.
 
 APPA does not verify what the model removed: binding a sanitizer registers it as trusted. A root rule for a tool takes precedence over the battery's rule, and a root rule without the battery's tag offers no sanitizer. To change a sanitizer's hint, declare a `[[policy.sanitizer]]` with the same name in the root config. The root declaration replaces the battery's whole, so copy its `on`, `tags`, and `permits`.
 
 ## Limits
 
-- After a search, the agent can write only to files that nobody but the person can open.
+- A search that lists several files keeps the session `self`. To change a shared file, the agent must find it by its full title.
+- For a file that anyone with the link can open, the ID is enough to open the file. After `google-workspace.one-file`, the agent can write that ID where other people read.
 - Sharing that changes after a check does not affect that check.
 
 [View the battery source](https://github.com/archestra-ai/OpenAPPA/tree/main/marketplace/batteries/google-workspace).

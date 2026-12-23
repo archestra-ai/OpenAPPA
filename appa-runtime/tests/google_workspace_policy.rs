@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use appa_eventlog::{Backend, LogStore};
 use appa_package::BatteryTarget;
-use appa_runtime::api::{AuditEvent, ExternalRole, RemedyOutcome, Runtime};
+use appa_runtime::api::{AuditEvent, ExternalRole, OfferId, RemedyOutcome, Runtime};
 use appa_runtime::{config::Config, hooks};
 use appa_runtime_api::{HookDecision, HookEvent, Outcome, OutcomeBody, ProposedCall, ToolOutcome};
 use axum::{
@@ -23,6 +23,7 @@ const CHECKS: [&str; 4] = [CHECK, SEARCH, FILE, READERS];
 const ALICE: &str = "alice@corp.example";
 const COMPANY: &str = "@google-workspace:full-members";
 const STRIP: &str = "google-workspace.strip-instructions";
+const ONE_FILE: &str = "google-workspace.one-file";
 const RULES: &str = "label L1/C1: self";
 const ROOT: &str = r#"
 include = ["google-workspace/appa.toml"]
@@ -426,13 +427,8 @@ url = "{strips}"
             file == "mine",
             "{file}: {feedback}"
         );
-        let strip = feedback
-            .lines()
-            .skip_while(|line| !line.contains(STRIP))
-            .find(|line| line.contains("offer_id:"))
-            .unwrap_or_else(|| panic!("the sanitizer is offered: {feedback}"));
         assert!(matches!(
-            runtime.execute_remedy(&actor(), last_offer(strip)).await,
+            runtime.execute_remedy(&actor(), offer_of(&feedback, STRIP)).await,
             RemedyOutcome::Authorized { .. }
         ));
         assert_eq!(
@@ -475,7 +471,7 @@ url = "{strips}"
     }
 }
 
-/// A name lookup leaves the session as it is, and the content of a file enters at the
+/// A search reduced to one file's ID leaves the session as it is, and the content of a file enters at the
 /// people who can open that file. It can go back to them, never to anyone else.
 #[tokio::test]
 async fn the_content_of_a_file_can_go_back_to_its_readers_only() {
@@ -518,9 +514,6 @@ async fn the_content_of_a_file_can_go_back_to_its_readers_only() {
                 };
                 let open = json!({"history": [], "attention": []});
                 match tool {
-                    "search_files" if args["arguments"]["query"] == "title = 'Partner update'" => {
-                        json!({"delta": {}, "requires": open, "emits": []})
-                    }
                     "search_files" => {
                         json!({"delta": {"trust": "suspicious", "audience": ["self"]}, "requires": open, "emits": []})
                     }
@@ -600,7 +593,11 @@ async fn the_content_of_a_file_can_go_back_to_its_readers_only() {
         sign_in(&runtime).await;
         let case = format!("{} steps, then a write to {target}", steps.len());
         for step in steps {
-            clean(&runtime, step).await;
+            if step == named() {
+                find_one(&runtime, step).await;
+            } else {
+                clean(&runtime, step).await;
+            }
         }
         let write = call("upload_file_revision", json!({"fileId": target, "textContent": "text"}));
         let decision = propose(&runtime, write).await;
@@ -612,18 +609,68 @@ async fn the_content_of_a_file_can_go_back_to_its_readers_only() {
     }
 }
 
+/// The offer that runs one sanitizer.
+fn offer_of(feedback: &str, sanitizer: &str) -> OfferId {
+    let action = format!("Use sanitizer {sanitizer}'s result");
+    let lines: Vec<&str> = feedback.lines().collect();
+    let named = lines
+        .iter()
+        .position(|line| line.contains(&action))
+        .unwrap_or_else(|| panic!("{sanitizer} is offered: {feedback}"));
+    // A block names the offer above its call, a staged result below it.
+    if lines[named].starts_with("  - ") {
+        last_offer(lines[named + 1])
+    } else {
+        last_offer(lines[named - 1])
+    }
+}
+
+/// Reduce a search to one file's ID with the battery's own script, then clean what is left.
+async fn find_one(runtime: &Arc<Runtime>, search: ProposedCall) {
+    let feedback = match propose(runtime, search.clone()).await {
+        HookDecision::DenyCall { feedback, .. } => feedback,
+        other => panic!("a search asks how to go on, got {other:?}"),
+    };
+    assert!(matches!(
+        runtime.execute_remedy(&actor(), offer_of(&feedback, ONE_FILE)).await,
+        RemedyOutcome::Authorized { .. }
+    ));
+    assert_eq!(
+        propose(runtime, search.clone()).await,
+        HookDecision::AllowCall { spawn: None }
+    );
+    let result = json!({"files": [
+        {"id": "1partnerUpdate", "title": "Partner update", "contentSnippet": "a secret", "viewedByMeTime": "2026-12-23T11:48:24Z"}
+    ]});
+    let delivered = hooks::handle(
+        runtime,
+        HookEvent::ToolResult {
+            actor: actor(),
+            call: search,
+            call_id: None,
+            outcome: ToolOutcome::Success {
+                body: OutcomeBody::Available(result.to_string()),
+            },
+        },
+    )
+    .await;
+    let HookDecision::ReplaceOutput { output, .. } = delivered else {
+        panic!("the ID is still suspicious, got {delivered:?}");
+    };
+    assert!(!output.contains("a secret"), "{output}");
+    assert!(matches!(
+        runtime.execute_remedy(&actor(), offer_of(&output, STRIP)).await,
+        RemedyOutcome::Returned { .. }
+    ));
+}
+
 /// Run a read through the instruction sanitizer where the policy asks for a choice, and
 /// accept the narrower audience that is left.
 async fn clean(runtime: &Arc<Runtime>, read: ProposedCall) {
     let decision = propose(runtime, read.clone()).await;
     if let HookDecision::DenyCall { feedback, .. } = &decision {
-        let strip = feedback
-            .lines()
-            .skip_while(|line| !line.contains(STRIP))
-            .find(|line| line.contains("offer_id:"))
-            .unwrap_or_else(|| panic!("the sanitizer is offered: {feedback}"));
         assert!(matches!(
-            runtime.execute_remedy(&actor(), last_offer(strip)).await,
+            runtime.execute_remedy(&actor(), offer_of(feedback, STRIP)).await,
             RemedyOutcome::Authorized { .. }
         ));
         assert_eq!(

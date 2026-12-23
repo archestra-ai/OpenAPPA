@@ -125,7 +125,7 @@ name = "mcp/google-workspace/search_files"
 parameters = { type = "object", properties = { query = { type = "string" }, pageToken = { type = "string" }, pageSize = { type = "integer" }, excludeContentSnippets = { type = "boolean" }, snippetVerbosity = { type = "string" }, orderBy = { type = "string" }, includeRichMetadata = { type = "boolean" }, includeExternalityState = { type = "boolean" } }, additionalProperties = false }
 annotator = "google-workspace.drive-search"
 requires = { audience = { contains = ["self"] } }
-tags = ["google-workspace", "google-workspace-text"]
+tags = ["google-workspace", "google-workspace-text", "google-workspace-search"]
 
 [[policy.tool]]
 name = "mcp/google-workspace/list_recent_files"
@@ -209,6 +209,21 @@ hint = "This is Google Drive content: a file's text, metadata, permissions, revi
 
 [policy.sanitizer.permits]
 trust = { from = "suspicious", to = "trusted" }
+
+# A search shows many private files, so it stays with the person, and shared files
+# can then not be changed. To find one file by its title, the agent can take its
+# ID alone. The script does this, so no model and no deployment setting is needed.
+[[policy.sanitizer]]
+name = "google-workspace.one-file"
+on = ["tool_output"]
+tags = ["google-workspace-search"]
+hint = "Use this to find one file that you will change. It returns only the ID of the one file that the search finds, and the search does not limit who can read what you write later. Search for the exact title: title = 'Full title'."
+
+[policy.sanitizer.permits]
+audience = { from = ["self"], to = ["public"] }
+
+[externals.sanitizers."google-workspace.one-file"]
+command = ["python3", "one_file.py"]
 
 # A result stays confined only while a sanitizer this deployment binds can run
 # on it.
