@@ -2,12 +2,12 @@
 title: Google Workspace battery
 category: Batteries
 order: 6.65
-description: Checks who can open each Google Drive file, with a person's own Google sign-in or one shared key, for personal and company accounts.
+description: Checks who can open each Google Drive file, with a person's own Google login or one shared key, for personal and company accounts.
 sidebar: false
 breadcrumb: Google Workspace
 ---
 
-This battery checks Google Drive files for an agent. Before each call it asks Google who can open the file. What the agent reads can then go only to those people.
+This battery checks Google Drive files for an agent. It does not cover the Docs, Sheets, Slides, Gmail and Calendar servers. Their tools stay blocked until root rules name them. Before each call it asks Google who can open the file. What the agent reads can then go only to those people.
 
 It works with personal Google accounts and company accounts. Use `single-user` for one person at their own computer. Use `multi-user` for a deployment that serves many people. Both cover Google's official Drive MCP server, and `single-user` also covers the claude.ai Google Drive connector.
 
@@ -16,11 +16,23 @@ It works with personal Google accounts and company accounts. Use `single-user` f
 | Variable | Whose | Use |
 |---|---|---|
 | `APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN` | Each person's own | Checks that person's files |
-| `APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY` | One for everyone | Checks files for people without a sign-in, and reads who works at a company |
+| `APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY` | One for everyone | Checks files for people without a login, and reads who works at a company |
 
 For one person, `python3 sign_in.py client.json` signs in with a browser and keeps the read-only sign-in in the system's password store.
 
-A shared deployment needs one of the two, and can use both. A person's own sign-in comes first. The key for everyone is the JSON key of a service account, from any Google Cloud project. It checks the files that are shared with its address as *Editor*. In a company, an administrator can let it act as each person instead, and then nobody shares files with it.
+A shared deployment needs at least one of the two. A person's own login is used first when it is set, and lets the battery do more. The key for everyone is the JSON key of a service account, from any Google Cloud project. It checks the files that are shared with its address as *Editor*. In a company, an administrator can let it act as each person instead, and then nobody shares files with it.
+
+### With only the shared key
+
+Without a person's own login, the battery knows less, so it is stricter:
+
+- **Files that the key cannot see.** A file that is not shared with the key's address stays private to the session when the agent reads it. The agent can change that file only with public data.
+- **New files.** The battery does not know whose Drive a new file goes to. To save private data, the agent names a folder that is shared with the key. Without a folder, the new file takes only data that the whole company, or everyone, can read.
+- **Another address.** The key knows people by their address in the deployment. If someone uses a Google account with another address, their private files count as shared with that account.
+
+If a company lets the key act as each person, only the limit on new files applies.
+
+### Colleagues
 
 Without access to a company's Directory, colleagues count as outsiders. See the [setup steps](https://github.com/archestra-ai/OpenAPPA/tree/main/marketplace/batteries/google-workspace#credentials).
 
@@ -74,6 +86,6 @@ APPA does not verify what the model removed: binding a sanitizer registers it as
 
 ## Limits
 
-A search narrows the session to `self`, so the agent can then write only where the person alone can read. The battery does not see sharing that changes after a check. The Docs, Sheets, Slides, Gmail and Calendar servers are not covered. Their tools stay blocked until root rules name them.
+A search narrows the session to `self`, so the agent can then write only where the person alone can read. The battery does not see sharing that changes after a check.
 
 [View the battery source](https://github.com/archestra-ai/OpenAPPA/tree/main/marketplace/batteries/google-workspace).

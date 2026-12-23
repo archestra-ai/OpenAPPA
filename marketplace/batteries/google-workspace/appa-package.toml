@@ -1,6 +1,6 @@
 schema = 1
 name = "google-workspace"
-description = "Google Drive for personal and company accounts. It asks Google who can open each file, with each person's own Google sign-in or one shared key, and keeps what an agent reads with those people."
+description = "Google Workspace tools. It covers only Google Drive for now, for personal and company accounts. It asks Google who can open each file, with each person's own Google login or one shared key, and keeps what an agent reads with those people."
 
 [battery]
 policy = "appa.toml"
@@ -17,7 +17,7 @@ setup = [
 ]
 
 [battery.credentials.APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN]
-label = "Google sign-in"
+label = "Google login"
 description = "Checks who can open the person's own Google Drive files. A personal or a company account works."
 
 [battery.credentials.APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY]
@@ -36,8 +36,8 @@ policy = "multi-user.toml"
 readiness = ["python3", "check-multi-user.py"]
 optional_credentials = ["APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY"]
 setup = [
-  "Use each person's own Google sign-in, one service account key for everyone, or both. A person's own sign-in comes first.",
-  "A sign-in is APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN, for the account that the person's Drive tools use. It needs the drive.readonly scope.",
+  "Use each person's own Google login, one service account key for everyone, or both. A person's own login comes first, and lets the battery do more.",
+  "A login is APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN, for the account that the person's Drive tools use. It needs the drive.readonly scope.",
   "A service account key is APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY. Create it in any Google Cloud project with the Google Drive API and the Google Docs API enabled. Share files or folders with its address as Editor, so that it can see who else can open them.",
   "In a company, a Google administrator can instead give the service account domain-wide delegation for drive.readonly. It then acts as each person, and nobody shares files with it.",
   "To let the key also read who works at the company, delegate admin.directory.user.readonly and admin.directory.group.member.readonly too, and add an administrator's address to its JSON as subject. Without that, colleagues count as outsiders.",
