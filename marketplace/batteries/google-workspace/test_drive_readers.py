@@ -98,7 +98,7 @@ class ReadTests(unittest.TestCase):
             with self.subTest(grants=grants):
                 google = Google({"F": grants}, **GMAIL)
                 self.assertEqual(read(google), expected)
-                self.assertFalse([url for url in google.asked if "admin.googleapis.com" in url])
+                self.assertFalse([url for url in google.asked if url.startswith("https://admin.googleapis.com/")])
 
     def test_a_company_account_without_the_directory_counts_colleagues_as_outsiders(self):
         google = Google({"F": [user(ALICE, "owner"), domain("corp.com")]}, users=None)
@@ -325,7 +325,7 @@ class ManyPeopleTests(unittest.TestCase):
     def test_a_personal_sign_in_never_reads_the_directory(self):
         google = Google({"F": [user(ALICE), domain("corp.com")]})
         self.assertEqual(self.ask(google, ALICE)["delta"], {"audience": file("F")})
-        self.assertFalse([url for url in google.asked if "admin.googleapis.com" in url])
+        self.assertFalse([url for url in google.asked if url.startswith("https://admin.googleapis.com/")])
 
     def test_without_a_person_or_their_sign_in_nothing_is_checked(self):
         for environ in [{SCRIPT_TOKEN: "personal"}, {"APPA_PRINCIPAL": ALICE}]:
@@ -400,7 +400,7 @@ class OneKeyTests(unittest.TestCase):
         answer = self.ask("upload_file_revision", {"fileId": "F", "textContent": "x"}, {}, ALICE, google, subject="admin@corp.com")
         self.assertEqual(needed(answer), file("F"))
         self.assertEqual(self.signed_in, [ALICE, "admin@corp.com"])
-        self.assertTrue([url for url in google.asked if "admin.googleapis.com" in url])
+        self.assertTrue([url for url in google.asked if url.startswith("https://admin.googleapis.com/")])
 
     def test_nobody_knows_whose_my_drive_a_new_file_lands_in(self):
         # The Drive tools may use an account that several people share.
