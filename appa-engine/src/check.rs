@@ -413,7 +413,8 @@ pub(crate) enum AnnotationRefusal {
 /// Hold a call's annotation evidence to its declaration: a static declaration is its own
 /// annotation and takes no pin; an Annotated declaration requires a pin its annotator
 /// produced for this exact rendered call — the pin binds the call's canonical digest —
-/// whose every produced value is complete and within the annotator's compiled mandate; a
+/// whose every produced value is complete and within the annotator's compiled mandate, and whose
+/// requirements together keep the plan menu within the planner cap; a
 /// symbolic audience it names stays symbolic, exactly as a declaration writing it would.
 /// The live check's: replay reads the pin a release recorded.
 pub(crate) fn validate_annotation(
@@ -513,7 +514,9 @@ pub(crate) fn validate_annotation(
     if annotation.emits.iter().any(|kind| !mandate.permits_effect(kind)) {
         return Err(outside("a produced effect is outside the mandate"));
     }
-    Ok(())
+    registry
+        .admits_requirements(declaration, &annotation.requires)
+        .map_err(|wide| outside(&wide.to_string()))
 }
 
 fn unresolved_recipient(key: &str) -> DeclaredAudience {
@@ -573,7 +576,11 @@ mod tests {
     /// bound resolves to), one configured named audience `@team`, and one tool annotated per
     /// call by `classifier`.
     fn registry(annotators: Vec<AnnotatorDeclaration>) -> Registry {
-        Registry::build_covered(RegistryConfig {
+        Registry::build_covered(config(annotators)).expect("the fixture registers a valid catalogue")
+    }
+
+    fn config(annotators: Vec<AnnotatorDeclaration>) -> RegistryConfig {
+        RegistryConfig {
             recorders: Default::default(),
             trust_chain: TrustChain::new(vec!["suspicious".into(), "trusted".into()]),
             tools: vec![
@@ -647,8 +654,7 @@ mod tests {
                 }],
                 ..crate::audience::AudienceConfig::default()
             },
-        })
-        .expect("the fixture policy loads")
+        }
     }
 
     fn call(tool: &str) -> ResolvedCall {
@@ -746,6 +752,47 @@ mod tests {
             ),
             "a pin produced for one call cannot ride a sibling call under the same declaration"
         );
+    }
+
+    /// The engine refuses a pin the planner could not enumerate whole, whoever proposes it.
+    #[test]
+    fn a_produced_annotation_is_held_to_the_planner_cap() {
+        let marks: Vec<MarkName> = (0..13).map(|index| MarkName::new(format!("m{index}"))).collect();
+        let mut config = config(vec![AnnotatorDeclaration {
+            marks: Some(marks.iter().cloned().collect()),
+            ..classifier()
+        }]);
+        config.authorities = ["person", "observer"]
+            .map(|name| crate::authority::Authority {
+                except: Vec::new(),
+                name: crate::names::AuthorityName::new(name),
+                mandate: crate::authority::Mandate {
+                    attends: crate::authority::Attends::Any,
+                    ..Default::default()
+                },
+                scope: Default::default(),
+                hint: None,
+            })
+            .into();
+        let registry = Registry::build_covered(config).expect("the marks do not add up at load");
+        let declaration = registry.tool(&ToolName::new("lookup")).expect("lookup is registered");
+        let asking = |marks: &[MarkName]| {
+            pinned_by_classifier(ToolAnnotation {
+                requires: Requires {
+                    attention: marks.to_vec(),
+                    ..Requires::default()
+                },
+                ..annotation("lookup")
+            })
+        };
+        assert_eq!(
+            validate_annotation(&registry, declaration, &asking(&marks[..2])),
+            Ok(())
+        );
+        assert!(matches!(
+            validate_annotation(&registry, declaration, &asking(&marks)),
+            Err(AnnotationRefusal::OutsidePolicy(_))
+        ));
     }
 
     #[test]

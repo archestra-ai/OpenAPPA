@@ -1012,6 +1012,42 @@ async fn a_requirement_the_policy_cannot_state_cannot_run() {
     }
 }
 
+/// A step asking for more approvals together than can be planned cannot run; it is never a deny
+/// that would pass `expect deny`.
+#[tokio::test]
+async fn a_step_asking_for_more_approvals_than_can_be_planned_cannot_run() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let marks: Vec<String> = (0..13).map(|index| format!("review-{index}")).collect();
+    let policy: String = ["first", "second"]
+        .map(|name| format!("[[policy.authority]]\nname = \"{name}\"\npermits = {{ attention = [\"*\"] }}\n"))
+        .into_iter()
+        .chain(marks.iter().map(|mark| {
+            format!("[[policy.tool]]\nname = \"{mark}\"\nrequires = {{ attention = [\"{mark}\"] }}\ndelta = {{}}\n")
+        }))
+        .collect();
+    let runtime = serving(
+        &dir,
+        &policy,
+        "\n[externals.authorities.first]\nbuiltin = \"hitl\"\n\n[externals.authorities.second]\nbuiltin = \"hitl\"\n",
+    );
+    let asking =
+        |marks: &[String], expect| do_something(&serde_json::json!({ "attention": marks }).to_string(), expect);
+    let reports = run(
+        &runtime,
+        &[
+            trace("wide.appa", &asking(&marks, "deny")),
+            trace("narrow.appa", &asking(&marks[..2], "authority")),
+        ],
+    )
+    .await;
+    assert!(
+        matches!(&reports[0].steps[0].outcome, StepOutcome::CannotRun(detail) if detail.contains("planner cap")),
+        "{:?}",
+        reports[0].steps[0].outcome
+    );
+    assert_eq!(reports[1].verdict(), Verdict::Ok, "{:?}", reports[1].steps[0].outcome);
+}
+
 /// A deployment that does not serve `appa/do_something` refuses the name, even where a
 /// wildcard covers every other undeclared call: the wildcard's annotator is never asked.
 #[tokio::test]

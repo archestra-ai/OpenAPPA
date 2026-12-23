@@ -1097,8 +1097,8 @@ pub(crate) struct Deployment {
 }
 
 /// One Annotator's answer to one call, as `appa runtime annotate` reports it. `admitted`
-/// says whether the answer stays inside the Annotator's declared mandate: an answer that
-/// does not refuses the call in a session.
+/// says whether the answer stays inside the Annotator's declared mandate and the planner cap:
+/// an answer that does not refuses the call in a session.
 #[cfg(feature = "daemon")]
 pub(crate) struct AnnotationConsult {
     pub(crate) annotator: String,
@@ -2602,7 +2602,8 @@ impl Runtime {
         let admitted = matches!(
             &outcome,
             crate::external::ConsultOutcome::Answer(answer)
-                if crate::consult::AnnotationAnswer::from_wire(answer, &declaration).is_ok()
+                if crate::consult::AnnotationAnswer::from_wire(answer, &declaration)
+                    .is_ok_and(|answer| deployment.resident.admits_answer(tool, raw_arguments, &answer))
         );
         Ok(Some(AnnotationConsult {
             annotator,

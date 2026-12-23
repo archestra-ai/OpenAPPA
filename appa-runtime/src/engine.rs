@@ -3768,8 +3768,8 @@ impl RuntimeEngine {
     /// The pinned annotation an Annotated declaration owes: a pin standing on an open offer
     /// or unspent approval for this exact digest, the evidence the Annotator gave for it, the
     /// route's `on_no_answer` fallback (or an operational refusal if none is declared) when
-    /// the Annotator produced no answer, or the one consult still owed. The digest is the key:
-    /// any rewrite is annotated afresh.
+    /// the Annotator produced no answer or one whose requirements exceed the planner cap, or the
+    /// one consult still owed. The digest is the key: any rewrite is annotated afresh.
     fn annotation_for(
         &self,
         views: &Views,
@@ -3799,10 +3799,22 @@ impl RuntimeEngine {
             _ => None,
         });
         if let Some((answer, context)) = answer {
-            return Ok(
-                PinnedAnnotation::new(annotator.clone(), digest, self.produced_annotation(answer))
-                    .with_context(context.clone()),
-            );
+            let produced = self.produced_annotation(answer);
+            return match self
+                .engine
+                .registry()
+                .admits_requirements(declaration, &produced.requires)
+            {
+                Ok(()) => Ok(PinnedAnnotation::new(annotator.clone(), digest, produced).with_context(context.clone())),
+                Err(wide) => unusable_annotation(
+                    declaration,
+                    resolved,
+                    context,
+                    &format!("malformed requires: {wide}"),
+                    crate::events::NoAnswerClass::Malformed,
+                    &[],
+                ),
+            };
         }
         let no_answer = evidence.iter().find_map(|entry| match entry {
             ExternalEvidence::AnnotationNoAnswer {
@@ -3816,17 +3828,7 @@ impl RuntimeEngine {
             _ => None,
         });
         if let Some((reason, class, arguments, context)) = no_answer {
-            return match declaration.on_no_answer() {
-                Some(fallback) => {
-                    Ok(PinnedAnnotation::no_answer_fallback(digest, fallback.clone()).with_context(context.clone()))
-                }
-                None => Err(AnnotationNeed::Refused(EngineRefusal::Annotation {
-                    annotator: annotator.as_str().to_string(),
-                    reason: reason.clone(),
-                    no_answer: Some(class),
-                    arguments: arguments.clone(),
-                })),
-            };
+            return unusable_annotation(declaration, resolved, context, reason, class, arguments);
         }
         Err(AnnotationNeed::Consult(Resolution(vec![self.annotation_request(
             annotator,
@@ -3957,6 +3959,22 @@ impl RuntimeEngine {
         self.engine
             .resolve_call(ToolName::new(tool), derived.as_bytes())
             .is_ok()
+    }
+
+    /// Whether an answer's requirements stay within the planner cap for this call. `appa runtime
+    /// annotate` only.
+    #[cfg(feature = "daemon")]
+    pub(crate) fn admits_answer(&self, tool: &str, raw_arguments: &[u8], answer: &AnnotationAnswer) -> bool {
+        let registry = self.engine.registry();
+        self.engine
+            .resolve_call(ToolName::new(tool), raw_arguments)
+            .ok()
+            .and_then(|call| registry.declaration(&call))
+            .is_some_and(|declaration| {
+                registry
+                    .admits_requirements(declaration, &self.produced_annotation(answer).requires)
+                    .is_ok()
+            })
     }
 
     /// What one annotation consult declares: the Annotator's trusted hint, the mandate
@@ -4461,6 +4479,33 @@ struct CallAnswers {
 enum AnnotationNeed {
     Consult(Resolution),
     Refused(EngineRefusal),
+}
+
+/// What stands in for an annotation the Annotator did not usably give: the route's declared
+/// fallback, or a refusal of the call.
+fn unusable_annotation(
+    declaration: &ToolDeclaration,
+    resolved: &ResolvedCall,
+    context: &AnnotationContext,
+    reason: &str,
+    class: crate::events::NoAnswerClass,
+    arguments: &[String],
+) -> Result<PinnedAnnotation, AnnotationNeed> {
+    match declaration.on_no_answer() {
+        Some(fallback) => {
+            Ok(PinnedAnnotation::no_answer_fallback(resolved.digest(), fallback.clone()).with_context(context.clone()))
+        }
+        None => Err(AnnotationNeed::Refused(EngineRefusal::Annotation {
+            annotator: declaration
+                .annotator()
+                .expect("only an Annotated declaration owes an annotation")
+                .as_str()
+                .to_string(),
+            reason: reason.to_string(),
+            no_answer: Some(class),
+            arguments: arguments.to_vec(),
+        })),
+    }
 }
 
 /// The consult artifact an annotation request carries: the complete call — its proposed
