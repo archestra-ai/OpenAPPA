@@ -112,9 +112,9 @@ enum Command {
         live_remedies: Option<LiveRemedies>,
 
         /// The address of the person every session acts for, as a multi-user host names one.
-        /// Scripts that act for a person read the credentials saved for this person.
-        #[arg(long, value_name = "ADDRESS")]
-        principal: Option<String>,
+        /// This environment then holds that person's own credentials.
+        #[arg(long, value_name = "ADDRESS", value_parser = appa_runtime::battery_check::parse_principal)]
+        principal: Option<appa_engine::label::ReaderId>,
 
         /// Print every step, not only the ones that failed.
         #[arg(short, long)]
@@ -439,7 +439,7 @@ fn main() -> ExitCode {
                 true => appa_runtime::replay::Format::Json,
                 false => appa_runtime::replay::Format::Text { verbose },
             };
-            appa_runtime::replay::main(&config, modules_dir, remedies, format, principal.as_deref(), &paths)
+            appa_runtime::replay::main(&config, modules_dir, remedies, format, principal.as_ref(), &paths)
         }
         Command::AddLookupRosters { config, batteries_dir } => {
             match appa_runtime::config::edit::add_missing_rosters(&config, &batteries_dir) {

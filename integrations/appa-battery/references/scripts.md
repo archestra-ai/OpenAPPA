@@ -105,8 +105,10 @@ return {
 - **Read only.** Use `GET`, or a query that changes nothing.
 - **Keep no state.** Each question starts a new process, and files do not stay.
 - **Print nothing private.** Errors go to a log: no key, name, address, or response body.
-- **Keys** come only from the variables in `token_env`. The service's address is one of them too. The
-  user sets both, so never write an address of the user's service into a script.
+- **Keys** come only from the variables in `token_env` and `principal_token_env`. The service's address is
+  one of them too. The user sets both, so never write an address of the user's service into a script.
+- **A person's key answers only for that person.** When `APPA_PRINCIPAL` is set, check that the key is
+  that person's. When a call fails with it, never ask again with the shared key.
 - Send the key only to that address.
 
 ## Test each script
@@ -117,6 +119,8 @@ script as OpenAPPA does, against a small stand-in for the service. Test at least
 - a normal answer;
 - a record that does not exist, a wrong key, and a response of another shape: no answer;
 - every page is read, and people who left are gone;
-- for `multi-user.toml`: a person's key is refused;
+- for `multi-user.toml`: two people, each with their own key, get their own answers; the key of another
+  account is refused; the shared key opens no record for a person; a shared key that is a person's is
+  refused;
 - for an approval: the limit itself, just above it, a wrong type, and a second broken rule;
 - for cleaning: a new field that nobody listed is gone.

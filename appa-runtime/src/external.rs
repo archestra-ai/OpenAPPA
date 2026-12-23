@@ -292,6 +292,35 @@ fn read_answer(body: &[u8]) -> Result<serde_json::Value, NoAnswerReason> {
     }
 }
 
+/// What the host's own helper endpoint answers when it cannot act for the session principal:
+/// the refusals a `command` binding meets before its process starts.
+fn principal_refusal(body: &[u8]) -> Option<NoAnswerReason> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Envelope {
+        version: u32,
+        refusal: Refusal,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Refusal {
+        principal: Principal,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum Principal {
+        Unknown,
+        CredentialMissing(String),
+    }
+    let Envelope { version: 1, refusal } = serde_json::from_slice(body).ok()? else {
+        return None;
+    };
+    Some(match refusal.principal {
+        Principal::Unknown => NoAnswerReason::NoPrincipal,
+        Principal::CredentialMissing(variable) => NoAnswerReason::PrincipalCredentialMissing { variable },
+    })
+}
+
 /// Read one `url` or `command` consult envelope. An Annotator may answer with `refusal`
 /// instead of `answer`; every other consult kind answers with `answer` alone.
 fn read_consult_answer(kind: ConsultKind, body: &[u8]) -> Result<serde_json::Value, NoAnswerReason> {
@@ -865,7 +894,15 @@ impl ExternalServices {
         mut seen: Option<&mut Transcript>,
     ) -> Result<serde_json::Value, NoAnswerReason> {
         let body = self.post(endpoint, consult, principal, seen.as_deref_mut()).await?;
-        let answer = read_consult_answer(consult.kind(), &body);
+        // Only an endpoint the host approved to act for people may speak of one.
+        let answer = match endpoint
+            .sends_principal(consult.kind().into(), &consult.name)
+            .then(|| principal_refusal(&body))
+            .flatten()
+        {
+            Some(refusal) => Err(refusal),
+            None => read_consult_answer(consult.kind(), &body),
+        };
         if let Some(seen) = seen {
             seen.raw_response = Some(body);
         }

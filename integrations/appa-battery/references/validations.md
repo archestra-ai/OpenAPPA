@@ -133,6 +133,14 @@ If the user has a test account and wants more, write files for one variant into
 `validations/single-user/` or `validations/multi-user/`. The user sets the key in their own terminal
 and runs the check there. Say in the file which records must exist.
 
+When each person has their own key, the check needs to know whose key is set:
+
+```sh
+appa battery check batteries/<name> --validations --target multi-user --principal ana@example.com
+```
+
+`appa replay` has `--principal` too.
+
 A model can answer differently each time, so do not write a validation for its answer. To see what it
 answers, the user runs this with a root config that includes the battery:
 

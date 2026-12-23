@@ -93,6 +93,10 @@ pub enum PackageError {
         "{policy}: `{external}` acts for the session principal, and a single-user deployment has none; bind it in the policy of the multi-user target"
     )]
     PolicyPrincipal { policy: PathBuf, external: String },
+    #[error(
+        "{policy}: `optional_credentials` lists `{variable}`, which no binding of this policy names in `token_env`"
+    )]
+    UnreadOptionalCredential { policy: PathBuf, variable: String },
     #[error("{policy} uses policy version {found}, but the battery's base uses {base}")]
     TargetPolicyVersion { policy: PathBuf, base: i64, found: i64 },
     #[error("{policy} declares `{external}`, which the battery's base already declares")]
@@ -253,6 +257,16 @@ pub fn validate_package(dir: &Path) -> Result<Package, PackageError> {
                     check_variants(&policy, &base_variants, &[])?;
                     check_variants(&policy_path, &lowered_variants(&bindings.tools, &map), &base_variants)?;
                     check_lookup_routes(&policy_path, &bindings)?;
+                    if let Some(variable) = target_policy
+                        .optional_credentials
+                        .iter()
+                        .find(|variable| !bindings.credentials.shared.contains(variable))
+                    {
+                        return Err(PackageError::UnreadOptionalCredential {
+                            policy: policy_path,
+                            variable: variable.clone(),
+                        });
+                    }
                     target_policy.audiences = bindings.audiences;
                     target_policy.credentials = bindings.credentials.shared;
                     target_policy.principal_credentials = bindings.credentials.principal;
@@ -1625,6 +1639,30 @@ mod tests {
                 );
             }
         }
+
+        // Only a shared credential can be optional: a person's own is never done without.
+        let optional = |variable: &str| {
+            let directory = targeted(SHARED, &format!("{SHARED}{OWN}"));
+            let manifest = directory.path().join("appa-package.toml");
+            let text = fs::read_to_string(&manifest).unwrap();
+            let own_file = "policy = \"multi-user.toml\"\n";
+            assert!(text.contains(own_file));
+            let listed = format!("{own_file}optional_credentials = [\"{variable}\"]\n");
+            fs::write(&manifest, text.replace(own_file, &listed)).unwrap();
+            validate_package(directory.path())
+        };
+        let package = optional("APPA_PROVIDER_GITHUB_ORG_TOKEN").unwrap();
+        let validated = package.battery().unwrap();
+        assert_eq!(
+            validated.optional_credentials_for(BatteryTarget::MultiUser),
+            ["APPA_PROVIDER_GITHUB_ORG_TOKEN"]
+        );
+        assert!(validated.optional_credentials_for(BatteryTarget::SingleUser).is_empty());
+        assert!(matches!(
+            optional("APPA_PROVIDER_GITHUB_PERSON"),
+            Err(PackageError::UnreadOptionalCredential { variable, .. }) if variable == "APPA_PROVIDER_GITHUB_PERSON"
+        ));
+
         assert!(matches!(
             validate_package(targeted("", "principal_token_env = \"APPA_PROVIDER_SLACK_TOKEN\"\n").path()),
             Err(PackageError::PolicyForeignCredential { .. })
