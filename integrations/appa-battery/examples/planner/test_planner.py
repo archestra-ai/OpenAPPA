@@ -28,7 +28,8 @@ class Planner(BaseHTTPRequestHandler):
             person = BEN
         invited = EVENTS.get(url.path, [])
         body = {"asked_as": person, "email": person, "invited": [{"email": address} for address in invited]}
-        self.send_response(401 if person is None else 200 if url.path == "/api/me" or person in invited else 404)
+        known = url.path == "/api/me" or (person or "").lower() in invited
+        self.send_response(401 if person is None else 200 if known else 404)
         self.end_headers()
         self.wfile.write(json.dumps(body).encode())
 
@@ -72,6 +73,9 @@ class Readers(unittest.TestCase):
         self.assertEqual(self.ask("event/E-1/readers", ANA, COMPANY_KEY="company"), [ANA, "guest@other.example"])
         self.assertIsNone(self.ask("event/E-1/readers", BEN, COMPANY_KEY="company"))
         self.assertEqual(self.ask("event/E-2/readers", BEN, COMPANY_KEY="company"), [BEN])
+
+    def test_the_person_keeps_the_name_that_openappa_uses(self):
+        self.assertEqual(self.ask("event/E-2/readers", "Ben@Corp.example", COMPANY_KEY="company"), ["Ben@Corp.example"])
 
     def test_the_company_key_never_asks_without_a_person(self):
         self.assertIsNone(self.ask("event/E-2/readers", COMPANY_KEY="company"))

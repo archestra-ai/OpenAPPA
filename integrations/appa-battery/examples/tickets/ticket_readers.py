@@ -67,7 +67,11 @@ def check_templates(request, served):
 
 def reader(person):
     email = person.get("email")
-    return email if email and person.get("email_verified") else f"tickets:{person['id']}"
+    if not email or not person.get("email_verified"):
+        return f"tickets:{person['id']}"
+    # The person keeps the name that OpenAPPA uses, which can hold other capitals.
+    principal = os.environ.get(PRINCIPAL_VARIABLE, "")
+    return principal if email.lower() == principal.lower() else email
 
 
 def people(service, path):

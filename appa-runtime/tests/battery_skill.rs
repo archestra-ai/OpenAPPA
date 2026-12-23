@@ -433,6 +433,19 @@ fn a_lookup_is_proved_as_one_person() {
         assert_eq!(unproved.status.code(), Some(2), "{unproved:?}");
     }
     assert_eq!(deployment.tickets.keys("/api/tickets/T-1"), ["ana"]);
+    // The files for one person would pass with anybody's key, so they refuse the name.
+    let one_person = deployment
+        .command()
+        .env("APPA_BATTERY_TARGET", "single-user")
+        .env("APPA_PROVIDER_TICKETS_TOKEN", "guest")
+        .args(["replay", "--config"])
+        .arg(deployment.folder.path().join("appa.toml"))
+        .args(ana)
+        .arg(battery.join("validations/multi-user/lookup.appa"))
+        .output()
+        .expect("the replay runs");
+    assert_eq!(one_person.status.code(), Some(2), "{one_person:?}");
+    assert!(String::from_utf8_lossy(&one_person.stderr).contains("APPA_BATTERY_TARGET=multi-user"));
 }
 
 /// The shared key can also be the only one: the policy then binds no person's key.

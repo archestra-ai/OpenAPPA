@@ -122,10 +122,10 @@ With a name, the offer must involve that authority or sanitizer. Without a name,
 Some annotators and audience sources ask with [each person's own credential](/contracts#session-principal-credentials). To replay them, set that person's credentials in the environment and name the person:
 
 ```sh
-appa replay --principal ana@example.com --config appa.toml policy-tests/
+APPA_BATTERY_TARGET=multi-user appa replay --principal ana@example.com --config appa.toml policy-tests/
 ```
 
-All sessions of the replay then act for this person. Without `--principal`, a call that needs such a credential reports `could not run`.
+`APPA_BATTERY_TARGET` selects the files that batteries use for many people. The default is `single-user`, and a replay for one person then refuses `--principal`. All sessions of the replay then act for this person. Without `--principal`, a call that needs such a credential reports `could not run`.
 
 ## Stand-in and live remedies
 

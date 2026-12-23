@@ -239,7 +239,8 @@ Then say how to turn it on, and offer to do it:
   administrator first allows that address in the default environment's network policy.
 - **OpenAPPA on its own:** add `"./batteries/<name>/appa.toml"` to `include` in the root config,
   and set the key in the environment of the runtime. When many people use it, set only what they share
-  there. Each person's own key goes in with `appa ui --battery <name> --principal <their address>`.
+  there, and `APPA_BATTERY_TARGET=multi-user`. Each person's own key goes in with `appa ui --battery <name>
+  --principal <their address>`, run with the same environment.
 
 If the battery leaves an approval to a person, the root policy must say who approves it.
 [references/package.md](references/package.md) has the lines. Check the root policy for them.

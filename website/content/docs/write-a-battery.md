@@ -223,18 +223,29 @@ The helper must compare the token's owner with `APPA_PRINCIPAL`. If they
 differ, it must give no answer.
 
 Each person supplies their token on the page of this command. The command
-runs on the computer that runs the deployment:
+runs on the computer that runs the deployment. Give it the deployment's
+`APPA_BATTERY_TARGET` and its shared values:
 
 ```sh
+export APPA_BATTERY_TARGET=multi-user
 appa ui --config appa.toml --battery tickets --principal ana@example.com
 ```
 
 The page runs the readiness helper with that token and `APPA_PRINCIPAL`. It
-saves the token for that person only if the helper answers `ready`.
-`appa battery status --principal ana@example.com` runs the same check later.
+saves the token for that person only if the helper answers `ready`. To run the
+same check later:
+
+```sh
+appa battery status --config appa.toml --battery tickets --check --principal ana@example.com
+```
+
+The store keeps every person's token in one file beside the root config. A
+helper runs as the same operating system user, so install only batteries that
+you reviewed.
 
 To check lookups with a real token, set that person's token in the environment
-and add `--principal` to `appa battery check --validations` or `appa replay`.
+and add `--principal` to `appa battery check --validations --target multi-user`
+or, with the same `APPA_BATTERY_TARGET`, to `appa replay`.
 
 ## Declare local setup checks
 

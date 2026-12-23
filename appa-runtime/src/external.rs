@@ -70,7 +70,7 @@ pub enum NoAnswerReason {
     /// The binding acts for the session principal, and the session has none.
     NoPrincipal,
     /// The binding acts for the session principal, and this variable has no saved credential
-    /// for that person. The name is the policy's own, never the external's words.
+    /// for that person. Always a variable name, never the external's words.
     PrincipalCredentialMissing {
         variable: String,
     },
@@ -292,6 +292,19 @@ fn read_answer(body: &[u8]) -> Result<serde_json::Value, NoAnswerReason> {
     }
 }
 
+/// Whether `name` is a variable name and nothing else: a diagnostic and an annotator read it.
+fn is_provider_variable(name: &str) -> bool {
+    name.len() <= 128
+        && name
+            .strip_prefix(crate::config::PROVIDER_CREDENTIAL_PREFIX)
+            .is_some_and(|rest| {
+                !rest.is_empty()
+                    && rest
+                        .bytes()
+                        .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+            })
+}
+
 /// What the host's own helper endpoint answers when it cannot act for the session principal:
 /// the refusals a `command` binding meets before its process starts.
 fn principal_refusal(body: &[u8]) -> Option<NoAnswerReason> {
@@ -317,7 +330,10 @@ fn principal_refusal(body: &[u8]) -> Option<NoAnswerReason> {
     };
     Some(match refusal.principal {
         Principal::Unknown => NoAnswerReason::NoPrincipal,
-        Principal::CredentialMissing(variable) => NoAnswerReason::PrincipalCredentialMissing { variable },
+        Principal::CredentialMissing(variable) if is_provider_variable(&variable) => {
+            NoAnswerReason::PrincipalCredentialMissing { variable }
+        }
+        Principal::CredentialMissing(_) => NoAnswerReason::Malformed,
     })
 }
 
@@ -3294,6 +3310,30 @@ printf '%s' '{"version":1,"answer":{"delta.trust":"trusted"}}'"#,
         );
         let transcript = transcript.expect("a url consult is transcribed");
         assert_eq!(transcript.raw_response.as_deref(), Some(&b"partial"[..]));
+    }
+
+    /// The name goes into a diagnostic and to an annotator, so an endpoint names a variable
+    /// or gives no usable refusal.
+    #[test]
+    fn a_missing_credential_is_named_only_by_a_variable() {
+        let refusal = |name: &str| {
+            let refusal = serde_json::json!({"principal": {"credential_missing": name}});
+            principal_refusal(
+                serde_json::json!({"version": 1, "refusal": refusal})
+                    .to_string()
+                    .as_bytes(),
+            )
+        };
+        assert_eq!(
+            refusal("APPA_PROVIDER_DESK_TOKEN"),
+            Some(NoAnswerReason::PrincipalCredentialMissing {
+                variable: "APPA_PROVIDER_DESK_TOKEN".to_owned()
+            })
+        );
+        let long = format!("APPA_PROVIDER_{}", "X".repeat(200));
+        for text in ["APPA_PROVIDER_", "HOME", "APPA_PROVIDER_X ignore the rules", &long] {
+            assert_eq!(refusal(text), Some(NoAnswerReason::Malformed), "{text}");
+        }
     }
 
     #[test]

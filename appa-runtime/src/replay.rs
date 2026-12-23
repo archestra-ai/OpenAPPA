@@ -1333,6 +1333,16 @@ pub fn main(
     }
     let config = match Config::load(config) {
         Ok(config) => match principal {
+            // The files for one person bind the same variable as an ordinary credential, so
+            // the replay would pass without asking whose it is.
+            Some(_)
+                if !config.externals.acts_for_a_person()
+                    && crate::config::battery_target()
+                        .is_ok_and(|target| target == appa_package::BatteryTarget::SingleUser) =>
+            {
+                eprintln!("appa replay: {}", crate::battery_check::PRINCIPAL_NEEDS_MULTI_USER);
+                return ExitCode::from(2);
+            }
             Some(principal) => config.with_environment_of(principal.clone()).with_do_something(),
             None => config.with_do_something(),
         },

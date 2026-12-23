@@ -162,7 +162,8 @@ When each person has their own key, the check needs to know whose key is set:
 appa battery check batteries/<name> --validations --target multi-user --principal ana@example.com
 ```
 
-`appa replay` has `--principal` too.
+`appa replay` has `--principal` too. Set `APPA_BATTERY_TARGET=multi-user` for it, or it uses the files for one
+person.
 
 A model can answer differently each time, so do not write a validation for its answer. To see what it
 answers, the user runs this with a root config that includes the battery:

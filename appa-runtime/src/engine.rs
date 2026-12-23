@@ -4810,9 +4810,9 @@ impl ValueKind {
 /// What a call denied on a fact not obtained reads: which source failed, how, and the next
 /// step. Without them a model retries what only a repair fixes, or gives up on what a retry
 /// would fix. An audience source's class and hint follow which members its lookups met,
-/// directory data the model has not seen, so its text depends on its name alone. A credential
-/// that the session principal has not supplied is the exception: it follows from the source and
-/// the person, whichever members a lookup met, and only that person can repair it.
+/// directory data the model has not seen, so its text depends on its name alone. Two classes
+/// are exceptions, since they follow whichever members a lookup met: the session names no
+/// person, or that person has not supplied a credential, which only they can repair.
 pub(crate) fn unchecked_call(fact: &Unobtained, arguments: &[String]) -> String {
     let source = match fact {
         Unobtained::Annotator {
@@ -4827,6 +4827,11 @@ pub(crate) fn unchecked_call(fact: &Unobtained, arguments: &[String]) -> String 
             name,
             class: Some(crate::events::NoAnswerClass::PrincipalCredentialMissing),
         } => return unsupplied_credential(&format!("sanitizer {name}")),
+        // It follows from the session alone, so it tells nothing about a lookup's members.
+        Unobtained::AudienceSource {
+            name,
+            class: crate::events::NoAnswerClass::NoPrincipal,
+        } => format!("audience source {name} acts for a person, and this session names none"),
         Unobtained::Annotator { name, class } => format!("annotator {name} gave no answer ({class})"),
         Unobtained::AudienceSource { name, .. } => {
             return format!(
@@ -6794,6 +6799,16 @@ mod tests {
         );
 
         // An audience source's other failures read as temporary. This one is not.
+        let nobody = Unobtained::AudienceSource {
+            name: "tickets".to_string(),
+            class: NoAnswerClass::NoPrincipal,
+        };
+        assert_eq!(nobody.retry(), RetryHint::AfterRepair);
+        assert_eq!(
+            unchecked_call(&nobody, &[]),
+            "[appa] this call was not checked: audience source tickets acts for a person, and this session names none. \
+             The deployment needs fixing, and making the call again will not help until it is fixed."
+        );
         let unsupplied = Unobtained::AudienceSource {
             name: "tickets".to_string(),
             class: NoAnswerClass::PrincipalCredentialMissing,

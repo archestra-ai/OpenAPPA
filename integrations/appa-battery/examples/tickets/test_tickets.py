@@ -125,6 +125,8 @@ class Readers(ScriptTest):
     def test_a_restricted_ticket_is_read_by_its_project_and_the_people_it_is_shared_with(self):
         self.assertEqual(self.members("ticket/T-1/readers"), ["ana@example.com", "guest@example.org"])
         self.assertEqual(self.members("project/OPEN/readers"), ["ana@example.com", "tickets:2"])
+        # For OpenAPPA, another spelling is another reader.
+        self.assertEqual(self.members("full-members", person="Ana@Example.com"), ["Ana@Example.com", "tickets:2"])
 
     def test_a_member_id_becomes_the_person_behind_it(self):
         self.assertEqual(

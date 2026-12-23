@@ -404,6 +404,28 @@ pub struct Externals {
 }
 
 impl Externals {
+    /// Whether some consulted command acts for the session principal.
+    #[cfg(feature = "daemon")]
+    pub(crate) fn acts_for_a_person(&self) -> bool {
+        let components = self.authorities.values().chain(self.sanitizers.values());
+        components
+            .filter_map(|implementation| match implementation {
+                Implementation::Transport(transport) => Some(transport),
+                Implementation::Builtin(_) => None,
+            })
+            .chain(self.annotators.values())
+            .chain(self.context.values())
+            .chain(
+                self.audience
+                    .values()
+                    .filter_map(|binding| match &binding.implementation {
+                        AudienceImplementation::Transport(transport) => Some(transport),
+                        AudienceImplementation::Readers(_) => None,
+                    }),
+            )
+            .any(|transport| matches!(transport, Transport::Command(command) if command.principal.is_some()))
+    }
+
     /// The authorities a person answers: those bound to the `hitl` builtin.
     pub(crate) fn people(&self) -> std::collections::BTreeSet<String> {
         self.authorities

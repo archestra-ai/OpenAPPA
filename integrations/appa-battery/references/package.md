@@ -75,9 +75,13 @@ token_env = ["APPA_PROVIDER_TICKETS_URL", "APPA_PROVIDER_TICKETS_SHARED_TOKEN"]
 - `principal_token_env` names the key that each person supplies for themselves. The script reads it from
   that variable, so the same code serves one person and many. `APPA_PRINCIPAL` holds that person's email
   address.
-- If that person supplied no key, or nobody knows who the person is, the script does not run and the
-  call stops. OpenAPPA tells the agent that the person must connect their account. It never takes a
-  shared key or a key of the environment in its place.
+- If that person supplied no key, or nobody knows who the person is, the script does not run. OpenAPPA never
+  takes a shared key or a key of the environment in its place. For a lookup, a label, or a cleaning script,
+  the call then stops, and the agent reads that the person must connect their account. A rule with
+  `on_no_answer` uses its fallback, a script that approves gives no approval, and a script that only gives
+  facts lets the call go on without them: the label must treat a missing fact as "unknown".
+- Compare the owner of the key with `APPA_PRINCIPAL` without regard to capitals, and answer with
+  `APPA_PRINCIPAL` exactly as it is. `Ana@` and `ana@` are two readers for OpenAPPA.
 - `token_env` here holds what everyone shares: the address, and a shared key when there is one. A
   variable cannot be in both lists.
 - `principal = true` gives the script only `APPA_PRINCIPAL`, and no key. Use it for a shared key that the
@@ -96,7 +100,9 @@ Many services give a token that ends after an hour. A script keeps no state, so 
   reads it as it is.
 - **For one person,** let the variable hold one JSON object with the client id, the client secret, and the
   refresh token. The script exchanges it with one `POST` to the service's token address. Accept a plain token
-  in the same variable too, so the same script serves both. Tell the user how to get the object.
+  in the same variable too, so the same script serves both. Tell the user how to get the object. This works
+  only when the refresh token stays valid after each use. If the service gives a new one each time, a script
+  cannot keep it: ask for a key that does not expire, or say that this variant is not possible.
 - **A service account** often signs its request with an RSA key, and Python's standard library cannot do
   that. First look for a kind of key that needs no signature. If there is none, sign with `pow()` as
   RFC 8017 says for RSASSA-PKCS1-v1_5, and test it against a signature from `openssl dgst -sha256 -sign`.
@@ -197,9 +203,19 @@ administrator sets the address and the shared key, and each person makes and con
 
 How each person supplies their key:
 
-- **OpenAPPA on its own:** `appa ui --config appa.toml --battery tickets --principal ana@example.com`
-  opens a page that tests Ana's key with `check.py`, and then saves it for Ana only. It runs on the
-  computer that runs OpenAPPA. `appa battery status --principal ana@example.com` says if her key works.
+- **OpenAPPA on its own:** set `APPA_BATTERY_TARGET=multi-user` for the runtime and for each of these
+  commands. Without it they use the files for one person. They run on the computer that runs OpenAPPA, and
+  need the shared values in their environment too, or saved with `appa ui --battery tickets`.
+
+  ```sh
+  export APPA_BATTERY_TARGET=multi-user
+  appa ui --config appa.toml --battery tickets --principal ana@example.com
+  appa battery status --config appa.toml --battery tickets --check --principal ana@example.com
+  ```
+
+  The first opens a page that tests Ana's key with `check.py`, and then saves it for Ana only. The second says
+  if her key still works. The keys of all people are in one file beside the root config, and the scripts of
+  every battery run as the user who can read it. So install only batteries that somebody has reviewed.
 - **Archestra:** each person connects their own account to the MCP server that has the battery. An
   administrator connects the address and the shared key for everyone.
 

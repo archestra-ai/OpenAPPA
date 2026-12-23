@@ -30,6 +30,8 @@ RESPONSES = {
     "/api/files/F-LINK-2": {"link": "open"},
     "/api/files/F-LISTED": {"link": "listed"},
     "/api/files/F-ODD": {"link": "company"},
+    "/api/files/F-WORK": {"link": "off"},
+    "/api/files/F-WORK/people?page=1": {"people": [{"email": "ana@corp.example"}]},
     "/api/files/F-1/people?page=1": {"people": [{"email": "Ana@Home.example"}], "next_page": 2},
     "/api/files/F-1/people?page=2": {"people": [{"email": "guest@other.example"}]},
     "/api/files/F-OWN/people?page=1": {"people": [{"email": "ana@home.example"}]},
@@ -42,7 +44,8 @@ class Files(BaseHTTPRequestHandler):
     def do_GET(self):
         account = KEYS.get(self.headers.get("Authorization", "")[len("Bearer ") :])
         body = account if self.path == "/api/me" else RESPONSES.get(self.path)
-        self.send_response(401 if account is None else 200 if body else 404)
+        busy = self.path == "/api/files/F-BUSY"
+        self.send_response(401 if account is None else 503 if busy else 200 if body else 404)
         self.end_headers()
         self.wfile.write(json.dumps(body).encode())
 
@@ -98,7 +101,7 @@ class Scripts(StandIn):
         self.assertEqual(self.members("ana-home", "ana@corp.example"), ["ana@corp.example", "guest@other.example"])
 
     def test_a_company_account_must_be_the_persons_own(self):
-        self.members("ana-work", "Ana@Corp.example")
+        self.assertEqual(self.members("ana-work", "Ana@Corp.example", selector="file/F-WORK/readers"), ["Ana@Corp.example"])
         for key in ("ben-work", "odd"):
             with self.subTest(key):
                 self.assertIn("another person", self.refusal(key, "ana@corp.example"))
@@ -129,6 +132,10 @@ class Scripts(StandIn):
         for tool, argument in (("get_file", "id"), ("copy_text", "to")):
             answer = self.label_call(tool, id="F-1" if argument == "to" else "NONE", to="NONE")
             self.assertEqual(answer, {"version": 1, "refusal": {"retry": "revise", "arguments": [argument]}})
+
+    def test_a_service_that_is_busy_tells_the_agent_to_try_later(self):
+        answer = self.label_call("get_file", id="F-BUSY")
+        self.assertEqual(answer, {"version": 1, "refusal": {"retry": "later"}})
 
     def label(self, tool, file_id):
         answer = self.label_call(tool, id=file_id)
