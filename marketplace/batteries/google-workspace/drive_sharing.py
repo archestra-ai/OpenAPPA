@@ -167,6 +167,12 @@ class Drive:
         session that read the file."""
         return self._people(file_id) or [self.person.email, f"{SOURCE}:unlisted-{file_id}"]
 
+    def has_viewers(self, file_id):
+        """Whether somebody can only view the file, and so does not see its
+        suggestions. True where Drive does not say."""
+        listed = self._permissions(file_id)
+        return listed is None or any(grant.get("role") == "reader" or grant.get("view") for grant in listed)
+
     def is_shortcut(self, file_id):
         """Whether the file only opens another one, whose labels it does not have."""
         return (self._file(file_id) or {}).get("mimeType") == SHORTCUT

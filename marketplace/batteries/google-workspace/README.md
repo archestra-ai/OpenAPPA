@@ -1,7 +1,7 @@
 # Google Workspace battery
 
-This battery protects Google Drive. Before each call it asks Google who can open
-the file. What the agent reads can go only to those people.
+This battery protects Google Drive and Google Docs. Before each call it asks
+Google who can open the file. What the agent reads can go only to those people.
 
 It works with personal and company Google accounts.
 
@@ -10,9 +10,12 @@ It works with personal and company Google accounts.
 | `single-user` | One person at their own computer | Their own |
 | `multi-user` | One deployment for many people | Each person's own, or one key for everyone |
 
-Both targets cover Google's Drive MCP server,
-`https://drivemcp.googleapis.com/mcp/v1`. `single-user` also covers the
-claude.ai Google Drive connector.
+Both targets cover two of Google's MCP servers:
+
+- Drive: `https://drivemcp.googleapis.com/mcp/v1`
+- Docs: `https://docsmcp.googleapis.com/mcp/v1`
+
+`single-user` also covers the claude.ai Google Drive connector.
 
 ## Credentials
 
@@ -44,7 +47,7 @@ no company, so it needs no Directory.
    python3 sign_in.py client.json
    ```
 
-5. In the browser, sign in with the account that your Drive tools use.
+5. In the browser, sign in with the account that your Drive and Docs tools use.
 
 Access is read-only. `sign_in.py` saves the login in the password store of the
 system: the Keychain on macOS, the Secret Service on Linux. On another system,
@@ -89,7 +92,7 @@ As itself, the key does not know which Google account the person uses. If their
 address in the deployment is another one, their private files count as shared
 with that account. Such a file enters as `@google-workspace:file/<file-id>`.
 
-In both ways, nobody tells the battery which account the Drive tools use. It can
+In both ways, nobody tells the battery which account the Google tools use. It can
 be one that several people share. A new file or a copy without a named folder
 therefore needs `@google-workspace:full-members` data, or `public` data without
 a Directory. To save private data, name a folder that the key can check.
@@ -101,27 +104,32 @@ Add a `subject` to its JSON: the administrator that it acts as for this.
 A key that is not a service account, such as an access token, reads only the
 Directory.
 
-A host can also answer the checks itself. Bind all four Annotators in the root,
+A host can also answer the checks itself. Bind all five Annotators in the root,
 each with a `url`. The root's binding replaces the battery's, and the host gets
 none of the battery's credentials. If it answers
 `@google-workspace:file/<file-id>` or `@google-workspace:full-members`, the
 battery still lists those people, and needs its own credentials for that.
 
 Add `except_tags = ["google-workspace"]` to each Authority that can waive
-audience requirements. If your deployment gives the server another name, map it:
+audience requirements. Map the names that your deployment gives to the two
+servers. Both use the same rules, so what the agent reads through one server also
+decides what it can write through the other:
 
 ```toml
 include = ["batteries/google-workspace/appa.toml"]
 [policy]
 version = 2
 [aliases.mcp]
-google-workspace = ["drive"]
+google-workspace = ["drive", "docs"]
 ```
+
+If you use only one of the servers, name only that one. Connect both with the
+same Google account: the battery checks the files of one account.
 
 ## What a read returns
 
-`read_file_content` and `download_file_content` enter at the audience that can
-already open the file:
+`read_file_content`, `download_file_content` and `read_doc` enter at the audience
+that can already open the file:
 
 | Who can already open the file | Label |
 |---|---|
@@ -149,11 +157,12 @@ These results stay `self`:
 
 People who can only view a file do not count for what they do not see:
 
-- Comments, with `includeComments`.
+- Comments, with `includeComments` or `commentsIncluded`.
 - A download of a Google Doc, Sheet or other Google format. Google converts the
   file, and the result can hold its comments.
 - Suggestions in a Google Doc. The script looks for open suggestions through
-  the Docs API. If it cannot look, it assumes that there are some.
+  the Docs API. If it cannot look, it assumes that there are some. `read_doc`
+  leaves them out with the view `PREVIEW_WITHOUT_SUGGESTIONS`.
 - Content whose owner turned off download, print and copy for viewers.
 
 Such content is `@google-workspace:full-members` if the whole company can see
@@ -161,8 +170,8 @@ it, and `self` if not.
 
 ## What a write needs
 
-The checked writes are `create_file`, `copy_file`, `update_file` and
-`upload_file_revision`.
+The checked writes are `create_file`, `copy_file`, `update_file`,
+`upload_file_revision` and `update_doc`.
 
 | Who can read the target | Requirement |
 |---|---|
@@ -188,13 +197,25 @@ change that file.
 - `writersCanShare` needs `public` data, because each writer can then share the
   file with anyone.
 
+One `update_doc` call can hold many requests. The script reads the kind of each:
+
+| Request | Requirement |
+|---|---|
+| Text, tables, styles, tabs and other content of the document | As in the table above |
+| `insertInlineImage`, `replaceImage` | trusted `public` data, also in a private document. Google fetches the image from the address in the call, so the owner of that address can read it. |
+| `insertPerson` | trusted `public` data. Google does not say whether it notifies the person. |
+| `acceptSuggestion` | If somebody can only view the document, the suggestion counts as private or company data, because viewers did not see it before. |
+| `insertRichLink` | Only in a document that the person alone can read. The link can show the title of another file. |
+| Comments | Refused |
+| Any other kind | Refused. Google can add kinds that reach other people. |
+
 A company can open each new file to all its people, and Google's server cannot
 turn this off for one file. For a company account, a new file therefore needs
 `@google-workspace:full-members` data. If your company keeps new files private,
 write `new files: private` as one line of the `hint` (see
 [Follow sensitivity labels](#follow-sensitivity-labels)).
 
-On Google's server, sharing, access requests, comments and trashing stay
+On Google's servers, sharing, access requests, comments and trashing stay
 blocked. On the claude.ai connector:
 
 - `trash_file` needs trusted `internal` data. A trashed file can be restored.
@@ -214,7 +235,7 @@ blocked. On the claude.ai connector:
 
 ## Follow sensitivity labels
 
-Repeat all four Annotators of the target's policy in the root, and add the same
+Repeat all five Annotators of the target's policy in the root, and add the same
 `hint` to each, with one rule on each line. Each Annotator checks other tools
 and sees only its own `hint`, so rules on one of them leave the others open.
 For `review` rules, also add `google-workspace-review` to the `marks` of each,
@@ -245,6 +266,8 @@ label <other label ID>: blocked
 - `share_file` and `trash_file` of the claude.ai connector do not check labels.
   They need the data and the mark that
   [What a write needs](#what-a-write-needs) gives.
+- `google-workspace.doc-readers` checks `read_doc` and `update_doc`. Its audience
+  is `@google-workspace:file/$documentId`.
 - With a label rule, a call that names a file is refused if it has an argument
   that the script does not know. It could name another file.
 - A label only makes a check stricter. The strictest matching rule applies.
@@ -289,7 +312,7 @@ Without the Directory, leave out `internal`.
 
 The battery binds `google-workspace.one-file` to its own script. It needs no model and no setting. The deployment binds `google-workspace.strip-instructions`.
 
-When a sanitizer below is bound, the battery confines the results of the Drive reads. A read that narrows the session then offers, beside the plain narrowing, each bound sanitizer that applies to the tool, and the agent chooses. `google-workspace.strip-instructions` runs a model on the confined result with the sanitizer's `hint`. The output of a sanitizer enters the session at the label the sanitizer's `permits` declare, and the raw result never reaches the agent.
+When a sanitizer below is bound, the battery confines the results of the Drive and Docs reads. A read that narrows the session then offers, beside the plain narrowing, each bound sanitizer that applies to the tool, and the agent chooses. `google-workspace.strip-instructions` runs a model on the confined result with the sanitizer's `hint`. The output of a sanitizer enters the session at the label the sanitizer's `permits` declare, and the raw result never reaches the agent.
 
 | Sanitizer | `permits` | Effect |
 |---|---|---|
@@ -321,7 +344,10 @@ APPA does not verify what the model removed: binding a sanitizer registers it as
 - For a file that anyone with the link can open, the ID is enough to open the
   file. After `google-workspace.one-file`, the agent can write that ID where
   other people read.
-- The battery does not cover Docs, Sheets, Slides, Gmail and Calendar servers.
+- The battery cannot tell whether the two servers use different Google accounts.
+- Text that the agent writes into a document can hold a web address. The battery
+  does not check the address.
+- The battery does not cover Sheets, Slides, Gmail and Calendar servers.
   Their tools stay blocked until a root rule names them.
 - A company with many users needs a larger `externals.timeout_ms` and
   `externals.max_body_bytes`, because `full-members` lists each account.

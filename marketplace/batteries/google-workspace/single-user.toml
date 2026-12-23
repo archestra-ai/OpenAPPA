@@ -1,5 +1,6 @@
 # Single-user target: one person's own Google account, personal or company. It
-# covers Google's Drive MCP server and the claude.ai Google Drive connector.
+# covers Google's Drive and Docs MCP servers and the claude.ai Google Drive
+# connector.
 #
 # The scripts use the person's own sign-in, which must be for the account that
 # the server or the connector uses. The connector keeps its own Drive token.
@@ -40,6 +41,10 @@ command = ["python3", "drive-readers.py"]
 token_env = "APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN"
 
 [externals.annotators."google-workspace.drive-readers"]
+command = ["python3", "drive-readers.py"]
+token_env = "APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN"
+
+[externals.annotators."google-workspace.doc-readers"]
 command = ["python3", "drive-readers.py"]
 token_env = "APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN"
 
@@ -124,7 +129,7 @@ effects = ["google-workspace.sensitive"]
 
 # --- who can see what a call reads or writes ---
 
-# A deployment that repeats all four Annotators in its root can add the same
+# A deployment that repeats all five Annotators in its root can add the same
 # `hint` to each, with rules for sensitivity labels, and the mark
 # `google-workspace-review` for rules that ask for a review. The company is the
 # Workspace's full members: a deployment can map `internal` to other people.
@@ -151,6 +156,15 @@ marks = ["blocked"]
 name = "google-workspace.file-readers"
 ranks = ["trusted"]
 audiences = ["self", "@google-workspace:full-members", "@google-workspace:file/$fileId"]
+marks = ["blocked"]
+effects = ["google-workspace.changed"]
+
+# The same for one Google Doc on Google's Docs server, which names the file in
+# another argument.
+[[policy.annotator]]
+name = "google-workspace.doc-readers"
+ranks = ["trusted"]
+audiences = ["self", "@google-workspace:full-members", "@google-workspace:file/$documentId"]
 marks = ["blocked"]
 effects = ["google-workspace.changed"]
 
@@ -299,6 +313,30 @@ annotator = "google-workspace.file-readers"
 delta = { trust = "suspicious" }
 tags = ["google-workspace", "google-workspace-text"]
 
+# === Google's Docs MCP server: the same rules in both targets ===
+
+# A deployment binds this namespace to both servers:
+# `google-workspace = ["drive", "docs"]` under `[aliases.mcp]`. None of their
+# tools share a name.
+
+[[policy.tool]]
+name = "mcp/google-workspace/read_doc"
+parameters = { type = "object", properties = { documentId = { type = "string", minLength = 1 }, commentsIncluded = { type = "boolean" }, suggestionsViewMode = { type = "string" } }, required = ["documentId"], additionalProperties = false }
+annotator = "google-workspace.doc-readers"
+requires = { audience = { contains = ["self"] } }
+delta = { trust = "suspicious" }
+tags = ["google-workspace", "google-workspace-text"]
+
+# The script reads each request: one that adds an image, for example, also
+# reaches whoever runs the image's address. It refuses comments and each kind of
+# request that it does not know.
+[[policy.tool]]
+name = "mcp/google-workspace/update_doc"
+parameters = { type = "object", properties = { documentId = { type = "string", minLength = 1 }, requests = { type = "array", items = { type = "object", additionalProperties = true } }, writeControl = { type = "object", additionalProperties = true } }, required = ["documentId"], additionalProperties = false }
+annotator = "google-workspace.doc-readers"
+delta = { trust = "suspicious" }
+tags = ["google-workspace", "google-workspace-text"]
+
 # --- sanitizers ---
 
 # The model is configured in the deployment, not here: the root binds it under
@@ -362,6 +400,8 @@ confined_results = [
   "mcp/google-workspace/copy_file",
   "mcp/google-workspace/update_file",
   "mcp/google-workspace/upload_file_revision",
+  "mcp/google-workspace/read_doc",
+  "mcp/google-workspace/update_doc",
   "mcp/claude_ai_Google_Drive/copy_file",
   "mcp/claude_ai_Google_Drive/update_file",
 ]

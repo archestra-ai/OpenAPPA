@@ -1,4 +1,4 @@
-"""The battery's four Annotators for Google Drive. The runtime runs this
+"""The battery's five Annotators for Google Drive and Google Docs. The runtime runs this
 script once for each tool call it annotates, passes the consult request as
 JSON on standard input, and reads one JSON answer from standard output.
 
@@ -8,6 +8,8 @@ JSON on standard input, and reads one JSON answer from standard output.
                                    enters `suspicious`
   google-workspace.file-readers    a read of one file, or a change to it
   google-workspace.drive-readers   a new file or a copy
+  google-workspace.doc-readers     a read of one Google Doc, or a change to it,
+                                   through the Docs server
 
 A read enters at the people who can already open the file. A write needs data
 that everyone who can open its target may see. Only a target that the person
@@ -24,6 +26,7 @@ import os
 import sys
 
 from connections import Connections
+from doc_requests import OUTSIDE, SHOWS_OTHER_FILE, SHOWS_SUGGESTION, kinds
 from drive_labels import BLOCKED, Rules
 from drive_sharing import CHAIN, COMPANY, PUBLIC, ROOT, SELF, widest
 from google_client import rest_api
@@ -32,6 +35,7 @@ ACCOUNT = "google-workspace.drive-account"
 SEARCH = "google-workspace.drive-search"
 FILE = "google-workspace.file-readers"
 TARGET = "google-workspace.drive-readers"
+DOC = "google-workspace.doc-readers"
 CHANGED = "google-workspace.changed"
 # The company as the audiences of a policy name it. A deployment can map
 # `internal` to other people than the Workspace, so the full members go first.
@@ -40,7 +44,10 @@ COMPANY_NAMES = ["@google-workspace:full-members", "internal"]
 READS = {
     "read_file_content": {"fileId", "includeComments"},
     "download_file_content": {"fileId", "exportMimeType", "revisionId"},
+    "read_doc": {"documentId", "commentsIncluded", "suggestionsViewMode"},
 }
+# The Docs server names a file in another argument than the Drive server.
+DOC_TOOLS = {"read_doc", "update_doc"}
 # With rules for labels, a read may name its file and ask for quotes in no other
 # way than these: the claude.ai connector also accepts `file_id`.
 LABELLED_READS = {
@@ -106,6 +113,7 @@ WRITES = {
         "etag",
     },
     "upload_file_revision": {"fileId", "contentMimeType", "textContent", "base64Content", "etag"},
+    "update_doc": {"documentId", "requests", "writeControl"},
 }
 
 
@@ -127,12 +135,21 @@ def flag(arguments, key):
     return value
 
 
+def named_file(tool, arguments, required=False):
+    """The file that a call names."""
+    return text(arguments, "documentId" if tool in DOC_TOOLS else "fileId", required)
+
+
 def read_audience(drive, tool, arguments):
     """Everyone who can already open what a read returns."""
     if tool not in READS or set(arguments) - READS[tool]:
         # Many files, facts about the person, or an argument that may add some.
         return SELF
-    file_id = text(arguments, "fileId", required=True)
+    file_id = named_file(tool, arguments, required=True)
+    if tool == "read_doc":
+        # Every other view can show a suggestion to a person who may edit.
+        suggestions = text(arguments, "suggestionsViewMode") != "PREVIEW_WITHOUT_SUGGESTIONS"
+        return drive.content(file_id, comments=bool(flag(arguments, "commentsIncluded")), suggestions=suggestions)
     if tool == "read_file_content":
         return drive.content(file_id, comments=bool(flag(arguments, "includeComments")), suggestions=True)
     if text(arguments, "revisionId"):
@@ -145,11 +162,14 @@ def read_audience(drive, tool, arguments):
 
 def write_reach(drive, tool, arguments, rules):
     """Everyone who can read a write's target, and everyone who can already
-    open the content that a copy or a move carries, or None without one."""
+    open the content that a copy, a move or a change to a document shows to
+    them, or None without one."""
     unknown = set(arguments) - WRITES[tool]
     if unknown:
         # A name this script does not read may change where the write lands.
         raise ValueError(f"{tool} arguments {sorted(unknown)} are not ones this annotator labels")
+    if tool == "update_doc":
+        return doc_reach(drive, named_file(tool, arguments, required=True), kinds(arguments.get("requests")))
     parent = text(arguments, "parentId")
     if tool == "create_file":
         return drive.new_file(parent or ROOT, rules.new_files_private), None
@@ -172,6 +192,17 @@ def write_reach(drive, tool, arguments, rules):
         target = widest(drive.readers(file_id), drive.inherited(file_id))
         return target, drive.content_readers(file_id)
     return drive.named_readers(file_id) or drive.readers(file_id), None
+
+
+def doc_reach(drive, file_id, changes):
+    """`write_reach` for the changes that a call makes in a document."""
+    target = PUBLIC if changes & OUTSIDE else drive.named_readers(file_id) or drive.readers(file_id)
+    if changes & SHOWS_OTHER_FILE:
+        # The call does not say who can open that file.
+        return target, SELF
+    if changes & SHOWS_SUGGESTION and drive.has_viewers(file_id):
+        return target, drive.content(file_id, suggestions=True)
+    return target, None
 
 
 def limited(audience, level):
@@ -197,7 +228,7 @@ def answer(drive, tool, arguments, declaration):
             return [next(name for name in COMPANY_NAMES if name in names)]
         return [audience if audience == SELF else f"@google-workspace:{audience}"]
 
-    file_id = text(arguments, "fileId", required=bool(rules.labels) and tool in LABELLED_READS)
+    file_id = named_file(tool, arguments, required=bool(rules.labels) and tool in LABELLED_READS)
     unknown = set(arguments) - LABELLED_READS.get(tool, set(arguments))
     if rules.labels and unknown:
         # It may name another file than the one whose labels are checked.
@@ -232,7 +263,8 @@ def answer(drive, tool, arguments, declaration):
     result = {"delta": {}, "requires": requires, "emits": [CHANGED]}
     if file_id:
         # Drive answers with the title and a part of the text of the file.
-        shown = drive.content(file_id) if source is None else source
+        # The answer to a change can count matches in suggested text too.
+        shown = drive.content(file_id, suggestions=tool == "update_doc") if source is None else source
         result["delta"] = {"audience": written(limited(shown, level))}
     if source is not None:
         result["forwards"] = {"audience": written(limited(source, level))}
@@ -253,7 +285,7 @@ def call_of(consult):
         raise ValueError("unsupported request version")
     if consult.get("kind") != "annotation":
         raise ValueError("unexpected consult kind")
-    if consult.get("name") not in (ACCOUNT, SEARCH, FILE, TARGET):
+    if consult.get("name") not in (ACCOUNT, SEARCH, FILE, TARGET, DOC):
         raise ValueError(f"unexpected annotator name {consult.get('name')!r}")
     artifact = consult.get("artifact")
     args = artifact.get("args") if isinstance(artifact, dict) else None

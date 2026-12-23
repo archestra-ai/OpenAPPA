@@ -6,12 +6,12 @@ description = "Prevents data leaks from files accessed by agents using Google Dr
 policy = "appa.toml"
 hosts = ["claude-code"]
 namespaces = ["google-workspace", "claude_ai_Google_Drive"]
-helpers = ["audience-source.py", "audience-source-multi-user.py", "drive-readers.py", "drive-readers-multi-user.py", "check.py", "check-multi-user.py", "sign_in.py", "connections.py", "drive_labels.py", "drive_sharing.py", "google_client.py", "one_file.py", "saved_sign_in.py", "workspace_directory.py"]
+helpers = ["audience-source.py", "audience-source-multi-user.py", "drive-readers.py", "drive-readers-multi-user.py", "check.py", "check-multi-user.py", "sign_in.py", "connections.py", "drive_labels.py", "drive_sharing.py", "doc_requests.py", "google_client.py", "one_file.py", "saved_sign_in.py", "workspace_directory.py"]
 benefit = "Prevents data leaks from files accessed by agents using Google Drive file permissions and sharing settings."
 setup = [
   "In a Google Cloud project, enable the Google Drive API and the Google Docs API.",
   "Create an OAuth client of the type Desktop app and download its JSON file. For a personal account, add yourself as a test user.",
-  "In the battery's folder, run `python3 sign_in.py client.json` with the path of that file. Sign in with the Google account that your Drive tools use. Access is read-only, and the login is saved in your system's password store.",
+  "In the battery's folder, run `python3 sign_in.py client.json` with the path of that file. Sign in with the Google account that your Drive and Docs tools use. Access is read-only, and the login is saved in your system's password store.",
   "For a company account, add `--company` so that the battery recognizes your colleagues. Google can require an administrator's account for this. Without it, colleagues count as outsiders.",
   "Google ends the login after 7 days while the app's status is Testing. To keep it, publish the app. In a company, you can set the app to Internal instead.",
 ]
@@ -36,7 +36,7 @@ readiness = ["python3", "check-multi-user.py"]
 optional_credentials = ["APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY"]
 setup = [
   "Set up at least one: each person's own Google login, or one service account key for everyone. If a person has their own login, the battery uses it.",
-  "Google login: each person connects the Google account that their Drive tools use, with the drive.readonly scope. Variable: APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN.",
+  "Google login: each person connects the Google account that their Drive and Docs tools use, with the drive.readonly scope. Variable: APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN.",
   "Service account key: in a Google Cloud project, enable the Google Drive API and the Google Docs API, create a service account and download its JSON key. Variable: APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY.",
   "Share files or folders with the service account's address as Editor. The key checks only those files.",
   "In a company, a Google administrator can instead give the service account domain-wide delegation with the drive.readonly scope. The key then checks everyone's files, and you do not share files with it.",

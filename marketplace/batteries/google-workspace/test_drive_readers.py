@@ -29,12 +29,13 @@ ANNOTATOR = {
     **dict.fromkeys(["read_file_content", "download_file_content", "update_file", "upload_file_revision"], SCRIPT.FILE),
     **dict.fromkeys(["create_file", "copy_file"], SCRIPT.TARGET),
     "search_files": SCRIPT.SEARCH,
+    **dict.fromkeys(["read_doc", "update_doc"], SCRIPT.DOC),
 }
 
 
 def consult(tool, arguments, hint=None, audiences=None):
     name = ANNOTATOR.get(tool, SCRIPT.ACCOUNT)
-    file_id = arguments.get("fileId")
+    file_id = arguments.get("fileId") or arguments.get("documentId")
     allowed = ["self"] if name == SCRIPT.SEARCH else ["self", *COMPANY, f"@google-workspace:file/{file_id}"]
     return {
         "version": 1,
@@ -272,6 +273,141 @@ class WriteTests(unittest.TestCase):
         ]:
             with self.subTest(tool=tool, arguments=arguments), self.assertRaises(ValueError):
                 ask(Google({"F": [user(ALICE)]}), tool, arguments)
+
+
+class DocTests(unittest.TestCase):
+    """Google's Docs server, whose calls name the file in `documentId`."""
+
+    ME, GUEST = user(ALICE, "owner"), user("guest@partner.com")
+    PLAIN, SUGGESTED = {"body": {}}, {"body": [{"textRun": {"suggestedInsertionIds": ["s1"]}}]}
+
+    def google(self, grants, document=PLAIN, **facts):
+        return Google({"D": grants}, facts={"D": doc()}, documents={"D": document} if document else {}, **facts)
+
+    def update(self, google, *requests, **arguments):
+        return ask(google, "update_doc", {"documentId": "D", "requests": list(requests), **arguments})
+
+    def test_a_document_enters_at_the_people_who_can_open_it(self):
+        for grants, expected in [
+            ([self.ME], ["self"]),
+            ([self.ME, self.GUEST], file("D")),
+            ([self.ME, domain("corp.com")], COMPANY),
+            ([self.ME, link()], file("D")),
+            ([self.ME, link(allowFileDiscovery=True)], "public"),
+            (None, ["self"]),
+        ]:
+            with self.subTest(grants=grants):
+                answer = ask(self.google(grants), "read_doc", {"documentId": "D"})
+                self.assertEqual(answer["delta"]["audience"], expected)
+
+    def test_viewers_do_not_count_for_comments_and_suggestions(self):
+        clean = "PREVIEW_WITHOUT_SUGGESTIONS"
+        for document, arguments, expected in [
+            (self.PLAIN, {}, file("D")),
+            (self.PLAIN, {"commentsIncluded": False}, file("D")),
+            (self.PLAIN, {"commentsIncluded": True}, ["self"]),
+            (self.SUGGESTED, {}, ["self"]),
+            (self.SUGGESTED, {"suggestionsViewMode": "DEFAULT_FOR_CURRENT_ACCESS"}, ["self"]),
+            (self.SUGGESTED, {"suggestionsViewMode": "SUGGESTIONS_INLINE"}, ["self"]),
+            (self.SUGGESTED, {"suggestionsViewMode": "PREVIEW_SUGGESTIONS_ACCEPTED"}, ["self"]),
+            (self.SUGGESTED, {"suggestionsViewMode": "a view that Google adds"}, ["self"]),
+            (self.SUGGESTED, {"suggestionsViewMode": clean}, file("D")),
+            (self.SUGGESTED, {"suggestionsViewMode": clean, "commentsIncluded": True}, ["self"]),
+            # Google does not say whether there are suggestions.
+            (None, {}, ["self"]),
+            # An argument that the script does not know may add something.
+            (self.PLAIN, {"comments_included": True}, ["self"]),
+        ]:
+            with self.subTest(document=document, arguments=arguments):
+                google = self.google([self.ME, user("guest@partner.com", "reader")], document)
+                answer = ask(google, "read_doc", {"documentId": "D", **arguments})
+                self.assertEqual(answer["delta"]["audience"], expected)
+
+    def test_a_change_needs_data_that_the_readers_may_see(self):
+        text = {"insertText": {"text": "x", "endOfSegmentLocation": {}}}
+        for grants, expected, trust in [
+            ([self.ME], ["self"], None),
+            ([self.ME, self.GUEST], file("D"), "trusted"),
+            ([self.ME, domain("corp.com")], COMPANY, "trusted"),
+            ([self.ME, link()], file("D"), "trusted"),
+            (None, "public", "trusted"),
+        ]:
+            with self.subTest(grants=grants):
+                answer = self.update(self.google(grants), text, writeControl={"requiredRevisionId": "r"})
+                self.assertEqual((needed(answer), answer["requires"].get("trust")), (expected, trust))
+                self.assertNotIn("forwards", answer)
+                self.assertEqual(answer["emits"], [SCRIPT.CHANGED])
+
+    def test_the_answer_to_a_change_can_tell_about_suggestions(self):
+        count = {"replaceAllText": {"containsText": {"text": "x"}, "replaceText": "x"}}
+        for document, expected in [(self.PLAIN, file("D")), (self.SUGGESTED, ["self"]), (None, ["self"])]:
+            answer = self.update(self.google([self.ME, user("guest@partner.com", "reader")], document), count)
+            self.assertEqual((answer["delta"]["audience"], needed(answer)), (expected, file("D")))
+
+    def test_a_change_that_reaches_past_the_document_needs_public_data(self):
+        for kind in ["insertInlineImage", "replaceImage", "insertPerson"]:
+            for requests in [[{kind: {}}], [{"insertText": {}}, {kind: {}}]]:
+                with self.subTest(requests=requests):
+                    answer = self.update(self.google([self.ME]), *requests)
+                    self.assertEqual((needed(answer), answer["requires"]["trust"]), ("public", "trusted"))
+
+    def test_an_accepted_suggestion_shows_it_to_the_viewers(self):
+        accept = {"acceptSuggestion": {"suggestionId": "s1"}}
+        for grants, document, target, forwarded in [
+            # Everybody who can open it can also see the suggestion.
+            ([self.ME], self.SUGGESTED, ["self"], None),
+            ([self.ME, self.GUEST], self.SUGGESTED, file("D"), None),
+            ([self.ME, domain("corp.com", "commenter")], self.SUGGESTED, COMPANY, None),
+            ([self.ME, user("guest@partner.com", "reader")], self.SUGGESTED, file("D"), ["self"]),
+            ([self.ME, link(view="published")], self.SUGGESTED, "public", ["self"]),
+            ([self.ME, domain("corp.com")], self.SUGGESTED, COMPANY, ["self"]),
+            ([self.ME, self.GUEST, link()], self.SUGGESTED, file("D"), ["self"]),
+            ([self.ME, self.GUEST, link()], None, file("D"), ["self"]),
+        ]:
+            with self.subTest(grants=grants):
+                answer = self.update(self.google(grants, document), accept)
+                self.assertEqual((needed(answer), answer.get("forwards", {}).get("audience")), (target, forwarded))
+        answer = self.update(self.google(None, self.SUGGESTED), accept)
+        self.assertEqual((needed(answer), answer["forwards"]["audience"]), ("public", ["self"]))
+
+    def test_a_link_to_another_file_can_show_its_title(self):
+        for grants, target in [([self.ME], ["self"]), ([self.ME, self.GUEST], file("D"))]:
+            for more in [[], [{"acceptSuggestion": {}}]]:
+                answer = self.update(self.google(grants), {"insertRichLink": {}}, *more)
+                self.assertEqual((needed(answer), answer["forwards"]["audience"]), (target, ["self"]))
+
+    def test_a_request_that_the_script_does_not_know_refuses_the_call(self):
+        google = self.google([self.ME])
+        for requests in [
+            [{"insertComment": {"content": "x"}}],
+            [{"addCommentReply": {}}],
+            [{"updateCommentPost": {}}],
+            [{"insertText": {}}, {"deleteComment": {}}],
+            [{"aKindThatGoogleAdds": {}}],
+            # Google's JSON also takes these names.
+            [{"insert_inline_image": {}}],
+            [{"insertText": {}, "insertInlineImage": {}}],
+            [{}],
+            ["insertText"],
+        ]:
+            with self.subTest(requests=requests), self.assertRaises(ValueError):
+                self.update(google, *requests)
+        for arguments in [{"requests": {"insertText": {}}}, {"fileId": "D"}, {"document_id": "S"}, {"write_control": {}}]:
+            with self.subTest(arguments=arguments), self.assertRaises(ValueError):
+                ask(google, "update_doc", {"documentId": "D", **arguments})
+        with self.assertRaises(ValueError):
+            ask(google, "update_doc", {"requests": []})
+
+    def test_labels_cover_both_tools(self):
+        for labels, marks in [([], []), ([{"id": "secret"}], ["blocked"])]:
+            google = self.google([self.ME, self.GUEST], labels={"D": labels})
+            for tool in ["read_doc", "update_doc"]:
+                with self.subTest(tool=tool, labels=labels):
+                    answer = ask(google, tool, {"documentId": "D"}, "label secret: blocked")
+                    self.assertEqual(answer["requires"]["attention"], marks)
+        for arguments in [{"documentId": "D", "fileId": "S"}, {}]:
+            with self.assertRaises(ValueError):
+                ask(google, "read_doc", arguments, "label secret: blocked")
 
 
 class LabelTests(unittest.TestCase):
@@ -518,6 +654,8 @@ class ScriptTests(unittest.TestCase):
     def test_before_the_sign_in_reads_stay_private_and_writes_are_refused(self):
         result = self.run_script(consult("read_file_content", {"fileId": "F"}))
         self.assertEqual(json.loads(result.stdout)["answer"]["delta"], {"audience": ["self"]}, result.stderr)
+        result = self.run_script(consult("read_doc", {"documentId": "D"}))
+        self.assertEqual(json.loads(result.stdout)["answer"]["delta"], {"audience": ["self"]}, result.stderr)
         result = self.run_script(consult("create_file", {}))
         self.assertEqual((result.returncode, result.stdout), (1, ""))
         self.assertIn("sign_in.py", result.stderr)
@@ -539,7 +677,7 @@ class PolicyTests(unittest.TestCase):
         for target in ["single-user", "multi-user"]:
             policy = tomllib.loads((FOLDER / f"{target}.toml").read_text(encoding="utf-8"))["policy"]
             tools = [tool for tool in policy["tool"] if tool["name"].startswith("mcp/google-workspace/")]
-            self.assertEqual(len(tools), 16)
+            self.assertEqual(len(tools), 18)
             rules.append((policy["annotator"], tools, policy["sanitizer"]))
         self.assertEqual(rules[0], rules[1])
 

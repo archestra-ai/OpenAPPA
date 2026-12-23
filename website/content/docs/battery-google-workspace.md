@@ -7,9 +7,11 @@ sidebar: false
 breadcrumb: Google Workspace
 ---
 
-This battery protects Google Drive. Before each call it asks Google who can open the file. What the agent reads can go only to those people.
+This battery protects Google Drive and Google Docs. Before each call it asks Google who can open the file. What the agent reads can go only to those people.
 
-It works with personal and company Google accounts, through Google's official Drive MCP server. On your own computer it also covers the claude.ai Google Drive connector. It does not cover Google Docs, Sheets, Slides, Gmail or Calendar servers.
+It works with personal and company Google accounts, through Google's official Drive and Docs MCP servers. On your own computer it also covers the claude.ai Google Drive connector. It does not cover Google Sheets, Slides, Gmail or Calendar servers.
+
+Connect both servers with the same Google account. What the agent reads through one server also decides what it can write through the other.
 
 ## Credentials
 
@@ -79,17 +81,24 @@ For example, an agent reads a private launch plan. It can save a summary in a pr
 
 A copy or a move keeps all the text of its source, also any instructions in it. A session that reads the copy gets it as `suspicious`.
 
-On Google's server, the battery blocks sharing, access requests, comments and moving files to the trash. On the claude.ai connector, sharing a file needs public data and the `google-workspace-review` mark.
+Some changes to a Google Doc reach further than its readers:
+
+- An image needs trusted `public` data, because Google fetches it from an address that the agent gives. A mention of a person needs the same.
+- An accepted suggestion counts as private or company data if somebody can only view the document. Viewers did not see it before.
+- A smart link to another file works only in a document that the person alone can read, because it can show that file's title.
+- The battery refuses comments, and each kind of change that it does not know.
+
+On Google's servers, the battery blocks sharing, access requests, comments and moving files to the trash. On the claude.ai connector, sharing a file needs public data and the `google-workspace-review` mark.
 
 ## Follow sensitivity labels
 
-The checks can follow your Google Drive labels. For each label, a rule can keep the content `self`, ask a person to review each call, or block the call. On the claude.ai connector, sharing a file and moving it to the trash do not check labels. A label only makes a check stricter. Write the rules in the `hint` of the battery's four Annotators. See the [rule format](https://github.com/archestra-ai/OpenAPPA/tree/main/marketplace/batteries/google-workspace#follow-sensitivity-labels).
+The checks can follow your Google Drive labels. For each label, a rule can keep the content `self`, ask a person to review each call, or block the call. On the claude.ai connector, sharing a file and moving it to the trash do not check labels. A label only makes a check stricter. Write the rules in the `hint` of the battery's five Annotators. See the [rule format](https://github.com/archestra-ai/OpenAPPA/tree/main/marketplace/batteries/google-workspace#follow-sensitivity-labels).
 
 ## Sanitizers
 
 The battery binds `google-workspace.one-file` to its own script. It needs no model and no setting. The deployment binds `google-workspace.strip-instructions`.
 
-When a sanitizer below is bound, the battery confines the results of the Drive reads. A read that narrows the session then offers, beside the plain narrowing, each bound sanitizer that applies to the tool, and the agent chooses. `google-workspace.strip-instructions` runs a model on the confined result with the sanitizer's `hint`. The output of a sanitizer enters the session at the label the sanitizer's `permits` declare, and the raw result never reaches the agent.
+When a sanitizer below is bound, the battery confines the results of the Drive and Docs reads. A read that narrows the session then offers, beside the plain narrowing, each bound sanitizer that applies to the tool, and the agent chooses. `google-workspace.strip-instructions` runs a model on the confined result with the sanitizer's `hint`. The output of a sanitizer enters the session at the label the sanitizer's `permits` declare, and the raw result never reaches the agent.
 
 | Sanitizer | `permits` | Effect |
 |---|---|---|

@@ -19,7 +19,8 @@ const CHECK: &str = "google-workspace.drive-account";
 const SEARCH: &str = "google-workspace.drive-search";
 const FILE: &str = "google-workspace.file-readers";
 const READERS: &str = "google-workspace.drive-readers";
-const CHECKS: [&str; 4] = [CHECK, SEARCH, FILE, READERS];
+const DOC: &str = "google-workspace.doc-readers";
+const CHECKS: [&str; 5] = [CHECK, SEARCH, FILE, READERS, DOC];
 const ALICE: &str = "alice@corp.example";
 const COMPANY: &str = "@google-workspace:full-members";
 const STRIP: &str = "google-workspace.strip-instructions";
@@ -57,7 +58,7 @@ fn installed(dir: &tempfile::TempDir) -> std::path::PathBuf {
 
 /// Answers a target's checks at one URL, in place of the battery's scripts.
 fn checked_at(dir: &tempfile::TempDir, target: &str, url: &str) {
-    replace_bindings(dir, target, "[externals.annotators.", 4, &format!("url = \"{url}\"\n"));
+    replace_bindings(dir, target, "[externals.annotators.", 5, &format!("url = \"{url}\"\n"));
 }
 
 /// Lists people at one URL, or with a command, in place of the battery's script.
@@ -511,7 +512,8 @@ async fn the_content_of_a_file_can_go_back_to_its_readers_only() {
             } else {
                 let args = &request["artifact"]["args"];
                 let tool = args["name"].as_str().unwrap().rsplit('/').next().unwrap();
-                let file = args["arguments"]["fileId"].as_str().unwrap_or_default();
+                let named = if request["name"] == DOC { "documentId" } else { "fileId" };
+                let file = args["arguments"][named].as_str().unwrap_or_default();
                 let audience = match file {
                     "plan" => json!(["self"]),
                     "handbook" => json!([COMPANY]),
@@ -522,7 +524,9 @@ async fn the_content_of_a_file_can_go_back_to_its_readers_only() {
                     "search_files" => {
                         json!({"delta": {"trust": "suspicious", "audience": ["self"]}, "requires": open, "emits": []})
                     }
-                    "read_file_content" => json!({"delta": {"audience": audience}, "requires": open, "emits": []}),
+                    "read_file_content" | "read_doc" => {
+                        json!({"delta": {"audience": audience}, "requires": open, "emits": []})
+                    }
                     _ => json!({
                         "delta": {},
                         "requires": {"trust": "trusted", "audience": {"contains": audience}, "history": [], "attention": []},
@@ -544,7 +548,7 @@ async fn the_content_of_a_file_can_go_back_to_its_readers_only() {
     std::fs::write(
         &path,
         format!(
-            "{ROOT}\n[aliases.mcp]\ngoogle-workspace = [\"drive_prod\"]\n[externals.sanitizers.\"{STRIP}\"]\nurl = \"{strips}\"\n"
+            "{ROOT}\n[aliases.mcp]\ngoogle-workspace = [\"drive_prod\", \"docs_prod\"]\n[externals.sanitizers.\"{STRIP}\"]\nurl = \"{strips}\"\n"
         ),
     )
     .unwrap();
@@ -558,6 +562,12 @@ async fn the_content_of_a_file_can_go_back_to_its_readers_only() {
     };
     let search = |query: &str| call("search_files", json!({"query": query}));
     let read = |file: &str| call("read_file_content", json!({"fileId": file}));
+    let docs = |name: &str, args| ProposedCall {
+        tool: format!("mcp/docs_prod/{name}"),
+        arguments: raw(args),
+        cwd: None,
+    };
+    let read_doc = |file: &str| docs("read_doc", json!({"documentId": file, "commentsIncluded": false}));
     let named = || search("title = 'Partner update'");
     let quoted = || search(r"title = 'Partner\'s update'");
     for (steps, target, open) in [
@@ -569,6 +579,10 @@ async fn the_content_of_a_file_can_go_back_to_its_readers_only() {
         (vec![read("partners")], "partner", true),
         (vec![read("handbook")], "colleague", true),
         (vec![read("partner")], "plan", true),
+        (vec![named(), read_doc("partner")], "partner", true),
+        (vec![read_doc("handbook")], "colleague", true),
+        (vec![read_doc("plan"), read("partner")], "partner", false),
+        (vec![read_doc("partner")], "supplier", false),
         // Somebody new would see it.
         (vec![read("partner")], "partners", false),
         (vec![read("partner")], "supplier", false),
@@ -632,9 +646,18 @@ async fn the_content_of_a_file_can_go_back_to_its_readers_only() {
                 clean(&runtime, step).await;
             }
         }
-        let write = call("upload_file_revision", json!({"fileId": target, "textContent": "text"}));
-        let decision = propose(&runtime, write).await;
-        assert_eq!(target_open(&decision), open, "{case}: {decision:?}");
+        // Google's Docs server is another connection under the same rules, so what one server
+        // read decides what the other may write.
+        for write in [
+            call("upload_file_revision", json!({"fileId": target, "textContent": "text"})),
+            docs(
+                "update_doc",
+                json!({"documentId": target, "requests": [{"insertText": {"text": "text", "location": {"index": 1}}}]}),
+            ),
+        ] {
+            let decision = propose(&runtime, write).await;
+            assert_eq!(target_open(&decision), open, "{case}: {decision:?}");
+        }
     }
 }
 

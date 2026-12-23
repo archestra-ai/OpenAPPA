@@ -5781,13 +5781,22 @@ mod tests {
             [externals.annotators."google-workspace.drive-readers"]
             url = "https://host.example/drive-readers"
             token_env = "APPA_DRIVE_ACCOUNT_TOKEN"
+            [externals.annotators."google-workspace.doc-readers"]
+            url = "https://host.example/doc-readers"
+            token_env = "APPA_DRIVE_ACCOUNT_TOKEN"
             "#,
         )
         .expect("write root");
         let key = |var: &str| (var == "APPA_DRIVE_ACCOUNT_TOKEN").then(|| "host-key".to_string());
         let mut config = Config::load_with_keys(&root, &[], BatteryTarget::MultiUser, KeySource::Lookup(&key))
             .expect("the documented root loads");
-        for check in ["drive-account", "drive-search", "file-readers", "drive-readers"] {
+        for check in [
+            "drive-account",
+            "drive-search",
+            "file-readers",
+            "drive-readers",
+            "doc-readers",
+        ] {
             let (name, url) = (
                 format!("google-workspace.{check}"),
                 format!("https://host.example/{check}"),
