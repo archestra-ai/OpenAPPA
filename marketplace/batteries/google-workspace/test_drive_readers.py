@@ -298,6 +298,17 @@ class LabelTests(unittest.TestCase):
             answer = ask(google, "read_file_content", {"fileId": "F"}, self.HINT)
             self.assertEqual((answer["delta"]["audience"], answer["requires"]["attention"]), (["self"], marks))
 
+    def test_a_shortcut_does_not_hide_the_labels_of_the_file_it_opens(self):
+        shortcut = {"mimeType": "application/vnd.google-apps.shortcut", "capabilities": {"canReadLabels": True}}
+        for hint, marks in [(self.HINT, ["blocked"]), ("label level/mid: review", ["google-workspace-review"]), ("label secret: self", [])]:
+            for owner in [ALICE, "sam@partner.com"]:
+                facts = {"S": {**shortcut, "owners": [{"emailAddress": owner}]}}
+                google = Google({"S": [user(ALICE)]}, facts=facts, labels={"S": []})
+                for tool in ["read_file_content", "get_file_metadata", "copy_file"]:
+                    with self.subTest(hint=hint, owner=owner, tool=tool):
+                        answer = ask(google, tool, {"fileId": "S"}, hint)
+                        self.assertEqual((answer["delta"]["audience"], answer["requires"]["attention"]), (["self"], marks))
+
     def test_a_list_may_not_quote_labelled_files(self):
         google = Google({})
         self.assertEqual(ask(google, "search_files", {}, self.HINT)["requires"]["attention"], ["blocked"])

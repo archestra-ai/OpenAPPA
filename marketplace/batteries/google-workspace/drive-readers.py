@@ -204,9 +204,13 @@ def answer(drive, tool, arguments, declaration):
         raise ValueError(f"{tool} arguments {sorted(unknown)} are not ones the label rules can check")
     level, mark = PUBLIC, None
     if rules.labels and file_id:
-        applied = drive.labels(file_id)
+        shortcut = drive.is_shortcut(file_id)
+        applied = None if shortcut else drive.labels(file_id)
         if applied is not None:
             level, mark = rules.verdict(applied)
+        elif shortcut:
+            # The file that it opens could have any of the labels, whoever owns the shortcut.
+            level, mark = SELF, rules.verdict(None)[1]
         else:
             # The company's own file could have any of the labels.
             level, mark = SELF, None if drive.owned_outside(file_id) else rules.verdict(None)[1]

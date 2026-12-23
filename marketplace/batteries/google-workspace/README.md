@@ -103,7 +103,9 @@ Directory.
 
 A host can also answer the checks itself. Bind all four Annotators in the root,
 each with a `url`. The root's binding replaces the battery's, and the host gets
-none of the battery's credentials.
+none of the battery's credentials. If it answers
+`@google-workspace:file/<file-id>` or `@google-workspace:full-members`, the
+battery still lists those people, and needs its own credentials for that.
 
 Add `except_tags = ["google-workspace"]` to each Authority that can waive
 audience requirements. If your deployment gives the server another name, map it:
@@ -251,8 +253,11 @@ label <other label ID>: blocked
   own files, every rule applies to that file.
 - A file that another company owns has that company's labels. It stays `self`
   if its labels cannot be read.
+- A shortcut does not show the labels of the file it opens, so every rule
+  applies to it.
 - With a `review` or `blocked` rule, a search must set
-  `excludeContentSnippets`. The titles of labelled files still appear.
+  `excludeContentSnippets`. The titles of labelled files still appear, and a
+  search for a word still shows which labelled files contain it.
 - A hint can have 512 characters.
 
 To find the IDs, call `get_file_metadata` with `includeRichMetadata` on a file
@@ -302,8 +307,7 @@ APPA does not verify what the model removed: binding a sanitizer registers it as
 - The scripts check a file when the call is annotated. They do not see sharing
   that changes later.
 - If Google stops listing a file's readers to the person during a session, the
-  session can go on. It can then write only public data, or the file's own
-  content, into that file.
+  session can go on. It can then write only public data into that file.
 - In a deployment for many people, the Google account that a person connects
   counts as that person, also when it is not their work account. An agent can
   then save private work data there. To allow only work accounts, set your

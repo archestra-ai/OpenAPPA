@@ -163,9 +163,13 @@ class Drive:
         """Everyone who can open one file, for the audience that names them.
 
         Where Drive does not say, somebody else may open it too: only public data
-        and the file's own content can then go into it. An error here would stop
-        every later call of a session that read the file."""
+        can then go into it. An error here would stop every later call of a
+        session that read the file."""
         return self._people(file_id) or [self.person.email, f"{SOURCE}:unlisted-{file_id}"]
+
+    def is_shortcut(self, file_id):
+        """Whether the file only opens another one, whose labels it does not have."""
+        return (self._file(file_id) or {}).get("mimeType") == SHORTCUT
 
     def is_exported(self, file_id):
         """Whether a download converts the file, and so can add its comments."""

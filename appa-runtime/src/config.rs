@@ -30,9 +30,11 @@
 //!    refused at composition ([`ConfigError::DuplicateComponent`]), so composition never
 //!    silently chooses between two fragments.
 //! 4. An included binding of a component the root declares is dropped when the root binds
-//!    the component or its declaration names a builtin. Otherwise the binding stays and
-//!    binds the root's declaration. This reads only the root, so it holds whichever
-//!    fragment declares the component and whichever binds it, in any order.
+//!    the component or its declaration names a builtin. For an Annotator, the root's
+//!    binding alone is enough: the root need not declare it. Otherwise the binding stays
+//!    and binds the root's declaration. The included binding is dropped whole, with its
+//!    credentials. This reads only the root, so it holds whichever fragment declares the
+//!    component and whichever binds it, in any order.
 //!
 //! **Leaving out unbound sanitizers**
 //!
@@ -1611,8 +1613,8 @@ impl Config {
 
     /// [`Config::hosted`] with batteries composed under the root document the way a
     /// root file's `include` composes them: each battery's declarations append to the
-    /// root's, a root annotator replaces one included default, a repeated external is
-    /// refused, and the composed document is what the configuration stores. The host
+    /// root's, a root annotator or its binding replaces one included default, any other
+    /// repeated external is refused, and the composed document is what the configuration stores. The host
     /// holds every text in memory, so nothing here reads a file; a battery's `command`
     /// bindings are refused as the root's are, and a host that runs a battery's helpers
     /// rewrites them into `url` bindings it serves before composing.
