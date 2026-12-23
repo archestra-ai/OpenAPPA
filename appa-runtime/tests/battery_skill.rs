@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use crate::common::repo_root;
+use crate::marketplace::copy_tree;
 
 fn skill() -> PathBuf {
     repo_root().join("integrations/appa-battery")
@@ -105,4 +106,37 @@ fn every_download_command_names_the_folder_of_the_skill() {
             document.display()
         );
     }
+}
+
+/// Where no shared key can tell who may read a record, the skill gives many people the strict rules
+/// through a target file without a lookup.
+#[test]
+fn a_battery_without_a_shared_key_still_serves_many_people() {
+    let page = fs::read_to_string(skill().join("references/package.md")).expect("the page reads");
+    let (_, section) = page
+        .split_once("Write a `multi-user.toml` without a lookup:")
+        .expect("the page shows the file");
+    let policy = section.split("```").nth(1).expect("a code block");
+    let policy = policy.strip_prefix("toml\n").expect("the block is TOML");
+
+    let folder = tempfile::tempdir().expect("a temporary folder");
+    let battery = folder.path().join("tickets");
+    copy_tree(&skill().join("examples/tickets"), &battery);
+    fs::write(battery.join("multi-user.toml"), policy).expect("the policy is written");
+    let manifest = battery.join("appa-package.toml");
+    let text = fs::read_to_string(&manifest).expect("the manifest reads");
+    let (kept, _) = text
+        .split_once("[battery.targets.multi-user]")
+        .expect("the example declares the target");
+    let target = "[battery.targets.multi-user]\npolicy = \"multi-user.toml\"\n";
+    fs::write(&manifest, format!("{kept}{target}")).expect("the manifest is written");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_appa"))
+        .args(["battery", "check", "--validations"])
+        .arg(&battery)
+        .output()
+        .expect("the command runs");
+    let report = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{report}");
+    assert!(report.contains("multi-user: credentials: none"), "{report}");
 }

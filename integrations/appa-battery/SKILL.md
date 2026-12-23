@@ -116,8 +116,9 @@ many people behind one deployment. You decide how to serve both, without asking:
 - No reader lookup: one set of rules, and both use `appa.toml`.
 - A reader lookup: strict rules in `appa.toml`, `single-user.toml` for one person with their
   own key, and `multi-user.toml` with a service account's key. A person's key sees what that
-  person sees, so it must never answer for many people. If the service has no service accounts,
-  leave out `multi-user` and tell the user that many people cannot use this battery.
+  person sees, so it must never answer for many people. If no service account can tell who may
+  read a record, `multi-user.toml` has no lookup, and the strict rules decide. Tell the user what
+  that changes: what a person reads stays with that person.
 
 ## 3. Explain the rules, then wait
 

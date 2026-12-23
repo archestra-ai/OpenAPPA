@@ -102,8 +102,23 @@ A variant can have its own `setup` and its own check, `readiness = ["python3", "
 Give it both when the two keys differ. Keep the code that both share in one file. `examples/tickets`
 shows all of this.
 
-If a service has no service accounts, leave out `[battery.targets.multi-user]`. Archestra then refuses
-the battery, so tell the user before you write it.
+Some services have no service accounts, or theirs cannot tell who may read a record. Many people then
+get the strict rules. Write a `multi-user.toml` without a lookup:
+
+```toml
+# No shared key can tell who may read a record. The strict rules in `appa.toml` decide.
+[policy]
+version = 2
+```
+
+- Scripts that need no key, such as one that approves small refunds, still go into this file.
+- Keep `[battery.targets.multi-user]` in `appa-package.toml`, with this file as its `policy`. The check
+  refuses the battery without it.
+- Never use a person's key here in place of the missing one.
+
+Tell the user before you write it, and say it in the README: what a person reads stays with that person.
+A write that other people can see takes only public data, unless the root policy lets a person approve
+the call.
 
 ## The connection check
 
