@@ -108,7 +108,9 @@ return {
 - **Keys** come only from the variables in `token_env` and `principal_token_env`. The service's address is
   one of them too. The user sets both, so never write an address of the user's service into a script.
 - **A person's key answers only for that person.** When `APPA_PRINCIPAL` is set, check whose account
-  the key opens, as the package reference says under "Each person's own key". When a call fails with it, never ask again with the shared key.
+  the key opens, as the package reference says under "Each person's own key". When a call
+  fails with it, never ask again with the shared key. Only a person who supplied no key can be served by
+  the shared one, and only if `principal_token_fallback` names it.
 - Send the key only to that address.
 
 ## Test each script
@@ -120,7 +122,9 @@ script as OpenAPPA does, against a small stand-in for the service. Test at least
 - a record that does not exist, a wrong key, and a response of another shape: no answer;
 - every page is read, and people who left are gone;
 - for `multi-user.toml`: two people, each with their own key, get their own answers; the key of a
-  colleague is refused; a personal account counts as the person, where the service has them; the shared key opens no record for a person; a shared key that is a person's is
+  colleague is refused; a personal account counts as the person, where the service has them; the shared key opens no record for a person who has a key; with
+  `principal_token_fallback`, a record that does not list a person without a key is never called theirs;
+  a shared key that is a person's is
   refused; a shared key that acts for people never asks without one;
 - for an approval: the limit itself, just above it, a wrong type, and a second broken rule;
 - for cleaning: a new field that nobody listed is gone.
