@@ -1,18 +1,16 @@
-"""The readers for many people behind one deployment, asked with a service account's key.
+"""The readers for many people behind one deployment.
 
-A person's key would show what that person can see and hide the rest, so it is refused. There
-is no `viewer`: the deployment says who each session acts for.
+Each question is asked with the key of the person the session acts for, so nobody learns what
+only a colleague can see. There is no `viewer`: the deployment says who that person is.
 """
 
-from consult import CannotAnswer, serve
+from consult import serve
 from ticket_readers import SHARED_TEMPLATES, api, check_templates, person_behind, readers_of
 
 
 def answer(request):
     check_templates(request, SHARED_TEMPLATES)
     service, artifact = api(), request["artifact"]
-    if service.get("/api/me").get("type") != "service_account":
-        raise CannotAnswer("the key belongs to a person; use a service account's key")
     if "member" in artifact:
         return person_behind(service, artifact["member"])
     return readers_of(service, artifact["selector"])

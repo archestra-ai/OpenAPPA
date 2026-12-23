@@ -299,7 +299,8 @@ selectors = [
 ```
 
 - Name the source after the battery.
-- `viewer` is the owner of the key. Only `single-user.toml` has it.
+- `viewer` is the owner of the key. Only `single-user.toml` has it. In `multi-user.toml`, the binding
+  has `principal_token_env` for each person's own key: see "Keys" in [package.md](package.md).
 - `full-members` is everyone in the service, without guests. Use it in the rules for what they all
   see. The root policy chooses whether to use it for `internal` too: `[policy.audience]` with
   `internal = ["tickets:full-members"]`.
@@ -308,7 +309,7 @@ selectors = [
 - When the service knows people only by an id, and the root policy keeps a list of who is who, add
   `lookup = "people"`. The user then writes `[externals.audience.people]` with
   `readers = { "tickets:17" = "ana@example.com" }` in the root policy.
-- In Archestra, the variant works only after an administrator connects its keys. Until then the root
+- In Archestra, the variant works only after its keys are connected. Until then the root
   policy cannot use what the variant declares: an `[externals.audience.people]` list,
   `tickets:full-members`, or an annotator. Put the battery in one pull request, and the root lines
   that use it in a second one, after the keys are connected.

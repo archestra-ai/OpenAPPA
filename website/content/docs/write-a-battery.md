@@ -167,9 +167,9 @@ The test suite composes every battery into each host it declares to make sure th
 ## Declare the deployment targets
 
 A deployment runs one target. `single-user` serves one person with that
-person's own token. `multi-user` serves many people with one shared token,
-such as a GitHub App installation token. List each target the battery
-supports under `[battery.targets]`:
+person's own token. `multi-user` serves many people: with one shared token,
+such as a GitHub App installation token, with each person's own token, or
+with both. List each target the battery supports under `[battery.targets]`:
 
 ```toml
 [battery.targets.single-user]
@@ -181,9 +181,7 @@ policy = "appa.toml"
 
 `policy` names the battery's base to load the base alone for that target.
 Leave out a target that the battery does not support. A deployment of that
-target refuses the battery. Leave out
-`multi-user` when the helpers need each person's own token, for example
-because the provider shows each person only what that person can read.
+target refuses the battery.
 
 When a target needs other helpers, `policy` names that target's own file,
 such as `multi-user.toml`. That file loads before the base. If one target has
@@ -192,6 +190,42 @@ binds no helper leaves every decision to the base, so a battery can serve
 `multi-user` without a token.
 
 A battery without `[battery.targets]` supports both targets.
+
+### Use each person's own token
+
+Some providers show each person only what that person can read. A helper
+then needs the token of the [session principal](/contracts#session-principal).
+Name its variable in `principal_token_env`, in the `multi-user` target's own file:
+
+```toml
+[externals.audience.tickets]
+command = ["python3", "readers.py"]
+principal_token_env = "APPA_PROVIDER_TICKETS_TOKEN"
+token_env = ["APPA_PROVIDER_TICKETS_URL", "APPA_PROVIDER_TICKETS_SHARED_TOKEN"]
+selectors = [{ template = "ticket/<id>/readers" }]
+```
+
+`token_env` holds what all people share: the provider's address and an
+optional shared token. [Session principal credentials](/contracts#session-principal-credentials)
+gives the rules for these fields. The package check refuses the fields in a
+base or in a `single-user` target.
+
+The helper must compare the token's owner with `APPA_PRINCIPAL`. If they
+differ, it must give no answer.
+
+Each person supplies their token on the page of this command. The command
+runs on the computer that runs the deployment:
+
+```sh
+appa ui --config appa.toml --battery tickets --principal ana@example.com
+```
+
+The page runs the readiness helper with that token and `APPA_PRINCIPAL`. It
+saves the token for that person only if the helper answers `ready`.
+`appa battery status --principal ana@example.com` runs the same check later.
+
+To check lookups with a real token, set that person's token in the environment
+and add `--principal` to `appa battery check --validations` or `appa replay`.
 
 ## Declare local setup checks
 
@@ -238,7 +272,7 @@ logic, and write one JSON object to stdout:
 `status` is `ready`, `needs_configuration`, or `unavailable`.
 `authentication` is `token`, `cli`, or `none`. Reasons are `verified`,
 `missing_configuration`, `missing_credential`, `cli_not_authenticated`,
-`missing_executable`, `invalid_credential`, `insufficient_access`,
+`missing_executable`, `invalid_credential`, `other_account`, `insufficient_access`,
 `not_an_installation`, `no_repositories`, `provider_unavailable`,
 `check_failed`, or `check_timed_out`.
 Only `ready` may use `verified`, and `ready` must use it.

@@ -1,12 +1,16 @@
-# Tickets battery for many people, asked with a service account's key. It has no
-# `viewer`: the deployment says who each session acts for.
+# Tickets battery for many people. Each question is asked with the key of the person
+# the session acts for, their `principal_token_env`. The deployment says who that is,
+# so there is no `viewer`. A person without a key gets no answer, and the call stops.
+#
+# The shared key is optional. It lists the members, and never asks in a person's place.
 
 [policy]
 version = 2
 
 [externals.audience.tickets]
 command = ["python3", "readers-multi-user.py"]
-token_env = ["APPA_PROVIDER_TICKETS_URL", "APPA_PROVIDER_TICKETS_TOKEN"]
+principal_token_env = "APPA_PROVIDER_TICKETS_TOKEN"
+token_env = ["APPA_PROVIDER_TICKETS_URL", "APPA_PROVIDER_TICKETS_SHARED_TOKEN"]
 selectors = [
   { template = "full-members", feeds = "internal" },
   { template = "project/<key>/readers" },
@@ -24,7 +28,8 @@ effects = []
 
 [externals.annotators."tickets.ticket-label"]
 command = ["python3", "label_ticket.py"]
-token_env = ["APPA_PROVIDER_TICKETS_URL", "APPA_PROVIDER_TICKETS_TOKEN"]
+principal_token_env = "APPA_PROVIDER_TICKETS_TOKEN"
+token_env = ["APPA_PROVIDER_TICKETS_URL", "APPA_PROVIDER_TICKETS_SHARED_TOKEN"]
 
 [[policy.tool]]
 name = "mcp/tickets/get_ticket(id:*)"

@@ -62,8 +62,29 @@ battery's name in capitals with `_` for `-`: `APPA_PROVIDER_TICKETS_TOKEN`. Use 
 token_env = ["APPA_PROVIDER_TICKETS_URL", "APPA_PROVIDER_TICKETS_TOKEN"]
 ```
 
-Put the service's address there too when it differs from company to company. Archestra passes a script
-nothing else. Never write a key in a file.
+Put the service's address there too when it differs from company to company. A variable that is not set
+is not there for the script. Never write a key in a file.
+
+In `multi-user.toml`, a script can also ask with the key of the person whose agent makes the call:
+
+```toml
+principal_token_env = "APPA_PROVIDER_TICKETS_TOKEN"
+token_env = ["APPA_PROVIDER_TICKETS_URL", "APPA_PROVIDER_TICKETS_SHARED_TOKEN"]
+```
+
+- `principal_token_env` names the key that each person supplies for themselves. The script reads it from
+  that variable, so the same code serves one person and many. `APPA_PRINCIPAL` holds that person's email
+  address.
+- If that person supplied no key, or nobody knows who the person is, the script does not run and the
+  call stops. OpenAPPA tells the agent that the person must connect their account. It never takes a
+  shared key or a key of the environment in its place.
+- `token_env` here holds what everyone shares: the address, and a shared key when there is one. A
+  variable cannot be in both lists.
+- `principal = true` gives the script only `APPA_PRINCIPAL`, and no key. Use it for a shared key that the
+  service lets act for a named person.
+
+These two fields need OpenAPPA 0.52.0 or later, and an Archestra release that contains it. An older one
+refuses the battery. They are not allowed in `appa.toml` or `single-user.toml`.
 
 ## One person and many people
 
@@ -83,7 +104,7 @@ policy = "appa.toml"
 |---|---|
 | `appa.toml` | A rule for every tool that is safe without a lookup. It binds no script and names no lookup. |
 | `single-user.toml` | The lookup with the user's own key, with `viewer`. The rules that use the lookup. |
-| `multi-user.toml` | The lookup with a service account's key, without `viewer`. The same rules. |
+| `multi-user.toml` | The lookup with each person's own key, without `viewer`. The same rules. |
 
 OpenAPPA puts the variant in front of `appa.toml`, so its rules decide first. From this follows:
 
@@ -95,18 +116,48 @@ OpenAPPA puts the variant in front of `appa.toml`, so its rules decide first. Fr
 - A variant's rule without a selector hides all rules for that tool in `appa.toml`. When `appa.toml`
   has rules with selectors for the tool, use a selector in the variant too: `get_ticket(id:*)`.
 
-The script for many people must check that its key is a service account's, and refuse a person's key.
-The deployment says who each session acts for, so there is no `viewer`.
+The deployment says who each session acts for, so `multi-user.toml` has no `viewer`. Choose its keys:
 
-A variant can have its own `setup` and its own check, `readiness = ["python3", "check-multi-user.py"]`.
-Give it both when the two keys differ. Keep the code that both share in one file. `examples/tickets`
-shows all of this.
+| Keys | When | In both bindings |
+|---|---|---|
+| Each person's own, and an optional shared one | The usual choice. The service gives people keys. | `principal_token_env` for the person's key, `token_env` for the shared one |
+| A shared key alone | People cannot make keys, or nobody should have to connect one. A service account can tell who may read each record. | Only `token_env`, with the address and the shared key |
+| None | Neither kind of key can tell who may read a record. | No lookup: see below |
 
-Some services have no service accounts, or theirs cannot tell who may read a record. Many people then
-get the strict rules. Write a `multi-user.toml` without a lookup:
+`examples/tickets` has the first form. For the second, remove the `principal_token_env` lines and change
+the setup steps: its scripts then ask everything with the shared key.
+
+**Each person's own key.** The service shows a person only what that person may see, so its answer is
+right for that person and for nobody else.
+
+- Compare the owner of the key with `APPA_PRINCIPAL`, by the address that the service verified, and give
+  no answer when they differ. Else one person could connect the key of another.
+- A record that the service does not show to this person has no answer. The call stops.
+
+**A shared key next to it.** Add it only for what a person's own key cannot ask, such as the list of all
+members. It is optional: without it, the script asks with the person's key. Check that it belongs to a
+service account. Never use it for a record that the person's key cannot open, because that would tell the
+person about it.
+
+**A shared key alone.** It sees more than the person does. The script must check that the key is a
+service account's, and refuse a person's key.
+
+Each variant can have its own `setup`. In the steps for many people, say who does each one: the
+administrator sets the address and the shared key, and each person makes and connects their own key.
+
+How each person supplies their key:
+
+- **OpenAPPA on its own:** `appa ui --config appa.toml --battery tickets --principal ana@example.com`
+  opens a page that tests Ana's key with `check.py`, and then saves it for Ana only. It runs on the
+  computer that runs OpenAPPA. `appa battery status --principal ana@example.com` says if her key works.
+- **Archestra:** each person connects their own account to the MCP server that has the battery. An
+  administrator connects the address and the shared key for everyone.
+
+Sometimes neither kind of key can tell who may read a record. Many people then get the strict rules.
+Write a `multi-user.toml` without a lookup:
 
 ```toml
-# No shared key can tell who may read a record. The strict rules in `appa.toml` decide.
+# No key can tell who may read a record. The strict rules in `appa.toml` decide.
 [policy]
 version = 2
 ```
@@ -124,7 +175,6 @@ setup = []
 
 - If a script in this file needs a key of its own, give the target its own `readiness` and `setup`.
 - Scripts that need no key, such as one that approves small refunds, still go into this file.
-- Never use a person's key here in place of the missing one.
 
 Tell the user before you write it, and say it in the README: what a person reads stays with that person.
 A write that other people can see takes only public data, unless the root policy lets a person approve
@@ -143,7 +193,11 @@ prints one object:
 - `authentication`: `token`, `cli`, or `none`.
 - `reason`: `verified` with `ready`, and only then. Else `missing_configuration`,
   `missing_credential`, `cli_not_authenticated`, `missing_executable`, `invalid_credential`,
-  `insufficient_access`, `provider_unavailable`, or `check_failed`.
+  `other_account`, `insufficient_access`, `provider_unavailable`, or `check_failed`.
+
+When a person connects their own key, the check gets that key and `APPA_PRINCIPAL`. It must compare them
+as the scripts do, and answer `other_account` with `needs_configuration` when they differ. The key is
+then not saved.
 
 It prints nothing else, and ends with exit code 0. `examples/tickets/check.py` is a complete one.
 

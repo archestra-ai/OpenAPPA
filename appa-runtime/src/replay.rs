@@ -1290,7 +1290,7 @@ pub fn main(
     modules: Option<PathBuf>,
     remedies: Remedies,
     format: Format,
-    principal: Option<&str>,
+    principal: Option<&appa_engine::label::ReaderId>,
     paths: &[PathBuf],
 ) -> ExitCode {
     tracing_subscriber::fmt()
@@ -1314,7 +1314,7 @@ pub fn main(
         match read_trace(file) {
             Ok(text) => match parse(file, &text) {
                 Ok(trace) => traces.push(Trace {
-                    principal: principal.map(str::to_owned),
+                    principal: principal.map(|principal| principal.as_str().to_owned()),
                     ..trace
                 }),
                 Err(error) => {
@@ -1332,7 +1332,10 @@ pub fn main(
         return ExitCode::from(2);
     }
     let config = match Config::load(config) {
-        Ok(config) => config.with_do_something(),
+        Ok(config) => match principal {
+            Some(principal) => config.with_environment_of(principal.clone()).with_do_something(),
+            None => config.with_do_something(),
+        },
         Err(error) => {
             eprintln!("appa replay: {error}");
             return ExitCode::from(2);

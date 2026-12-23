@@ -116,10 +116,12 @@ many people behind one deployment. You decide how to serve both, without asking:
 
 - No reader lookup: one set of rules, and both use `appa.toml`.
 - A reader lookup: strict rules in `appa.toml`, `single-user.toml` for one person with their
-  own key, and `multi-user.toml` with a service account's key. A person's key sees what that
-  person sees, so it must never answer for many people. If no service account can tell who may
-  read a record, `multi-user.toml` has no lookup, and the strict rules decide. Tell the user what
-  that changes: what a person reads stays with that person.
+  own key, and `multi-user.toml` for many people. There, each person supplies their own key, and
+  it answers only for that person. A shared key is optional: it adds what a person's key cannot
+  ask, and never replaces a person's key that is missing. If the service gives people no keys, a
+  service account's key can serve everyone alone. If no key can tell who may read a record,
+  `multi-user.toml` has no lookup, and the strict rules decide. Tell the user what that changes:
+  what a person reads stays with that person.
 
 ## 3. Explain the rules, then wait
 
@@ -213,7 +215,8 @@ and never the validation, unless the validation is wrong.
 Tell the user, in a few lines:
 
 - what is protected, and what changes in their work;
-- what they set up now: the key, where to make it, and its variable name;
+- what they set up now: the key, where to make it, and its variable name; for many people, also
+  what each person connects, and that their calls stop until they do;
 - what you could not confirm, and the strict rule you chose;
 - what the check and the tests said. If you did not run something, say that.
 
@@ -223,11 +226,13 @@ Then say how to turn it on, and offer to do it:
   repository, its validations go into `traces/` as step 5 says, and the root `appa.toml` includes
   `"batteries/*/appa.toml"`. If the line is missing, offer to add it. If a person there may approve
   calls that break a data rule, say which blocked calls become approvals, to the user and in the
-  pull request. An administrator connects the key in Archestra after the merge. Scripts run inside
+  pull request. After the merge, an administrator connects the address and the shared key in
+  Archestra, and each person connects their own account to the MCP server. Scripts run inside
   Archestra's network limits: if the service has a private address, such as `10.0.0.5`, the
   administrator first allows that address in the default environment's network policy.
 - **OpenAPPA on its own:** add `"./batteries/<name>/appa.toml"` to `include` in the root config,
-  and set the key in the environment of the runtime.
+  and set the key in the environment of the runtime. When many people use it, set only what they share
+  there. Each person's own key goes in with `appa ui --battery <name> --principal <their address>`.
 
 If the battery leaves an approval to a person, the root policy must say who approves it.
 [references/package.md](references/package.md) has the lines. Check the root policy for them.

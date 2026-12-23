@@ -61,7 +61,7 @@ fn parse_target(value: &str) -> Result<BatteryTarget, String> {
     BatteryTarget::parse(value).ok_or_else(|| "expected single-user or multi-user".to_owned())
 }
 
-pub(crate) fn parse_principal(value: &str) -> Result<ReaderId, String> {
+pub fn parse_principal(value: &str) -> Result<ReaderId, String> {
     appa_engine::audience::session_principal(value).ok_or_else(|| "expected an address, such as a@corp.com".to_owned())
 }
 

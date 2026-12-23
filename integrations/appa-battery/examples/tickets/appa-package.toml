@@ -8,7 +8,6 @@ hosts = ["claude-code", "kagent", "opencode"]
 namespaces = ["tickets"]
 helpers = [
   "check.py",
-  "check-multi-user.py",
   "consult.py",
   "label_ticket.py",
   "readers.py",
@@ -30,9 +29,8 @@ setup = [
 
 [battery.targets.multi-user]
 policy = "multi-user.toml"
-readiness = ["python3", "check-multi-user.py"]
 setup = [
-  "In Tickets, open Admin, then Service accounts, and create one that can see every project the agents use. A person's own key is refused.",
-  "Give it the scopes `tickets:read` and `members:read`, and create its key. It starts with `tks_`.",
   "Set `APPA_PROVIDER_TICKETS_URL` to the address of your Tickets site, for example `https://tickets.example.com`.",
+  "Each person: in Tickets, open Settings, then API keys, and create a key with the scopes `tickets:read` and `members:read`. It starts with `tk_`. Connect it as your own key.",
+  "Optional: in Admin, then Service accounts, create an account with the scope `members:read`, and set `APPA_PROVIDER_TICKETS_SHARED_TOKEN` to its key. It starts with `tks_`. A person's key then needs only `tickets:read`.",
 ]
