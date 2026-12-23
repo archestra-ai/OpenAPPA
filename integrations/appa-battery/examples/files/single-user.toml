@@ -13,11 +13,11 @@ selectors = [
 ]
 
 # A file that anyone can find is public. No list of readers can say that, so a script does. It
-# may answer with this file's readers or with everyone, and nothing else.
+# may answer with this file's readers, with the person alone, or with everyone, and nothing else.
 [[policy.annotator]]
 name = "files.file-label"
 ranks = ["suspicious"]
-audiences = ["@files:file/$id/readers"]
+audiences = ["@files:file/$id/readers", "self"]
 marks = []
 effects = []
 
@@ -33,6 +33,23 @@ delta = { trust = "suspicious" }
 [[policy.tool]]
 name = "mcp/files/update_file(id:*)"
 annotator = "files.file-label"
+requires = { trust = "trusted" }
+
+# Makes a file that the readers of the folder can open. Without a folder, `appa.toml` decides.
+[[policy.annotator]]
+name = "files.create-label"
+ranks = ["suspicious"]
+audiences = ["@files:file/$folder/readers"]
+marks = []
+effects = []
+
+[externals.annotators."files.create-label"]
+command = ["python3", "label_file.py"]
+token_env = ["APPA_PROVIDER_FILES_URL", "APPA_PROVIDER_FILES_TOKEN"]
+
+[[policy.tool]]
+name = "mcp/files/create_file(folder:*)"
+annotator = "files.create-label"
 requires = { trust = "trusted" }
 
 # Puts the text of the file `id` into the file `to`. A rule can look up one file, and this needs two.

@@ -41,10 +41,15 @@ def answer(request):
 def link_of(account, file_id):
     """Who can open the file without being named: nobody ("off"), whoever has the link ("open"),
     or everyone, because a search finds the file ("listed")."""
-    link = account.service.get(f"/api/files/{segment(file_id, 'the file id')}")["link"]
-    if link not in ("off", "open", "listed"):
+    return file_of(account, file_id)["link"]
+
+
+def file_of(account, file_id):
+    """A file or a folder. Files says the same about both."""
+    file = account.service.get(f"/api/files/{segment(file_id, 'the file id')}")
+    if file["link"] not in ("off", "open", "listed"):
         raise CannotAnswer("the file is open in a way this script does not know")
-    return link
+    return file
 
 
 def file_readers(account, file_id):

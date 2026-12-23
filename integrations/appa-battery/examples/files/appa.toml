@@ -19,6 +19,18 @@ name = "mcp/files/update_file"
 requires = { trust = "trusted", audience = { contains = ["public"] } }
 delta = {}
 
+# In a folder, the readers of the folder can open the new file. Without a lookup, that can be anyone.
+[[policy.tool]]
+name = "mcp/files/create_file(folder:*)"
+requires = { trust = "trusted", audience = { contains = ["public"] } }
+delta = {}
+
+# Without a folder, only the user can open the new file.
+[[policy.tool]]
+name = "mcp/files/create_file"
+requires = { trust = "trusted" }
+delta = {}
+
 # Copies stored text. Without a lookup, nobody but the user may be known to read it.
 [[policy.tool]]
 name = "mcp/files/copy_text"

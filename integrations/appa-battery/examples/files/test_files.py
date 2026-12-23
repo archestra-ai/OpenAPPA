@@ -30,6 +30,11 @@ RESPONSES = {
     "/api/files/F-LINK-2": {"link": "open"},
     "/api/files/F-LISTED": {"link": "listed"},
     "/api/files/F-ODD": {"link": "company"},
+    "/api/files/F-IN-LINK": {"link": "off", "folder": "F-LINK"},
+    "/api/files/F-IN-ODD": {"link": "off", "folder": "F-ODD"},
+    "/api/files/F-IN-HIDDEN": {"link": "off", "folder": "NONE"},
+    "/api/files/F-IN-OWN": {"link": "off", "folder": "F-OWN"},
+    "/api/files/F-IN-LINK/people?page=1": {"people": [{"email": "ana@home.example"}, {"email": "guest@other.example"}]},
     "/api/files/F-WORK": {"link": "off"},
     "/api/files/F-WORK/people?page=1": {"people": [{"email": "ana@corp.example"}]},
     "/api/files/F-1/people?page=1": {"people": [{"email": "Ana@Home.example"}], "next_page": 2},
@@ -128,9 +133,30 @@ class Scripts(StandIn):
                 self.assertEqual(needed, {"audience": {"contains": "public" if public else readers}})
         self.assertIsNone(self.label("get_file", "F-ODD"))
 
+    def test_a_folder_that_can_let_more_people_in_keeps_the_result_with_the_person(self):
+        for file_id, readers in (
+            ("F-IN-LINK", ["self"]),
+            ("F-IN-ODD", ["self"]),
+            ("F-IN-HIDDEN", ["self"]),
+            ("F-IN-OWN", ["@files:file/F-IN-OWN/readers"]),
+        ):
+            with self.subTest(file_id):
+                self.assertEqual(self.label("get_file", file_id)["delta"], {"audience": readers})
+
+    def test_a_new_file_is_as_open_as_its_folder(self):
+        for folder, needed, result in (
+            ("F-1", ["@files:file/F-1/readers"], {}),
+            ("F-LINK", ["@files:file/F-LINK/readers"], {"audience": ["@files:file/F-LINK/readers"]}),
+            ("F-LISTED", "public", {}),
+        ):
+            with self.subTest(folder):
+                answer = self.label_call("create_file", folder=folder)["answer"]
+                self.assertEqual(answer["requires"], {"audience": {"contains": needed}})
+                self.assertEqual(answer["delta"], result)
+
     def test_a_wrong_id_tells_the_agent_to_change_it(self):
-        for tool, argument in (("get_file", "id"), ("copy_text", "to")):
-            answer = self.label_call(tool, id="F-1" if argument == "to" else "NONE", to="NONE")
+        for tool, argument in (("get_file", "id"), ("copy_text", "to"), ("create_file", "folder")):
+            answer = self.label_call(tool, **{"id": "F-1", argument: "NONE"})
             self.assertEqual(answer, {"version": 1, "refusal": {"retry": "revise", "arguments": [argument]}})
 
     def test_a_service_that_is_busy_tells_the_agent_to_try_later(self):
@@ -142,12 +168,12 @@ class Scripts(StandIn):
         return answer and answer["answer"]
 
     def label_call(self, tool, **arguments):
-        name = "files.copy-label" if tool == "copy_text" else "files.file-label"
+        name = {"copy_text": "files.copy-label", "create_file": "files.create-label"}.get(tool, "files.file-label")
         request = {
             "version": 1,
             "kind": "annotation",
             "name": name,
-            "declaration": {"audiences": [f"@files:file/{file_id}/readers" for file_id in arguments.values()]},
+            "declaration": {"audiences": [f"@files:file/{file_id}/readers" for file_id in arguments.values()] + ["self"]},
             "artifact": {"args": {"name": f"mcp/files/{tool}", "arguments": arguments}, "context": {}},
         }
         done = self.run_script("label_file.py", "ana-home", request=request)
@@ -212,6 +238,10 @@ def writes(file_id, verdict):
     return f'mcp/files/update_file {{\n  id: "{file_id}"\n}}\nexpect {verdict}\n\n'
 
 
+def creates(folder, verdict):
+    return f'mcp/files/create_file {{\n  folder: "{folder}"\n}}\nexpect {verdict}\n\n'
+
+
 def copies(file_id, to, verdict):
     return f'mcp/files/copy_text {{\n  id: "{file_id}"\n  to: "{to}"\n}}\nexpect {verdict}\n\n'
 
@@ -232,7 +262,7 @@ class ThroughTheEngine(StandIn):
             shutil.copytree(HERE, battery, ignore=shutil.ignore_patterns("__pycache__"))
             policy = battery / "multi-user.toml"
             text, rules = re.subn(r'(?m)^(requires = \{.*?) trust = "trusted",?', r"\1", policy.read_text())
-            self.assertEqual(rules, 2)
+            self.assertEqual(rules, 3)
             policy.write_text(text)
             sessions = battery / "validations" / "multi-user"
             sessions.mkdir()
@@ -275,6 +305,19 @@ class ThroughTheEngine(StandIn):
 
     def test_a_file_that_anyone_can_find_is_public(self):
         self.check(reads("F-LISTED"), publishes("allow"), writes("F-LINK", "allow"), writes("F-1", "allow"))
+
+    def test_a_file_is_made_only_where_the_readers_may_have_the_text(self):
+        self.check(reads("F-1"), creates("F-1", "allow"), creates("F-LINK", "deny"), creates("F-LISTED", "deny"))
+        self.check(creates("F-LISTED", "allow"), publishes("allow"))
+
+    def test_the_id_of_a_file_made_under_a_link_goes_to_nobody_else(self):
+        self.check(creates("F-1", "allow"), publishes("allow"))
+        self.check(creates("F-LINK", "allow"), writes("F-LINK", "allow"), writes("F-1", "deny"), publishes("deny"))
+
+    def test_a_record_that_names_a_folder_open_by_link_stays_with_the_person(self):
+        self.check(reads("F-1"), writes("F-1", "allow"))
+        # The guest can read this file, and has no link of its folder.
+        self.check(reads("F-IN-LINK"), writes("F-IN-LINK", "deny"))
 
 
 if __name__ == "__main__":
