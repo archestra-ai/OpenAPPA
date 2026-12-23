@@ -29,12 +29,17 @@ ANNOTATOR = {
     **dict.fromkeys(["read_file_content", "download_file_content", "update_file", "upload_file_revision"], SCRIPT.FILE),
     **dict.fromkeys(["create_file", "copy_file"], SCRIPT.TARGET),
     "search_files": SCRIPT.SEARCH,
+    **dict.fromkeys(["read_doc", "update_doc"], SCRIPT.DOCUMENT),
+    **dict.fromkeys(["get_values", "get_spreadsheet", "update_values", "update_spreadsheet"], SCRIPT.SPREADSHEET),
+    **dict.fromkeys(["read_presentation", "read_slide_page", "update_presentation"], SCRIPT.PRESENTATION),
+    "copy_sheet_to_another_spreadsheet": SCRIPT.TARGET,
 }
+EDITORS = {SCRIPT.DOCUMENT: "documentId", SCRIPT.SPREADSHEET: "spreadsheetId", SCRIPT.PRESENTATION: "presentationId"}
 
 
 def consult(tool, arguments, hint=None, audiences=None):
     name = ANNOTATOR.get(tool, SCRIPT.ACCOUNT)
-    file_id = arguments.get("fileId")
+    file_id = arguments.get(EDITORS.get(name, "fileId"))
     allowed = ["self"] if name == SCRIPT.SEARCH else ["self", *COMPANY, f"@google-workspace:file/{file_id}"]
     return {
         "version": 1,
@@ -272,6 +277,58 @@ class WriteTests(unittest.TestCase):
         ]:
             with self.subTest(tool=tool, arguments=arguments), self.assertRaises(ValueError):
                 ask(Google({"F": [user(ALICE)]}), tool, arguments)
+
+
+class EditorTests(unittest.TestCase):
+    """Google's Docs, Sheets and Slides servers name a file by its Drive ID."""
+
+    CALLS = [
+        ("read_doc", "update_doc", "documentId", {"requests": []}),
+        ("get_values", "update_values", "spreadsheetId", {"range": "A1", "values": [["x"]]}),
+        ("read_presentation", "update_presentation", "presentationId", {"requests": []}),
+    ]
+
+    def test_a_read_and_a_change_follow_the_readers_of_the_file(self):
+        me = user(ALICE, "owner")
+        for grants, read_as, needs in [
+            ([me], ["self"], ["self"]),
+            ([me, domain("corp.com")], COMPANY, COMPANY),
+            ([me, user("guest@partner.com")], file("F"), file("F")),
+            (None, ["self"], "public"),
+        ]:
+            for reads, changes, name, content in self.CALLS:
+                with self.subTest(tool=changes, grants=grants):
+                    google = Google({"F": grants})
+                    self.assertEqual(ask(google, reads, {name: "F"})["delta"]["audience"], read_as)
+                    answer = ask(google, changes, {name: "F", **content})
+                    self.assertEqual(needed(answer), needs)
+                    self.assertEqual("trust" in answer["requires"], needs != ["self"])
+                    self.assertEqual(answer["delta"], {"audience": read_as})
+
+    def test_viewers_do_not_count_for_comments_and_suggestions(self):
+        suggested = {"body": [{"textRun": {"suggestedInsertionIds": ["s1"]}}]}
+        google = Google({"F": [user(ALICE, "owner"), link()]}, facts={"F": doc()}, documents={"F": suggested})
+        clean = {"suggestionsViewMode": "PREVIEW_WITHOUT_SUGGESTIONS"}
+        for arguments, expected in [({}, ["self"]), (clean, file("F")), ({**clean, "commentsIncluded": True}, ["self"])]:
+            with self.subTest(arguments=arguments):
+                self.assertEqual(ask(google, "read_doc", {"documentId": "F", **arguments})["delta"]["audience"], expected)
+
+    def test_a_copied_sheet_reaches_the_readers_of_the_other_spreadsheet(self):
+        me = user(ALICE, "owner")
+        google = Google({"S": [me], "T": [me, domain("corp.com")]})
+        copied = {"spreadsheetId": "S", "sheetId": 0, "destinationSpreadsheetId": "T"}
+        answer = ask(google, "copy_sheet_to_another_spreadsheet", copied)
+        self.assertEqual((needed(answer), answer["forwards"]), (COMPANY, {"audience": ["self"]}))
+
+    def test_a_label_applies_to_a_document(self):
+        google = Google({"F": [user(ALICE)]}, labels={"F": [{"id": "secret"}]})
+        for tool, arguments in [("read_doc", {}), ("update_doc", {"requests": []})]:
+            answer = ask(google, tool, {"documentId": "F", **arguments}, "label secret: blocked")
+            self.assertEqual(answer["requires"]["attention"], ["blocked"])
+
+    def test_a_call_without_its_file_is_refused(self):
+        with self.assertRaises(ValueError):
+            ask(Google({"F": [user(ALICE)]}), "update_doc", {"fileId": "F"})
 
 
 class LabelTests(unittest.TestCase):
@@ -539,7 +596,7 @@ class PolicyTests(unittest.TestCase):
         for target in ["single-user", "multi-user"]:
             policy = tomllib.loads((FOLDER / f"{target}.toml").read_text(encoding="utf-8"))["policy"]
             tools = [tool for tool in policy["tool"] if tool["name"].startswith("mcp/google-workspace/")]
-            self.assertEqual(len(tools), 16)
+            self.assertEqual(len(tools), 31)
             rules.append((policy["annotator"], tools, policy["sanitizer"]))
         self.assertEqual(rules[0], rules[1])
 

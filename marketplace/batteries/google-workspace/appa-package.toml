@@ -36,7 +36,7 @@ readiness = ["python3", "check-multi-user.py"]
 optional_credentials = ["APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY"]
 setup = [
   "Set up at least one: each person's own Google login, or one service account key for everyone. If a person has their own login, the battery uses it.",
-  "Google login: each person connects the Google account that their Drive tools use, with the drive.readonly scope. Variable: APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN.",
+  "Google login: each person connects the Google account that their Drive, Docs, Sheets and Slides tools use, with the drive.readonly scope. Variable: APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN.",
   "Service account key: in a Google Cloud project, enable the Google Drive API and the Google Docs API, create a service account and download its JSON key. Variable: APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY.",
   "Share files or folders with the service account's address as Editor. The key checks only those files.",
   "In a company, a Google administrator can instead give the service account domain-wide delegation with the drive.readonly scope. The key then checks everyone's files, and you do not share files with it.",

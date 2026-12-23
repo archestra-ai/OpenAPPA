@@ -1,6 +1,7 @@
-"""The battery's four Annotators for Google Drive. The runtime runs this
-script once for each tool call it annotates, passes the consult request as
-JSON on standard input, and reads one JSON answer from standard output.
+"""The battery's seven Annotators for Google's Drive, Docs, Sheets and Slides
+servers. The runtime runs this script once for each tool call it annotates,
+passes the consult request as JSON on standard input, and reads one JSON answer
+from standard output.
 
   google-workspace.drive-account   a read that returns more than one file's
                                    content: it stays with the person
@@ -8,6 +9,9 @@ JSON on standard input, and reads one JSON answer from standard output.
                                    enters `suspicious`
   google-workspace.file-readers    a read of one file, or a change to it
   google-workspace.drive-readers   a new file or a copy
+  google-workspace.document-readers, spreadsheet-readers, presentation-readers
+                                   the same as file-readers for a Google Doc,
+                                   Sheet or Slides file, whose ID is its Drive ID
 
 A read enters at the people who can already open the file. A write needs data
 that everyone who can open its target may see. Only a target that the person
@@ -32,6 +36,10 @@ ACCOUNT = "google-workspace.drive-account"
 SEARCH = "google-workspace.drive-search"
 FILE = "google-workspace.file-readers"
 TARGET = "google-workspace.drive-readers"
+DOCUMENT = "google-workspace.document-readers"
+SPREADSHEET = "google-workspace.spreadsheet-readers"
+PRESENTATION = "google-workspace.presentation-readers"
+ANNOTATORS = (ACCOUNT, SEARCH, FILE, TARGET, DOCUMENT, SPREADSHEET, PRESENTATION)
 CHANGED = "google-workspace.changed"
 # The company as the audiences of a policy name it. A deployment can map
 # `internal` to other people than the Workspace, so the full members go first.
@@ -40,6 +48,12 @@ COMPANY_NAMES = ["@google-workspace:full-members", "internal"]
 READS = {
     "read_file_content": {"fileId", "includeComments"},
     "download_file_content": {"fileId", "exportMimeType", "revisionId"},
+    "read_doc": {"documentId", "commentsIncluded", "suggestionsViewMode"},
+    "get_values": {"spreadsheetId", "range"},
+    "get_spreadsheet": {"spreadsheetId", "commentsIncluded", "fields", "includeGridData", "ranges"},
+    "read_presentation": {"presentationId", "commentsIncluded", "fields"},
+    "read_slide_page": {"presentationId", "pageId", "commentsIncluded", "fields"},
+    "read_slide_page_thumbnail": {"presentationId", "pageId", "thumbnailProperties"},
 }
 # With rules for labels, a read may name its file and ask for quotes in no other
 # way than these: the claude.ai connector also accepts `file_id`.
@@ -106,7 +120,26 @@ WRITES = {
         "etag",
     },
     "upload_file_revision": {"fileId", "contentMimeType", "textContent", "base64Content", "etag"},
+    "copy_sheet_to_another_spreadsheet": {"spreadsheetId", "sheetId", "destinationSpreadsheetId"},
 }
+# Changes inside one Google Doc, Sheet or Slides file.
+EDITS = {
+    "update_doc": {"documentId", "requests", "writeControl"},
+    "update_spreadsheet": {"spreadsheetId", "requests", "writeControl"},
+    "update_values": {"spreadsheetId", "range", "values"},
+    "update_formulas": {"spreadsheetId", "range", "formulas"},
+    "append_values": {"spreadsheetId", "range", "values"},
+    "batch_clear_values": {"spreadsheetId", "ranges"},
+    "insert_dimension": {"spreadsheetId", "sheetId", "dimension", "startIndex", "endIndex", "inheritFromBefore"},
+    "update_presentation": {"presentationId", "requests", "writeControl"},
+}
+WRITES.update(EDITS)
+
+
+def file_argument(tool):
+    """The argument that names the file. Every Google editor uses its Drive ID."""
+    known = READS.get(tool) or WRITES.get(tool) or ()
+    return next((name for name in ("documentId", "spreadsheetId", "presentationId") if name in known), "fileId")
 
 
 def text(arguments, key, required=False):
@@ -132,9 +165,12 @@ def read_audience(drive, tool, arguments):
     if tool not in READS or set(arguments) - READS[tool]:
         # Many files, facts about the person, or an argument that may add some.
         return SELF
-    file_id = text(arguments, "fileId", required=True)
+    file_id = text(arguments, file_argument(tool), required=True)
     if tool == "read_file_content":
         return drive.content(file_id, comments=bool(flag(arguments, "includeComments")), suggestions=True)
+    if tool != "download_file_content":
+        suggestions = text(arguments, "suggestionsViewMode") != "PREVIEW_WITHOUT_SUGGESTIONS"
+        return drive.content(file_id, comments=bool(flag(arguments, "commentsIncluded")), suggestions=suggestions)
     if text(arguments, "revisionId"):
         # Only editors can open an earlier revision.
         return SELF
@@ -153,7 +189,12 @@ def write_reach(drive, tool, arguments, rules):
     parent = text(arguments, "parentId")
     if tool == "create_file":
         return drive.new_file(parent or ROOT, rules.new_files_private), None
-    file_id = text(arguments, "fileId", required=True)
+    file_id = text(arguments, file_argument(tool), required=True)
+    if tool in EDITS:
+        return drive.named_readers(file_id) or drive.readers(file_id), None
+    if tool == "copy_sheet_to_another_spreadsheet":
+        target = text(arguments, "destinationSpreadsheetId", required=True)
+        return drive.readers(target), drive.content_readers(file_id)
     if tool == "copy_file":
         private = rules.new_files_private
         target = drive.new_file(parent, private) if parent else drive.copy(file_id, private)
@@ -197,7 +238,7 @@ def answer(drive, tool, arguments, declaration):
             return [next(name for name in COMPANY_NAMES if name in names)]
         return [audience if audience == SELF else f"@google-workspace:{audience}"]
 
-    file_id = text(arguments, "fileId", required=bool(rules.labels) and tool in LABELLED_READS)
+    file_id = text(arguments, file_argument(tool), required=bool(rules.labels) and tool in LABELLED_READS)
     unknown = set(arguments) - LABELLED_READS.get(tool, set(arguments))
     if rules.labels and unknown:
         # It may name another file than the one whose labels are checked.
@@ -231,7 +272,8 @@ def answer(drive, tool, arguments, declaration):
         requires["trust"] = "trusted"
     result = {"delta": {}, "requires": requires, "emits": [CHANGED]}
     if file_id:
-        # Drive answers with the title and a part of the text of the file.
+        # Drive answers with the title and a part of the text of the file. The
+        # editors say how often a text occurs in it.
         shown = drive.content(file_id) if source is None else source
         result["delta"] = {"audience": written(limited(shown, level))}
     if source is not None:
@@ -253,7 +295,7 @@ def call_of(consult):
         raise ValueError("unsupported request version")
     if consult.get("kind") != "annotation":
         raise ValueError("unexpected consult kind")
-    if consult.get("name") not in (ACCOUNT, SEARCH, FILE, TARGET):
+    if consult.get("name") not in ANNOTATORS:
         raise ValueError(f"unexpected annotator name {consult.get('name')!r}")
     artifact = consult.get("artifact")
     args = artifact.get("args") if isinstance(artifact, dict) else None

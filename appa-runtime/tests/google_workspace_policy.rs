@@ -19,7 +19,15 @@ const CHECK: &str = "google-workspace.drive-account";
 const SEARCH: &str = "google-workspace.drive-search";
 const FILE: &str = "google-workspace.file-readers";
 const READERS: &str = "google-workspace.drive-readers";
-const CHECKS: [&str; 4] = [CHECK, SEARCH, FILE, READERS];
+const CHECKS: [&str; 7] = [
+    CHECK,
+    SEARCH,
+    FILE,
+    READERS,
+    "google-workspace.document-readers",
+    "google-workspace.spreadsheet-readers",
+    "google-workspace.presentation-readers",
+];
 const ALICE: &str = "alice@corp.example";
 const COMPANY: &str = "@google-workspace:full-members";
 const STRIP: &str = "google-workspace.strip-instructions";
@@ -57,7 +65,13 @@ fn installed(dir: &tempfile::TempDir) -> std::path::PathBuf {
 
 /// Answers a target's checks at one URL, in place of the battery's scripts.
 fn checked_at(dir: &tempfile::TempDir, target: &str, url: &str) {
-    replace_bindings(dir, target, "[externals.annotators.", 4, &format!("url = \"{url}\"\n"));
+    replace_bindings(
+        dir,
+        target,
+        "[externals.annotators.",
+        CHECKS.len(),
+        &format!("url = \"{url}\"\n"),
+    );
 }
 
 /// Lists people at one URL, or with a command, in place of the battery's script.
@@ -635,6 +649,122 @@ async fn the_content_of_a_file_can_go_back_to_its_readers_only() {
         let write = call("upload_file_revision", json!({"fileId": target, "textContent": "text"}));
         let decision = propose(&runtime, write).await;
         assert_eq!(target_open(&decision), open, "{case}: {decision:?}");
+    }
+}
+
+/// One alias puts Google's four servers under the battery: what the session read through one of them
+/// decides which files it may change through another.
+#[tokio::test]
+async fn one_battery_covers_the_drive_docs_sheets_and_slides_servers() {
+    let host = serve(Router::new().route(
+        "/",
+        post(|Json(request): Json<serde_json::Value>| async move {
+            if request["kind"] == "audience" {
+                let members = match request["artifact"]["selector"].as_str().unwrap() {
+                    "full-members" => vec![ALICE, "bob@corp.example"],
+                    "file/partner" => vec![ALICE, "guest@outside.example"],
+                    other => panic!("{other} is not a list this test needs"),
+                };
+                return Json(json!({"version": 1, "answer": {"members": members}}));
+            }
+            let args = &request["artifact"]["args"];
+            let tool = args["name"].as_str().unwrap().rsplit('/').next().unwrap();
+            let file = ["fileId", "documentId", "spreadsheetId", "presentationId"]
+                .iter()
+                .find_map(|name| args["arguments"][*name].as_str())
+                .unwrap();
+            let audience = match file {
+                "handbook" => json!([COMPANY]),
+                _ => json!([format!("@google-workspace:file/{file}")]),
+            };
+            let answer = if tool.starts_with("update_") {
+                json!({
+                    "delta": {"audience": audience},
+                    "requires": {"trust": "trusted", "audience": {"contains": audience}, "history": [], "attention": []},
+                    "emits": ["google-workspace.changed"]
+                })
+            } else {
+                json!({"delta": {"audience": audience}, "requires": {"history": [], "attention": []}, "emits": []})
+            };
+            Json(json!({"version": 1, "answer": answer}))
+        }),
+    ))
+    .await;
+    let strips = serve(Router::new().route(
+        "/",
+        post(|| async { Json(json!({"version": 1, "answer": {"body": "the facts"}})) }),
+    ))
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = installed(&dir);
+    std::fs::write(
+        &path,
+        format!(
+            "{ROOT}\n[aliases.mcp]\ngoogle-workspace = [\"drive\", \"docs\", \"sheets\", \"slides\"]\n[externals.sanitizers.\"{STRIP}\"]\nurl = \"{strips}\"\n"
+        ),
+    )
+    .unwrap();
+    checked_at(&dir, "multi-user", &host);
+    listed_by(&dir, "multi-user", &format!("url = \"{host}\"\n"));
+
+    let call = |tool: &str, args| ProposedCall {
+        tool: format!("mcp/{tool}"),
+        arguments: raw(args),
+        cwd: None,
+    };
+    let reads = |file: &str| {
+        [
+            call("drive/read_file_content", json!({"fileId": file})),
+            call("docs/read_doc", json!({"documentId": file})),
+            call("sheets/get_values", json!({"spreadsheetId": file, "range": "A1"})),
+            call("slides/read_presentation", json!({"presentationId": file})),
+        ]
+    };
+    let changes = |file: &str| {
+        [
+            call(
+                "docs/update_doc",
+                json!({"documentId": file, "requests": [{"insertText": {"text": "x"}}]}),
+            ),
+            call(
+                "sheets/update_values",
+                json!({"spreadsheetId": file, "range": "A1", "values": [["x"]]}),
+            ),
+            call(
+                "slides/update_presentation",
+                json!({"presentationId": file, "requests": [{"insertText": {"text": "x"}}]}),
+            ),
+        ]
+    };
+    for (source, target, open) in [
+        ("handbook", "handbook", true),
+        ("partner", "partner", true),
+        ("handbook", "partner", false),
+        ("partner", "handbook", false),
+    ] {
+        for read in reads(source) {
+            for change in changes(target) {
+                let mut config = Config::load_for_target(&path, &[], BatteryTarget::MultiUser).unwrap();
+                for check in CHECKS {
+                    assert!(config.enable_consult_principal(ExternalRole::Annotator, check, &host));
+                }
+                assert!(config.enable_consult_principal(ExternalRole::AudienceSource, "google-workspace", &host));
+                let store = Arc::new(LogStore::open(Backend::Memory).unwrap());
+                let runtime = Arc::new(
+                    Runtime::open_with_store_as(config, store, None, appa_adapter_claude_code::adapter()).unwrap(),
+                );
+                sign_in(&runtime).await;
+                clean(&runtime, read.clone()).await;
+                let decision = propose(&runtime, change.clone()).await;
+                assert_eq!(
+                    target_open(&decision),
+                    open,
+                    "{} of {source}, then {} of {target}: {decision:?}",
+                    read.tool,
+                    change.tool
+                );
+            }
+        }
     }
 }
 

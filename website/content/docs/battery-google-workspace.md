@@ -7,9 +7,9 @@ sidebar: false
 breadcrumb: Google Workspace
 ---
 
-This battery protects Google Drive. Before each call it asks Google who can open the file. What the agent reads can go only to those people.
+This battery protects files in Google Drive, and the Google Docs, Sheets and Slides among them. Before each call it asks Google who can open the file. What the agent reads can go only to those people.
 
-It works with personal and company Google accounts, through Google's official Drive MCP server. On your own computer it also covers the claude.ai Google Drive connector. It does not cover Google Docs, Sheets, Slides, Gmail or Calendar servers.
+It works with personal and company Google accounts, through Google's official Drive, Docs, Sheets and Slides MCP servers. One battery covers all four: what the agent reads through one server decides what it can change through another. On your own computer it also covers the claude.ai Google Drive connector. It does not cover Gmail or Calendar servers.
 
 ## Credentials
 
@@ -83,7 +83,7 @@ On Google's server, the battery blocks sharing, access requests, comments and mo
 
 ## Follow sensitivity labels
 
-The checks can follow your Google Drive labels. For each label, a rule can keep the content `self`, ask a person to review each call, or block the call. On the claude.ai connector, sharing a file and moving it to the trash do not check labels. A label only makes a check stricter. Write the rules in the `hint` of the battery's four Annotators. See the [rule format](https://github.com/archestra-ai/OpenAPPA/tree/main/marketplace/batteries/google-workspace#follow-sensitivity-labels).
+The checks can follow your Google Drive labels. For each label, a rule can keep the content `self`, ask a person to review each call, or block the call. On the claude.ai connector, sharing a file and moving it to the trash do not check labels. A label only makes a check stricter. Write the rules in the `hint` of the battery's seven Annotators. See the [rule format](https://github.com/archestra-ai/OpenAPPA/tree/main/marketplace/batteries/google-workspace#follow-sensitivity-labels).
 
 ## Sanitizers
 

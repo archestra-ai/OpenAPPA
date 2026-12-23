@@ -40,11 +40,29 @@ principal_token_env = ["APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN"]
 token_env = "APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY"
 principal_token_fallback = "APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY"
 
-# === Google's Drive MCP server: the same rules in both targets ===
+[externals.annotators."google-workspace.document-readers"]
+command = ["python3", "drive-readers-multi-user.py"]
+principal_token_env = ["APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN"]
+token_env = "APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY"
+principal_token_fallback = "APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY"
+
+[externals.annotators."google-workspace.spreadsheet-readers"]
+command = ["python3", "drive-readers-multi-user.py"]
+principal_token_env = ["APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN"]
+token_env = "APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY"
+principal_token_fallback = "APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY"
+
+[externals.annotators."google-workspace.presentation-readers"]
+command = ["python3", "drive-readers-multi-user.py"]
+principal_token_env = ["APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN"]
+token_env = "APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY"
+principal_token_fallback = "APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY"
+
+# === Google's Drive, Docs, Sheets and Slides MCP servers: the same rules in both targets ===
 
 # --- who can see what a call reads or writes ---
 
-# A deployment that repeats all four Annotators in its root can add the same
+# A deployment that repeats all seven Annotators in its root can add the same
 # `hint` to each, with rules for sensitivity labels, and the mark
 # `google-workspace-review` for rules that ask for a review. The company is the
 # Workspace's full members: a deployment can map `internal` to other people.
@@ -74,6 +92,28 @@ audiences = ["self", "@google-workspace:full-members", "@google-workspace:file/$
 marks = ["blocked"]
 effects = ["google-workspace.changed"]
 
+# The same for one Google Doc, Sheet or Slides file.
+[[policy.annotator]]
+name = "google-workspace.document-readers"
+ranks = ["trusted"]
+audiences = ["self", "@google-workspace:full-members", "@google-workspace:file/$documentId"]
+marks = ["blocked"]
+effects = ["google-workspace.changed"]
+
+[[policy.annotator]]
+name = "google-workspace.spreadsheet-readers"
+ranks = ["trusted"]
+audiences = ["self", "@google-workspace:full-members", "@google-workspace:file/$spreadsheetId"]
+marks = ["blocked"]
+effects = ["google-workspace.changed"]
+
+[[policy.annotator]]
+name = "google-workspace.presentation-readers"
+ranks = ["trusted"]
+audiences = ["self", "@google-workspace:full-members", "@google-workspace:file/$presentationId"]
+marks = ["blocked"]
+effects = ["google-workspace.changed"]
+
 # Who can see what a new file or a copy lands in. As for a write into a file,
 # only a target that the person alone can see takes untrusted data: nobody else
 # can be reached through it. A copy or a move is the exception for the text it
@@ -86,7 +126,7 @@ audiences = ["self", "@google-workspace:full-members"]
 marks = ["blocked"]
 effects = ["google-workspace.changed"]
 
-# --- nine reads ---
+# --- nine Drive reads ---
 
 [[policy.tool]]
 name = "mcp/google-workspace/read_file_content"
@@ -187,7 +227,7 @@ requires = { audience = { contains = ["self"] } }
 delta = { trust = "suspicious" }
 tags = ["google-workspace", "google-workspace-text"]
 
-# --- writes: only data the target's readers may see ---
+# --- Drive writes: only data the target's readers may see ---
 
 # An argument that can change who reads a file, such as `writersCanShare` or
 # `inheritedPermissionsDisabled`, is not declared here, so it refuses the call.
@@ -216,6 +256,127 @@ tags = ["google-workspace", "google-workspace-text"]
 name = "mcp/google-workspace/upload_file_revision"
 parameters = { type = "object", properties = { fileId = { type = "string", minLength = 1 }, contentMimeType = { type = "string" }, textContent = { type = "string" }, base64Content = { type = "string" }, etag = { type = "string" } }, required = ["fileId"], additionalProperties = false }
 annotator = "google-workspace.file-readers"
+delta = { trust = "suspicious" }
+tags = ["google-workspace", "google-workspace-text"]
+
+# === Google's Docs, Sheets and Slides MCP servers ===
+
+# The ID of a document, a spreadsheet or a presentation is its ID in Drive, so
+# the same checks apply. Each server calls the ID by another name.
+
+# --- reads ---
+
+[[policy.tool]]
+name = "mcp/google-workspace/read_doc"
+parameters = { type = "object", properties = { documentId = { type = "string", minLength = 1 }, commentsIncluded = { type = "boolean" }, suggestionsViewMode = { type = "string" } }, required = ["documentId"], additionalProperties = false }
+annotator = "google-workspace.document-readers"
+requires = { audience = { contains = ["self"] } }
+delta = { trust = "suspicious" }
+tags = ["google-workspace", "google-workspace-text"]
+
+[[policy.tool]]
+name = "mcp/google-workspace/get_values"
+parameters = { type = "object", properties = { spreadsheetId = { type = "string", minLength = 1 }, range = { type = "string" } }, required = ["spreadsheetId", "range"], additionalProperties = false }
+annotator = "google-workspace.spreadsheet-readers"
+requires = { audience = { contains = ["self"] } }
+delta = { trust = "suspicious" }
+tags = ["google-workspace", "google-workspace-text"]
+
+[[policy.tool]]
+name = "mcp/google-workspace/get_spreadsheet"
+parameters = { type = "object", properties = { spreadsheetId = { type = "string", minLength = 1 }, commentsIncluded = { type = "boolean" }, fields = { type = "array", items = { type = "string" } }, includeGridData = { type = "boolean" }, ranges = { type = "array", items = { type = "string" } } }, required = ["spreadsheetId"], additionalProperties = false }
+annotator = "google-workspace.spreadsheet-readers"
+requires = { audience = { contains = ["self"] } }
+delta = { trust = "suspicious" }
+tags = ["google-workspace", "google-workspace-text"]
+
+[[policy.tool]]
+name = "mcp/google-workspace/read_presentation"
+parameters = { type = "object", properties = { presentationId = { type = "string", minLength = 1 }, commentsIncluded = { type = "boolean" }, fields = { type = "array", items = { type = "string" } } }, required = ["presentationId"], additionalProperties = false }
+annotator = "google-workspace.presentation-readers"
+requires = { audience = { contains = ["self"] } }
+delta = { trust = "suspicious" }
+tags = ["google-workspace", "google-workspace-text"]
+
+[[policy.tool]]
+name = "mcp/google-workspace/read_slide_page"
+parameters = { type = "object", properties = { presentationId = { type = "string", minLength = 1 }, pageId = { type = "string" }, commentsIncluded = { type = "boolean" }, fields = { type = "array", items = { type = "string" } } }, required = ["presentationId", "pageId"], additionalProperties = false }
+annotator = "google-workspace.presentation-readers"
+requires = { audience = { contains = ["self"] } }
+delta = { trust = "suspicious" }
+tags = ["google-workspace", "google-workspace-text"]
+
+[[policy.tool]]
+name = "mcp/google-workspace/read_slide_page_thumbnail"
+parameters = { type = "object", properties = { presentationId = { type = "string", minLength = 1 }, pageId = { type = "string" }, thumbnailProperties = { type = "object", additionalProperties = true } }, required = ["presentationId", "pageId"], additionalProperties = false }
+annotator = "google-workspace.presentation-readers"
+requires = { audience = { contains = ["self"] } }
+delta = { trust = "suspicious" }
+tags = ["google-workspace", "google-workspace-text"]
+
+# --- changes to one file: only data its readers may see ---
+
+# The answer holds IDs, counts and ranges, and no text of the file.
+# A cell can be a text, a number or a switch, which a parameter schema cannot say.
+# The rules for cells therefore admit any other argument, and the script refuses
+# the ones it does not know.
+
+[[policy.tool]]
+name = "mcp/google-workspace/update_doc"
+parameters = { type = "object", properties = { documentId = { type = "string", minLength = 1 }, requests = { type = "array", items = { type = "object", additionalProperties = true } }, writeControl = { type = "object", additionalProperties = true } }, required = ["documentId"], additionalProperties = false }
+annotator = "google-workspace.document-readers"
+tags = ["google-workspace"]
+
+[[policy.tool]]
+name = "mcp/google-workspace/update_values"
+parameters = { type = "object", properties = { spreadsheetId = { type = "string", minLength = 1 }, range = { type = "string" } }, required = ["spreadsheetId", "range"], additionalProperties = true }
+annotator = "google-workspace.spreadsheet-readers"
+tags = ["google-workspace"]
+
+[[policy.tool]]
+name = "mcp/google-workspace/update_formulas"
+parameters = { type = "object", properties = { spreadsheetId = { type = "string", minLength = 1 }, range = { type = "string" } }, required = ["spreadsheetId", "range"], additionalProperties = true }
+annotator = "google-workspace.spreadsheet-readers"
+tags = ["google-workspace"]
+
+[[policy.tool]]
+name = "mcp/google-workspace/append_values"
+parameters = { type = "object", properties = { spreadsheetId = { type = "string", minLength = 1 }, range = { type = "string" } }, required = ["spreadsheetId", "range"], additionalProperties = true }
+annotator = "google-workspace.spreadsheet-readers"
+tags = ["google-workspace"]
+
+[[policy.tool]]
+name = "mcp/google-workspace/batch_clear_values"
+parameters = { type = "object", properties = { spreadsheetId = { type = "string", minLength = 1 }, ranges = { type = "array", items = { type = "string" } } }, required = ["spreadsheetId", "ranges"], additionalProperties = false }
+annotator = "google-workspace.spreadsheet-readers"
+tags = ["google-workspace"]
+
+[[policy.tool]]
+name = "mcp/google-workspace/insert_dimension"
+parameters = { type = "object", properties = { spreadsheetId = { type = "string", minLength = 1 }, sheetId = { type = "integer" }, dimension = { type = "string" }, startIndex = { type = "integer" }, endIndex = { type = "integer" }, inheritFromBefore = { type = "boolean" } }, required = ["spreadsheetId", "sheetId", "dimension", "startIndex", "endIndex"], additionalProperties = false }
+annotator = "google-workspace.spreadsheet-readers"
+tags = ["google-workspace"]
+
+[[policy.tool]]
+name = "mcp/google-workspace/update_presentation"
+parameters = { type = "object", properties = { presentationId = { type = "string", minLength = 1 }, requests = { type = "array", items = { type = "object", additionalProperties = true } }, writeControl = { type = "object", additionalProperties = true } }, required = ["presentationId", "requests"], additionalProperties = false }
+annotator = "google-workspace.presentation-readers"
+tags = ["google-workspace"]
+
+# The answers of these can hold the name of a sheet, which somebody else may have
+# chosen.
+
+[[policy.tool]]
+name = "mcp/google-workspace/update_spreadsheet"
+parameters = { type = "object", properties = { spreadsheetId = { type = "string", minLength = 1 }, requests = { type = "array", items = { type = "object", additionalProperties = true } }, writeControl = { type = "object", additionalProperties = true } }, required = ["spreadsheetId", "requests"], additionalProperties = false }
+annotator = "google-workspace.spreadsheet-readers"
+delta = { trust = "suspicious" }
+tags = ["google-workspace", "google-workspace-text"]
+
+[[policy.tool]]
+name = "mcp/google-workspace/copy_sheet_to_another_spreadsheet"
+parameters = { type = "object", properties = { spreadsheetId = { type = "string", minLength = 1 }, sheetId = { type = "integer" }, destinationSpreadsheetId = { type = "string", minLength = 1 } }, required = ["spreadsheetId", "sheetId", "destinationSpreadsheetId"], additionalProperties = false }
+annotator = "google-workspace.drive-readers"
 delta = { trust = "suspicious" }
 tags = ["google-workspace", "google-workspace-text"]
 
@@ -276,4 +437,12 @@ confined_results = [
   "mcp/google-workspace/copy_file",
   "mcp/google-workspace/update_file",
   "mcp/google-workspace/upload_file_revision",
+  "mcp/google-workspace/read_doc",
+  "mcp/google-workspace/get_values",
+  "mcp/google-workspace/get_spreadsheet",
+  "mcp/google-workspace/read_presentation",
+  "mcp/google-workspace/read_slide_page",
+  "mcp/google-workspace/read_slide_page_thumbnail",
+  "mcp/google-workspace/update_spreadsheet",
+  "mcp/google-workspace/copy_sheet_to_another_spreadsheet",
 ]
