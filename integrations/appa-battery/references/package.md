@@ -107,8 +107,10 @@ Many services give a token that ends after an hour. A script keeps no state, so 
 
 Some answers come from the company and not from the service: its own domains, or what a label means. Put them
 as constants with a comment into `settings.py`, list that file in `helpers`, and name it in the README. Start
-with values that are strict, so the battery is safe before anyone edits it. In Archestra, a change to this
-file goes through a pull request, as any rule does. Never put a key there.
+with values that are strict, so the battery is safe before anyone edits it. A strict value can stop ordinary
+work, such as saving a private note as a new file. Tell the user which work each one stops, and what they must
+know before they change it. In Archestra, a change to this file goes through a pull request, as any rule does.
+Never put a key there.
 
 ## One person and many people
 
@@ -273,6 +275,9 @@ Where the members of the organization are listed, when the battery finds them:
 self = ["tickets:viewer"]             # one person only
 internal = ["tickets:full-members"]
 ```
+
+`self` for one person is also needed when a script answers `self` in `forwards` or `requires`. Without it,
+OpenAPPA cannot compare `self` with that person's address, and blocks the call. Say so in the README.
 
 A root policy can have this from another service already. Do not replace it without asking.
 

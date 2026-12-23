@@ -371,12 +371,17 @@ special rule:
 Calling such a record `public` lets its text go anywhere. Leaving the link out lets private text go into
 a record that strangers can open. If you do not know which kind a setting is, treat it as a link.
 
-Four more things to look at:
+Six more things to look at:
 
 - **An id can be the link.** Whoever has the id of such a record, or its address, can often open it. So
   an id is as private as the record. A script that cleans results for more readers drops the ids and
   addresses of records that are open by link, and of those where it cannot tell. `clean_list.py` in
   `examples/files` does this, and its tests show what to prove.
+- **Other ids in one record.** A record can name its folder, or the record it was copied from. If that one is
+  open by link and has fewer readers than this record, its id lets more people in. Let a script label the
+  read: the result goes only to people who can read both, or to `self` when it cannot tell.
+- **The id of a new record.** A write that makes a record in a place open by link returns an id that can be a
+  link too. Limit the result of that write to the readers of the place.
 - **A link of a folder** opens what is in the folder too. If the service says which folder a link comes from,
   use the id of that folder for the link reader of everything in it. Text can then go from one
   file of the folder into the next. If the service does not say, use the id of the record. That is only
@@ -398,6 +403,8 @@ Four more things to look at:
 
 A list of readers cannot hold everyone. When the service also has records that anyone can find, a script
 labels the call: it answers `"public"` for those, and the lookup for all others. `examples/files` does both.
+This is also true for a call that makes a record in such a place, not only for reads and updates. With a
+lookup there, the call is refused, also when the data is public.
 
 ## What a battery cannot hold
 

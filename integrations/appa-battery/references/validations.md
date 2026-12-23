@@ -135,6 +135,9 @@ Files in `validations/` run for both variants, and without a key. A call that ne
 fails with "cannot run". So use calls here that need none. No lookup runs while the session holds nothing
 private, or when the rule names the same lookup as everything that the session read.
 
+A script that labels a call is different: it runs for every such call, also in an empty session. If it asks the
+service, the call cannot run here at all. Prove it in the test below.
+
 Prove the rules with a lookup in `test_<battery>.py`, against the stand-in for the service. A script's own
 test shows the list of readers, and not what that list allows. `ThroughTheEngine` in
 `examples/files/test_files.py` does it: it copies the battery to a temporary folder, writes a session into
