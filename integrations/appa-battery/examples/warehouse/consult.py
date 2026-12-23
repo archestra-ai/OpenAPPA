@@ -22,7 +22,15 @@ STARTED = time.monotonic()
 
 
 class CannotAnswer(Exception):
-    """The reason goes to the operator's log: no key, name, or response body in it."""
+    """The reason goes to the operator's log: no key, name, or response body in it.
+
+    A script that labels a call can also tell the agent what to do, with `retry`: "revise" to
+    change the call, and `arguments` names what is wrong in it; "later" to try the same call
+    again; "after_repair" when a person must fix something first."""
+
+    def __init__(self, reason, retry=None, arguments=()):
+        super().__init__(reason)
+        self.refusal = {"retry": retry, **({"arguments": list(arguments)} if arguments else {})} if retry else None
 
 
 class NotFound(CannotAnswer):
@@ -39,7 +47,11 @@ def serve(kind, names, answer):
             raise CannotAnswer(f"the request is not a {kind} request for {' or '.join(names)}")
         result = answer(request)
     except CannotAnswer as error:
-        sys.exit(f"{names[0]}: {error}")
+        if kind != "annotation" or not error.refusal:
+            sys.exit(f"{names[0]}: {error}")
+        print(f"{names[0]}: {error}", file=sys.stderr)
+        json.dump({"version": 1, "refusal": error.refusal}, sys.stdout)
+        return
     except Exception as error:  # A bug or a response of another shape: name the kind only.
         sys.exit(f"{names[0]}: unexpected {type(error).__name__}")
     json.dump({"version": 1, "answer": result}, sys.stdout)

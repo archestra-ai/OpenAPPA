@@ -35,6 +35,23 @@ name = "mcp/files/update_file(id:*)"
 annotator = "files.file-label"
 requires = { trust = "trusted" }
 
+# Puts the text of the file `id` into the file `to`. A rule can look up one file, and this needs two.
+[[policy.annotator]]
+name = "files.copy-label"
+ranks = ["suspicious"]
+audiences = ["@files:file/$id/readers", "@files:file/$to/readers"]
+marks = []
+effects = []
+
+[externals.annotators."files.copy-label"]
+command = ["python3", "label_file.py"]
+token_env = ["APPA_PROVIDER_FILES_URL", "APPA_PROVIDER_FILES_TOKEN"]
+
+[[policy.tool]]
+name = "mcp/files/copy_text(id:*,to:*)"
+annotator = "files.copy-label"
+requires = { trust = "trusted" }
+
 # --- What cleans a list before the agent reads it ---
 
 # `appa.toml` has this rule too. It is here again, because `confined_results` can name only a tool

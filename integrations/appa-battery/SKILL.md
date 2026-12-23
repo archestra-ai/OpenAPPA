@@ -110,6 +110,7 @@ answer the question:
 | A clear rule can approve in place of a person, such as an amount | A script that approves | `examples/payments` |
 | A result is useful outside once some fields are gone | Something that cleans results or calls | `examples/crm` |
 | A list names records that can be open by link | The same, and the script drops their ids and addresses | `examples/files` |
+| A call copies stored text from one record into another | A script that labels the call with both sets of readers | `examples/files` |
 | Something must never be in a call, such as a key | A script that labels the call and stops it | `examples/call-judge` |
 | The battery judges tools of any server and has no server of its own | An annotator alone | `examples/call-judge` |
 
