@@ -35,10 +35,13 @@ class OneFileTests(unittest.TestCase):
 
     def test_several_files_give_no_title_and_no_id(self):
         other = {**PLAN, "id": "1anotherFile00000000", "title": "Secret merger"}
-        for answer in (self.reduced(PLAN, other), self.reduced(PLAN, nextPageToken="next")):
-            self.assertEqual(answer["files"], [])
-            self.assertIn("full title", answer["note"])
-            self.assertNotIn("merger", json.dumps(answer))
+        answer = self.reduced(PLAN, other)
+        self.assertEqual(answer["files"], [])
+        self.assertIn("full title", answer["note"])
+        self.assertNotIn("merger", json.dumps(answer))
+
+    def test_a_token_for_a_next_page_does_not_hide_the_file(self):
+        self.assertEqual(self.reduced(PLAN, nextPageToken="next"), {"files": [{"id": PLAN["id"]}]})
 
     def test_each_form_of_a_result_is_read(self):
         text = json.dumps({"files": [PLAN]})

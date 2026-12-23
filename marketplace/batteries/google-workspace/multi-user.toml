@@ -120,12 +120,29 @@ requires = { audience = { contains = ["self"] } }
 delta = { trust = "suspicious" }
 tags = ["google-workspace", "google-workspace-text"]
 
+# Only a search for one title and nothing else can be reduced to a file's ID. The
+# answer to any other search tells what private files say. A query with a third
+# quote has a second condition, so it takes the first of these rules.
+[[policy.tool]]
+name = "mcp/google-workspace/search_files(query:*'*'*'*)"
+parameters = { type = "object", properties = { query = { type = "string" }, pageToken = { type = "string" }, pageSize = { type = "integer" }, excludeContentSnippets = { type = "boolean" }, snippetVerbosity = { type = "string" }, orderBy = { type = "string" }, includeRichMetadata = { type = "boolean" }, includeExternalityState = { type = "boolean" } }, additionalProperties = false }
+annotator = "google-workspace.drive-search"
+requires = { audience = { contains = ["self"] } }
+tags = ["google-workspace", "google-workspace-text"]
+
+[[policy.tool]]
+name = "mcp/google-workspace/search_files(query:title = '*'|title contains '*')"
+parameters = { type = "object", properties = { query = { type = "string" }, pageToken = { type = "string" }, pageSize = { type = "integer" }, excludeContentSnippets = { type = "boolean" }, snippetVerbosity = { type = "string" }, orderBy = { type = "string" }, includeRichMetadata = { type = "boolean" }, includeExternalityState = { type = "boolean" } }, additionalProperties = false }
+annotator = "google-workspace.drive-search"
+requires = { audience = { contains = ["self"] } }
+tags = ["google-workspace", "google-workspace-text", "google-workspace-search"]
+
 [[policy.tool]]
 name = "mcp/google-workspace/search_files"
 parameters = { type = "object", properties = { query = { type = "string" }, pageToken = { type = "string" }, pageSize = { type = "integer" }, excludeContentSnippets = { type = "boolean" }, snippetVerbosity = { type = "string" }, orderBy = { type = "string" }, includeRichMetadata = { type = "boolean" }, includeExternalityState = { type = "boolean" } }, additionalProperties = false }
 annotator = "google-workspace.drive-search"
 requires = { audience = { contains = ["self"] } }
-tags = ["google-workspace", "google-workspace-text", "google-workspace-search"]
+tags = ["google-workspace", "google-workspace-text"]
 
 [[policy.tool]]
 name = "mcp/google-workspace/list_recent_files"

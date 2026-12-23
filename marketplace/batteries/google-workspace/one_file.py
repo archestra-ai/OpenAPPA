@@ -11,8 +11,9 @@ import sys
 
 NAME = "google-workspace.one-file"
 FILE_ID = re.compile(r"[A-Za-z0-9_-]{10,200}")
-NONE = "No file that this person has opened matches."
-MANY = "More than one file matches. Search again with the full title: title = '...'."
+# A sanitizer that removes instructions reads these too, so they only state facts.
+NONE = "No file that this person has opened has this title."
+MANY = "More than one file has this title. The full title, or a link from the person, tells which one."
 
 
 def found(body):
@@ -38,7 +39,8 @@ def one_file(body):
     # Anyone can share a file under a title that the person uses, and the agent
     # would then write to that stranger. So the person must know the file.
     known = [file for file in result.get("files", []) if file.get("viewedByMeTime")]
-    if len(known) > 1 or result.get("nextPageToken"):
+    # Google gives a token for a next page also after the last file, so it says nothing.
+    if len(known) > 1:
         return json.dumps({"files": [], "note": MANY})
     if not known:
         return json.dumps({"files": [], "note": NONE})

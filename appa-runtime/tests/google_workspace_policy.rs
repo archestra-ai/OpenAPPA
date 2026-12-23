@@ -581,6 +581,15 @@ async fn the_content_of_a_file_can_go_back_to_its_readers_only() {
             "partner",
             false,
         ),
+        // A second condition would tell what a private file says.
+        (
+            vec![
+                search("title = 'Plan' and fullText contains 'Partner'"),
+                read("partner"),
+            ],
+            "partner",
+            false,
+        ),
     ] {
         let mut config = Config::load_for_target(&path, &[], BatteryTarget::MultiUser).unwrap();
         for check in CHECKS {
@@ -596,6 +605,9 @@ async fn the_content_of_a_file_can_go_back_to_its_readers_only() {
             if step == named() {
                 find_one(&runtime, step).await;
             } else {
+                if let HookDecision::DenyCall { feedback, .. } = propose(&runtime, step.clone()).await {
+                    assert!(!feedback.contains(ONE_FILE), "{case}: {feedback}");
+                }
                 clean(&runtime, step).await;
             }
         }

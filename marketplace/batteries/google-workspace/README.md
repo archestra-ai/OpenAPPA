@@ -277,7 +277,7 @@ When a sanitizer below is bound, the battery confines the results of the Drive r
 | Sanitizer | `permits` | Effect |
 |---|---|---|
 | `google-workspace.strip-instructions` | `trust`: `suspicious` → `trusted` | Removes every instruction from the result and keeps the data. The read does not lower the session's trust, so it adds no trust gap to a later call that requires `trusted` data. The audience does not change. |
-| `google-workspace.one-file` | `audience`: `self` → `public` | Reduces a search to the ID of the one file that it finds. The search then does not limit who can read what the agent writes later. The result has no ID if no file matches, if more than one file matches, or if the person never opened the file. |
+| `google-workspace.one-file` | `audience`: `self` → `public` | Reduces a search for one title to the ID of the file that it finds. Other searches cannot use it, because their answers tell what private files say. The search then does not limit who can read what the agent writes later. The result has no ID if no file matches, if more than one file matches, or if the person never opened the file. |
 
 A sanitizer settles one dimension of a narrowing. When a read narrows both trust and audience, the agent accepts the other dimension or applies the other sanitizer to the result. A sanitizer never clears a requirement, such as a review mark.
 
