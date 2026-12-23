@@ -220,7 +220,7 @@ fn every_bound_audience_source_checks_its_declaration_before_its_credential() {
 }
 
 /// One package directory, as a deployment would hold it.
-fn copy_tree(source: &Path, destination: &Path) {
+pub fn copy_tree(source: &Path, destination: &Path) {
     std::fs::create_dir_all(destination).expect("the destination is creatable");
     for entry in std::fs::read_dir(source).expect("the package directory reads") {
         let entry = entry.expect("the directory entry reads");

@@ -1246,6 +1246,7 @@ impl Deployment {
         let mut externals = ExternalServices::new(bindings, modules, annotator_builtins, gates)
             .map_err(|error| OpenError::Modules(error.to_string()))?;
         externals.credential_store = config.credential_store.clone();
+        externals.environment_principal = config.environment_principal.clone();
         Ok(Deployment {
             config,
             resident: RuntimeEngine::from_policy(&policy, naming, people),
@@ -1314,7 +1315,8 @@ impl Deployment {
     /// shape rule. A source that fails or reports a malformed reader is a misconfiguration to
     /// refuse before this deployment serves, not a no-answer to discover under an agent. One
     /// lookup per provider proves the entry answers in shape at a cost that does not grow
-    /// with the directory; a member it later answers badly refuses that act. Replay never
+    /// with the directory; a member it later answers badly refuses that act. A source that
+    /// acts for the session principal is left out: no person has a session yet. Replay never
     /// runs this: it reads pins.
     async fn probe_sources(&self) -> Result<(), ProbeError> {
         use crate::external::settle_batch;
@@ -1326,6 +1328,7 @@ impl Deployment {
         let selectors: Vec<_> = audience
             .referenced_selectors()
             .into_iter()
+            .filter(|spec| !self.externals.source_acts_for_principal(&spec.provider))
             .map(|spec| self.probe_selector(audience, spec))
             .collect();
         let evidence = AudienceEvidence {
@@ -1336,6 +1339,10 @@ impl Deployment {
         let mut probed: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
         let lookups: Vec<_> = owed
             .iter()
+            .filter(|spec| {
+                let answering = audience.lookup_target(&spec.provider).unwrap_or(&spec.provider);
+                !self.externals.source_acts_for_principal(answering)
+            })
             .filter(|spec| probed.insert(spec.provider.as_str()))
             .map(|spec| self.probe_lookup(audience, spec))
             .collect();
