@@ -4885,11 +4885,15 @@ fn offer_id(offer: &EngineOfferId) -> OfferId {
 fn offer_standing_of(consult: OfferConsult) -> crate::api::OfferStanding {
     use crate::api::{OfferKind, OfferStanding};
     OfferStanding::Live(match consult {
-        // Only a call can be proposed again; a stale result, return, or approval has nothing
-        // left for a re-proposal to revive.
+        // Only a call that has not run can be proposed again as it was. A stale result's call
+        // ran, so its answer leaves running it again to the agent; a stale return or approval has
+        // nothing left for a re-proposal to revive.
         OfferConsult::Stale {
             subject: appa_engine::basis::SubjectKey::Call { .. },
         } => return OfferStanding::Stale,
+        OfferConsult::Stale {
+            subject: appa_engine::basis::SubjectKey::ConfinedResult(_),
+        } => return OfferStanding::StaleResult,
         OfferConsult::Stale { .. } | OfferConsult::Replay(_) => return OfferStanding::Ended,
         OfferConsult::Accept { sanitizer: None } => OfferKind::Accept,
         OfferConsult::Withhold => OfferKind::Withhold,
@@ -6591,15 +6595,23 @@ mod tests {
             }),
             OfferStanding::Stale
         );
+        assert_eq!(
+            stale(SubjectKey::ConfinedResult(DispatchId::new(
+                trajectory.clone(),
+                call.digest(),
+                1
+            ))),
+            OfferStanding::StaleResult,
+            "its call has already run"
+        );
         for subject in [
-            SubjectKey::ConfinedResult(DispatchId::new(trajectory.clone(), call.digest(), 1)),
             SubjectKey::Return(ChildReturnId::new(trajectory.clone(), 1)),
             SubjectKey::Approval(EngineOfferId::from_hex(&"07".repeat(32)).expect("a 32-byte hex id parses")),
         ] {
             assert_eq!(
                 stale(subject.clone()),
                 OfferStanding::Ended,
-                "{subject:?} has already run"
+                "{subject:?} leaves nothing to propose again"
             );
         }
     }

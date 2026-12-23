@@ -285,8 +285,9 @@ impl Session {
     }
 
     /// The calls a turn end closes: every carried call but a spawn whose child runs on past
-    /// the turn. A spawn the harness did not identify closes: such a harness runs one call at
-    /// a time, so the open spawn would refuse its next call.
+    /// the turn, and a result that waits for the agent to accept it. A spawn the harness did
+    /// not identify closes: such a harness runs one call at a time, so the open spawn would
+    /// refuse its next call.
     fn turn_calls(&self) -> Result<Vec<OpenDispatch>, EventError> {
         self.with_view(|context| {
             if context.engine().liveness(context.view, &self.trajectory) != Liveness::Live {
@@ -302,7 +303,7 @@ impl Session {
                         context.log.call_bindings(),
                         &self.trajectory,
                         open,
-                    )
+                    ) && !context.waits_past_the_turn(open)
                 })
                 .collect())
         })

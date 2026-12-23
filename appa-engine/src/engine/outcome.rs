@@ -84,10 +84,12 @@ impl Engine {
         }
         let checkpointed = views.observed_result(dispatch).cloned();
         match (&checkpointed, &observed) {
-            // A success checkpointed for a derivation never obtained, abandoned: it closes
-            // withheld, its effects committed and nothing of it crossing.
+            // A success checkpointed for its bound sanitizer, abandoned before a derivation was
+            // obtained or while one waited unaccepted: it closes withheld, its effects committed
+            // and nothing of it crossing.
             (Some(_), None)
-                if matches!(report.outcome, ToolOutcome::Indeterminate) && views.awaits_derivation(dispatch) =>
+                if matches!(report.outcome, ToolOutcome::Indeterminate)
+                    && views.bound_sanitizer(dispatch).is_some() =>
             {
                 return self.admitting_outcome(view, &views, dispatch, &call, ResultAdmission::SuccessAbandoned, act);
             }

@@ -1150,6 +1150,55 @@ fn a_confined_stage_goes_stale_with_its_basis_and_is_planned_again() {
     ));
 }
 
+/// A staged candidate nobody accepted can be given up on: the dispatch closes with nothing of it
+/// crossing, every offer on it goes stale, and the same abandonment again re-answers that close.
+#[test]
+fn an_abandoned_stage_closes_withheld_and_retires_its_offers() {
+    let e = staged_engine();
+    let (log, dispatch, _, staged) = staged_candidate(&e);
+    let offers = confined_of(&staged.follow_up).offers.clone();
+    let log = [log, appended_facts(staged)].concat();
+    let abandon = |log: &[Fact]| {
+        e.handle(
+            &e.view(&traj(), log.to_vec(), log.len() as u64).unwrap(),
+            EngineEvent::Outcome(ToolReport {
+                dispatch: dispatch.clone(),
+                outcome: ToolOutcome::Indeterminate,
+                evidence: Vec::new(),
+                offer_nonce: nonce(),
+                audience: crate::audience::AudienceEvidence::default(),
+            }),
+        )
+        .expect("the abandonment closes the dispatch")
+    };
+    let closed = appended_facts(abandon(&log));
+    assert!(
+        matches!(
+            declared_records(&closed),
+            [Fact::DispatchClosed {
+                outcome: crate::fact::CloseOutcome::SuccessAbandoned,
+                ..
+            }]
+        ),
+        "{closed:?}"
+    );
+
+    let log = [log, closed].concat();
+    assert_eq!(e.validate_replay(&log), Ok(()));
+    let view = e.view(&traj(), log.clone(), log.len() as u64).unwrap();
+    for (offer, _) in &offers {
+        assert!(matches!(
+            e.offer_consults(&view, &traj(), offer),
+            Ok(crate::transition::OfferConsult::Stale { .. })
+        ));
+        assert_eq!(
+            execute_offer(&e, &log, *offer, OfferOutcome::Approved(Vec::new())),
+            Err(TransitionError::StaleOffer)
+        );
+    }
+    assert_eq!(abandon(&log).append, None);
+}
+
 /// Authority evidence an `Approved` outcome may not carry: a plan that assigns no
 /// authority is accepted only with an empty vector, so any entry is a mismatch.
 fn stray_evidence(offer: crate::value::OfferId) -> crate::execute::AuthorityEvidence {

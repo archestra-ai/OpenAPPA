@@ -1940,20 +1940,22 @@ impl<'a> Views<'a> {
             })
     }
 
+    /// An open dispatch whose tool reported its success and whose sanitized result waits for the
+    /// agent to accept the narrowing it leaves: nothing of the call is still in flight.
+    pub fn awaits_acceptance(&self, dispatch: &DispatchId) -> bool {
+        self.is_open(dispatch)
+            && matches!(
+                self.candidate(&crate::basis::SubjectKey::ConfinedResult(dispatch.clone())),
+                Some(DerivedCandidate::Result { residual: Some(_), .. })
+            )
+    }
+
     pub(crate) fn is_open(&self, dispatch: &DispatchId) -> bool {
         self.projection.open.contains(dispatch)
     }
 
     pub(crate) fn closed_successfully(&self, dispatch: &DispatchId) -> bool {
         matches!(self.projection.closed.get(dispatch), Some(CloseKind::Success))
-    }
-
-    /// A checkpointed result bound to an output sanitizer whose derivation was never obtained.
-    pub(crate) fn awaits_derivation(&self, dispatch: &DispatchId) -> bool {
-        self.bound_sanitizer(dispatch).is_some()
-            && self
-                .candidate(&crate::basis::SubjectKey::ConfinedResult(dispatch.clone()))
-                .is_none()
     }
 
     pub(crate) fn closed_abandoned(&self, dispatch: &DispatchId) -> bool {

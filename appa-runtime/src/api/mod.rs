@@ -459,12 +459,15 @@ pub enum RemedyRefusal {
     AmbiguousReplay,
     /// The offer belongs to a different session or actor.
     ActorMismatch,
-    /// The offer no longer stands (expired, or already terminal, or a stale offer on a result,
-    /// return, or approval), or is from another trajectory.
+    /// The offer no longer stands (expired, or already terminal, or a stale offer on a return or
+    /// approval), or is from another trajectory.
     UnknownOffer,
     /// The session or its policy changed after this offer on a call was made, so the call is
     /// checked anew when proposed again.
     Superseded,
+    /// The offer accepts a tool result that no longer waits for it: the turn ended, or the
+    /// session changed, first. The tool ran, so whether to call it again is the agent's to judge.
+    StaleResult,
     /// The offer is currently being executed by another caller.
     AlreadyExecuting,
     /// Another plan's approval for this exact call still stands, so this plan was not
@@ -486,6 +489,12 @@ impl RemedyRefusal {
             Self::Superseded => {
                 "[appa] This session or its policy changed after this offer was made, so the offer no longer \
                  applies. Call the blocked tool again with the same arguments; it will be checked again."
+            }
+            Self::StaleResult => {
+                "[appa] Not refused, only out of date: the turn ended, or this session changed, before you accepted \
+                 this tool result. To get the result, call the same tool again now with the same arguments, then use \
+                 the plans it offers. Do this only for a call that reads: the tool already ran once, so a call that \
+                 changes something would change it twice."
             }
             Self::UnvouchedDeclaration => {
                 "[appa] This declaration was not tied to your session, so nothing was declared. Call the subagent \
@@ -602,11 +611,12 @@ pub enum OfferKind {
 }
 
 /// Where a quoted offer stands: executable, outrun by a change to the session it was made in,
-/// or ended (or never this family's).
+/// left on a result that no longer waits for it, or ended (or never this family's).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum OfferStanding {
     Live(OfferKind),
     Stale,
+    StaleResult,
     Ended,
 }
 
@@ -4078,6 +4088,7 @@ impl Runtime {
                         match self.offer_standing_in(log, &quoted) {
                             OfferStanding::Live(_) => {}
                             OfferStanding::Stale => return Err(refused(RemedyRefusal::Superseded)),
+                            OfferStanding::StaleResult => return Err(refused(RemedyRefusal::StaleResult)),
                             OfferStanding::Ended => return Err(unknown()),
                         }
                     }
@@ -4292,7 +4303,7 @@ impl Runtime {
     pub(crate) fn offer_kind(&self, root: &TrajectoryId, quoted: &OfferId) -> Option<OfferKind> {
         match self.offer_standing_in(&self.inner.log(root).ok()?, quoted) {
             OfferStanding::Live(kind) => Some(kind),
-            OfferStanding::Stale | OfferStanding::Ended => None,
+            OfferStanding::Stale | OfferStanding::StaleResult | OfferStanding::Ended => None,
         }
     }
 
