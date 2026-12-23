@@ -43,18 +43,21 @@ token_env = "APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN"
 command = ["python3", "drive-readers.py"]
 token_env = "APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN"
 
+# The connector's own schema decides which arguments a call can have. The
+# scripts keep a read with one they do not know private, and refuse such a write.
+
 # --- the claude.ai connector: reads ---
 
 [[policy.tool]]
 name = "mcp/claude_ai_Google_Drive/read_file_content"
-parameters = { type = "object", properties = { fileId = { type = "string", minLength = 1 } }, required = ["fileId"] }
+parameters = { type = "object", properties = { fileId = { type = "string", minLength = 1 } }, required = ["fileId"], additionalProperties = true }
 annotator = "google-workspace.file-readers"
 delta = { trust = "suspicious" }
 tags = ["google-workspace", "google-workspace-text"]
 
 [[policy.tool]]
 name = "mcp/claude_ai_Google_Drive/download_file_content"
-parameters = { type = "object", properties = { fileId = { type = "string", minLength = 1 } }, required = ["fileId"] }
+parameters = { type = "object", properties = { fileId = { type = "string", minLength = 1 } }, required = ["fileId"], additionalProperties = true }
 annotator = "google-workspace.file-readers"
 delta = { trust = "suspicious" }
 tags = ["google-workspace", "google-workspace-text"]
@@ -91,13 +94,13 @@ tags = ["google-workspace"]
 
 [[policy.tool]]
 name = "mcp/claude_ai_Google_Drive/copy_file"
-parameters = { type = "object", properties = { fileId = { type = "string", minLength = 1 } }, required = ["fileId"] }
+parameters = { type = "object", properties = { fileId = { type = "string", minLength = 1 } }, required = ["fileId"], additionalProperties = true }
 annotator = "google-workspace.drive-readers"
 tags = ["google-workspace"]
 
 [[policy.tool]]
 name = "mcp/claude_ai_Google_Drive/update_file"
-parameters = { type = "object", properties = { fileId = { type = "string", minLength = 1 } }, required = ["fileId"] }
+parameters = { type = "object", properties = { fileId = { type = "string", minLength = 1 } }, required = ["fileId"], additionalProperties = true }
 annotator = "google-workspace.file-readers"
 tags = ["google-workspace"]
 

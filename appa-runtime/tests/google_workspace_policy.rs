@@ -1,9 +1,9 @@
-//! Drive MCP on a shared deployment, with an account check in place of Google OAuth.
+//! The Google Workspace battery's rules, with a stand-in for its scripts, which ask Google.
 use std::sync::Arc;
 
 use appa_eventlog::{Backend, LogStore};
 use appa_package::BatteryTarget;
-use appa_runtime::api::{AuditEvent, ExternalRole, OpenError, RemedyOutcome, Runtime};
+use appa_runtime::api::{AuditEvent, ExternalRole, RemedyOutcome, Runtime};
 use appa_runtime::{config::Config, hooks};
 use appa_runtime_api::{HookDecision, HookEvent, Outcome, OutcomeBody, ProposedCall, ToolOutcome};
 use axum::{
@@ -47,28 +47,48 @@ fn installed(dir: &tempfile::TempDir) -> std::path::PathBuf {
             std::fs::copy(file.path(), target.join(file.file_name())).unwrap();
         }
     }
-    // The Directory's answer, with no call to Google.
-    std::fs::write(
-        target.join("audience-source-multi-user.py"),
-        format!(r#"print('{{"version": 1, "answer": {{"members": ["{ALICE}", "bob@corp.example"]}}}}')"#),
-    )
-    .unwrap();
-    let policy = target.join("multi-user.toml");
-    let text = std::fs::read_to_string(&policy).unwrap();
-    let keyless = text.replace("token_env = \"APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY\"\n", "");
-    assert_ne!(keyless, text);
-    std::fs::write(&policy, keyless).unwrap();
     let path = dir.path().join("appa.toml");
     std::fs::write(&path, ROOT).unwrap();
     path
 }
 
-/// The bindings of a host that answers every check at one URL.
-fn checked_by(url: &str) -> String {
-    CHECKS
-        .map(|check| format!("[externals.annotators.\"{check}\"]\nurl = \"{url}\"\n"))
-        .concat()
+/// Answers a target's checks at one URL, in place of the battery's scripts.
+fn checked_at(dir: &tempfile::TempDir, target: &str, url: &str) {
+    replace_bindings(dir, target, "[externals.annotators.", 4, &format!("url = \"{url}\"\n"));
 }
+
+/// Lists people at one URL, or with a command, in place of the battery's script.
+fn listed_by(dir: &tempfile::TempDir, target: &str, binding: &str) {
+    replace_bindings(dir, target, "[externals.audience.google-workspace]", 1, binding);
+}
+
+fn replace_bindings(dir: &tempfile::TempDir, target: &str, header: &str, count: usize, binding: &str) {
+    let policy = dir.path().join(format!("google-workspace/{target}.toml"));
+    let mut within = false;
+    let mut replaced = 0;
+    let mut text = String::new();
+    for line in std::fs::read_to_string(&policy).unwrap().lines() {
+        if line.starts_with('[') {
+            within = line.starts_with(header);
+        }
+        let key = line.split(" = ").next().unwrap();
+        if within && ["command", "token_env", "principal_token_env"].contains(&key) {
+            if key == "command" {
+                text.push_str(binding);
+                replaced += 1;
+            }
+            continue;
+        }
+        text.push_str(line);
+        text.push('\n');
+    }
+    assert_eq!(replaced, count, "{target} {header}");
+    std::fs::write(&policy, text).unwrap();
+}
+
+/// The Directory's answer, with no call to Google.
+const DIRECTORY: &str = r#"command = ["python3", "-c", "print('{\"version\": 1, \"answer\": {\"members\": [\"alice@corp.example\", \"bob@corp.example\"]}}')"]
+"#;
 
 async fn sign_in(runtime: &Arc<Runtime>) {
     let start = HookEvent::SessionStart {
@@ -84,17 +104,13 @@ async fn sign_in(runtime: &Arc<Runtime>) {
 }
 
 #[test]
-fn the_host_must_bind_the_account_check_only_on_the_shared_target() {
+fn both_targets_open_with_the_batterys_own_scripts() {
     let dir = tempfile::tempdir().unwrap();
     let path = installed(&dir);
-    let open = |target| {
+    for target in [BatteryTarget::SingleUser, BatteryTarget::MultiUser] {
         let config = Config::load_for_target(&path, &[], target).unwrap();
-        Runtime::open(config, dir.path().join("runtime.db"), None)
-    };
-    open(BatteryTarget::SingleUser).unwrap();
-    assert!(
-        matches!(open(BatteryTarget::MultiUser), Err(OpenError::UnboundExternal { name, .. }) if CHECKS.contains(&name.as_str()))
-    );
+        Runtime::open(config, dir.path().join("runtime.db"), None).unwrap();
+    }
 }
 
 #[tokio::test]
@@ -146,12 +162,11 @@ async fn drive_reads_stay_private_and_writes_reach_only_readers_the_session_allo
     let path = installed(&dir);
     std::fs::write(
         &path,
-        format!(
-            "{ROOT}\n[aliases.mcp]\ngoogle-workspace = [\"drive_prod\"]\n{}",
-            checked_by(&url)
-        ),
+        format!("{ROOT}\n[aliases.mcp]\ngoogle-workspace = [\"drive_prod\"]\n"),
     )
     .unwrap();
+    checked_at(&dir, "multi-user", &url);
+    listed_by(&dir, "multi-user", DIRECTORY);
     let mut config = Config::load_for_target(&path, &[], BatteryTarget::MultiUser).unwrap();
     for check in CHECKS {
         assert!(config.enable_consult_principal(ExternalRole::Annotator, check, &url));
@@ -346,14 +361,14 @@ name = "reviewer"
 permits = {{ attention = ["google-workspace-review"] }}
 [externals.authorities.reviewer]
 builtin = "approve"
-{}
 [externals.sanitizers."{STRIP}"]
 url = "{strips}"
-"#,
-            checked_by(&checks)
+"#
         ),
     )
     .unwrap();
+    checked_at(&dir, "multi-user", &checks);
+    listed_by(&dir, "multi-user", DIRECTORY);
     let config = Config::load_for_target(&path, &[], BatteryTarget::MultiUser).unwrap();
     let store = Arc::new(LogStore::open(Backend::Memory).unwrap());
     let runtime =
@@ -523,20 +538,12 @@ async fn the_content_of_a_file_can_go_back_to_its_readers_only() {
     std::fs::write(
         &path,
         format!(
-            "{ROOT}\n[aliases.mcp]\ngoogle-workspace = [\"drive_prod\"]\n{}[externals.sanitizers.\"{STRIP}\"]\nurl = \"{strips}\"\n",
-            checked_by(&host)
+            "{ROOT}\n[aliases.mcp]\ngoogle-workspace = [\"drive_prod\"]\n[externals.sanitizers.\"{STRIP}\"]\nurl = \"{strips}\"\n"
         ),
     )
     .unwrap();
-    // The host lists a file's readers itself, in place of the battery's Directory script.
-    let policy = dir.path().join("google-workspace/multi-user.toml");
-    let text = std::fs::read_to_string(&policy).unwrap();
-    let hosted = text.replace(
-        "command = [\"python3\", \"audience-source-multi-user.py\"]",
-        &format!("url = \"{host}\""),
-    );
-    assert_ne!(hosted, text);
-    std::fs::write(&policy, hosted).unwrap();
+    checked_at(&dir, "multi-user", &host);
+    listed_by(&dir, "multi-user", &format!("url = \"{host}\"\n"));
 
     let call = |name: &str, args| ProposedCall {
         tool: format!("mcp/drive_prod/{name}"),
@@ -635,5 +642,85 @@ async fn clean(runtime: &Arc<Runtime>, read: ProposedCall) {
             runtime.execute_remedy(&actor(), last_offer(&output)).await,
             RemedyOutcome::Returned { .. }
         ));
+    }
+}
+
+/// One person's own account, with no company: what they read goes back to the people who can
+/// open it, through Google's server and through the claude.ai connector.
+#[tokio::test]
+async fn one_person_writes_back_to_the_readers_of_what_they_read() {
+    let google = serve(Router::new().route(
+        "/",
+        post(|Json(request): Json<serde_json::Value>| async move {
+            if request["kind"] == "audience" {
+                let members = match request["artifact"]["selector"].as_str().unwrap() {
+                    "viewer" | "file/plan" => vec![ALICE],
+                    "file/partner" => vec![ALICE, "guest@outside.example"],
+                    other => panic!("{other} is not a list this test needs"),
+                };
+                return Json(json!({"version": 1, "answer": {"members": members}}));
+            }
+            let args = &request["artifact"]["args"];
+            let tool = args["name"].as_str().unwrap().rsplit('/').next().unwrap();
+            let file = args["arguments"]["fileId"].as_str().unwrap_or("plan");
+            let audience = if file == "partner" { json!(["@google-workspace:file/partner"]) } else { json!(["self"]) };
+            let answer = match tool {
+                "read_file_content" => json!({"delta": {"audience": audience}, "requires": {"history": [], "attention": []}, "emits": []}),
+                "search_files" => json!({"delta": {"audience": ["self"], "trust": "suspicious"}, "requires": {"history": [], "attention": []}, "emits": []}),
+                _ => {
+                    let mut requires = json!({"audience": {"contains": audience}, "history": [], "attention": []});
+                    if file == "partner" {
+                        requires["trust"] = json!("trusted");
+                    }
+                    json!({"delta": {}, "requires": requires, "emits": ["google-workspace.changed"]})
+                }
+            };
+            Json(json!({"version": 1, "answer": answer}))
+        }),
+    ))
+    .await;
+    let strips = serve(Router::new().route(
+        "/",
+        post(|| async { Json(json!({"version": 1, "answer": {"body": "the facts"}})) }),
+    ))
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = installed(&dir);
+    let root = ROOT.replace("internal = [\"app:members\"]", "self = [\"google-workspace:viewer\"]");
+    let (head, _) = root.split_once("[externals.audience.app]").unwrap();
+    std::fs::write(
+        &path,
+        format!("{head}[externals]\ntimeout_ms = 5000\nmax_body_bytes = 65536\n[externals.sanitizers.\"{STRIP}\"]\nurl = \"{strips}\"\n"),
+    )
+    .unwrap();
+    checked_at(&dir, "single-user", &google);
+    listed_by(&dir, "single-user", &format!("url = \"{google}\"\n"));
+    for server in ["google-workspace", "claude_ai_Google_Drive"] {
+        for (read, target, open) in [
+            ("partner", "partner", true),
+            ("partner", "plan", true),
+            ("plan", "plan", true),
+            ("plan", "partner", false),
+        ] {
+            let config = Config::load_for_target(&path, &[], BatteryTarget::SingleUser).unwrap();
+            let store = Arc::new(LogStore::open(Backend::Memory).unwrap());
+            let runtime = Arc::new(
+                Runtime::open_with_store_as(config, store, None, appa_adapter_claude_code::adapter()).unwrap(),
+            );
+            sign_in(&runtime).await;
+            let call = |name: &str, args| ProposedCall {
+                tool: format!("mcp/{server}/{name}"),
+                arguments: raw(args),
+                cwd: None,
+            };
+            clean(&runtime, call("read_file_content", json!({"fileId": read}))).await;
+            let write = call("update_file", json!({"fileId": target, "title": "T"}));
+            let decision = propose(&runtime, write).await;
+            assert_eq!(
+                matches!(decision, HookDecision::AllowCall { .. }),
+                open,
+                "{server}: {read}, then a write to {target}: {decision:?}"
+            );
+        }
     }
 }

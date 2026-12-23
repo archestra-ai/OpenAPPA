@@ -191,6 +191,19 @@ class BatteryLinterTests(unittest.TestCase):
         )
         self.assertEqual(self.kinds(directory), [])
 
+    def test_setup_steps_reach_the_scripts_a_person_runs(self):
+        directory = self.make_battery(
+            [["python3", "entry.py"]],
+            ["entry.py", "sign_in.py"],
+            {"entry.py": "pass\n", "sign_in.py": "pass\n"},
+        )
+        self.assertIn("unused manifest helper", self.kinds(directory))
+        manifest = directory / "appa-package.toml"
+        text = manifest.read_text()
+        step = 'setup = ["Run `python3 sign_in.py client.json`."]'
+        manifest.write_text(text.replace("[battery]\n", f"[battery]\n{step}\n"))
+        self.assertEqual(self.kinds(directory), [])
+
     def test_commands_are_discovered_inside_nested_toml_values(self):
         directory = self.make_battery(
             [],

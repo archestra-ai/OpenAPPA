@@ -49,7 +49,6 @@ class ReadinessTests(unittest.TestCase):
 
     def test_google_checks_the_persons_own_drive(self):
         drive = {"user": {"emailAddress": "alice@example.com"}}
-        errors = sys.modules[GOOGLE.GoogleError.__module__]
 
         def google(answer):
             def call(url, **_):
@@ -63,13 +62,32 @@ class ReadinessTests(unittest.TestCase):
             (token, None, drive, ("ready", "token", "verified")),
             ({}, "fixture-secret", drive, ("ready", "cli", "verified")),
             ({}, None, drive, ("needs_configuration", "none", "missing_credential")),
-            (token, None, errors.SignInRefused("no"), ("needs_configuration", "token", "invalid_credential")),
-            (token, None, errors.Forbidden("no"), ("needs_configuration", "token", "insufficient_access")),
-            (token, None, errors.GoogleError("503"), ("unavailable", "token", "provider_unavailable")),
+            (token, None, GOOGLE.SignInRefused("no"), ("needs_configuration", "token", "invalid_credential")),
+            (token, None, GOOGLE.Forbidden("no"), ("needs_configuration", "token", "insufficient_access")),
+            (token, None, GOOGLE.GoogleError("503"), ("unavailable", "token", "provider_unavailable")),
         ]:
             with self.subTest(expected=expected):
                 result = GOOGLE.check(environ, google(answer), lambda _: saved)
                 self.assertEqual((result["status"], result["authentication"], result["reason"]), expected)
+                self.assert_safe(result)
+
+    def test_google_on_a_shared_host_checks_whose_account_it_is(self):
+        def google(address, domain):
+            profile = {"email": address, "email_verified": True, **({"hd": domain} if domain else {})}
+            return lambda token, timeout: lambda url, **_: profile if url.endswith("/userinfo") else {"user": {"emailAddress": address}}
+
+        person = {"APPA_PRINCIPAL": "alice@corp.example", GOOGLE.TOKEN_VAR: "fixture-secret"}
+        for environ, connect, expected in [
+            (person, google("Alice@corp.example", "corp.example"), ("ready", "verified")),
+            (person, google("alice@gmail.com", None), ("ready", "verified")),
+            (person, google("bob@corp.example", "corp.example"), ("needs_configuration", "other_account")),
+            ({**person, GOOGLE.TOKEN_VAR: ""}, None, ("needs_configuration", "missing_credential")),
+            ({GOOGLE.DIRECTORY_VAR: "fixture-secret"}, google("", None), ("ready", "verified")),
+            ({GOOGLE.TOKEN_VAR: "fixture-secret"}, None, ("needs_configuration", "missing_credential")),
+        ]:
+            with self.subTest(expected=expected):
+                result = GOOGLE.check_shared(environ, connect)
+                self.assertEqual((result["status"], result["reason"]), expected)
                 self.assert_safe(result)
 
     def test_github_cli_uses_active_account_status_without_extracting_tokens(self):

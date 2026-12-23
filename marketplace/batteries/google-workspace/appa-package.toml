@@ -6,7 +6,7 @@ description = "Google Drive for personal and company accounts. It asks Google wh
 policy = "appa.toml"
 hosts = ["claude-code"]
 namespaces = ["google-workspace", "claude_ai_Google_Drive"]
-helpers = ["audience-source.py", "audience-source-multi-user.py", "drive-readers.py", "drive-readers-multi-user.py", "check.py", "sign_in.py", "connections.py", "drive_labels.py", "drive_sharing.py", "google_client.py", "saved_sign_in.py", "workspace_directory.py"]
+helpers = ["audience-source.py", "audience-source-multi-user.py", "drive-readers.py", "drive-readers-multi-user.py", "check.py", "check-multi-user.py", "sign_in.py", "connections.py", "drive_labels.py", "drive_sharing.py", "google_client.py", "saved_sign_in.py", "workspace_directory.py"]
 benefit = "APPA asks Google who can open each Drive file, folder and shared drive, with the person's own Google sign-in. What an agent reads can then only go to those people. It works with personal Gmail accounts and company accounts."
 setup = [
   "In your own Google Cloud project, enable the Google Drive API and the Google Docs API.",
@@ -25,8 +25,10 @@ policy = "single-user.toml"
 
 [battery.targets.multi-user]
 policy = "multi-user.toml"
+readiness = ["python3", "check-multi-user.py"]
 setup = [
-  "Bind APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY to a Directory access token with admin.directory.user.readonly and admin.directory.group.member.readonly. Do not grant it Drive access.",
-  "Connect each member to https://drivemcp.googleapis.com/mcp/v1 with their own Google account. Bind the target's four google-workspace Annotators to the host's checks for the session principal. See the battery README.",
-  "Exclude the google-workspace tag from authorities that can waive audience requirements. Use private sessions and reject unrecognized Drive tools.",
+  "Each person supplies their own Google sign-in as APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN, for the account that their Drive tools use. A personal account or a company account works. It needs the drive.readonly scope.",
+  "Optional: a company that wants one key for everyone can use a service account with domain-wide delegation. Supply its JSON key as each person's sign-in. It acts as that person only, and only for accounts of that company.",
+  "Optional: set APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY to a key that can read the company's Directory, with admin.directory.user.readonly and admin.directory.group.member.readonly. Without it, colleagues count as outsiders.",
+  "Exclude the google-workspace tag from authorities that can waive audience requirements.",
 ]

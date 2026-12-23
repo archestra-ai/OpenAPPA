@@ -14,6 +14,7 @@ import ast
 from dataclasses import dataclass
 from modulefinder import ModuleFinder
 from pathlib import Path
+import re
 import sys
 import tomllib
 from typing import Any, Iterator, Sequence
@@ -392,6 +393,14 @@ def _read_manifest(
         for command in [readiness.get("command") if isinstance(readiness, dict) else None]
         + [target.get("readiness") for target in targets.values()]
         if command
+    ]
+    # A person runs the scripts that the setup steps name, such as a sign-in.
+    steps = [step for table in [table, *targets.values()] for step in table.get("setup", []) if isinstance(step, str)]
+    found = _line_for_key(text, "setup")
+    setup_location = Location(manifest, found[0] if found else None)
+    checks += [
+        Command(["python3", script], setup_location)
+        for script in sorted({script for step in steps for script in re.findall(r"`python3 (\S+\.py)", step)})
     ]
     return name, [(helper, location) for helper in helpers], policies, checks, []
 
