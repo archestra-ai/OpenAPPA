@@ -13,6 +13,7 @@ const reasons = {
   missing_configuration: 'Setup is not complete. Follow the steps in the chat.',
   missing_executable: 'A program the battery needs is missing. Install it, then check again.',
   invalid_credential: '{name} did not accept the token. The token can be expired, revoked, or copied incompletely. Add a new token.',
+  other_account: 'This token belongs to another account. Sign in to {name} as {principal}, and make the token there.',
   insufficient_access: 'The token works, but it cannot read all that the battery needs. Compare its scopes with the steps in the chat.',
   not_an_installation: 'This deployment serves many people, so it needs an app installation token, not a personal one. Add the installation token.',
   no_repositories: 'The app installation covers no repository. Give it access to the repositories, then check again.',
@@ -93,9 +94,10 @@ function render() {
     return;
   }
   content.append(el('h1', `${name} token`));
+  if (state.principal) content.append(el('p', `For ${state.principal}. Nobody else can use this token.`, 'description'));
   state.errors.forEach(error => content.append(el('p', error, 'notice error')));
   const reason = reasons[b.check?.reason];
-  if (reason) content.append(el('p', reason.replaceAll('{name}', name), 'notice error'));
+  if (reason) content.append(el('p', reason.replaceAll('{name}', name).replaceAll('{principal}', state.principal ?? 'the right person'), 'notice error'));
   const form = el('form');
   form.setAttribute('aria-label', `${name} token`);
   b.credentials.forEach(c => form.append(credentialField(b, c)));

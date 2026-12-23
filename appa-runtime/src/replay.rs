@@ -187,6 +187,9 @@ pub struct Step {
 #[derive(Debug, Clone)]
 pub struct Trace {
     pub path: PathBuf,
+    /// The person the trace's session acts for, as a multi-user host names one. The file
+    /// does not say: whoever replays it does.
+    pub principal: Option<String>,
     pub steps: Vec<Step>,
 }
 
@@ -449,6 +452,7 @@ impl Parser<'_> {
             State::AfterBlock { line, tool, arguments } => self.observe(line, tool, arguments),
         }
         Ok(Trace {
+            principal: None,
             path: self.path.to_path_buf(),
             steps: self.steps,
         })
@@ -626,7 +630,7 @@ async fn run_trace(runtime: &Runtime, trace: &Trace, root: TrajectoryId) -> Trac
         runtime,
         HookEvent::SessionStart {
             root,
-            principal: None,
+            principal: trace.principal.clone(),
             address: None,
             title: None,
             launch: None,
@@ -1286,6 +1290,7 @@ pub fn main(
     modules: Option<PathBuf>,
     remedies: Remedies,
     format: Format,
+    principal: Option<&str>,
     paths: &[PathBuf],
 ) -> ExitCode {
     tracing_subscriber::fmt()
@@ -1308,7 +1313,10 @@ pub fn main(
     for file in &files {
         match read_trace(file) {
             Ok(text) => match parse(file, &text) {
-                Ok(trace) => traces.push(trace),
+                Ok(trace) => traces.push(Trace {
+                    principal: principal.map(str::to_owned),
+                    ..trace
+                }),
                 Err(error) => {
                     eprintln!("{error}");
                     refused = true;

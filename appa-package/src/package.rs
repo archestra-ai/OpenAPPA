@@ -124,6 +124,8 @@ pub struct TargetPolicy {
     pub policy: RelativePath,
     pub audiences: Vec<String>,
     pub credentials: Vec<String>,
+    /// The variables its bindings name as `principal_token_env`.
+    pub principal_credentials: Vec<String>,
     /// The readiness command a deployment of this target runs in place of the
     /// base's, validated like it.
     pub readiness: Option<Vec<String>>,
@@ -219,6 +221,9 @@ pub struct Battery {
     /// manifest cannot disagree with the policy about what its helpers read.
     /// An install names each one to the person who then has to set it.
     pub credentials: Vec<String>,
+    /// The variables the policy's bindings name as `principal_token_env`, read from the
+    /// policy like `credentials`: each person a deployment serves supplies their own value.
+    pub principal_credentials: Vec<String>,
     /// One line that tells the person what the battery's helpers ask the
     /// provider, and what APPA does better with the answer.
     pub benefit: Option<String>,
@@ -246,17 +251,18 @@ impl Battery {
     /// The variables a deployment of `target` reads: its target policy's, then the
     /// base's, each once.
     pub fn credentials_for(&self, target: BatteryTarget) -> Vec<&str> {
-        let target_credentials = match self.targets.policies() {
-            Some(targets) => &targets.get(target).credentials[..],
-            None => &[][..],
-        };
-        let mut credentials: Vec<&str> = Vec::new();
-        for variable in target_credentials.iter().chain(&self.credentials) {
-            if !credentials.contains(&variable.as_str()) {
-                credentials.push(variable);
-            }
-        }
-        credentials
+        let of_target = self.targets.policies().map(|targets| &targets.get(target).credentials);
+        each_once(of_target, &self.credentials)
+    }
+
+    /// The variables each person supplies their own value for in a deployment of `target`,
+    /// in the order of [`Battery::credentials_for`].
+    pub fn principal_credentials_for(&self, target: BatteryTarget) -> Vec<&str> {
+        let of_target = self
+            .targets
+            .policies()
+            .map(|targets| &targets.get(target).principal_credentials);
+        each_once(of_target, &self.principal_credentials)
     }
 
     /// The readiness command a deployment of `target` runs: its target policy's,
@@ -279,6 +285,17 @@ impl Battery {
             None => &self.setup,
         }
     }
+}
+
+/// The target policy's variables, then the base's, each once.
+fn each_once<'a>(target: Option<&'a Vec<String>>, base: &'a [String]) -> Vec<&'a str> {
+    let mut variables: Vec<&str> = Vec::new();
+    for variable in target.into_iter().flatten().chain(base) {
+        if !variables.contains(&variable.as_str()) {
+            variables.push(variable);
+        }
+    }
+    variables
 }
 
 /// Optional, bounded, read-only battery authentication check.
@@ -512,6 +529,7 @@ impl RawBattery {
                 policy: relative(&target_policy.policy, parsed.policy_field(), path)?,
                 audiences: Vec::new(),
                 credentials: Vec::new(),
+                principal_credentials: Vec::new(),
                 readiness: target_policy.readiness,
                 setup: target_policy
                     .setup
@@ -621,6 +639,7 @@ impl RawBattery {
             helpers,
             audiences: Vec::new(),
             credentials: Vec::new(),
+            principal_credentials: Vec::new(),
             benefit,
             setup,
             readiness: self.readiness,
@@ -792,6 +811,7 @@ mod tests {
                 namespaces: vec![Namespace::parse("github").unwrap()],
                 audiences: vec![],
                 credentials: vec![],
+                principal_credentials: vec![],
                 benefit: None,
                 setup: vec![],
                 readiness: None,
