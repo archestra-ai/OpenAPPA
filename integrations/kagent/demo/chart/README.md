@@ -28,7 +28,7 @@ The defaults expect:
 ## Install
 
 ```sh
-APPA_VERSION=0.51.0 # x-release-please-version
+APPA_VERSION=0.52.0 # x-release-please-version
 helm upgrade --install appa-kagent-demo \
   oci://ghcr.io/archestra-ai/charts/appa-kagent-demo \
   --version "$APPA_VERSION" -n kagent \
