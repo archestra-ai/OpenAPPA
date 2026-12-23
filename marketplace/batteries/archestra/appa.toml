@@ -424,6 +424,47 @@ name = "mcp/archestra/delete_schedule_trigger"
 delta = {}
 requires = { trust = "trusted" }
 
+# --- webhook triggers: a trigger's instructions run later, unattended, as
+# its actor, for every event a sender posts. A delivery's values are copied
+# from the sender's payload ---
+
+[[policy.tool]]
+name = "mcp/archestra/list_webhook_triggers"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/get_webhook_trigger"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/list_webhook_trigger_deliveries"
+delta = { audience = ["internal"], trust = "suspicious" }
+
+[[policy.tool]]
+name = "mcp/archestra/create_webhook_trigger"
+delta = {}
+requires = { trust = "trusted", audience = { contains = ["internal"] } }
+
+[[policy.tool]]
+name = "mcp/archestra/update_webhook_trigger"
+delta = {}
+requires = { trust = "trusted", audience = { contains = ["internal"] } }
+
+[[policy.tool]]
+name = "mcp/archestra/enable_webhook_trigger"
+delta = {}
+requires = { trust = "trusted" }
+
+[[policy.tool]]
+name = "mcp/archestra/disable_webhook_trigger"
+delta = {}
+requires = { trust = "trusted" }
+
+[[policy.tool]]
+name = "mcp/archestra/delete_webhook_trigger"
+delta = {}
+requires = { trust = "trusted" }
+
 # --- agents, MCP gateways and hooks: a system prompt, a tool assignment or
 # a hook script runs in other members' sessions ---
 
