@@ -864,7 +864,10 @@ pub enum LoadError {
 /// it at load. An annotated one has its requirements only per call: at load it must fit a call
 /// that asks for one attention mark and one history requirement, and each produced annotation is
 /// held to it when the call is checked ([`Registry::admits_requirements`]), so the marks and
-/// effects a policy names never add up against each other. Deployment configuration
+/// effects a policy names never add up against each other. An `on_no_answer` fallback is counted
+/// at load alone, with one `contains` and the confinement of the declaration's own name: with a
+/// second `contains`, or for a confined tool that only a wildcard covers, its menu can be larger
+/// than the cap, and is still listed whole. Deployment configuration
 /// sets it via `[limits] planner_cap`; omitted, the cap is 4096. The bound is a sum as much as
 /// a product: for an annotated tool every emitting tool in the catalogue counts as a
 /// redispatch candidate, so the default admits a catalogue of a few thousand tools before a

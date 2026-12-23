@@ -514,9 +514,9 @@ fn warnings(
             unproven.join(" or ")
         ));
     }
-    for stray in stray_entries(&validations) {
+    for stray in stray_entries(battery, &validations) {
         warnings.push(format!(
-            "{VALIDATIONS_DIR}/{stray} does not run: only `.appa` files do, in {VALIDATIONS_DIR}/ itself or in its folders single-user and multi-user"
+            "{VALIDATIONS_DIR}/{stray} does not run: only `.appa` files do, in {VALIDATIONS_DIR}/ itself or in the folder of a target that the battery supports"
         ));
     }
     warnings
@@ -524,20 +524,32 @@ fn warnings(
 
 /// What a `validations/` folder holds that no target runs, such as a folder whose name is
 /// misspelled. A README explains the files, and a hidden one is not the author's.
-fn stray_entries(validations: &Path) -> Vec<String> {
-    let runs = |path: &Path, name: &str| match path.is_dir() {
-        true => BatteryTarget::parse(name).is_some(),
-        false => is_trace(path) || name.starts_with("README"),
+fn stray_entries(battery: &Battery, validations: &Path) -> Vec<String> {
+    let entries = |dir: &Path| {
+        let mut entries: Vec<(PathBuf, String)> = fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| (entry.path(), entry.file_name().to_string_lossy().into_owned()))
+            .filter(|(_, name)| !name.starts_with('.') && !name.starts_with("README"))
+            .collect();
+        entries.sort();
+        entries
     };
-    let mut stray: Vec<String> = fs::read_dir(validations)
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .map(|entry| (entry.path(), entry.file_name().to_string_lossy().into_owned()))
-        .filter(|(path, name)| !name.starts_with('.') && !runs(path, name))
-        .map(|(_, name)| name)
-        .collect();
-    stray.sort();
+    let mut stray = Vec::new();
+    for (path, name) in entries(validations) {
+        let target = BatteryTarget::parse(&name).filter(|target| path.is_dir() && battery.targets.supports(*target));
+        if target.is_some() {
+            stray.extend(
+                entries(&path)
+                    .into_iter()
+                    .filter(|(path, _)| !is_trace(path))
+                    .map(|(_, inside)| format!("{name}/{inside}")),
+            );
+        } else if !is_trace(&path) {
+            stray.push(name);
+        }
+    }
     stray
 }
 

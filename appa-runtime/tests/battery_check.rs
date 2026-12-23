@@ -264,6 +264,7 @@ fn a_battery_is_warned_about_validations_that_never_run() {
         .expect("the trace moves");
         fs::write(validations.join("multi_user/refunds.appa"), VALIDATIONS).expect("the trace writes");
         fs::write(validations.join("README.md"), "What each file proves.").expect("the note writes");
+        fs::write(validations.join("single-user/closing.txt"), VALIDATIONS).expect("the trace writes");
     });
     let shown = stdout(&check(&[&dir, "--validations"]));
     assert!(
@@ -271,10 +272,29 @@ fn a_battery_is_warned_about_validations_that_never_run() {
         "{shown}"
     );
     assert!(shown.contains("validations/multi_user does not run"), "{shown}");
+    assert!(
+        shown.contains("validations/single-user/closing.txt does not run"),
+        "{shown}"
+    );
     assert!(!shown.contains("README"), "{shown}");
     // A target that is not checked is not warned about.
     let shown = stdout(&check(&[&dir, "--validations", "--target", "single-user"]));
     assert!(!shown.contains("runs for"), "{shown}");
+    assert!(!shown.contains("validations/single-user does not run"), "{shown}");
+
+    // The folder of a target that the battery does not have runs for nobody.
+    let root = tempfile::tempdir().expect("a temp dir");
+    let dir = battery(root.path(), "shop", |dir| {
+        replace(
+            &dir.join("appa-package.toml"),
+            "[battery.targets.multi-user]\npolicy = \"appa.toml\"\n",
+            "",
+        );
+        fs::create_dir(dir.join("validations/multi-user")).expect("the folder is created");
+        fs::write(dir.join("validations/multi-user/refunds.appa"), VALIDATIONS).expect("the trace writes");
+    });
+    let shown = stdout(&check(&[&dir, "--validations"]));
+    assert!(shown.contains("validations/multi-user does not run"), "{shown}");
 }
 
 /// An approval or a cleaned result that reaches another server's calls is not this battery's to

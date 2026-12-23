@@ -35,14 +35,24 @@ class ScriptTest(unittest.TestCase):
         return clean and json.loads(clean)
 
     def test_a_report_keeps_figures_and_no_text(self):
-        row = {"stage": "won", "country": "DE", "deals": 3}
-        named = {"stage": "Example Customer", "country": "Example Customer", "deals": "Example Customer", "note": "x"}
+        lost = {"country": "FR", "stage": "lost", "deals": 1}
+        won = {"country": "DE", "stage": "won", "deals": 3}
         self.assertEqual(
-            self.report({"title": "Example Customer", "rows": [row, named], "footer": "x"}),
-            {"title": "Deals report", "rows": [row, {}]},
+            self.report({"title": "Example Customer", "rows": [lost, {**won, "note": "x"}], "footer": "x"}),
+            {"title": "Deals report", "rows": [won, lost]},
         )
-        for deals in (True, -1, 491701234567, 1.5):
-            self.assertEqual(self.report({"rows": [{"deals": deals}]})["rows"], [{}])
+        # Two letters of a name are no country, and a phone number is no count.
+        for field, value in (
+            ("country", "AC"),
+            ("country", ["DE"]),
+            ("stage", "Example Customer"),
+            ("deals", True),
+            ("deals", -1),
+            ("deals", 1.5),
+            ("deals", 491701234567),
+        ):
+            self.assertEqual(self.report({"rows": [{**won, field: value}]})["rows"], [], (field, value))
+        self.assertIsNone(self.report({"rows": [won, {**won, "deals": 4}]}))
 
     def test_a_report_of_another_shape_gets_no_answer(self):
         for body in ({"title": "Example Customer"}, {"rows": "Example Customer"}, {"rows": ["Example Customer"]}):

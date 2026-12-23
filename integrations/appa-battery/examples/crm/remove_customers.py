@@ -8,7 +8,7 @@ import json
 
 from consult import CannotAnswer, serve
 
-PUBLIC_FIELDS = {"stage", "industry", "country", "product", "opened_on", "closed_on"}
+PUBLIC_FIELDS = {"stage", "country", "opened_on", "closed_on"}
 
 
 def keep_public(value):
