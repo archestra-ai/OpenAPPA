@@ -16,8 +16,6 @@ CI runs their Python tests, so an example cannot teach what the current version 
 batteries that OpenAPPA ships are in `marketplace/batteries/`; see
 [Create your own battery](https://openappa.com/write-a-battery) to add one there.
 
-Each release has the skill as `appa-battery-skill.tar.gz`.
-
 The skill describes only fields that every supported Archestra release reads. A deployment can run
 an older OpenAPPA than the `appa` command that checks the battery, and it refuses a field it does
 not know. Add a new field here after those releases are out of support.

@@ -18,11 +18,11 @@ shell. It does not need a connection to OpenAPPA or to your deployment.
 
    ```sh
    mkdir -p ~/.claude/skills
-   curl -fsSL https://github.com/archestra-ai/OpenAPPA/releases/latest/download/appa-battery-skill.tar.gz |
-     tar -xz -C ~/.claude/skills
+   curl -fsSL https://github.com/archestra-ai/OpenAPPA/archive/refs/heads/main.tar.gz |
+     tar -xz -C ~/.claude/skills --strip-components=2 OpenAPPA-main/integrations/appa-battery
    ```
 
-   For another agent, unpack the archive into its skills folder.
+   For another agent, replace `~/.claude/skills` with its skills folder.
 
 2. Open your agent in the repository of the MCP server, or give it the server's documentation. Then
    ask:
