@@ -70,7 +70,7 @@ function credentialField(b, c) {
   const label = el('label');
   label.htmlFor = id;
   // The heading names the battery; the variable only tells two tokens apart.
-  if (c.note) label.append(c.note.optional ? `${c.note.label} (optional)` : c.note.label);
+  if (c.note) label.append(c.optional ? `${c.note.label} (optional)` : c.note.label);
   else if (b.credentials.length === 1) label.append('Token');
   else label.append('Token ', el('code', c.variable));
   const input = el('input');

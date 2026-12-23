@@ -23,7 +23,6 @@ description = "Reads who can open your Google Drive files. A personal or a compa
 [battery.credentials.APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY]
 label = "Company directory key"
 description = "Reads who works at your company. Without it, colleagues count as outsiders. Personal accounts do not need it."
-optional = true
 
 [battery.readiness]
 command = ["python3", "check.py"]
@@ -35,6 +34,7 @@ policy = "single-user.toml"
 [battery.targets.multi-user]
 policy = "multi-user.toml"
 readiness = ["python3", "check-multi-user.py"]
+optional_credentials = ["APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY"]
 setup = [
   "Each person supplies their own Google sign-in as APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN, for the account that their Drive tools use. A personal account or a company account works. It needs the drive.readonly scope.",
   "Optional: a company that wants one key for everyone can use a service account with domain-wide delegation. Supply its JSON key as each person's sign-in. It acts as that person only, and only for accounts of that company.",

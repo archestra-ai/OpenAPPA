@@ -154,8 +154,8 @@ description = "Reads who is in each channel."
 
 - `label` is the name of the credential. `description` is optional: say what
   the helpers use it for. Each is one line.
-- `optional = true` means that the battery works without it. Say in the
-  `description` what the person loses.
+- If the credential is in `optional_credentials`, say in the `description`
+  what the person loses without it.
 - Do not say whose credential it is. A host knows that from the policy: a
   `principal_token_env` variable is each person's own, and a `token_env`
   variable is shared.

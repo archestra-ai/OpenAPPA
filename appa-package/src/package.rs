@@ -317,8 +317,6 @@ pub struct CredentialNote {
     pub label: String,
     /// What the helpers do with it, and what they cannot do without it.
     pub description: Option<String>,
-    /// Whether the battery works without it.
-    pub optional: bool,
 }
 
 /// Optional, bounded, read-only battery authentication check.
@@ -538,8 +536,6 @@ struct RawBattery {
 struct RawCredentialNote {
     label: String,
     description: Option<String>,
-    #[serde(default)]
-    optional: bool,
 }
 
 #[derive(Deserialize)]
@@ -667,7 +663,6 @@ impl RawBattery {
             let note = CredentialNote {
                 label: line("label", &note.label)?,
                 description: note.description.map(|text| line("description", &text)).transpose()?,
-                optional: note.optional,
             };
             credential_notes.insert(variable, note);
         }
@@ -947,13 +942,12 @@ mod tests {
     #[test]
     fn a_credential_note_is_one_line_each() {
         let with = |note: &str| manifest(&format!("{BATTERY}\n[battery.credentials.APPA_PROVIDER_A]\n{note}\n"));
-        let package = with("label = \" GitHub token \"\noptional = true").unwrap();
+        let package = with("label = \" GitHub token \"").unwrap();
         assert_eq!(
             package.battery().unwrap().credential_notes["APPA_PROVIDER_A"],
             CredentialNote {
                 label: "GitHub token".into(),
                 description: None,
-                optional: true
             }
         );
         for (note, wrong) in [
