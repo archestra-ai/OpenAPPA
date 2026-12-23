@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use crate::common::repo_root;
+use crate::marketplace::copy_tree;
 
 fn skill() -> PathBuf {
     repo_root().join("integrations/appa-battery")
@@ -82,4 +83,72 @@ fn every_file_the_skill_names_exists() {
         }
     }
     assert!(named > 10, "only {named} files are named");
+}
+
+/// The skill and the website tell people to download the skill's folder from the source archive. A
+/// moved folder makes `tar` fail, or strip the wrong number of folders.
+#[test]
+fn every_download_command_names_the_folder_of_the_skill() {
+    let folder = skill();
+    let folder = folder
+        .strip_prefix(repo_root())
+        .expect("the skill is in the repository");
+    let parents = folder.components().count();
+    let expected = format!("--strip-components={parents} OpenAPPA-main/{}\n", folder.display());
+    for document in [
+        skill().join("SKILL.md"),
+        repo_root().join("website/content/docs/write-a-battery.md"),
+    ] {
+        let text = fs::read_to_string(&document).expect("the document reads");
+        assert!(
+            text.contains(&expected),
+            "{} does not name {expected}",
+            document.display()
+        );
+    }
+}
+
+/// Where no shared key can tell who may read a record, the skill gives many people the strict rules
+/// through a target file without a lookup.
+#[test]
+fn a_battery_without_a_shared_key_still_serves_many_people() {
+    let page = fs::read_to_string(skill().join("references/package.md")).expect("the page reads");
+    let (_, section) = page
+        .split_once("Write a `multi-user.toml` without a lookup:")
+        .expect("the page shows the file");
+    let mut blocks = section.split("```toml\n").skip(1).map(|block| {
+        let (block, _) = block.split_once("```").expect("the block ends");
+        block
+    });
+    let policy = blocks.next().expect("the page shows the policy");
+    let target = blocks.next().expect("the page shows the target");
+
+    let folder = tempfile::tempdir().expect("a temporary folder");
+    let battery = folder.path().join("tickets");
+    copy_tree(&skill().join("examples/tickets"), &battery);
+    fs::write(battery.join("multi-user.toml"), policy).expect("the policy is written");
+    let manifest = battery.join("appa-package.toml");
+    let text = fs::read_to_string(&manifest).expect("the manifest reads");
+    let (kept, _) = text
+        .split_once("[battery.targets.multi-user]")
+        .expect("the example declares the target");
+    fs::write(&manifest, format!("{kept}{target}")).expect("the manifest is written");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_appa"))
+        .args(["battery", "check", "--validations"])
+        .arg(&battery)
+        .output()
+        .expect("the command runs");
+    let report = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{report}");
+    assert!(report.contains("multi-user: credentials: none"), "{report}");
+
+    // The person's key check and setup steps are not this variant's: nobody could pass them.
+    let package = appa_package::validate_package(&battery).expect("the battery is valid");
+    let appa_package::Role::Battery(declared) = &package.role else {
+        panic!("the package is a battery");
+    };
+    let many = appa_package::BatteryTarget::MultiUser;
+    assert!(declared.readiness_command(many).is_empty());
+    assert!(declared.setup_steps(many).is_empty());
 }

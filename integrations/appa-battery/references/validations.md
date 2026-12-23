@@ -32,8 +32,9 @@ expect deny
 | `expect authority payments.refund-limit declined` | be declined by that authority; the call does not run |
 | `expect sanitizer crm.remove-customers` | be cleaned first, and then continue |
 
-If a script and a person can approve the same call, first write the call with `declined` for the
-script. Then write the same call again with the person's name.
+If a script and a person can approve the same call, write the call with `declined` for the script, and
+stop there. The battery does not know the person, so only the copy in `traces/` can show the person's
+approval. "In an Archestra repository" below says how.
 
 Your scripts that approve or clean run for real. A stand-in approves in place of a person or a model,
 and it never declines. If a script runs out of time, it is asked once more; if it still gives no answer, the line fails with "cannot run".
@@ -74,6 +75,26 @@ If a person there may approve calls that break a data rule (`trust_below` or `au
 `permits`), that person can still approve a call that the battery blocks. In the copy, write
 `expect authority` for it, and not `expect deny`, and say so in the comment. A call with the mark
 `blocked` stays `deny`.
+
+If a person there may also approve a call that a script declines, write the call once more in the copy,
+after the one with `declined`:
+
+```text
+mcp/payments/refund {
+  payment: "P-1"
+  amount: 100.01
+  currency: "EUR"
+}
+expect authority payments.refund-limit declined
+
+# A person can still approve it.
+mcp/payments/refund {
+  payment: "P-1"
+  amount: 100.01
+  currency: "EUR"
+}
+expect authority
+```
 
 Archestra runs these files after the merge, and its check on the pull request does not. `appa` cannot
 load a root policy with parts that only Archestra has. So prove the copies first, in a temporary folder
