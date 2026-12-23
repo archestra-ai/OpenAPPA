@@ -90,7 +90,7 @@ pub enum ManifestError {
     )]
     PartialTargets { path: PathBuf, missing: BatteryTarget },
     #[error(
-        "{path}: `battery.targets.{target}` uses the base policy, so it uses the base's `readiness` and `setup` too; remove them from the target"
+        "{path}: `battery.targets.{target}` uses the base policy, so it cannot set `readiness`, `setup` or `optional_credentials` of its own; remove them from the target"
     )]
     BaseTargetSettings { path: PathBuf, target: BatteryTarget },
     #[error("{path} declares neither `[battery]` nor `[plugin]`")]

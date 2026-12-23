@@ -83,7 +83,7 @@ token_env = ["APPA_PROVIDER_TICKETS_URL", "APPA_PROVIDER_TICKETS_SHARED_TOKEN"]
 - `principal = true` gives the script only `APPA_PRINCIPAL`, and no key. Use it for a shared key that the
   service lets act for a named person.
 
-These two fields need OpenAPPA 0.52.0 or later, and an Archestra release that contains it. An older one
+These two fields, and `optional_credentials` below, need OpenAPPA 0.52.0 or later, and an Archestra release that contains it. An older one
 refuses the battery. They are not allowed in `appa.toml` or `single-user.toml`.
 
 ## One person and many people
@@ -124,8 +124,8 @@ The deployment says who each session acts for, so `multi-user.toml` has no `view
 | A shared key alone | People cannot make keys, or nobody should have to connect one. A service account can tell who may read each record. | Only `token_env`, with the address and the shared key |
 | None | Neither kind of key can tell who may read a record. | No lookup: see below |
 
-`examples/tickets` has the first form. For the second, remove the `principal_token_env` lines and change
-the setup steps: its scripts then ask everything with the shared key.
+`examples/tickets` has the first form. For the second, remove the `principal_token_env` lines and
+`optional_credentials`, and change the setup steps: its scripts then ask everything with the shared key.
 
 **Each person's own key.** The service shows a person only what that person may see, so its answer is
 right for that person and for nobody else.
@@ -141,6 +141,17 @@ person about it.
 
 **A shared key alone.** It sees more than the person does. The script must check that the key is a
 service account's, and refuse a person's key.
+
+Say in `appa-package.toml` that the shared key is optional. Else a host waits for it before it uses the
+lookup:
+
+```toml
+[battery.targets.multi-user]
+policy = "multi-user.toml"
+optional_credentials = ["APPA_PROVIDER_TICKETS_SHARED_TOKEN"]
+```
+
+When the shared key is the only one, it is not optional: leave the line out.
 
 Each variant can have its own `setup`. In the steps for many people, say who does each one: the
 administrator sets the address and the shared key, and each person makes and connects their own key.

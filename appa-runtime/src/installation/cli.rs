@@ -437,7 +437,13 @@ fn setup_notices<'a>(
         .map(|(name, battery, credentials, setup)| {
             let credentials: Vec<serde_json::Value> = credentials
                 .into_iter()
-                .map(|variable| serde_json::json!({"variable": variable, "set": is_set(variable)}))
+                .map(|variable| {
+                    let optional = battery
+                        .optional_credentials_for(target)
+                        .iter()
+                        .any(|name| name == variable);
+                    serde_json::json!({"variable": variable, "set": is_set(variable), "optional": optional})
+                })
                 .collect();
             serde_json::json!({
                 "battery": name.as_str(),
@@ -461,9 +467,14 @@ fn render_setup(output: &mut impl Write, style: Style, result: &serde_json::Valu
             .flatten()
             .map(|credential| {
                 let variable = credential["variable"].as_str().unwrap_or_default();
+                let optional = if credential["optional"] == true {
+                    "optional, "
+                } else {
+                    ""
+                };
                 match credential["set"] == true {
-                    true => format!("{variable} (set in this shell)"),
-                    false => format!("{variable} (not set in this shell)"),
+                    true => format!("{variable} ({optional}set in this shell)"),
+                    false => format!("{variable} ({optional}not set in this shell)"),
                 }
             })
             .collect();
@@ -1742,6 +1753,7 @@ mod tests {
             audiences: vec![],
             credentials: vec![],
             principal_credentials: vec![],
+            optional_credentials: vec![],
             readiness: None,
             setup: setup.map(|step| vec![step.to_owned()]),
         };

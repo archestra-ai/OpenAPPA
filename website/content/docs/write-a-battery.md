@@ -210,6 +210,15 @@ optional shared token. [Session principal credentials](/contracts#session-princi
 gives the rules for these fields. The package check refuses the fields in a
 base or in a `single-user` target.
 
+If the helpers work without a shared token, list it in the manifest. A host then
+does not wait for it:
+
+```toml
+[battery.targets.multi-user]
+policy = "multi-user.toml"
+optional_credentials = ["APPA_PROVIDER_TICKETS_SHARED_TOKEN"]
+```
+
 The helper must compare the token's owner with `APPA_PRINCIPAL`. If they
 differ, it must give no answer.
 

@@ -29,6 +29,7 @@ setup = [
 
 [battery.targets.multi-user]
 policy = "multi-user.toml"
+optional_credentials = ["APPA_PROVIDER_TICKETS_SHARED_TOKEN"]
 setup = [
   "Set `APPA_PROVIDER_TICKETS_URL` to the address of your Tickets site, for example `https://tickets.example.com`.",
   "Each person: in Tickets, open Settings, then API keys, and create a key with the scopes `tickets:read` and `members:read`. It starts with `tk_`. Connect it as your own key.",

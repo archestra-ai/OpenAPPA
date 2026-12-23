@@ -126,6 +126,8 @@ pub struct TargetPolicy {
     pub credentials: Vec<String>,
     /// The variables its bindings name as `principal_token_env`.
     pub principal_credentials: Vec<String>,
+    /// The `credentials` that the battery works without.
+    pub optional_credentials: Vec<String>,
     /// The readiness command a deployment of this target runs in place of the
     /// base's, validated like it.
     pub readiness: Option<Vec<String>>,
@@ -263,6 +265,13 @@ impl Battery {
             .policies()
             .map(|targets| &targets.get(target).principal_credentials);
         each_once(of_target, &self.principal_credentials)
+    }
+
+    /// The variables of [`Battery::credentials_for`] that a deployment of `target` works without.
+    pub fn optional_credentials_for(&self, target: BatteryTarget) -> &[String] {
+        self.targets
+            .policies()
+            .map_or(&[][..], |targets| &targets.get(target).optional_credentials)
     }
 
     /// The readiness command a deployment of `target` runs: its target policy's,
@@ -512,6 +521,8 @@ struct RawBattery {
 #[serde(deny_unknown_fields)]
 struct RawTargetPolicy {
     policy: String,
+    #[serde(default)]
+    optional_credentials: Vec<String>,
     readiness: Option<Vec<String>>,
     setup: Option<Vec<String>>,
 }
@@ -530,6 +541,7 @@ impl RawBattery {
                 audiences: Vec::new(),
                 credentials: Vec::new(),
                 principal_credentials: Vec::new(),
+                optional_credentials: target_policy.optional_credentials,
                 readiness: target_policy.readiness,
                 setup: target_policy
                     .setup
@@ -544,10 +556,11 @@ impl RawBattery {
         let targets = if declared.is_empty() {
             Targets::Base(BatteryTarget::ALL.to_vec())
         } else if declared.values().all(|target_policy| target_policy.policy == base) {
-            if let Some((target, _)) = declared
-                .iter()
-                .find(|(_, target_policy)| target_policy.readiness.is_some() || target_policy.setup.is_some())
-            {
+            if let Some((target, _)) = declared.iter().find(|(_, target_policy)| {
+                target_policy.readiness.is_some()
+                    || target_policy.setup.is_some()
+                    || !target_policy.optional_credentials.is_empty()
+            }) {
                 return Err(ManifestError::BaseTargetSettings {
                     path: path.to_path_buf(),
                     target: *target,

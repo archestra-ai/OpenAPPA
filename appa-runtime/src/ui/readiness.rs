@@ -151,7 +151,11 @@ pub(super) async fn check(
     }
     let [program, arguments @ ..] = battery.readiness_command(target) else {
         // Without a check, only presence is knowable: a set variable is not a verified one.
-        return if environment.len() == credentials.len() {
+        let optional = battery.optional_credentials_for(target);
+        return if credentials
+            .iter()
+            .all(|&variable| environment.contains_key(variable) || optional.iter().any(|name| name == variable))
+        {
             CheckResult::new(Status::Ready, Reason::Configured)
         } else {
             CheckResult::new(Status::NeedsConfiguration, Reason::MissingCredential)

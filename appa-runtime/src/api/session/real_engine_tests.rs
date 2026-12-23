@@ -8330,6 +8330,42 @@ async fn an_unrepresentable_consult_principal_never_sends_the_request() {
     assert_eq!(seen.load(Ordering::SeqCst), 0);
 }
 
+/// A host's helper endpoint says that a person has not connected, and the agent reads what a
+/// command binding would tell it. An endpoint the host did not approve cannot say so.
+#[tokio::test]
+async fn only_an_approved_endpoint_refuses_for_the_session_principal() {
+    use crate::api::NoAnswerClass::{Malformed, NoPrincipal, PrincipalCredentialMissing};
+    let missing = serde_json::json!({"credential_missing": "APPA_PROVIDER_TICKETS_TOKEN"});
+    for (said, approved, class) in [
+        (missing.clone(), true, PrincipalCredentialMissing),
+        ("unknown".into(), true, NoPrincipal),
+        ("other".into(), true, Malformed),
+        (missing, false, Malformed),
+    ] {
+        let refusal = serde_json::json!({"version": 1, "refusal": {"principal": said}});
+        let app = axum::Router::new().route("/", axum::routing::post(async move || axum::Json(refusal.clone())));
+        let url = format!("http://{}/", crate::test_support::serve(app).await);
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = annotated(dir.path(), &format!("url = \"{url}\""));
+        if approved {
+            assert!(config.enable_consult_principal(crate::api::ExternalRole::Annotator, "gatekeeper", &url));
+        }
+        let runtime = Runtime::open_in_memory(config, None, crate::api::Remedies::Live).unwrap();
+        let session = runtime
+            .create_session(root(), Some(ReaderId::new("alice@corp.example")))
+            .unwrap();
+        let error = session.on_tool_call(bare("fetch"), false).await.unwrap_err();
+        assert_eq!(
+            error.missing_fact(),
+            Some(crate::events::Unobtained::Annotator {
+                name: "gatekeeper".to_string(),
+                class,
+            }),
+            "{said} {approved}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_recorded_annotation_carries_its_wire_exchange_and_join_keys() {
     use axum::routing::post;
