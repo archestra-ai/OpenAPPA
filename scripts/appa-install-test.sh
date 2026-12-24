@@ -374,6 +374,21 @@ else
   report FAIL unknown-shell-hint
 fi
 
+# Docker RUN, cron and systemd leave SHELL unset. The receipt comes after the
+# install, so aborting there would report a finished install as a failure. Only
+# an sh that does not fill SHELL in itself, such as dash, exercises this.
+expect_installed unset-shell env -u SHELL
+
+# An explicit install directory needs no HOME, and the receipt still names it.
+no_home_dir=$(case_dir unset-home)
+expect_installed unset-home env -u HOME SHELL=/bin/nosuchsh
+if grep -Fq "Installed appa 0.0.0-smoke to $no_home_dir/appa" "$work/unset-home.out"; then
+  report PASS unset-home-receipt
+else
+  cat "$work/unset-home.out" "$work/unset-home.err" >&2
+  report FAIL unset-home-receipt
+fi
+
 # A PATH holding everything the installer needs except a digest tool.
 mkdir "$work/nodigest"
 for tool in sh curl tar gzip mktemp install uname grep cut mkdir rm cat env; do
