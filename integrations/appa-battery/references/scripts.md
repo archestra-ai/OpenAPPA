@@ -129,8 +129,8 @@ return {
 
 ## Test each script
 
-Write `test_<battery>.py` beside the scripts. Copy `examples/tickets/test_tickets.py`: it runs each
-script as OpenAPPA does, against a small stand-in for the service. Test at least:
+Write `test_<battery>.py` beside the scripts. Use `examples/tickets/test_tickets.py` as a reference: it
+runs each script as OpenAPPA does, against a small stand-in for the service. Test at least:
 
 - a normal answer;
 - a record that does not exist, a wrong key, and a response of another shape: no answer;

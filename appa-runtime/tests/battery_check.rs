@@ -314,3 +314,154 @@ fn a_battery_is_warned_about_what_reaches_other_servers() {
     assert!(shown.contains("approves the mark `bank.transfer`"), "{shown}");
     assert!(!shown.contains("the mark `shop.refund`"), "{shown}");
 }
+
+/// `--tools` verifies that every tool exposed by the MCP server has a rule, that selectors and
+/// `$arg` placeholders match `inputSchema.properties`, and warns about stale rules.
+#[test]
+fn tools_inventory_checks_coverage_arguments_and_stale_rules() {
+    let root = tempfile::tempdir().expect("a temp dir");
+    let dir = battery(root.path(), "shop", |dir| {
+        // Make validations balanced & cover the narrowing read so warnings stay empty on the clean run.
+        fs::write(
+            dir.join("validations/refunds.appa"),
+            concat!(
+                "mcp/shop/read_order { id: \"O-1\" }\nexpect allow\n\n",
+                "appa/do_something { requires: {\"audience\": {\"contains\": [\"public\"]}} }\nexpect deny\n\n",
+                "mcp/shop/refund { amount: 40 }\nexpect authority shop.limit\n",
+            ),
+        )
+        .expect("the trace writes");
+    });
+
+    // Exact match in JSON-RPC `tools/list` envelope passes with zero warnings.
+    let tools_json = root.path().join("tools.json");
+    fs::write(
+        &tools_json,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "tools": [
+                    { "name": "read_order", "inputSchema": { "type": "object", "properties": { "id": { "type": "string" } } } },
+                    { "name": "refund", "inputSchema": { "type": "object", "properties": { "amount": { "type": "number" }, "currency": { "type": "string" } } } },
+                    { "name": "close", "inputSchema": { "type": "object", "properties": {} } }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .expect("tools write");
+    let tools_arg = tools_json.to_str().expect("utf8");
+    let output = check(&[&dir, "--tools", tools_arg, "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    let report: serde_json::Value = serde_json::from_str(&stdout(&output)).expect("json");
+    assert_eq!(report["batteries"][0]["battery"]["warnings"], serde_json::json!([]));
+
+    // Missing tool in battery is refused.
+    let extra_tools = root.path().join("extra.json");
+    fs::write(
+        &extra_tools,
+        serde_json::json!({
+            "tools": [
+                { "name": "read_order" },
+                { "name": "refund" },
+                { "name": "close" },
+                { "name": "archive_order" }
+            ]
+        })
+        .to_string(),
+    )
+    .expect("tools write");
+    let output = check(&[&dir, "--tools", extra_tools.to_str().expect("utf8")]);
+    let shown = stdout(&output);
+    assert_eq!(output.status.code(), Some(1), "{shown}");
+    assert!(
+        shown.contains("the server lists tools with no rule in this battery: mcp/shop/archive_order"),
+        "{shown}"
+    );
+
+    // Unknown argument selector in a rule is refused with its file and line.
+    let sel_root = tempfile::tempdir().expect("a temp dir");
+    let bad_selector = battery(sel_root.path(), "shop", |dir| {
+        replace(
+            &dir.join("appa.toml"),
+            "name = \"mcp/shop/refund\"",
+            "name = \"mcp/shop/refund(currency_code:EUR)\"",
+        );
+    });
+    let output = check(&[&bad_selector, "--tools", tools_arg]);
+    let shown = stdout(&output);
+    assert_eq!(output.status.code(), Some(1), "{shown}");
+    assert!(shown.contains("references argument `currency_code`"), "{shown}");
+    assert!(shown.contains("see appa.toml:"), "{shown}");
+
+    // Unknown `$arg` placeholder in `requires` is refused.
+    let ph_root = tempfile::tempdir().expect("a temp dir");
+    let bad_placeholder = battery(ph_root.path(), "shop", |dir| {
+        replace(
+            &dir.join("appa.toml"),
+            "requires = { attention = [\"shop.review\"] }",
+            "requires = { audience = { contains = [\"$recipient_email\"] } }",
+        );
+    });
+    let output = check(&[&bad_placeholder, "--tools", tools_arg]);
+    let shown = stdout(&output);
+    assert_eq!(output.status.code(), Some(1), "{shown}");
+    assert!(shown.contains("references argument `recipient_email`"), "{shown}");
+
+    // `--tools` refuses multiple battery paths at once.
+    let output = check(&[&dir, &bad_selector, "--tools", tools_arg]);
+    assert_eq!(output.status.code(), Some(2));
+
+    // Stale rule in the battery (not in server's tool list) produces a warning.
+    let fewer_tools = root.path().join("fewer.json");
+    fs::write(&fewer_tools, r#"["read_order", "refund"]"#).expect("tools write");
+    let output = check(&[&dir, "--tools", fewer_tools.to_str().expect("utf8")]);
+    let shown = stdout(&output);
+    assert_eq!(output.status.code(), Some(0), "{shown}");
+    assert!(
+        shown.contains("the battery rules `mcp/shop/close`, which is not in the server's tool list"),
+        "{shown}"
+    );
+}
+
+/// Validations are checked deterministically for balance (both allow and block/remedy),
+/// narrowing-read flow coverage, and typos in tool names.
+#[test]
+fn validations_are_warned_for_missing_allow_block_flow_or_unruled_calls() {
+    // 1. Only restrictive assertions & never tests narrowing read -> warns on both.
+    let root = tempfile::tempdir().expect("a temp dir");
+    let dir = battery(root.path(), "shop", |_| {});
+    let shown = stdout(&check(&[&dir]));
+    assert!(
+        shown.contains("validations for single-user never assert `expect allow`"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("validations for single-user never check that a narrowing read restricts a later call"),
+        "{shown}"
+    );
+
+    // 2. Only `expect allow` + misspelled tool name in battery namespace -> warns on both.
+    let root = tempfile::tempdir().expect("a temp dir");
+    let dir = battery(root.path(), "shop", |dir| {
+        fs::write(
+            dir.join("validations/refunds.appa"),
+            "mcp/shop/read_order {}\nexpect allow\n\nmcp/shop/typo_tool {}\nexpect allow\n",
+        )
+        .expect("trace writes");
+    });
+    let shown = stdout(&check(&[&dir]));
+    assert!(
+        shown.contains("validations call `mcp/shop/typo_tool`, which has no rule in this battery"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("validations for single-user never assert a block or remedy"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("validations for single-user never check that a narrowing read restricts a later call"),
+        "{shown}"
+    );
+}

@@ -7,7 +7,7 @@
 //! supports, under every host it lists. With `--validations` it also replays the battery's own
 //! trace files, once for each target.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -23,7 +23,7 @@ use serde::Serialize;
 
 use crate::api::{Remedies, Runtime};
 use crate::config::{Config, ConfigError};
-use crate::replay::{self, Summary};
+use crate::replay::{self, Check as StepCheck, Expect, StepTool, Summary};
 use crate::style::{Mark, Style};
 use appa_engine::label::ReaderId;
 
@@ -36,7 +36,7 @@ const PERSON: &str = "hitl";
 
 #[derive(Debug, clap::Args)]
 #[command(
-    after_help = "Examples:\n  appa battery check ./batteries/payments-api\n  appa battery check ./batteries/* --validations\n\nReads the folder alone: no deployment is needed or changed. --validations replays\nthe files in the battery's validations/ folder once for each target. The battery's\nscripts then run for real, with the credentials set in this environment; a stand-in\nanswers for people, models and builtins that approve or clean. A script that acts for a\nperson needs --principal."
+    after_help = "Examples:\n  appa battery check ./batteries/payments-api\n  appa battery check ./batteries/* --validations\n  appa battery check ./batteries/payments-api --tools tools.json --validations\n\nReads the folder alone: no deployment is needed or changed. --validations replays\nthe files in the battery's validations/ folder once for each target. The battery's\nscripts then run for real, with the credentials set in this environment; a stand-in\nanswers for people, models and builtins that approve or clean. A script that acts for a\nperson needs --principal. --tools checks every tool and argument schema from an MCP\nserver's `tools/list` JSON against the battery's rules."
 )]
 pub struct Check {
     /// Battery folders, each named after its battery.
@@ -52,6 +52,9 @@ pub struct Check {
     /// holds that person's own credentials.
     #[arg(long, value_name = "ADDRESS", value_parser = parse_principal, requires = "validations")]
     principal: Option<ReaderId>,
+    /// Check tool coverage and argument names against an MCP server's `tools/list` JSON file.
+    #[arg(long, value_name = "PATH")]
+    tools: Option<PathBuf>,
     /// Emit one JSON result on stdout.
     #[arg(long)]
     json: bool,
@@ -106,6 +109,8 @@ enum CheckError {
     #[error("cannot read {}: {source}", path.display())]
     Read { path: PathBuf, source: std::io::Error },
     #[error("{0}")]
+    Tools(String),
+    #[error("{0}")]
     Traces(String),
 }
 
@@ -158,6 +163,20 @@ struct Validations {
 }
 
 pub fn run(args: Check) -> ExitCode {
+    if args.tools.is_some() && args.paths.len() > 1 {
+        eprintln!("appa battery check: --tools checks one battery at a time");
+        return ExitCode::from(2);
+    }
+    let server_tools = match args.tools.as_deref() {
+        Some(path) => match load_server_tools(path) {
+            Ok(tools) => Some(tools),
+            Err(error) => {
+                eprintln!("appa battery check: {error}");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
     let shipped = match Shipped::load() {
         Ok(shipped) => shipped,
         Err(error) => {
@@ -174,6 +193,7 @@ pub fn run(args: Check) -> ExitCode {
                 &shipped,
                 args.target,
                 args.validations.then_some(Acting(args.principal.as_ref())),
+                server_tools.as_deref(),
             ) {
                 Ok(checked) => (Some(checked), None),
                 Err(error) => (None, Some(located(path, error.to_string()))),
@@ -378,6 +398,7 @@ fn check(
     shipped: &Shipped,
     only: Option<BatteryTarget>,
     validations: Option<Acting<'_>>,
+    server_tools: Option<&[ServerTool]>,
 ) -> Result<Checked, CheckError> {
     let package = validate_package(path)?;
     let Role::Battery(battery) = &package.role else {
@@ -420,7 +441,11 @@ fn check(
             .collect(),
     };
     let documents = policy_documents(&dir, battery)?;
-    let warnings = warnings(&dir, battery, &documents, &tool_names(&documents), &targets);
+    let tools = tool_names(&documents);
+    let mut warnings = warnings(&dir, battery, &documents, &tools, &targets);
+    if let Some(inventory) = server_tools {
+        warnings.extend(check_tools_inventory(battery, &documents, &tools, inventory)?);
+    }
     let mut checked = Vec::new();
     for target in targets {
         checked.push(CheckedTarget {
@@ -435,7 +460,6 @@ fn check(
         });
     }
 
-    let tools = tool_names(&documents);
     Ok(Checked {
         name: package.name.to_string(),
         servers: servers(battery, &tools),
@@ -564,6 +588,430 @@ fn warnings(
             "{VALIDATIONS_DIR}/{stray} does not run: only `.appa` files do, in {VALIDATIONS_DIR}/ itself or in the folder of a target that the battery supports"
         ));
     }
+    warnings.extend(validation_coverage_warnings(
+        &validations,
+        battery,
+        documents,
+        tools,
+        targets,
+    ));
+    warnings
+}
+
+/// One tool from an MCP server's `tools/list` JSON inventory.
+struct ServerTool {
+    name: String,
+    /// `Some(keys)` when `inputSchema.properties` is an object; `None` when omitted.
+    properties: Option<BTreeSet<String>>,
+}
+
+/// Read an MCP `tools/list` JSON file. Accepts a JSON-RPC response (`{"result":{"tools":[...]}}`),
+/// a `tools/list` result object (`{"tools":[...]}`), or a bare JSON array of tool objects or names.
+fn load_server_tools(path: &Path) -> Result<Vec<ServerTool>, String> {
+    let text = fs::read_to_string(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let value: serde_json::Value =
+        serde_json::from_str(&text).map_err(|error| format!("cannot parse {}: {error}", path.display()))?;
+    let list = value
+        .as_array()
+        .or_else(|| value.get("tools").and_then(serde_json::Value::as_array))
+        .or_else(|| {
+            value
+                .get("result")
+                .and_then(|result| result.get("tools"))
+                .and_then(serde_json::Value::as_array)
+        })
+        .ok_or_else(|| {
+            format!(
+                "{} must be a JSON array or an object with a `tools` array (such as an MCP `tools/list` response)",
+                path.display()
+            )
+        })?;
+    let mut tools = Vec::with_capacity(list.len());
+    for (index, item) in list.iter().enumerate() {
+        if let Some(name) = item.as_str() {
+            if name.trim().is_empty() {
+                return Err(format!("{}: tool entry #{index} has an empty name", path.display()));
+            }
+            tools.push(ServerTool {
+                name: name.to_owned(),
+                properties: None,
+            });
+            continue;
+        }
+        let Some(object) = item.as_object() else {
+            return Err(format!(
+                "{}: tool entry #{index} must be a string or an object with `name`",
+                path.display()
+            ));
+        };
+        let Some(name) = object
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+        else {
+            return Err(format!(
+                "{}: tool entry #{index} is missing a string `name`",
+                path.display()
+            ));
+        };
+        let schema = object.get("inputSchema").or_else(|| object.get("input_schema"));
+        let properties = schema
+            .and_then(|schema| schema.get("properties"))
+            .and_then(serde_json::Value::as_object)
+            .map(|props| props.keys().cloned().collect());
+        tools.push(ServerTool {
+            name: name.to_owned(),
+            properties,
+        });
+    }
+    if tools.is_empty() {
+        return Err(format!("{} lists no tools", path.display()));
+    }
+    Ok(tools)
+}
+
+/// Verify that the battery covers every tool in `inventory` and that every argument selector,
+/// `$arg` placeholder, and annotator argument input matches `inputSchema.properties`.
+/// Returns warnings for battery rules that name tools absent from `inventory`.
+fn check_tools_inventory(
+    battery: &Battery,
+    documents: &[toml::Table],
+    ruled_tools: &[String],
+    inventory: &[ServerTool],
+) -> Result<Vec<String>, CheckError> {
+    let ruled: BTreeSet<&str> = ruled_tools.iter().map(String::as_str).collect();
+    let namespaces: Vec<&str> = battery.namespaces.iter().map(|ns| ns.as_str()).collect();
+    let mut covered_canonical = BTreeSet::new();
+    let mut schemas: BTreeMap<String, &BTreeSet<String>> = BTreeMap::new();
+    let mut missing = Vec::new();
+    let mut checked_namespaces = BTreeSet::new();
+
+    for tool in inventory {
+        let candidates: Vec<String> = if tool.name.starts_with("mcp/") {
+            if let Some(ns) = tool.name.split('/').nth(1) {
+                checked_namespaces.insert(ns.to_owned());
+            }
+            vec![tool.name.clone()]
+        } else if namespaces.is_empty() {
+            return Err(CheckError::Tools(format!(
+                "the battery declares no `namespaces`, so `--tools` entry `{}` cannot be mapped to `mcp/<server>/<tool>`",
+                tool.name
+            )));
+        } else {
+            for ns in &namespaces {
+                checked_namespaces.insert((*ns).to_owned());
+            }
+            namespaces.iter().map(|ns| format!("mcp/{ns}/{}", tool.name)).collect()
+        };
+
+        let matched: Vec<String> = candidates
+            .iter()
+            .filter(|candidate| ruled.contains(candidate.as_str()))
+            .cloned()
+            .collect();
+
+        if matched.is_empty() {
+            missing.push(candidates[0].clone());
+        } else {
+            for canonical in matched {
+                if let Some(props) = &tool.properties {
+                    schemas.insert(canonical.clone(), props);
+                }
+                covered_canonical.insert(canonical);
+            }
+        }
+    }
+
+    if !missing.is_empty() {
+        missing.sort();
+        missing.dedup();
+        return Err(CheckError::Tools(format!(
+            "the server lists tools with no rule in this battery: {}",
+            missing.join(", ")
+        )));
+    }
+
+    // Collect annotator argument mandates and `$tool_call.arguments.<name>` inputs.
+    let annotator_args = annotator_argument_refs(documents);
+
+    // Check every `[[policy.tool]]` rule whose base tool has a known `inputSchema.properties`.
+    for document in documents {
+        for tool in entries(document, "tool") {
+            let Some(raw_name) = tool.get("name").and_then(toml::Value::as_str) else {
+                continue;
+            };
+            let (base_name, selector_part) = raw_name
+                .split_once('(')
+                .map_or((raw_name, None), |(base, rest)| (base, rest.strip_suffix(')')));
+            let Some(props) = schemas.get(base_name) else {
+                continue;
+            };
+
+            let mut referenced = BTreeSet::new();
+            if let Some(selectors) = selector_part {
+                for key in selector_arg_names(selectors) {
+                    referenced.insert(key);
+                }
+            }
+            for section in ["requires", "delta", "forwards"] {
+                if let Some(val) = tool.get(section) {
+                    collect_placeholder_args(val, &mut referenced);
+                }
+            }
+            if let Some(annotator) = tool.get("annotator").and_then(toml::Value::as_str)
+                && let Some(args) = annotator_args.get(annotator)
+            {
+                for arg in args {
+                    referenced.insert(arg.clone());
+                }
+            }
+
+            for arg in referenced {
+                if !props.contains(&arg) {
+                    let known = if props.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        props.iter().cloned().collect::<Vec<_>>().join(", ")
+                    };
+                    return Err(CheckError::Tools(format!(
+                        "rule `{raw_name}` references argument `{arg}`, which is not in `{base_name}`'s inputSchema.properties ({known})"
+                    )));
+                }
+            }
+        }
+    }
+
+    // Warn about rules under the checked namespace(s) that are absent from the server's tool list.
+    let mut warnings = Vec::new();
+    for canonical in ruled_tools {
+        if let Some(ns) = canonical.split('/').nth(1)
+            && checked_namespaces.contains(ns)
+            && !covered_canonical.contains(canonical)
+        {
+            warnings.push(format!(
+                "the battery rules `{canonical}`, which is not in the server's tool list"
+            ));
+        }
+    }
+    Ok(warnings)
+}
+
+/// Extract top-level argument keys from a tool selector list such as `board:roadmap, owner:acme`.
+fn selector_arg_names(selectors: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    for part in selectors.split(',') {
+        let Some((key, _)) = part.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        let top = key.split('.').next().unwrap_or(key);
+        if !top.is_empty() {
+            keys.push(top.to_owned());
+        }
+    }
+    keys
+}
+
+/// Collect top-level `$arg` names from any string inside a TOML value (such as `"$to"` or
+/// `"@github:repo/$owner/$repo/collaborators"`). Ignores `$tool_call` reserved prefixes.
+fn collect_placeholder_args(value: &toml::Value, out: &mut BTreeSet<String>) {
+    match value {
+        toml::Value::String(text) => extract_dollar_args(text, out),
+        toml::Value::Array(items) => {
+            for item in items {
+                collect_placeholder_args(item, out);
+            }
+        }
+        toml::Value::Table(map) => {
+            for val in map.values() {
+                collect_placeholder_args(val, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_dollar_args(text: &str, out: &mut BTreeSet<String>) {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                end += 1;
+            }
+            if end > start {
+                let ident = &text[start..end];
+                if ident != "tool_call" {
+                    out.insert(ident.to_owned());
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Argument names referenced by each declared `[[policy.annotator]]` via its `audiences` mandate
+/// or `$tool_call.arguments.<name>` `inputs`.
+fn annotator_argument_refs(documents: &[toml::Table]) -> BTreeMap<String, BTreeSet<String>> {
+    let mut map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for document in documents {
+        for annotator in entries(document, "annotator") {
+            let Some(name) = annotator.get("name").and_then(toml::Value::as_str) else {
+                continue;
+            };
+            let entry = map.entry(name.to_owned()).or_default();
+            if let Some(audiences) = annotator.get("audiences") {
+                collect_placeholder_args(audiences, entry);
+            }
+            if let Some(inputs) = annotator.get("inputs").and_then(toml::Value::as_table) {
+                for val in inputs.values() {
+                    if let Some(source) = val.as_str()
+                        && let Some(arg) = source.strip_prefix("$tool_call.arguments.")
+                    {
+                        let top = arg.split('.').next().unwrap_or(arg);
+                        if !top.is_empty() {
+                            entry.insert(top.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+/// Tools whose static `delta` narrows audience (anything other than empty or `["public"]`)
+/// or sets trust.
+fn narrowing_tools(documents: &[toml::Table]) -> BTreeSet<String> {
+    let mut result = BTreeSet::new();
+    for document in documents {
+        for tool in entries(document, "tool") {
+            let Some(raw_name) = tool.get("name").and_then(toml::Value::as_str) else {
+                continue;
+            };
+            let Some(delta) = tool.get("delta").and_then(toml::Value::as_table) else {
+                continue;
+            };
+            let lowers_trust = delta.get("trust").is_some();
+            let narrows_audience = delta
+                .get("audience")
+                .and_then(toml::Value::as_array)
+                .is_some_and(|list| !list.is_empty() && !list.iter().all(|item| item.as_str() == Some("public")));
+            if lowers_trust || narrows_audience {
+                let bare = raw_name.split_once('(').map_or(raw_name, |(base, _)| base);
+                result.insert(bare.to_owned());
+            }
+        }
+    }
+    result
+}
+
+fn is_restrictive(check: &StepCheck) -> bool {
+    matches!(
+        check,
+        StepCheck::Expect(
+            Expect::Deny | Expect::Authority(_) | Expect::Declined(_) | Expect::Sanitizer(_) | Expect::Withhold
+        )
+    )
+}
+
+/// Deterministic checks on `.appa` files under `validations/`:
+/// - calls to tools in this battery's own namespaces that have no rule;
+/// - one-sided validation suites (never asserting `expect allow`, or never asserting a block/remedy);
+/// - narrowing reads with no validation proving a later call is restricted (or sanitized/withheld).
+fn validation_coverage_warnings(
+    validations: &Path,
+    battery: &Battery,
+    documents: &[toml::Table],
+    ruled_tools: &[String],
+    targets: &[BatteryTarget],
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let ruled: BTreeSet<&str> = ruled_tools.iter().map(String::as_str).collect();
+    let namespaces: BTreeSet<&str> = battery.namespaces.iter().map(|ns| ns.as_str()).collect();
+    let narrowing = narrowing_tools(documents);
+    let mut unruled_seen = BTreeSet::new();
+
+    for target in targets {
+        let files = trace_files(validations, *target);
+        if files.is_empty() {
+            continue;
+        }
+        let mut parsed_any = false;
+        let mut has_allow = false;
+        let mut has_restrictive = false;
+        let mut has_narrowing_flow = false;
+
+        for file in files {
+            let Ok(text) = fs::read_to_string(&file) else {
+                continue;
+            };
+            let Ok(trace) = replay::parse(&file, &text) else {
+                // Syntax errors are surfaced as hard failures when `--validations` runs.
+                continue;
+            };
+            parsed_any = true;
+            let mut saw_narrowing_read = false;
+
+            for step in &trace.steps {
+                let canonical = match &step.tool {
+                    StepTool::Canonical(tool) => Some(tool.as_str()),
+                    StepTool::DoSomething => None,
+                };
+                if let Some(name) = canonical
+                    && let Some(ns) = name.strip_prefix("mcp/").and_then(|rest| rest.split('/').next())
+                    && namespaces.contains(ns)
+                    && !ruled.contains(name)
+                    && unruled_seen.insert(name.to_owned())
+                {
+                    warnings.push(format!("validations call `{name}`, which has no rule in this battery"));
+                }
+
+                if matches!(step.check, StepCheck::Expect(Expect::Allow)) {
+                    has_allow = true;
+                }
+                if is_restrictive(&step.check) {
+                    has_restrictive = true;
+                }
+
+                let is_narrowing_call = canonical.is_some_and(|name| narrowing.contains(name));
+                if is_narrowing_call {
+                    if matches!(step.check, StepCheck::Expect(Expect::Sanitizer(_) | Expect::Withhold)) {
+                        has_narrowing_flow = true;
+                    } else if matches!(step.check, StepCheck::Expect(Expect::Allow) | StepCheck::Observe) {
+                        saw_narrowing_read = true;
+                    }
+                } else if saw_narrowing_read && is_restrictive(&step.check) {
+                    has_narrowing_flow = true;
+                }
+            }
+        }
+
+        if !parsed_any {
+            continue;
+        }
+        let target_name = target.as_str();
+        if !has_allow {
+            warnings.push(format!(
+                "validations for {target_name} never assert `expect allow`, so a battery that blocks everything still passes"
+            ));
+        }
+        if !has_restrictive {
+            warnings.push(format!(
+                "validations for {target_name} never assert a block or remedy, so a battery that allows everything still passes"
+            ));
+        }
+        if !narrowing.is_empty() && !has_narrowing_flow {
+            warnings.push(format!(
+                "validations for {target_name} never check that a narrowing read restricts a later call"
+            ));
+        }
+    }
+
     warnings
 }
 

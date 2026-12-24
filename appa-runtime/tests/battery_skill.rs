@@ -101,6 +101,7 @@ fn every_file_the_skill_names_exists() {
         "references/scripts.md",
         "references/package.md",
         "references/validations.md",
+        "references/check.md",
     ] {
         let text = fs::read_to_string(skill().join(document)).expect("the document reads");
         for quoted in text
@@ -124,8 +125,8 @@ fn every_file_the_skill_names_exists() {
     assert!(named > 10, "only {named} files are named");
 }
 
-/// The skill and the website tell people to download the skill's folder from the source archive. A
-/// moved folder makes `tar` fail, or strip the wrong number of folders.
+/// The skill and the website point people to the skill's folder in the repository. A moved folder
+/// makes the `tar` command in `SKILL.md` fail or leaves the website pointing at the wrong path.
 #[test]
 fn every_download_command_names_the_folder_of_the_skill() {
     let folder = skill();
@@ -133,18 +134,23 @@ fn every_download_command_names_the_folder_of_the_skill() {
         .strip_prefix(repo_root())
         .expect("the skill is in the repository");
     let parents = folder.components().count();
-    let expected = format!("--strip-components={parents} OpenAPPA-main/{}\n", folder.display());
-    for document in [
-        skill().join("SKILL.md"),
-        repo_root().join("website/content/docs/write-a-battery.md"),
-    ] {
-        let text = fs::read_to_string(&document).expect("the document reads");
-        assert!(
-            text.contains(&expected),
-            "{} does not name {expected}",
-            document.display()
-        );
-    }
+    let expected_tar = format!("--strip-components={parents} OpenAPPA-main/{}\n", folder.display());
+    let skill_doc = skill().join("SKILL.md");
+    let skill_text = fs::read_to_string(&skill_doc).expect("the document reads");
+    assert!(
+        skill_text.contains(&expected_tar),
+        "{} does not name {expected_tar}",
+        skill_doc.display()
+    );
+
+    let site_doc = repo_root().join("website/content/docs/write-a-battery.md");
+    let site_text = fs::read_to_string(&site_doc).expect("the document reads");
+    let folder_ref = folder.display().to_string();
+    assert!(
+        site_text.contains(&folder_ref),
+        "{} does not name {folder_ref}",
+        site_doc.display()
+    );
 }
 
 /// Where no shared key can tell who may read a record, the skill gives many people the strict rules

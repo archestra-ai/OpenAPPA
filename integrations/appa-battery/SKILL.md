@@ -16,14 +16,15 @@ it works.
 You need files and a shell. You do not need Archestra, a running OpenAPPA, or a key.
 
 If you get the files of this skill one at a time, as text, download the whole skill to a temporary
-folder first. Then read and copy the files there, and do not type them again:
+folder first so you can read the references and examples locally (and copy `consult.py` verbatim
+when your battery includes scripts):
 
 ```sh
 curl -fsSL https://github.com/archestra-ai/OpenAPPA/archive/refs/heads/main.tar.gz |
   tar -xzf - -C <temporary folder> --strip-components=2 OpenAPPA-main/integrations/appa-battery
 ```
 
-If you cannot download it, get only the references that you need and the closest example.
+If you cannot download it, fetch only the references and matching example you need to inspect.
 
 ## Four things that always hold
 
@@ -152,8 +153,10 @@ If the user asked you to go ahead without questions, show the same summary and c
 
 ## 4. Write the folder
 
-Copy the example that is closest and change it. Do not start from an empty file. Put the
-folder in the place that fits, and name it after the battery:
+Use the matching example in `examples/` as a reference for the expected layout, contract syntax,
+tests, and validations, and write the new battery from the server's actual tools and schema. Only
+copy `consult.py` verbatim when your battery includes Python scripts (do not copy example rules or
+unrelated files). Put the folder in the place that fits, and name it after the battery:
 
 - In an Archestra guardrails repository (it has `appa.toml` and often `mcp/`): `batteries/<name>/`.
 - In another repository or an empty folder: `batteries/<name>/`, unless the user names a place.
@@ -178,6 +181,7 @@ Read the reference for each part that you write:
 - [references/scripts.md](references/scripts.md): what a script receives and answers, and how to keep it safe.
 - [references/package.md](references/package.md): `appa-package.toml`, keys, the two variants, the README.
 - [references/validations.md](references/validations.md): how to write the calls that prove the rules.
+- [references/check.md](references/check.md): `appa battery check` options, `--tools` schema verification, warnings, JSON output, and exit codes.
 
 Write only fields that these references name. The `appa` command on this computer can be newer
 than the OpenAPPA inside the user's Archestra, and an older one refuses a field it does not know.
@@ -190,10 +194,19 @@ Run the check, and fix the battery until it passes:
 appa battery check batteries/<name> --validations
 ```
 
+When you have the server's MCP `tools/list` output (saved as JSON), pass `--tools tools.json` as well:
+
+```sh
+appa battery check batteries/<name> --tools tools.json --validations
+```
+
 It checks the files, both variants, clashes with the batteries that OpenAPPA ships and with the
-folders beside this one, and your validations. It runs your approval and cleaning scripts for
-real, and a stand-in approves in place of people. Read the lines that start with `!`: fix them,
-or tell the user why they are fine.
+folders beside this one, validation balance and narrowing-read coverage, and your validations. With
+`--tools`, it also verifies that every tool the server exposes has a rule and that every argument
+selector and `$arg` placeholder matches `inputSchema.properties`. It runs your approval and cleaning
+scripts for real, and a stand-in approves in place of people. Read the lines that start with `!`:
+fix them, or tell the user why they are fine. See [references/check.md](references/check.md) for
+all options, `--tools` input formats, warnings, and exit codes.
 
 If the battery has scripts, also run their tests. They must need no key and no network:
 
