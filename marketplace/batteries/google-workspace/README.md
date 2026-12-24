@@ -99,13 +99,12 @@ is read, and needs `public` data when it is written.
 
 The key checks files for the Google account that the person connected. The
 person's own login tells the battery which account that is, and does nothing
-else. If the
-company's Directory says that the account belongs to another person, the battery
-blocks the call.
+else. If the company's Directory says that the account belongs to another
+person, the battery blocks the call.
 
-If a person has no login of their own, or Google refuses it, the key checks files
-for their address in the deployment. The battery then does not know which account the
-Drive tools use:
+If a person has no login of their own, or Google refuses it, the key checks
+files for their address in the deployment. The battery then does not know which
+account the Drive tools use:
 
 - It can be one that several people share. A new file or a copy without a named
   folder therefore needs `@google-workspace:full-members` data, or `public` data
