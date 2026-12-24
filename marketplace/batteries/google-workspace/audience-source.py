@@ -18,9 +18,10 @@ Google's own verified flag, and without it the viewer stays the qualified
 lists, whatever the member's domain. The lookup answers the account's primary
 address, so an alias resolves to the same reader as the account.
 
-A file's sharing is asked with the person's own sign-in, or with the
-deployment's one key for everyone, which also reads the Directory where it can. Any API error exits nonzero:
-the runtime treats that as no answer and refuses the operation.
+A file's sharing is asked with the deployment's one key for everyone, which also
+reads the Directory where it can, or without such a key with the person's own
+sign-in. Any API error exits nonzero: the runtime treats that as no answer and
+refuses the operation.
 """
 
 import json

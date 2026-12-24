@@ -1,10 +1,13 @@
 """Which Google credentials a script uses, and for whom.
 
-  APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN      the person's own Google sign-in
   APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY  one key for everyone. A service
-                                            account checks files for people who
-                                            supplied no sign-in. Where the key
-                                            can, it reads a company's Directory
+                                            account checks everyone's files.
+                                            Where the key can, it reads a
+                                            company's Directory
+  APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN      the person's own Google sign-in. It
+                                            checks files only without a service
+                                            account. With one, it only says
+                                            which Google account is theirs
   APPA_PRINCIPAL                            the person that a session acts for,
                                             on a host that serves many people
 """
@@ -26,9 +29,11 @@ class Connections:
     `shared` is a host that serves many people: it names each of them, and a
     sign-in saved on that computer is never used.
 
-    A service account asks Google as the person where it may. Google refuses
-    that for a personal account and for another company's: the account then asks
-    as itself, and sees only what is shared with its own address."""
+    A service account asks Google as the person where it may: as the account
+    that they signed in with, or else as the address that the host knows them
+    by. Google refuses that for a personal account and for another company's.
+    The service account then asks as itself, and sees only what is shared with
+    its own address."""
 
     def __init__(self, environ, shared=False, connect=rest_api):
         self.shared = shared
@@ -36,11 +41,13 @@ class Connections:
         self.timeout = timeout_seconds(environ)
         self.principal = environ.get(PRINCIPAL_VAR) or None
         self.shared_key = environ.get(DIRECTORY_VAR) or None
-        own = environ.get(TOKEN_VAR) or (None if shared else local_sign_in(environ))
-        self.own = bool(own)
-        self.credential = own or (self.shared_key if service_account(self.shared_key) else None)
+        self.sign_in = environ.get(TOKEN_VAR) or (None if shared else local_sign_in(environ))
+        self.own = bool(self.sign_in)
+        self.credential = self.shared_key if service_account(self.shared_key) else self.sign_in
         # The address of a service account that asks as itself.
         self.asks_as = None
+        # Whose sign-in it is, where a service account checks the files.
+        self.account = None
         self._person_call = None
 
     def person_call(self):
@@ -57,15 +64,29 @@ class Connections:
         key = service_account(self.credential)
         if not key:
             return self._open(self.credential, DRIVE_SCOPES)
-        self.principal = self.principal or key.get("subject")
-        if not self.principal:
-            raise MissingCredential("the service account key names no person. Add their address to its JSON as `subject`")
+        self.account = self._signed_in_account()
+        if not self.account:
+            self.principal = self.principal or key.get("subject")
+            if not self.principal:
+                raise MissingCredential("the service account key names no person. Add their address to its JSON as `subject`")
         try:
-            return self._open(self.credential, DRIVE_SCOPES, self.principal)
+            return self._open(self.credential, DRIVE_SCOPES, self.account.drive_email if self.account else self.principal)
         except SignInRefused:
             call = self._open(self.credential, DRIVE_SCOPES)
             self.asks_as = key["client_email"]
             return call
+
+    def _signed_in_account(self):
+        """The person as their own sign-in names them, or None without one that
+        works. The Drive tools use the same sign-in, so they cannot reach
+        another account while Google refuses it. A service account key in its
+        place names no person."""
+        if self.sign_in and not service_account(self.sign_in):
+            try:
+                return signed_in_person(self._open(self.sign_in, DRIVE_SCOPES), self.principal)
+            except SignInRefused:
+                self.own = False
+        return None
 
     def key_call(self):
         """Drive as the shared service account itself."""
@@ -74,6 +95,8 @@ class Connections:
     def person(self):
         """Whose files the checks are about."""
         call = self.person_call()
+        if self.account:
+            return self.account
         return named_person(self.principal) if self.asks_as else signed_in_person(call, self.principal)
 
     def directory_call(self):

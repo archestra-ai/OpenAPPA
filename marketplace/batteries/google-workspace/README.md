@@ -9,7 +9,7 @@ It works with personal and company Google accounts.
 | Target | Use | Whose login |
 |---|---|---|
 | `single-user` | One person at their own computer | Their own |
-| `multi-user` | One deployment for many people | Each person's own, or one key for everyone |
+| `multi-user` | One deployment for many people | One key for everyone, or each person's own |
 
 Both targets cover four of Google's MCP servers. Use the ones you need:
 
@@ -29,11 +29,12 @@ connector.
 
 | Variable | Whose | Use |
 |---|---|---|
-| `APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN` | Each person's own | Checks that person's files |
-| `APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY` | One for everyone | Checks files for people without their own login, and recognizes colleagues |
+| `APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY` | One for everyone | Checks everyone's files, and recognizes colleagues |
+| `APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN` | Each person's own | Says which Google account is theirs. Without a service account key, it also checks that person's files |
 
 `single-user` uses your own Google login. `multi-user` needs at least one of the
-two. If a person has their own login, the battery uses it.
+two. If a service account key is set, the battery checks all files with it. A
+person's own login checks files only if there is no such key.
 
 With neither, `multi-user` refuses each call. `single-user` keeps each read
 private and refuses each write.
@@ -96,21 +97,29 @@ The service account's address is not counted as a reader. As *Viewer* it cannot
 see who else can open a file. A file that it cannot check stays `self` when it
 is read, and needs `public` data when it is written.
 
-As itself, the key does not know which Google account the person uses. If their
-address in the deployment is another one, their private files count as shared
-with that account. Such a file enters as `@google-workspace:file/<file-id>`.
+The key checks files for the Google account that the person connected. The
+person's own login tells the battery which account that is, and does nothing
+else. If the company's Directory says that the account belongs to another
+person, the battery blocks the call.
 
-In both ways, nobody tells the battery which account the Drive tools use. It can
-be one that several people share. A new file or a copy without a named folder
-therefore needs `@google-workspace:full-members` data, or `public` data without
-a Directory. To save private data, name a folder that the key can check.
+If a person has no login of their own, or Google refuses it, the key checks
+files for their address in the deployment. The battery then does not know which
+account the Drive tools use:
+
+- It can be one that several people share. A new file or a copy without a named
+  folder therefore needs `@google-workspace:full-members` data, or `public` data
+  without a Directory. To save private data, name a folder that the key can
+  check.
+- If the key acts as itself and the person's Google address is another one, their
+  private files count as shared with that account. Such a file enters as
+  `@google-workspace:file/<file-id>`.
 
 To let the key read a company's Directory, delegate
 `admin.directory.user.readonly` and `admin.directory.group.member.readonly` too.
 Add a `subject` to its JSON: the administrator that it acts as for this.
 
 A key that is not a service account, such as an access token, reads only the
-Directory.
+Directory. Each person's own login then checks their files.
 
 A host can also answer the checks itself. Bind all seven Annotators in the root,
 each with a `url`. The root's binding replaces the battery's, and the host gets

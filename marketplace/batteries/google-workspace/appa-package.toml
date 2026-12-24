@@ -21,7 +21,7 @@ label = "Google login"
 
 [battery.credentials.APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY]
 label = "Google service account key"
-description = "Used for people without their own Google login. Agents can then save private data only to files and folders shared with the service account's address as Editor."
+description = "Checks everyone's files when it is set, in place of each person's own Google login. It needs domain-wide delegation, or files and folders shared with the service account's address as Editor."
 
 [battery.readiness]
 command = ["python3", "check.py"]
@@ -35,7 +35,7 @@ policy = "multi-user.toml"
 readiness = ["python3", "check-multi-user.py"]
 optional_credentials = ["APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY"]
 setup = [
-  "Set up at least one: each person's own Google login, or one service account key for everyone. If a person has their own login, the battery uses it.",
+  "Set up at least one: each person's own Google login, or one service account key for everyone. With the key, each person's login only tells the battery which Google account they use.",
   "Google login: each person connects the Google account that their Drive, Docs, Sheets and Slides tools use, with the drive.readonly scope. Variable: APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN.",
   "Service account key: in a Google Cloud project, enable the Google Drive API and the Google Docs API, create a service account and download its JSON key. Variable: APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY.",
   "Share files or folders with the service account's address as Editor. The key checks only those files.",

@@ -16,6 +16,8 @@ FOLDER = Path(__file__).resolve().parent
 sys.path.insert(0, str(FOLDER))
 from test_fake_google import ALICE, Google, doc, domain, group, link, user  # noqa: E402
 from check import check_shared  # noqa: E402
+from connections import Connections  # noqa: E402
+from drive_sharing import DRIVE, USERINFO  # noqa: E402
 from google_client import GoogleError, SignInRefused  # noqa: E402
 
 SPEC = importlib.util.spec_from_file_location("drive_readers", FOLDER / "drive-readers.py")
@@ -438,8 +440,12 @@ KEY = "checks@any-project.iam.gserviceaccount.com"
 KEY_VAR = "APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY"
 
 
+REFUSED = object()
+
+
 class OneKeyTests(unittest.TestCase):
-    """One service account checks files for people who supplied no sign-in."""
+    """One service account checks everyone's files. `own` is Google as a person's
+    own sign-in, which only says whose account it is."""
 
     def ask(self, tool, arguments, files, principal="ann@gmail.com", delegated=None, own=None, subject=None, facts=None, hint=None):
         """`delegated` is Google as the person, where the key may act as them."""
@@ -448,6 +454,8 @@ class OneKeyTests(unittest.TestCase):
 
         def access_token(credential, scopes, who=None, timeout=None):
             if credential == "personal":
+                if own is REFUSED:
+                    raise SignInRefused("expired")
                 return "own"
             self.signed_in.append(who)
             if who and not delegated:
@@ -528,10 +536,94 @@ class OneKeyTests(unittest.TestCase):
         self.assertEqual(needed(answer), COMPANY)
         self.assertEqual(needed(ask(Google({"root": [user(ALICE, "owner")]}), "update_file", {"fileId": "root", "title": "x"})), ["self"])
 
-    def test_a_persons_own_sign_in_comes_first(self):
-        mine = Google({"F": [user("ann@gmail.com", "owner"), user(KEY)]}, **GMAIL)
-        self.assertEqual(self.ask("read_file_content", {"fileId": "F"}, {}, own=mine)["delta"]["audience"], ["self"])
-        self.assertEqual(self.signed_in, [])
+    def test_the_key_checks_the_files_and_a_sign_in_only_says_whose_account_it_is(self):
+        mine = Google({}, users=None)
+        google = Google({"F": [user(ALICE), user("bob@corp.com")], "D": [user(ALICE)]}, facts={"F": {"parents": ["D"]}})
+        answer = self.ask("upload_file_revision", {"fileId": "F", "textContent": "x"}, {}, ALICE, google, mine, "admin@corp.com")
+        self.assertEqual(needed(answer), file("F"))
+        self.assertEqual(self.signed_in, [ALICE, "admin@corp.com"])
+        # The sign-in is asked for its own address, and for no file.
+        self.assertEqual(mine.asked, [USERINFO, f"{DRIVE}/about"])
+        # It says whose My Drive the tools use, so a new file there can hold private data.
+        private = "new files: private"
+        for tool, arguments in [("create_file", {"title": "x"}), ("copy_file", {"fileId": "F"})]:
+            answer = self.ask(tool, arguments, {}, ALICE, google, mine, "admin@corp.com", hint=private)
+            self.assertEqual(needed(answer), ["self"])
+
+    def test_a_sign_in_to_another_persons_company_account_is_blocked(self):
+        bobs = Google({}, users=None, me="bob@corp.com")
+        google = Google({"F": [user("bob@corp.com")]}, me="bob@corp.com")
+        answer = self.ask("read_file_content", {"fileId": "F"}, {}, ALICE, google, bobs, "admin@corp.com")
+        self.assertEqual(answer["requires"]["attention"], ["blocked"])
+        self.assertEqual(self.signed_in, ["bob@corp.com", "admin@corp.com"])
+
+    def test_it_is_blocked_also_where_the_key_may_only_read_the_directory(self):
+        key = json.dumps({"type": "service_account", "client_email": KEY, "subject": "admin@corp.com"})
+        itself = Google({"F": [user("bob@corp.com", "owner"), user(KEY)]}, me=KEY, hd=None, users=None)
+        google = {"own": Google({}, users=None, me="bob@corp.com"), "itself": itself, "admin@corp.com": Google({})}
+
+        def access_token(credential, scopes, who=None, timeout=None):
+            if credential == "personal":
+                return "own"
+            if who and "drive.readonly" in str(scopes):
+                raise SignInRefused("may not act for this person")
+            return who or "itself"
+
+        environ = {KEY_VAR: key, SCRIPT_TOKEN: "personal", "APPA_PRINCIPAL": ALICE}
+        with unittest.mock.patch("connections.access_token", access_token):
+            answer = SCRIPT.respond(consult("read_file_content", {"fileId": "F"}), environ, lambda token, _: google[token], True)
+        self.assertEqual(answer["requires"]["attention"], ["blocked"])
+
+    def test_a_service_account_key_in_place_of_a_sign_in_names_nobody(self):
+        key = json.dumps({"type": "service_account", "client_email": KEY, "subject": ALICE})
+        for delegated in [True, False]:
+            asked = []
+
+            def access_token(credential, scopes, who=None, timeout=None):
+                asked.append(who)  # noqa: B023
+                if who and not delegated:  # noqa: B023
+                    raise SignInRefused("may not act for this person")
+                return who or "itself"
+
+            files = {"F": [user(ALICE, "owner"), user(KEY)]}
+            google = {ALICE: Google(files), "itself": Google(files, me=KEY, hd=None, users=None)}
+            for shared, environ in [(False, {}), (True, {"APPA_PRINCIPAL": ALICE})]:
+                asked.clear()
+                with self.subTest(delegated=delegated, shared=shared), unittest.mock.patch("connections.access_token", access_token):
+                    environ = {SCRIPT_TOKEN: key, **environ}
+                    connect = lambda token, _: google[token]  # noqa: E731, B023
+                    answer = SCRIPT.respond(consult("upload_file_revision", {"fileId": "F", "textContent": "x"}), environ, connect, shared)
+                    self.assertEqual(needed(answer), ["self"])
+                    self.assertEqual(asked[0], ALICE)
+                    self.assertEqual(Connections(environ, shared, connect).person().email, ALICE)
+
+    def test_without_delegation_the_key_still_checks_and_the_sign_in_does_not(self):
+        me, key = user("ann@gmail.com", "owner"), user(KEY)
+        mine = Google({"F": [me], "G": [me, link()]}, **GMAIL)
+        ask = lambda tool, arguments, files: self.ask(tool, arguments, files, "ann@work.example", own=mine)  # noqa: E731
+        revision = {"fileId": "F", "textContent": "x"}
+        self.assertEqual(needed(ask("upload_file_revision", revision, {})), "public")
+        # The sign-in tells the key that both addresses are the same person.
+        self.assertEqual(needed(ask("upload_file_revision", revision, {"F": [me, key]})), ["self"])
+        self.assertEqual(self.signed_in, ["ann@gmail.com", None])
+        self.assertEqual(set(mine.asked), {USERINFO, f"{DRIVE}/about"})
+
+    def test_an_expired_sign_in_does_not_stop_the_key(self):
+        google = Google({"F": [user(ALICE)]})
+        for own in [None, REFUSED]:
+            ask = lambda tool, arguments: self.ask(tool, arguments, {}, ALICE, google, own, "admin@corp.com", hint="new files: private")  # noqa: E731, B023
+            self.assertEqual(ask("read_file_content", {"fileId": "F"})["delta"]["audience"], ["self"])
+            self.assertEqual(self.signed_in[0], ALICE)
+            # Nobody says any more whose My Drive a new file lands in.
+            self.assertEqual(needed(ask("create_file", {"title": "x"})), COMPANY)
+
+    def test_an_outage_of_the_sign_in_is_no_answer(self):
+        class Down(Google):
+            def __call__(self, url, **params):
+                raise GoogleError("503")
+
+        with self.assertRaises(GoogleError):
+            self.ask("read_file_content", {"fileId": "F"}, {}, ALICE, Google({"F": [user(ALICE)]}), Down({}), "admin@corp.com")
 
 
 class CheckTests(unittest.TestCase):
@@ -555,6 +647,8 @@ class CheckTests(unittest.TestCase):
             ({**person, SCRIPT_TOKEN: "ya29"}, ALICE, "verified"),
             ({**person, SCRIPT_TOKEN: "ya29"}, "bob@corp.com", "other_account"),
             ({**person, KEY_VAR: key}, KEY, "verified"),
+            ({**person, KEY_VAR: key, SCRIPT_TOKEN: "ya29"}, ALICE, "verified"),
+            ({**person, KEY_VAR: key, SCRIPT_TOKEN: "ya29"}, "bob@corp.com", "other_account"),
             ({KEY_VAR: key}, KEY, "verified"),
         ]:
             with self.subTest(environ=environ, me=me):
