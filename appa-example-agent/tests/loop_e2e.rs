@@ -4,11 +4,12 @@ use std::sync::Arc;
 
 use appa_example_agent::wire::WireMessage;
 use appa_example_agent::{
-    Agent, ArgumentKey, Limits, OpenAiCompatible, OpenAiConfig, Outcome, SpawnTool, ToolCatalogue, ToolName, ToolShim,
-    TranscriptHead,
+    Agent, ArgumentKey, Limits, OpenAiCompatible, OpenAiConfig, Outcome, SpawnTool, StopReason, ToolCatalogue,
+    ToolName, ToolShim, TranscriptHead,
 };
 use appa_runtime::api::TrajectoryId;
 use harness::{Decisions, Provider, ToolHost, runtime, tool};
+use tokio_util::sync::CancellationToken;
 
 const NEUTRAL: &str = r#"
 version = 2
@@ -1158,6 +1159,49 @@ async fn a_second_turn_continues_where_the_first_one_left_the_trajectory() {
         opening.iter().any(|message| message["content"] == "Who is Alice?"),
         "and it sees the first turn's conversation. Showed: {opening:?}",
     );
+}
+
+/// A provider rejects a request whose tool calls are not all answered, so a call left
+/// open by a stopped turn would fail every later turn on the same transcript.
+#[tokio::test]
+async fn a_stopped_turn_leaves_every_proposed_call_answered() {
+    let dir = tempfile::tempdir().expect("a temp dir is creatable");
+    let provider = Provider::default();
+    provider.calls_together(&[
+        ("read_hr", serde_json::json!({"who": "alice"})),
+        ("read_hr", serde_json::json!({"who": "bob"})),
+    ]);
+    let cancel = CancellationToken::new();
+    let host = ToolHost::default();
+    host.answers("read_hr", "Alice Chen, Staff Engineer")
+        .cancels_mid_call(cancel.clone());
+
+    let agent = agent(runtime(&dir, NEUTRAL, ""), &provider, &host, &["read_hr"]).await;
+    let mut transcript = appa_example_agent::Transcript::default();
+    let outcome = agent
+        .turn(root(), &mut transcript, "Who are Alice and Bob?", cancel)
+        .await;
+
+    assert_eq!(outcome, Outcome::Stopped(StopReason::Cancelled));
+    assert_eq!(
+        host.calls(),
+        vec![serde_json::json!({"tool": "read_hr", "arguments": {"who": "alice"}})],
+        "the turn stopped before the second call ran",
+    );
+    let [_, batch, first, second] = transcript.messages() else {
+        panic!(
+            "the prompt, the call batch and one result per call: {:?}",
+            transcript.messages()
+        );
+    };
+    let calls = batch.tool_calls.as_deref().expect("the batch stays in the transcript");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        first,
+        &WireMessage::tool_result(&calls[0].id, "Alice Chen, Staff Engineer")
+    );
+    assert_eq!(second.role, "tool");
+    assert_eq!(second.tool_call_id.as_ref(), Some(&calls[1].id));
 }
 
 #[tokio::test]
