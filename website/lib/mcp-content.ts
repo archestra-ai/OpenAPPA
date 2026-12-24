@@ -1,7 +1,7 @@
 import GithubSlugger from "github-slugger";
 
 import {
-  BATTERY_REVIEW_CHECKLIST,
+  BATTERY_PATHS,
   BENCHMARK_HIGHLIGHT,
   CLAUDE_POLICY_TIMING,
   CLAUDE_SESSION_CHOICE,
@@ -24,6 +24,10 @@ import { getAllDocs, type DocPage } from "@/lib/docs";
 const FIGURE_DESCRIPTIONS: Record<string, string> = {
   "battery-rule-order":
     "[Figure: root rules run first, followed by each included battery. Rules in every file run from top to bottom.]",
+  "fig-battery-builder":
+    "[Animated figure: the appa-battery skill inspects a taskboard MCP server (get_task, update_task, delete_board), explains the rules in plain words for your approval, writes batteries/taskboard/ (appa.toml, appa-package.toml, validations/*.appa), and verifies the rules with appa battery check --validations.]",
+  "fig-battery-inputs":
+    "[Figure: appa-battery combines MCP tools and schema, server code and API docs, and your inputs to generate appa.toml static contracts, live lookup and annotator scripts, and custom authority and sanitizer scripts.]",
   "fig-claude-code-hooks":
     "[Animated figure: a protected Claude Code session sends each hook event to OpenAPPA; one tool call comes back allowed, one comes back blocked with safer options.]",
   "fig-connected-agent":
@@ -32,6 +36,8 @@ const FIGURE_DESCRIPTIONS: Record<string, string> = {
     "[Animated figure: the same agent, on another run, pulls another client's call notes into the update — data exfiltration without any attacker.]",
   "fig-guardrail":
     "[Animated figure: the agent runs inside a policy boundary; labeled data crosses in, and outbound flows are checked against contracts before dispatch.]",
+  "fig-how-battery-works":
+    "[Animated figure: an agent reads a private board deck and tries to update a launch plan; before each call, the battery queries Google Drive live permissions, discovers an external contractor can open the launch plan, and blocks the edit before private data leaks.]",
   "fig-kagent":
     "[Animated figure: a gated kagent agent on Kubernetes sends tool calls through the ADK plugin to OpenAPPA, which answers each of the eight hook events; one call is allowed, one confidential read is denied and then authorized by the remedy the agent runs, and one destructive call waits on an operator.]",
   "fig-label-fold":
@@ -61,12 +67,8 @@ function directiveText(name: string, docs: DocPage[]): string {
   switch (name) {
     case "battery-catalog":
       return batteryCatalog(docs);
-    case "battery-review-checklist":
-      return [
-        `**${BATTERY_REVIEW_CHECKLIST.summary}** ${BATTERY_REVIEW_CHECKLIST.intro}`,
-        "",
-        ...BATTERY_REVIEW_CHECKLIST.items.map((item) => `- ${item}`),
-      ].join("\n");
+    case "battery-paths":
+      return BATTERY_PATHS.map((path) => `- **${path.title}** (\`${path.location}\`): ${path.note}`).join("\n");
     case "benchmark-highlight":
       return [
         ...BENCHMARK_HIGHLIGHT.charts.flatMap((chart) => [

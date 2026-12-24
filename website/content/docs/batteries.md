@@ -5,9 +5,13 @@ order: 6.5
 description: How batteries are structured, combined, and run.
 ---
 
+Static rules only see what is in a tool call, like a file ID or repo name. They cannot check who can open that file or whether a repo is private.
+
 A battery is a reusable OpenAPPA policy configuration for a set of tools, such as Slack MCP or built-in Claude Code tools. It can also include [annotators](/contracts#annotators), [sanitizers](/contracts#sanitizers), and [authorities](/contracts#authorities), with implementations that can be any executable program.
 
 Most batteries are for MCP servers.
+
+:::fig-how-battery-works:::
 
 ## Battery structure
 

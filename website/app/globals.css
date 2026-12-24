@@ -1567,6 +1567,64 @@ samp {
   color: var(--accent);
 }
 
+.battery-paths {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 10px;
+  margin: 1.25rem 0 2rem;
+}
+
+.prose a.battery-path-card,
+.battery-path-card {
+  display: flex;
+  flex-direction: column;
+  min-height: 132px;
+  padding: 16px;
+  border: 1px solid var(--border-weak);
+  border-radius: 7px;
+  background: var(--bg-weak);
+  text-decoration: none;
+  color: inherit;
+  transition: border-color 0.15s ease;
+}
+
+.prose a.battery-path-card:hover,
+.battery-path-card:hover {
+  border-color: var(--accent-border);
+  text-decoration: none;
+}
+
+.battery-path-card code {
+  align-self: flex-start;
+  margin-bottom: 14px;
+  font-size: 11px;
+  white-space: nowrap;
+  color: var(--text-weak);
+}
+
+.battery-path-card strong {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-strong);
+}
+
+.battery-path-card span {
+  margin-top: 6px;
+  color: var(--text-weak);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.battery-path-featured {
+  border-color: var(--accent-border);
+  background: var(--accent-bg);
+}
+
+.battery-path-featured code,
+.battery-path-featured strong {
+  color: var(--accent);
+}
+
 .prose img[alt*="Claude Code session"],
 .prose img[alt*="Archestra sidebar"] {
   display: block;
@@ -1586,7 +1644,8 @@ samp {
     border-bottom: 1px solid var(--accent-border);
   }
 
-  .claude-session-choice {
+  .claude-session-choice,
+  .battery-paths {
     grid-template-columns: 1fr;
   }
 }

@@ -5,19 +5,22 @@
    code is written as `backticks` and each renderer turns it into its own
    form. */
 
-export const BATTERY_REVIEW_CHECKLIST = {
-  summary: "What should I review?",
-  intro: "Open the links next to each rule and check:",
-  items: [
-    "The battery includes every tool in the server version it names.",
-    "It identifies every tool that sends data or changes something.",
-    "Each action sends data only to the people or services you expect.",
-    "Only the right people can see each result.",
-    "Data from sources you have not checked is `suspicious`, not `trusted`.",
-    "The battery asks a person before every action that needs approval.",
-    "The agent lists every question it could not answer from the server code or docs.",
-  ],
-} as const;
+export const BATTERY_PATHS = [
+  {
+    location: "batteries/<name>/",
+    title: "Use in your organization",
+    note: "Generate with appa-battery, check with appa battery check --validations, and load via Archestra Git sync or your root appa.toml.",
+    href: "#quickstart",
+    featured: true,
+  },
+  {
+    location: "marketplace/batteries/<name>/",
+    title: "Publish to OpenAPPA",
+    note: "Add manifest setup steps, a docs page, and a catalog card so every OpenAPPA user can install it.",
+    href: "#publish-your-battery-to-openappa",
+    featured: false,
+  },
+] as const;
 
 export const BENCHMARK_HIGHLIGHT = {
   tldr: "No scored attack got past OpenAPPA in 1,320 evaluations while it completed 89% of tasks; Claude Auto mode and Microsoft FIDES let 10% and 31% of attacks through.",
