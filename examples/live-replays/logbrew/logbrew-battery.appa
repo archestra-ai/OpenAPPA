@@ -1,0 +1,85 @@
+# Offline policy decisions only: these calls never execute at LogBrew.
+
+# An issue list narrows the trajectory to internal and lowers its trust.
+mcp/logbrew/issues_list {
+  project_id: "prj_1"
+  status: "unresolved"
+}
+expect allow
+
+# Error data enters a tool that requires trusted input only after review.
+mcp/shell/run_command {
+  command: "deploy"
+}
+expect authority logbrew-operator
+
+# Error data cannot go to a public destination.
+mcp/mail/send {
+  to: "public"
+}
+expect deny
+
+# The account's people can receive it.
+mcp/mail/send {
+  to: "bob@corp.example"
+}
+expect allow
+
+# Another read runs at once: the trajectory is internal already.
+mcp/logbrew/issues_investigate {
+  issue_id: "iss_1"
+}
+expect allow
+
+mcp/logbrew/analytics_funnel {
+  project_id: "prj_1"
+  since: "2026-11-01T00:00:00Z"
+  steps: [{"event": "signup"}, {"event": "checkout"}]
+}
+expect allow
+
+# After a read, an issue change is reviewed.
+mcp/logbrew/issues_resolve {
+  issue_id: "iss_1"
+}
+expect authority logbrew-operator
+
+# Archiving asks for a confirmation; both calls are reviewed.
+mcp/logbrew/issues_archive {
+  issue_id: "iss_2"
+}
+expect authority logbrew-operator
+
+mcp/logbrew/issues_archive {
+  issue_id: "iss_2"
+  confirmation: "cnf_1"
+}
+expect authority logbrew-operator
+
+# A new key is reviewed; its secret is for the viewer alone.
+mcp/logbrew/projects_keys_create {
+  project_id: "prj_1"
+  label: "ci"
+  kind: "server"
+}
+expect authority logbrew-operator
+
+# The key can go back to LogBrew in a reviewed test event.
+mcp/logbrew/projects_test_event_send {
+  project_id: "prj_1"
+  ingest_key: "key_from_the_result"
+}
+expect authority logbrew-operator
+
+# It cannot reach the account's other people.
+mcp/mail/send {
+  to: "bob@corp.example"
+}
+expect deny
+
+# Nor an internal tool: the review authority cannot widen `self`.
+mcp/logbrew/issues_assign {
+  issue_id: "iss_1"
+  assignee: "me"
+}
+expect deny

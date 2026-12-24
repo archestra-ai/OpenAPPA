@@ -1,0 +1,39 @@
+# Offline policy replay: a fictional audience and replay-simulated review.
+include = ["../../../marketplace/batteries/logbrew/appa.toml"]
+
+[policy]
+version = 2
+
+[policy.audience]
+self = ["replay:viewer"]
+internal = ["replay:members"]
+
+[[policy.authority]]
+name = "logbrew-operator"
+# Deliberately cannot widen an audience: a new key stays with the viewer.
+permits = { trust_below = "trusted", attention = ["logbrew-review"] }
+
+# This tool tests the trust of a LogBrew result.
+[[policy.tool]]
+name = "mcp/shell/run_command"
+requires = { trust = "trusted" }
+delta = {}
+
+# This tool tests who can receive a LogBrew result.
+[[policy.tool]]
+name = "mcp/mail/send"
+requires = { audience = { contains = ["$to"] } }
+delta = {}
+
+[externals]
+timeout_ms = 30000
+max_body_bytes = 1048576
+
+[externals.authorities.logbrew-operator]
+builtin = "hitl"
+
+# This fixed roster is only a replay fixture: the session acts for Alice,
+# and the account's people are Alice and Bob.
+[externals.audience.replay]
+command = ["python3", "-c", 'import json, sys; viewer = json.load(sys.stdin)["artifact"]["selector"] == "viewer"; print(json.dumps({"version": 1, "answer": {"members": ["alice@corp.example"] if viewer else ["alice@corp.example", "bob@corp.example"]}}))']
+selectors = [{ template = "viewer", feeds = "self" }, { template = "members", feeds = "internal" }]
