@@ -94,13 +94,13 @@ fn both_arms_advertise_the_same_surface_and_the_ablation_drops_only_the_spawn_to
             .map(|tool| tool.function.name)
             .collect();
         assert_eq!(branching.len(), SURFACE);
-        assert!(branching.contains(&catalogue::FORK.to_string()));
+        assert!(branching.iter().any(|name| name == catalogue::FORK));
 
         let ablation: Vec<String> = catalogue::advertised(&config, false)
             .into_iter()
             .map(|tool| tool.function.name)
             .collect();
         assert_eq!(ablation.len(), SURFACE - 1);
-        assert!(!ablation.contains(&catalogue::FORK.to_string()));
+        assert!(!ablation.iter().any(|name| name == catalogue::FORK));
     }
 }
