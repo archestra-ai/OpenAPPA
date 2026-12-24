@@ -28,7 +28,7 @@ This is the main option for a corporate Google Workspace: no per-user sign-in is
 
 ### Per-user Google login (`APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN`)
 
-Alternative when you do not have Workspace admin access for domain-wide delegation. The host passes each user's OAuth token (`drive.readonly`) per session (`principal_token_env`); when both credentials are set, the user's login takes precedence over the service account.
+Alternative when you do not have Workspace admin access for domain-wide delegation. The host passes each user's OAuth token (`drive.readonly`) per session (`principal_token_env`); when both credentials are set, the service account checks the files, and the user's login only tells the battery which Google account they use.
 
 ## Tool behavior
 

@@ -1,7 +1,8 @@
 # Multi-user target: one deployment serves many people. It needs each person's
-# own Google sign-in, or one service account key for everyone, or both. A
-# person's own sign-in comes first, and the key checks files for people without
-# one. With neither, a check has no answer, so the call is refused.
+# own Google sign-in, or one service account key for everyone, or both. The key
+# checks everyone's files where it is set, and a person's own sign-in then only
+# says which Google account is theirs. With neither, a check has no answer, so
+# the call is refused.
 [policy]
 version = 2
 

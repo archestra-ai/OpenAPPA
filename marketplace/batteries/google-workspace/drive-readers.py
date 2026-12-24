@@ -275,8 +275,10 @@ def call_of(consult):
 def is_the_members_own(drive, principal):
     """Whether a shared host gave this script the account of the member it
     serves. A personal account can have any address. For a company account the
-    Directory says whose it is, and without one only the sign-in does."""
-    if drive.as_key or not drive.person.domain or not drive.directory.known:
+    Directory says whose it is, and without one only the sign-in does. A service
+    account that asks as itself without a sign-in names no account to compare."""
+    unnamed = drive.as_key and not drive.own
+    if unnamed or not drive.person.domain or not drive.directory.known:
         return True
     primary = drive.directory.active_user(principal)
     return bool(primary) and primary.lower() == principal.lower() == drive.person.drive_email
