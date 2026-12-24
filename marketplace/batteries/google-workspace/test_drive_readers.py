@@ -16,6 +16,7 @@ FOLDER = Path(__file__).resolve().parent
 sys.path.insert(0, str(FOLDER))
 from test_fake_google import ALICE, Google, doc, domain, group, link, user  # noqa: E402
 from check import check_shared  # noqa: E402
+from connections import Connections  # noqa: E402
 from drive_sharing import DRIVE, USERINFO  # noqa: E402
 from google_client import GoogleError, SignInRefused  # noqa: E402
 
@@ -498,6 +499,46 @@ class OneKeyTests(unittest.TestCase):
         answer = self.ask("read_file_content", {"fileId": "F"}, {}, ALICE, google, bobs, "admin@corp.com")
         self.assertEqual(answer["requires"]["attention"], ["blocked"])
         self.assertEqual(self.signed_in, ["bob@corp.com", "admin@corp.com"])
+
+    def test_it_is_blocked_also_where_the_key_may_only_read_the_directory(self):
+        key = json.dumps({"type": "service_account", "client_email": KEY, "subject": "admin@corp.com"})
+        itself = Google({"F": [user("bob@corp.com", "owner"), user(KEY)]}, me=KEY, hd=None, users=None)
+        google = {"own": Google({}, users=None, me="bob@corp.com"), "itself": itself, "admin@corp.com": Google({})}
+
+        def access_token(credential, scopes, who=None, timeout=None):
+            if credential == "personal":
+                return "own"
+            if who and "drive.readonly" in str(scopes):
+                raise SignInRefused("may not act for this person")
+            return who or "itself"
+
+        environ = {KEY_VAR: key, SCRIPT_TOKEN: "personal", "APPA_PRINCIPAL": ALICE}
+        with unittest.mock.patch("connections.access_token", access_token):
+            answer = SCRIPT.respond(consult("read_file_content", {"fileId": "F"}), environ, lambda token, _: google[token], True)
+        self.assertEqual(answer["requires"]["attention"], ["blocked"])
+
+    def test_a_service_account_key_in_place_of_a_sign_in_names_nobody(self):
+        key = json.dumps({"type": "service_account", "client_email": KEY, "subject": ALICE})
+        for delegated in [True, False]:
+            asked = []
+
+            def access_token(credential, scopes, who=None, timeout=None):
+                asked.append(who)  # noqa: B023
+                if who and not delegated:  # noqa: B023
+                    raise SignInRefused("may not act for this person")
+                return who or "itself"
+
+            files = {"F": [user(ALICE, "owner"), user(KEY)]}
+            google = {ALICE: Google(files), "itself": Google(files, me=KEY, hd=None, users=None)}
+            for shared, environ in [(False, {}), (True, {"APPA_PRINCIPAL": ALICE})]:
+                asked.clear()
+                with self.subTest(delegated=delegated, shared=shared), unittest.mock.patch("connections.access_token", access_token):
+                    environ = {SCRIPT_TOKEN: key, **environ}
+                    connect = lambda token, _: google[token]  # noqa: E731, B023
+                    answer = SCRIPT.respond(consult("upload_file_revision", {"fileId": "F", "textContent": "x"}), environ, connect, shared)
+                    self.assertEqual(needed(answer), ["self"])
+                    self.assertEqual(asked[0], ALICE)
+                    self.assertEqual(Connections(environ, shared, connect).person().email, ALICE)
 
     def test_without_delegation_the_key_still_checks_and_the_sign_in_does_not(self):
         me, key = user("ann@gmail.com", "owner"), user(KEY)

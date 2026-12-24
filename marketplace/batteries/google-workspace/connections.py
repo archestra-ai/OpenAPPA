@@ -79,8 +79,9 @@ class Connections:
     def _signed_in_account(self):
         """The person as their own sign-in names them, or None without one that
         works. The Drive tools use the same sign-in, so they cannot reach
-        another account while Google refuses it."""
-        if self.sign_in:
+        another account while Google refuses it. A service account key in its
+        place names no person."""
+        if self.sign_in and not service_account(self.sign_in):
             try:
                 return signed_in_person(self._open(self.sign_in, DRIVE_SCOPES), self.principal)
             except SignInRefused:
