@@ -110,13 +110,22 @@ export function hinted(command: unknown, report: string): string {
 function safebash(input: Record<string, unknown>, signal: AbortSignal): Promise<string> {
   const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !PROXY_VARIABLE.test(name)))
   return new Promise((resolve, reject) => {
-    const child = spawn(process.env.APPA_AMP_BINARY || 'appa', ['file-tracker', 'run'], { env, signal })
+    const cancelled = () => reject(new Error('[amppa] SafeBash was cancelled.'))
+    // An abort event that already fired never reaches a listener added now.
+    if (signal.aborted) return cancelled()
+    // Its own process group, so an abort stops srt and the command with it.
+    const child = spawn(process.env.APPA_AMP_BINARY || 'appa', ['file-tracker', 'run'], { env, detached: true })
     let stdout = ''
     let stderr = ''
     child.stdout.on('data', chunk => { stdout += chunk })
     child.stderr.on('data', chunk => { stderr += chunk })
+    // The kill throws only when nothing is left to stop: the group is gone, or never started.
+    const stop = () => { try { process.kill(-child.pid!, 'SIGKILL') } catch {} }
+    signal.addEventListener('abort', stop, { once: true })
     child.on('error', () => reject(new Error('[amppa] SafeBash could not start. Check APPA_AMP_BINARY.')))
     child.on('close', code => {
+      signal.removeEventListener('abort', stop)
+      if (signal.aborted) return cancelled()
       if (code !== 0) return reject(new Error(`[amppa] SafeBash refused: ${stderr.trim().replace(/^appa file-tracker: /, '')}`))
       try {
         resolve(hinted(input.command, JSON.parse(stdout)))
