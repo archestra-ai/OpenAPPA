@@ -309,12 +309,13 @@ def call_of(consult):
     return tool.rsplit("/", 1)[-1], arguments, declaration
 
 
-def is_the_members_own(drive, principal):
+def is_the_members_own(drive, connections):
     """Whether a shared host gave this script the account of the member it
     serves. A personal account can have any address. For a company account the
     Directory says whose it is, and without one only the sign-in does. A service
     account that asks as itself without a sign-in names no account to compare."""
-    unnamed = drive.as_key and not drive.own
+    principal = connections.principal
+    unnamed = drive.as_key and not connections.account
     if unnamed or not drive.person.domain or not drive.directory.known:
         return True
     primary = drive.directory.active_user(principal)
@@ -328,7 +329,7 @@ def respond(consult, environ, connect=rest_api, shared=False):
         # Such a read needs no check, so it also works before the person signs in.
         return stays_with_the_person(tool)
     drive = connections.drive()
-    if shared and not is_the_members_own(drive, connections.principal):
+    if shared and not is_the_members_own(drive, connections):
         return stays_with_the_person(tool, [BLOCKED])
     return answer(drive, tool, arguments, declaration)
 
