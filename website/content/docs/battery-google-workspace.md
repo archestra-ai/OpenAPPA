@@ -19,26 +19,26 @@ Use `multi-user` for a deployment that serves many people. It needs at least one
 
 | Credential | Whose | What it checks | Variable |
 |---|---|---|---|
-| Google login | Each person's own | Every file that the person can open | `APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN` |
-| Google service account key | One for everyone | Files that are shared with the service account's address as *Editor* | `APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY` |
+| Google service account key | One for everyone | With domain-wide delegation, every file that each person can open. Without it, files that are shared with the service account's address as *Editor* | `APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY` |
+| Google login | Each person's own | Every file that the person can open, only if no service account key is set | `APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN` |
 
-If a person has their own login, the battery uses it. The key serves everyone else.
+If a service account key is set, the battery checks all files with it. A person's own login then only tells the battery which Google account they use. The key acts as that account. If the company's Directory says that the account belongs to another person, the battery blocks the call.
 
-The service account can belong to any Google Cloud project. In a company, a Google administrator can give it domain-wide delegation. It then checks everyone's files, and you do not share files with it.
+The service account can belong to any Google Cloud project. In a company, a Google administrator can give it domain-wide delegation. You then do not share files with it.
 
 See the [setup steps](https://github.com/archestra-ai/OpenAPPA/tree/main/marketplace/batteries/google-workspace#credentials).
 
-### With only the shared key
+### What the key cannot check
 
-When a person has no login of their own, the battery blocks more actions:
+In these cases, the battery blocks more actions:
 
 | Case | What happens |
 |---|---|
-| The file is not shared with the key | The agent can read it, and the content stays private to the session. The agent can write only public data to it. |
-| The agent creates or copies a file and names no folder | Private data is blocked. To save private data, name a folder that is shared with the key. |
-| The person's Google address differs from their address in the deployment | The person's private files count as shared with someone else. |
+| The key has no domain-wide delegation for the person's account, and the file is not shared with the key | The agent can read it, and the content stays private to the session. The agent can write only public data to it. |
+| The person has no login of their own, and the agent creates or copies a file and names no folder | Private data is blocked. To save private data, name a folder that the key can check. |
+| The person has no login of their own, the key has no domain-wide delegation, and their Google address differs from their address in the deployment | The person's private files count as shared with someone else. |
 
-With domain-wide delegation, only the second case applies.
+A personal account belongs to no company, so domain-wide delegation does not cover it.
 
 ### Colleagues
 

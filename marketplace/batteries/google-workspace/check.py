@@ -37,7 +37,7 @@ def drive_answers(connections):
     if connections.asks_as:
         # The account itself says nothing about the person: only that it works.
         connections.person_call()(f"{DRIVE}/about", fields="user(emailAddress)")
-    elif connections.shared and person.domain and person.drive_email != connections.principal.lower():
+    if connections.shared and person.domain and person.drive_email != connections.principal.lower():
         # A company account names its holder. A personal one can have any address.
         return "other_account"
     return None
