@@ -67,6 +67,7 @@ import asyncio
 import json
 import logging
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from datetime import timedelta
 from typing import Any
 
@@ -210,7 +211,13 @@ class AppaPluginKagent(BasePlugin):
         self._dispatch_leases: dict[tuple[str, str], tuple[tuple[str, str | None], asyncio.Lock]] = {}
         self._dispatch_waiters: dict[tuple[str, str], tuple[tuple[str, str | None], asyncio.Lock]] = {}
         self._abandoned_invocations: set[str] = set()
-        self._runner_invocations: dict[asyncio.Task, set[str]] = {}
+        # The live runs, each under the token of the runner that owns it.
+        # kagent closes a runner from a cleanup task it spawns, so the
+        # context carries the token there. The token is opaque because a
+        # spawned task shares what the context holds: a mutable value
+        # would let one run close another.
+        self._live_invocations: dict[str, object] = {}
+        self._runner_token: ContextVar[object | None] = ContextVar("appa_runner_token", default=None)
         # The agent scope each invocation opened first. Every later
         # scope of that invocation is an in-process child.
         self._scopes: dict[str, str] = {}
@@ -223,10 +230,14 @@ class AppaPluginKagent(BasePlugin):
         self._return_tool = _return_gate_tool(self)
 
     async def close(self) -> None:
-        task = asyncio.current_task()
-        for invocation_id in self._runner_invocations.pop(task, set()) if task is not None else ():
+        token = self._runner_token.get()
+        for invocation_id in [live for live, owner in self._live_invocations.items() if owner is token]:
+            del self._live_invocations[invocation_id]
             self._abandon_invocation(invocation_id)
-        await self._client.aclose()
+        # Every run shares the client, so closing it under a live run
+        # would fail that run's request in flight.
+        if not self._live_invocations:
+            await self._client.aclose()
 
     # -- transport ----------------------------------------------------
 
@@ -334,10 +345,7 @@ class AppaPluginKagent(BasePlugin):
         """Drop everything this run pinned. The next run reads afresh."""
         self._paused_spawns.discard(invocation_id)
         self._abandon_invocation(invocation_id)
-        for task, invocations in list(self._runner_invocations.items()):
-            invocations.discard(invocation_id)
-            if not invocations:
-                self._runner_invocations.pop(task)
+        self._live_invocations.pop(invocation_id, None)
         self._identity.close_invocation(invocation_id)
         self._crossed.pop(invocation_id, None)
         self._scopes.pop(invocation_id, None)
@@ -573,9 +581,7 @@ class AppaPluginKagent(BasePlugin):
             self._release_dispatch((tool_context.invocation_id, call_id))
 
     def _own_invocation(self, invocation_id: str) -> None:
-        task = asyncio.current_task()
-        if task is not None:
-            self._runner_invocations.setdefault(task, set()).add(invocation_id)
+        self._runner_token.set(self._live_invocations.setdefault(invocation_id, object()))
 
     def _abandon_invocation(self, invocation_id: str) -> None:
         self._abandoned_invocations.add(invocation_id)

@@ -54,7 +54,8 @@ step() { printf '  %s%s%s\n' "$dim" "$1" "$off" >&2; }
 installed() { printf '\n  %s✓%s %s%s%s\n' "$green" "$off" "$bold" "$1" "$off"; }
 note() { printf '\n  %s\n' "$1"; }
 command_line() { printf '      %s%s%s\n' "$bold" "$1" "$off"; }
-friendly() { case $1 in "$HOME"/*) printf '~%s' "${1#"$HOME"}" ;; *) printf '%s' "$1" ;; esac; }
+# HOME may be unset when APPA_INSTALL_DIR is given; the path then stays whole.
+friendly() { case ${HOME:+$1} in "${HOME:-}"/*) printf '~%s' "${1#"$HOME"}" ;; *) printf '%s' "$1" ;; esac; }
 
 command -v curl >/dev/null 2>&1 || fail "curl is required"
 case $provenance in
@@ -239,8 +240,12 @@ case :${PATH:-}: in
     # have to know which profile their shell reads, nor that a new shell is
     # needed. fish keeps its own path command. A shell this does not know gets
     # the bare line to place itself, which is all that can honestly be said.
+    #
+    # Docker RUN, cron and systemd leave SHELL unset, which `set -u` would turn
+    # into a failure after the install is already done.
     add_to_path=
-    case ${SHELL##*/} in
+    shell=${SHELL:-}
+    case ${shell##*/} in
       fish)
         add_to_path="fish_add_path $install_dir"
         ;;

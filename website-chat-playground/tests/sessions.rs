@@ -1,6 +1,10 @@
 use std::collections::BTreeSet;
+use std::io::ErrorKind;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
+
+use tokio::net::TcpStream;
 
 use website_chat_playground::session::{CreateError, Sessions};
 use website_chat_playground::systems::System;
@@ -144,9 +148,28 @@ async fn an_expired_session_releases_its_database_with_its_world() {
     let session_dir = dir.path().join("sessions").join(&id);
     assert!(session_dir.join("appa.db").is_file(), "the runtime opened a database");
     assert!(session_dir.join("data").is_dir(), "and the world was copied");
+    let tools_address: SocketAddr = session
+        .tools_url
+        .strip_prefix("http://")
+        .and_then(|rest| rest.split('/').next())
+        .and_then(|authority| authority.parse().ok())
+        .expect("the tools URL names a loopback socket");
 
     assert_eq!(sessions.expire_idle(), 1);
     assert!(sessions.get(&id).is_none(), "an expired session is not handed out");
+    TcpStream::connect(tools_address)
+        .await
+        .expect("a turn still holding the session keeps its tools");
     drop(session);
     assert!(!session_dir.exists(), "the session's whole footprint is released");
+    // The aborted server closes its socket when the scheduler next reaches it,
+    // not inside the drop.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !matches!(TcpStream::connect(tools_address).await, Err(error) if error.kind() == ErrorKind::ConnectionRefused)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the session's listener is released with it");
 }

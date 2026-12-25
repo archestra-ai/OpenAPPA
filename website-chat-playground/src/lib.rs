@@ -1,5 +1,8 @@
 //! `appa-demo`: the chat-playground service behind openappa.com.
 
+// See the same limit in `appa-runtime/src/lib.rs`: a turn here spawns the gating path.
+#![recursion_limit = "256"]
+
 pub mod api;
 pub mod approvals;
 pub mod catalogue;

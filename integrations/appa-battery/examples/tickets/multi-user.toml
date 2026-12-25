@@ -33,14 +33,17 @@ token_env = ["APPA_PROVIDER_TICKETS_URL", "APPA_PROVIDER_TICKETS_SHARED_TOKEN"]
 
 [[policy.tool]]
 name = "mcp/tickets/get_ticket(id:*)"
+tags = ["tickets"]
 annotator = "tickets.ticket-label"
 
 [[policy.tool]]
 name = "mcp/tickets/list_project_tickets(project:*)"
+tags = ["tickets"]
 delta = { trust = "suspicious", audience = ["@tickets:project/$project/readers"] }
 
 [[policy.tool]]
 name = "mcp/tickets/add_comment(id:*)"
+tags = ["tickets"]
 requires = { trust = "trusted", audience = { contains = ["@tickets:ticket/$id/readers"] } }
 delta = {}
 effects = ["tickets.changed"]
@@ -48,6 +51,7 @@ effects = ["tickets.changed"]
 # Every member reads a notice. Tickets knows who they are, and `internal` can be fewer.
 [[policy.tool]]
 name = "mcp/tickets/post_notice"
+tags = ["tickets"]
 requires = { trust = "trusted", audience = { contains = ["@tickets:full-members"] } }
 delta = {}
 effects = ["tickets.changed"]
