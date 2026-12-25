@@ -94,6 +94,15 @@ token_env = ["APPA_PROVIDER_TICKETS_URL", "APPA_PROVIDER_TICKETS_TOKEN"]
 Put the service's address there too when it differs from company to company. A variable that is not set
 is not there for the script. Never write a key in a file.
 
+Give each variable a human-readable name in `appa-package.toml` so hosts can label the field (one line each;
+for `optional_credentials`, say in `description` what is lost without it, and leave out whose key it is):
+
+```toml
+[battery.credentials.APPA_PROVIDER_TICKETS_TOKEN]
+label = "Tickets API token"
+description = "Reads who can open each ticket."
+```
+
 In `multi-user.toml`, a script can also ask with the key of the person whose agent makes the call:
 
 ```toml
@@ -322,7 +331,8 @@ prints one object:
 - `authentication`: `token`, `cli`, or `none`.
 - `reason`: `verified` with `ready`, and only then. Else `missing_configuration`,
   `missing_credential`, `cli_not_authenticated`, `missing_executable`, `invalid_credential`,
-  `other_account`, `insufficient_access`, `provider_unavailable`, or `check_failed`.
+  `other_account`, `insufficient_access`, `not_an_installation`, `no_repositories`,
+  `provider_unavailable`, `check_failed`, or `check_timed_out`.
 
 When a person connects their own key, the check gets that key and `APPA_PRINCIPAL`. It must compare them
 as the scripts do, and answer `other_account` with `needs_configuration` when the scripts would refuse

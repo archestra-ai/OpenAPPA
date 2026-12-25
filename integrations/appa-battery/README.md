@@ -9,8 +9,9 @@ that has files and a shell. The agent needs no connection to OpenAPPA or Archest
 - `references/scripts.md` — what a script receives and answers.
 - `references/package.md` — the manifest, credentials, targets, and the root policy's part.
 - `references/validations.md` — the trace files that prove the rules.
+- `references/check.md` — `appa battery check` options, `--tools` schema checks, JSON output, warnings, and exit codes.
 
-`examples/` holds one complete battery for each kind of part. An agent copies the closest one.
+`examples/` holds one complete reference battery for each kind of part so an agent can see the expected layout, rules, tests, and validations (and reuse the shared `consult.py` helper when writing Python scripts).
 `appa-runtime/tests/battery_skill.rs` runs `appa battery check --validations` on all of them, and
 CI runs their Python tests, so an example cannot teach what the current version refuses. The same
 file proves the root policy lines that the skill gives: who may approve what a data rule stops. The
