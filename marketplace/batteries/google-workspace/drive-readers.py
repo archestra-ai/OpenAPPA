@@ -324,11 +324,13 @@ def content_reach(drive, tool, arguments, target, source, rules, marks_trust):
     # Who can already open the file that such content is in.
     inside = None
 
-    def other(name, shows_text=True):
-        """Another file whose content the call sends on: its readers, as its labels limit them."""
+    def other(name, text, title):
+        """Another file whose content the call sends on: its readers, as its labels limit them.
+        `text` says that its text shows up in this file, and `title` that only its title does:
+        the people who can change a spreadsheet write its title, and no stranger does."""
         level, mark = label_of(drive, rules, name) if rules.labels else (PUBLIC, None)
         reach.marks.append(mark)
-        if shows_text and marks_trust and drive.outsiders_text(name, comments=False, suggestions=False, cells=cells):
+        if (text or title) and marks_trust and drive.outsiders_text(name, cells=cells and text):
             reach.outsiders = True
         return limited(drive.content_readers(name), level)
 
@@ -344,13 +346,16 @@ def content_reach(drive, tool, arguments, target, source, rules, marks_trust):
     elif tool == "copy_file":
         kind = READS_THE_FILE if drive.copies_formulas(file_id) else PLAIN
         # A copy of a spreadsheet stays one, and each read of its cells is an outsider's text again.
-        # Any other copy keeps the comments and the suggestions of the file.
-        reach.outsiders = marks_trust and drive.outsiders_text(file_id, comments=True, suggestions=True, cells=False)
+        # A copy can keep the suggestions of a document. Google's server copies no comments.
+        reach.outsiders = marks_trust and drive.outsiders_text(file_id, suggestions=True, cells=False)
     elif tool == "copy_sheet_to_another_spreadsheet":
         destination = text(arguments, "destinationSpreadsheetId", required=True)
         # The formulas of the sheet can read the other sheets of the spreadsheet that it lands in.
         kind = READS_THE_FILE if drive.copies_formulas(file_id) else PLAIN
         inside = drive.content_readers(destination) if kind else None
+        # The sheet lands in a spreadsheet, whose cells are an outsider's text again at each read.
+        # Its name is not, and neither are its cells where the company trusts its spreadsheets.
+        reach.outsiders = marks_trust and drive.outsiders_text(file_id, cells=False)
         if rules.labels:
             reach.marks.append(label_of(drive, rules, destination)[1])
     elif tool in COMMENTS:
@@ -363,9 +368,12 @@ def content_reach(drive, tool, arguments, target, source, rules, marks_trust):
         changes = Changes(tool, arguments.get("requests", []))
         kind, reach.tells = changes.kind, changes.tells
         # The content of another file goes into this one, as in a copy.
-        reach.source = narrowest(reach.source, *(other(name, name in changes.texts) for name in sorted(changes.sources)))
+        sent = (other(name, name in changes.texts, name in changes.titles) for name in sorted(changes.sources))
+        reach.source = narrowest(reach.source, *sent)
         if changes.from_elsewhere:
+            # The call does not name the place, so nobody looked at who wrote what comes from it.
             reach.source = SELF
+            reach.outsiders = reach.outsiders or marks_trust
         if changes.accepts_suggestion:
             # The people who only view the file do not see a suggestion before it is accepted.
             reach.source = narrowest(reach.source, drive.content(file_id, suggestions=True))

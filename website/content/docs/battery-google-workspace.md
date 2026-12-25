@@ -75,7 +75,7 @@ Text that somebody outside the company can have written is `suspicious`. Such te
 - The file is a Google Sheet. A form writes the answers of strangers into cells, and a formula loads web pages. Drive tells neither.
 - Google does not list who can change the file, and its owner is not the person or a colleague.
 
-A copy of such a file, and a change that puts its content into another file, are blocked in the same way. The person owns the result, so a later read of it does not tell who wrote the text.
+A copy of a file whose text can be an outsider's, and a change that puts such text into another file, are blocked in the same way. The person owns the result, so a later read of it does not tell who wrote the text. A copy of a Google Sheet that only the company changed passes: the copy is a Sheet, and each read of its cells is `suspicious` again.
 
 Searches, lists and the facts about a file keep the trust of the session. Two sanitizers return a part of a spreadsheet as `trusted`. The battery binds them to its own scripts, and they need no model:
 
@@ -133,6 +133,7 @@ A root rule for a tool takes precedence over the battery's rule, and a root rule
 - A search that lists several files keeps the session `self`. To change a shared file, the agent must find it by its exact, full title.
 - A copy or a change of a file returns its title and a part of its text. The session gets them for the readers of the file, and as `trusted`: a few words of an outsider can reach the agent in this way.
 - The scripts read no cell of a spreadsheet. A formula that another person wrote there can load an address, and it also reads what the agent writes later.
+- Only the people who can comment now count for comments and suggestions. A comment stays in a file after its author loses access.
 - An agent can test whether the person has a file with a given title.
 - For a file that anyone with the link can open, the ID is enough to open the file. After `google-workspace.one-file`, the agent can write that ID where other people read.
 - Google keeps a new file private to its owner, and the battery counts on that. If your company's administrator opens each new file to the whole company, write `new files: company` in the `hint` of the battery's Annotators. A new file then needs data that the whole company may see.

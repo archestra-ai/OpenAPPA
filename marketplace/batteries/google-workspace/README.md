@@ -191,7 +191,7 @@ content of one file is `suspicious` in these cases:
 | Google lists who can change the file, and somebody outside the company saved an earlier version, or Drive does not list the versions | A part of the text is theirs |
 | The file is a Google Sheet | A form writes the answers of strangers into cells, and a formula loads web pages. Drive tells neither |
 | Google does not list who can change the file, and its owner is not the person or a colleague | Nobody knows who wrote it. For such a file the owner alone decides: the script cannot see its other editors or its versions |
-| Google does not list who can change the file, and the read returns comments | Nobody knows who can comment |
+| Google does not list who can change the file, and the read returns comments, or suggestions that the person can see | Nobody knows who can comment |
 | An earlier revision | Anybody wrote it who could change the file then |
 | The read has an argument that the script does not know, or the person has not signed in yet | Nobody looked at who wrote the text |
 
@@ -203,7 +203,10 @@ content of one file is `suspicious` in these cases:
   title, or an accepted suggestion. The person owns the result, so a later read
   of it does not tell who wrote that text. Where the text can be an outsider's,
   the call forwards it as `suspicious`, and is blocked as a change after such a
-  read is.
+  read is. A chart shows the text of cells, so a chart from a Google Sheet
+  counts, and so does a chart that is refreshed. A copy of a Google Sheet that
+  only the company changed passes: the copy is a Sheet, and each read of its
+  cells is `suspicious` again. A copy carries no comments.
 - Two sanitizers return a part of a spreadsheet as `trusted`. The battery binds
   them to its own scripts, and they need no model. The agent chooses between the
   whole result and the reduced one.

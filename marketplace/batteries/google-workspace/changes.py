@@ -146,10 +146,12 @@ class Changes:
         self.accepts_suggestion = False
         # The answer tells what the comments of the file say.
         self.tells = False
-        # Other files in Drive whose content goes into this one, and those of them
-        # whose words show up here. A sound and a video have none.
+        # Other files in Drive whose content goes into this one. Of those, the ones whose
+        # text shows up here, and the ones of which only the title does. A sound and a
+        # video have no words.
         self.sources = set()
         self.texts = set()
+        self.titles = set()
         # The people who get an email with the text of the change.
         self.people = set()
         if not isinstance(requests, list):
@@ -197,11 +199,13 @@ class Changes:
             return READS
         return table_kind(change["data"], change.get("delimiter"))
 
-    def source(self, file_id, text=True):
+    def source(self, file_id, text=True, title=False):
         if not isinstance(file_id, str) or not FILE_ID.fullmatch(file_id):
             raise ValueError("a change names a file in a way this annotator cannot read")
         self.sources.add(file_id)
-        if text:
+        if title:
+            self.titles.add(file_id)
+        elif text:
             self.texts.add(file_id)
 
     def rich_link(self, change):
@@ -210,7 +214,7 @@ class Changes:
         address = about.get("uri") if isinstance(about, dict) else None
         file_id = drive_file(address) if isinstance(address, str) else None
         if file_id:
-            self.source(file_id)
+            self.source(file_id, title=True)
         else:
             self.kind = max(self.kind, LOADS)
 

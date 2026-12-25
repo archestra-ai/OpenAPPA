@@ -96,6 +96,17 @@ class ReadTests(unittest.TestCase):
         self.assertEqual(trust(google), "trusted")
         self.assertEqual(trust(google, includeComments=True), "suspicious")
 
+    def test_suggestions_that_the_person_sees_in_a_file_without_a_list_of_people_are_suspicious(self):
+        suggested = {"body": [{"textRun": {"suggestedInsertionIds": ["s1"]}}]}
+        owned = {**doc(), "owners": [{"emailAddress": "bob@corp.com"}]}
+        for can_comment, document, expected in [(True, suggested, "suspicious"), (True, {}, "trusted"), (False, suggested, "trusted")]:
+            with self.subTest(can_comment=can_comment, document=document):
+                facts = {"F": {**owned, "capabilities": {"canComment": can_comment}}}
+                google = Google({"F": None}, facts=facts, documents={"F": document})
+                self.assertEqual(trust(google, "read_doc", "documentId"), expected)
+                clean = trust(google, "read_doc", "documentId", suggestionsViewMode="PREVIEW_WITHOUT_SUGGESTIONS")
+                self.assertEqual(clean, "trusted")
+
     def test_a_suggestion_counts_for_viewers_who_come_later(self):
         suggested = {"body": [{"textRun": {"suggestedInsertionIds": ["s1"]}}]}
         grants = [ME, user("bob@corp.com", "commenter")]
@@ -108,6 +119,10 @@ class ReadTests(unittest.TestCase):
         mine = Google({"F": [ME]}, facts={"F": doc()}, documents={"F": suggested})
         self.assertEqual(ask(mine, "read_doc", {"documentId": "F"})["delta"]["audience"], ["self"])
         self.assertFalse([url for url in mine.asked if url.startswith("https://docs.googleapis.com/")])
+        # A read with comments has a level as its answer, so nobody lists the readers.
+        open_by_link = Google({"F": [ME, link()]}, facts={"F": doc()}, documents={"F": {}})
+        ask(open_by_link, "read_doc", {"documentId": "F", "commentsIncluded": True})
+        self.assertFalse([url for url in open_by_link.asked if url.endswith("/directory/v1/users")])
 
     def test_the_cells_of_a_spreadsheet_are_suspicious(self):
         google = Google({"F": [ME]}, facts={"F": SHEET})
@@ -171,7 +186,8 @@ class SentOnTests(unittest.TestCase):
         for grants, facts, expected in [
             ([ME], doc(), "trusted"),
             ([ME, user(EVE)], doc(), "suspicious"),
-            ([ME, user(EVE, "commenter")], doc(), "suspicious"),
+            # A copy carries no comments, and this document has no suggestion.
+            ([ME, user(EVE, "commenter")], doc(), "trusted"),
             ([user(ALICE), user(EVE, "owner")], doc(), "suspicious"),
             # A copy of a spreadsheet stays one, and a read of its cells is suspicious again.
             ([ME], SHEET, "trusted"),
@@ -179,6 +195,25 @@ class SentOnTests(unittest.TestCase):
             with self.subTest(grants=grants, facts=facts):
                 google = Google({"F": grants, "P": [ME]}, facts={"F": facts}, documents={"F": {}})
                 self.assertEqual(self.forwarded(google, "copy_file", {"fileId": "F", "parentId": "P"}), (expected, expected))
+
+    def test_a_copy_keeps_a_suggestion_of_an_outsider(self):
+        suggested = {"body": [{"textRun": {"suggestedInsertionIds": ["s1"]}}]}
+        google = Google({"F": [ME, user(EVE, "commenter")], "P": [ME]}, facts={"F": doc()}, documents={"F": suggested})
+        self.assertEqual(self.forwarded(google, "copy_file", {"fileId": "F", "parentId": "P"})[0], "suspicious")
+
+    def test_a_copy_of_a_file_that_the_person_can_only_view_follows_its_owner(self):
+        for owner, expected in [("bob@corp.com", "trusted"), (EVE, "suspicious")]:
+            with self.subTest(owner=owner):
+                google = Google({"F": None, "P": [ME]}, facts={"F": {**doc(), "owners": [{"emailAddress": owner}]}})
+                self.assertEqual(self.forwarded(google, "copy_file", {"fileId": "F", "parentId": "P"})[0], expected)
+
+    def test_a_sheet_that_an_outsider_changed_stays_an_outsiders_in_another_spreadsheet(self):
+        found = link(allowFileDiscovery=True)
+        for grants, expected in [([ME, found], "trusted"), ([ME, found, user(EVE)], "suspicious")]:
+            with self.subTest(grants=grants):
+                google = Google({"S": grants, "T": [ME, found]}, facts={"S": SHEET, "T": SHEET})
+                copied = {"spreadsheetId": "S", "sheetId": 0, "destinationSpreadsheetId": "T"}
+                self.assertEqual(self.forwarded(google, "copy_sheet_to_another_spreadsheet", copied)[0], expected)
 
     def test_content_of_an_outsiders_file_stays_an_outsiders_text_in_another_file(self):
         files = {"F": [ME], "S": [ME, user(EVE)], "M": [ME], "C": [ME]}
@@ -189,12 +224,23 @@ class SentOnTests(unittest.TestCase):
             # A chart shows the text of cells.
             ({"createSheetsChart": {"spreadsheetId": "C", "chartId": 1}}, None, "suspicious"),
             ({"createSheetsChart": {"spreadsheetId": "C", "chartId": 1}}, "spreadsheets: trusted", "trusted"),
+            # A chart that is refreshed takes cells from a place that the call does not name.
+            ({"refreshSheetsChart": {"objectId": "chart"}}, None, "suspicious"),
             # A sound has no words.
             ({"createAudio": {"sourceAudioId": "S"}}, None, "trusted"),
         ]:
             with self.subTest(change=change, hint=hint):
                 arguments = {"presentationId": "F", "requests": [change]}
                 self.assertEqual(self.forwarded(google, "update_presentation", arguments, hint)[0], expected)
+
+    def test_a_link_shows_only_the_title_of_a_file(self):
+        files = {"F": [ME], "C": [ME], "S": [ME, user(EVE)]}
+        google = Google(files, facts={"F": doc(), "C": SHEET, "S": SHEET}, documents={"F": {}})
+        for name, expected in [("C", "trusted"), ("S", "suspicious")]:
+            with self.subTest(name=name):
+                address = f"https://docs.google.com/spreadsheets/d/{name}/edit"
+                linked = {"documentId": "F", "requests": [{"insertRichLink": {"richLinkProperties": {"uri": address}}}]}
+                self.assertEqual(self.forwarded(google, "update_doc", linked)[0], expected)
 
     def test_an_accepted_suggestion_of_an_outsider_is_an_outsiders_text(self):
         accept = {"documentId": "F", "requests": [{"acceptSuggestion": {"suggestionId": "s1"}}]}

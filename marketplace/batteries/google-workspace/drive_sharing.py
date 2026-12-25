@@ -33,7 +33,7 @@ SPREADSHEET = f"{GOOGLE_FORMATS}spreadsheet"
 WRITERS = ("owner", "organizer", "fileOrganizer", "writer")
 SHORTCUT = f"{GOOGLE_FORMATS}shortcut"
 PERMISSION_FIELDS = "nextPageToken,permissions(type,role,emailAddress,domain,allowFileDiscovery,deleted,view)"
-FILE_FIELDS = "mimeType,parents,owners(emailAddress),capabilities(canReadLabels),copyRequiresWriterPermission"
+FILE_FIELDS = "mimeType,parents,owners(emailAddress),capabilities(canReadLabels,canComment),copyRequiresWriterPermission"
 REVISION_FIELDS = "nextPageToken,revisions(lastModifyingUser(emailAddress,me))"
 
 
@@ -154,11 +154,14 @@ class Drive:
         """Everyone who can already open what a read of the file returns: a
         level, or the file itself where its sharing list names them."""
         level = self.content_readers(file_id, comments, suggestions)
-        file, named = self._file(file_id), self.named_readers(file_id)
+        file = self._file(file_id)
         # The list also counts viewers who are added later, and they do not see
-        # all that such a read returns. So a suggestion counts here also while
-        # nobody can only view the document.
-        if file is None or named is None or self._roles_not_shown(file_id, file, comments, suggestions, later=True):
+        # all that such a read returns.
+        if file is None or comments or file.get("copyRequiresWriterPermission"):
+            return level
+        named = self.named_readers(file_id)
+        # So a suggestion counts here also while nobody can only view the document.
+        if named is None or self._roles_not_shown(file_id, file, comments, suggestions, later=True):
             return level
         return named
 
@@ -205,8 +208,15 @@ class Drive:
             return True
         if listed is None:
             # Drive does not say who can change the file or who can comment on it. Its owner is
-            # then the one who is known, and only for the text of the file.
-            return listed_only or comments or not self._owned_inside(file)
+            # then the one who is known, and only for the text of the file. A person who can
+            # comment sees the suggestions in a document, and nobody says who made them.
+            suggested = (
+                suggestions
+                and file.get("mimeType") == DOCUMENT
+                and (file.get("capabilities") or {}).get("canComment")
+                and self._suggested(file_id)
+            )
+            return bool(listed_only or comments or suggested or not self._owned_inside(file))
         authors = {role: [grant for grant in listed if grant.get("role") == role and not grant.get("view")] for role in (*WRITERS, "commenter")}
         writers = [grant for role in WRITERS for grant in authors[role]]
         if widest(SELF, *each(self._level, writers)) == PUBLIC:
@@ -218,7 +228,8 @@ class Drive:
         return self._outsider_saved(file_id)
 
     def outsiders_comment(self, file_id):
-        """Whether somebody outside the company can have made a suggestion in the file."""
+        """Whether somebody outside the company can comment on the file and cannot change it. Such a
+        person can have made a suggestion, and wrote nothing else of the file."""
         listed = self._permissions(file_id)
         if listed is None:
             return True
