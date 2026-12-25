@@ -10,6 +10,7 @@ import { common } from "lowlight";
 
 import { AdvisorySignup } from "@/components/AdvisorySignup";
 import { BatteryCatalog } from "@/components/BatteryCatalog";
+import { BatteryPaths } from "@/components/BatteryPaths";
 import { BenchmarkHighlightAnimated } from "@/components/BenchmarkHighlightAnimated";
 import { BenchmarkHighlight } from "@/components/BenchmarkHighlight";
 import { BrandAssets } from "@/components/BrandKit";
@@ -19,10 +20,13 @@ import {
 } from "@/components/ClaudeCodeStory";
 import { CodeBlock } from "@/components/CodeBlock";
 import { BatteryRuleOrderFigure } from "@/components/figures/BatteriesFigures";
+import { BatteryBuilderFigure } from "@/components/figures/BatteryBuilderFigure";
+import { BatteryInputsFigure } from "@/components/figures/BatteryInputsFigure";
 import { ClaudeCodeHooksFigure } from "@/components/figures/ClaudeCodeHooksFigure";
 import { ConnectedAgentFigure } from "@/components/figures/ConnectedAgentFigure";
 import { ExfiltrationFigure } from "@/components/figures/ExfiltrationFigure";
 import { GuardrailFigure } from "@/components/figures/GuardrailFigure";
+import { HowBatteryWorksFigure } from "@/components/figures/HowBatteryWorksFigure";
 import { KagentFigure } from "@/components/figures/KagentFigure";
 import { LabelFoldFigure } from "@/components/figures/LabelFoldFigure";
 import { NegotiationFigure } from "@/components/figures/NegotiationFigure";
@@ -38,7 +42,7 @@ import { SponsorNote } from "@/components/SponsorNote";
 import { CommunityNote } from "@/components/CommunityNote";
 import { Term } from "@/components/Term";
 import { YouTubeEmbed, YouTubeTiles } from "@/components/YouTubeEmbed";
-import { BATTERY_REVIEW_CHECKLIST, BENCHMARK_HIGHLIGHT } from "@/lib/directive-content";
+import { BENCHMARK_HIGHLIGHT } from "@/lib/directive-content";
 import { parseProposal, PROPOSAL_SPLIT } from "@/lib/proposals";
 import { termDefinition } from "@/lib/terms";
 
@@ -73,33 +77,12 @@ const appaTraceLanguage: LanguageFn = (hljs) => ({
   ],
 });
 
-/** `backticks` in shared directive copy become <code>. */
-function inlineCode(text: string): ReactNode {
-  return text.split(/(`[^`]+`)/).map((part, i) =>
-    part.startsWith("`") ? <code key={i}>{part.slice(1, -1)}</code> : <Fragment key={i}>{part}</Fragment>,
-  );
-}
-
 /* Block directives: a line of the form :::name::: in the markdown renders
    the mapped component in place. */
 const DIRECTIVES: Record<string, () => ReactNode> = {
   "advisory-signup": () => <AdvisorySignup />,
   "battery-catalog": () => <BatteryCatalog />,
-  "battery-review-checklist": () => (
-    <details className="my-5 rounded-lg border border-[var(--border)] bg-[var(--bg-weak)] px-4 py-3 text-sm text-[var(--text)]">
-      <summary className="cursor-pointer font-semibold text-[var(--text-strong)] hover:text-[var(--accent)]">
-        {BATTERY_REVIEW_CHECKLIST.summary}
-      </summary>
-      <div className="mt-3 border-t border-[var(--border)] pt-3 leading-relaxed">
-        <p>{BATTERY_REVIEW_CHECKLIST.intro}</p>
-        <ul className="mt-2 list-disc space-y-2 pl-5">
-          {BATTERY_REVIEW_CHECKLIST.items.map((item) => (
-            <li key={item}>{inlineCode(item)}</li>
-          ))}
-        </ul>
-      </div>
-    </details>
-  ),
+  "battery-paths": () => <BatteryPaths />,
   "battery-rule-order": () => <BatteryRuleOrderFigure />,
   "benchmark-highlight": () => <BenchmarkHighlightAnimated />,
   "benchmark-tldr": () => (
@@ -110,10 +93,13 @@ const DIRECTIVES: Record<string, () => ReactNode> = {
   "brand-assets": () => <BrandAssets />,
   "claude-policy-timing": () => <ClaudePolicyTiming />,
   "claude-session-choice": () => <ClaudeSessionChoice />,
+  "fig-battery-builder": () => <BatteryBuilderFigure />,
+  "fig-battery-inputs": () => <BatteryInputsFigure />,
   "fig-claude-code-hooks": () => <ClaudeCodeHooksFigure />,
   "fig-connected-agent": () => <ConnectedAgentFigure />,
   "fig-exfiltration": () => <ExfiltrationFigure />,
   "fig-guardrail": () => <GuardrailFigure />,
+  "fig-how-battery-works": () => <HowBatteryWorksFigure />,
   "fig-kagent": () => <KagentFigure />,
   "fig-label-fold": () => <LabelFoldFigure />,
   "fig-negotiation": () => <NegotiationFigure />,
