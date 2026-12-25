@@ -35,6 +35,8 @@ class Google:
         self.files, self.groups, self.me, self.hd = files, groups or {}, me, hd
         self.users = None if users is None else {name: {} for name in users} if not isinstance(users, dict) else users
         self.facts, self.documents, self.labels = facts.get("facts", {}), facts.get("documents", {}), facts.get("labels", {})
+        # Who saved the versions of a file: addresses, or None where Drive does not list them.
+        self.revisions = facts.get("revisions", {})
         self.asked = []
 
     def __call__(self, url, **params):
@@ -55,7 +57,7 @@ class Google:
         if not found:
             raise AssertionError(f"unexpected call {url}")
         name, part = found.groups()
-        assert part == "/listLabels" or params["supportsAllDrives"] == "true"
+        assert part in ("/listLabels", "/revisions") or params["supportsAllDrives"] == "true"
         if name not in self.files:
             raise NotFound("no such file")
         if part == "/permissions":
@@ -69,6 +71,10 @@ class Google:
             return {"permissions": self.files[name][:half], "nextPageToken": "more"}
         if part == "/listLabels":
             return {"labels": self.labels[name]}
+        if part == "/revisions":
+            if self.revisions.get(name, ()) is None:
+                raise Forbidden("the person cannot see the versions")
+            return {"revisions": [{"lastModifyingUser": {"emailAddress": address, "me": address == self.me}} for address in self.revisions.get(name, ())]}
         facts = {"mimeType": "text/plain", "capabilities": {"canAddChildren": True, "canReadLabels": name in self.labels}}
         return {**facts, **self.facts.get(name, {})}
 

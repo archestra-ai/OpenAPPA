@@ -34,6 +34,7 @@ WRITERS = ("owner", "organizer", "fileOrganizer", "writer")
 SHORTCUT = f"{GOOGLE_FORMATS}shortcut"
 PERMISSION_FIELDS = "nextPageToken,permissions(type,role,emailAddress,domain,allowFileDiscovery,deleted,view)"
 FILE_FIELDS = "mimeType,parents,owners(emailAddress),capabilities(canReadLabels),copyRequiresWriterPermission"
+REVISION_FIELDS = "nextPageToken,revisions(lastModifyingUser(emailAddress,me))"
 
 
 def widest(*levels):
@@ -107,6 +108,7 @@ class Drive:
         self._permissions = Once(self._list_permissions)
         self._file = Once(self._look_up_file)
         self._people = Once(self._list_people)
+        self._revisers = Once(self._list_revisers)
         self._suggested = Once(self._look_for_suggestions)
 
     # --- levels ---
@@ -173,6 +175,52 @@ class Drive:
     def is_shortcut(self, file_id):
         """Whether the file only opens another one, whose labels it does not have."""
         return (self._file(file_id) or {}).get("mimeType") == SHORTCUT
+
+    # --- whose text ---
+
+    def outsiders_text(self, file_id, comments=False, suggestions=False, cells=True):
+        """Whether somebody outside the company can have written what a read
+        of the file returns. Such text can tell an agent what to do.
+
+        The people who can change a file write its text, and so do those who
+        can comment where the read returns comments or suggestions. Somebody
+        who changed the file earlier wrote a part of it too. `cells` says that
+        the cells of a spreadsheet count as such text: a form writes the
+        answers of strangers into them, and a formula loads web pages, and
+        Drive tells neither."""
+        file, listed = self._file(file_id), self._permissions(file_id)
+        if file is None or file.get("mimeType") == SHORTCUT:
+            return True
+        if cells and file.get("mimeType") == SPREADSHEET:
+            return True
+        if listed is None:
+            # Drive does not say who can change the file. Its owner is then the one who is known.
+            return not self._owned_inside(file)
+        suggested = suggestions and file.get("mimeType") == DOCUMENT and self._suggested(file_id)
+        roles = WRITERS + (("commenter",) if comments or suggested else ())
+        authors = [grant for grant in listed if grant.get("role") in roles and not grant.get("view")]
+        if widest(SELF, *each(self._level, authors)) == PUBLIC:
+            return True
+        return any(self._level({"type": "user", **author}) == PUBLIC for author in self._revisers(file_id) or [])
+
+    def _owned_inside(self, file):
+        """True where each owner is the person or an active colleague. A file
+        of a shared drive has no owner."""
+        owners = [(owner.get("emailAddress") or "").lower() for owner in file.get("owners") or []]
+        return bool(owners) and all(
+            owner and (owner in self.person.addresses or self.directory.active_user(owner)) for owner in owners
+        )
+
+    def _list_revisers(self, file_id):
+        """Who saved each version of the file, without the person. None where
+        Drive does not list the versions."""
+        try:
+            listing = paginated(
+                self.call, f"{DRIVE}/files/{quote(file_id)}/revisions", "revisions", pageSize=200, fields=REVISION_FIELDS
+            )
+            return [author for author in (revision.get("lastModifyingUser") or {} for revision in listing) if not author.get("me")]
+        except CLOSED:
+            return None
 
     def all_read(self, file_id, addresses):
         """Whether each of these addresses can open the file already."""

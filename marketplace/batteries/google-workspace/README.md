@@ -177,7 +177,42 @@ file. A link, and a group or a domain outside the company, count as one reader,
 because Google does not say who is behind them. With a Directory, the readers of
 a file that anyone with the link can open also include every active colleague.
 
-A read does not change the trust of the session.
+### Whose text a read returns
+
+Text that somebody outside the company can have written is `suspicious`. Such
+text can tell the agent what to do. After the agent reads it, each change to a
+file is blocked, and an Authority in your root can approve it. A read of the
+content of one file is `suspicious` in these cases:
+
+| Case | Why |
+|---|---|
+| Somebody outside the company can change the file | They write its text |
+| Somebody outside the company can comment, and the read returns comments or suggestions | They wrote those |
+| Somebody outside the company saved an earlier version | A part of the text is theirs |
+| The file is a Google Sheet | A form writes the answers of strangers into cells, and a formula loads web pages. Drive tells neither |
+| Google does not list who can change the file, and its owner is not the person or a colleague | Nobody knows who wrote it |
+| An earlier revision | Anybody wrote it who could change the file then |
+
+- A colleague is an active user of the company's Directory. Without a
+  Directory, a colleague counts as an outsider.
+- A search, a list and the facts about a file keep the trust of the session.
+- Two sanitizers return a part of a spreadsheet as `trusted`. The battery binds
+  them to its own scripts, and they need no model. The agent chooses between the
+  whole result and the reduced one.
+
+| Sanitizer | On | What stays |
+|---|---|---|
+| `google-workspace.cells-no-text` | `get_values` | Numbers, dates, times, and true or false. Each other cell becomes empty, and the name of the sheet is removed |
+| `google-workspace.sheet-names` | `get_spreadsheet` | The ID of the spreadsheet, and the name, the ID and the size of each sheet. Only where nobody outside the company can change the spreadsheet, or did |
+
+- If your company's spreadsheets hold no text of strangers, write
+  `spreadsheets: trusted` as one line of the `hint` (see
+  [Follow sensitivity labels](#follow-sensitivity-labels)). The cells of a
+  spreadsheet then count as the text of the people who can change it.
+- A root that repeats an Annotator with `ranks = ["trusted"]` keeps the earlier
+  behaviour for its tools: no read lowers trust, and a file that only the
+  person can read takes untrusted data. Add `suspicious` to the `ranks` to get
+  these rules.
 
 These results stay `self`:
 
@@ -214,7 +249,7 @@ The checked writes are:
 
 | Who can read the target | Requirement |
 |---|---|
-| Only the person | `self` |
+| Only the person | trusted `self` data |
 | Everyone in the company's domain | trusted `@google-workspace:full-members` data |
 | Other people, for a change to a file that stays in its folder | trusted `@google-workspace:file/<file-id>` data |
 | Only colleagues, for a new file, a copy or a move | trusted `@google-workspace:full-members` data |
@@ -224,8 +259,9 @@ For example, an agent reads a private plan. It can save a summary in a private
 folder. It cannot add the plan's date to a file that is shared with a partner.
 If the agent reads only the partner's file, it can change that file.
 
-- A target that only the person can read takes untrusted data, such as text from
-  a web page. No other person can read the result.
+- Each write needs trusted data, also where only the person can read the
+  target. Untrusted data, such as text from a web page or from an outsider's
+  file, can tell the agent to change or to overwrite the person's own files.
 - A copy and a move also forward the audience of the source file.
 - `copy_sheet_to_another_spreadsheet` counts as a copy into the other
   spreadsheet. If people outside the company can read that one, it needs
@@ -312,7 +348,7 @@ one that checks the content of a file:
 ```toml
 [[policy.annotator]]
 name = "google-workspace.file-readers"
-ranks = ["trusted"]
+ranks = ["suspicious", "trusted"]
 audiences = ["self", "@google-workspace:full-members", "@google-workspace:file/$fileId"]
 effects = ["google-workspace.changed"]
 marks = ["blocked", "google-workspace-review"]
@@ -396,7 +432,8 @@ A root rule for a tool takes precedence over the battery's rule, and a root rule
 - A search narrows the session to `self`, unless the agent uses
   `google-workspace.one-file`.
 - A copy or a change of a file returns its title and a part of its text. The
-  session gets them as it gets a read of the file.
+  session gets them for the readers of the file, and as `trusted`: a few words
+  of an outsider can reach the agent in this way.
 - An agent can test whether the person has a file with a given title. If it makes
   enough files to fill a page of results, it can also test how a title starts.
 - For a file that anyone with the link can open, the ID is enough to open the

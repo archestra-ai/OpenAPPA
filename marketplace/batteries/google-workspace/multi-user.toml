@@ -82,13 +82,17 @@ ranks = ["suspicious"]
 audiences = ["self"]
 marks = ["blocked"]
 
+# Text that somebody outside the company can have written is `suspicious`,
+# and each change needs trusted data. An Annotator that a root repeats with
+# `ranks = ["trusted"]` keeps the earlier answers.
+
 # Who can open one file, for a read of its content and for a write into it.
 # `@google-workspace:file/$fileId` names exactly those people, so the content of
 # a file can go back into it, or to fewer people. The answer is `self`, the
 # company or `public` where that list cannot say who sees what.
 [[policy.annotator]]
 name = "google-workspace.file-readers"
-ranks = ["trusted"]
+ranks = ["suspicious", "trusted"]
 audiences = ["self", "@google-workspace:full-members", "@google-workspace:file/$fileId"]
 marks = ["blocked"]
 effects = ["google-workspace.changed"]
@@ -96,21 +100,21 @@ effects = ["google-workspace.changed"]
 # The same for one Google Doc, Sheet or Slides file.
 [[policy.annotator]]
 name = "google-workspace.document-readers"
-ranks = ["trusted"]
+ranks = ["suspicious", "trusted"]
 audiences = ["self", "@google-workspace:full-members", "@google-workspace:file/$documentId"]
 marks = ["blocked"]
 effects = ["google-workspace.changed"]
 
 [[policy.annotator]]
 name = "google-workspace.spreadsheet-readers"
-ranks = ["trusted"]
+ranks = ["suspicious", "trusted"]
 audiences = ["self", "@google-workspace:full-members", "@google-workspace:file/$spreadsheetId"]
 marks = ["blocked"]
 effects = ["google-workspace.changed"]
 
 [[policy.annotator]]
 name = "google-workspace.presentation-readers"
-ranks = ["trusted"]
+ranks = ["suspicious", "trusted"]
 audiences = ["self", "@google-workspace:full-members", "@google-workspace:file/$presentationId"]
 marks = ["blocked"]
 effects = ["google-workspace.changed"]
@@ -120,7 +124,7 @@ effects = ["google-workspace.changed"]
 # can be reached through it.
 [[policy.annotator]]
 name = "google-workspace.drive-readers"
-ranks = ["trusted"]
+ranks = ["suspicious", "trusted"]
 audiences = ["self", "@google-workspace:full-members"]
 marks = ["blocked"]
 effects = ["google-workspace.changed"]
@@ -266,14 +270,14 @@ name = "mcp/google-workspace/get_values"
 parameters = { type = "object", properties = { spreadsheetId = { type = "string", minLength = 1 }, range = { type = "string" } }, required = ["spreadsheetId", "range"], additionalProperties = false }
 annotator = "google-workspace.spreadsheet-readers"
 requires = { audience = { contains = ["self"] } }
-tags = ["google-workspace", "google-sheets"]
+tags = ["google-workspace", "google-sheets", "google-workspace-cells"]
 
 [[policy.tool]]
 name = "mcp/google-workspace/get_spreadsheet"
 parameters = { type = "object", properties = { spreadsheetId = { type = "string", minLength = 1 }, commentsIncluded = { type = "boolean" }, fields = { type = "array", items = { type = "string" } }, includeGridData = { type = "boolean" }, ranges = { type = "array", items = { type = "string" } } }, required = ["spreadsheetId"], additionalProperties = false }
 annotator = "google-workspace.spreadsheet-readers"
 requires = { audience = { contains = ["self"] } }
-tags = ["google-workspace", "google-sheets"]
+tags = ["google-workspace", "google-sheets", "google-workspace-sheets"]
 
 [[policy.tool]]
 name = "mcp/google-workspace/read_presentation"
@@ -374,7 +378,45 @@ audience = { from = ["self"], to = ["public"] }
 [externals.sanitizers."google-workspace.one-file"]
 command = ["python3", "one_file.py"]
 
+# The cells of a spreadsheet can hold what a stranger answered to a form, or a
+# web page that a formula loaded, so a read of them is `suspicious`. A number, a
+# date, and true or false cannot tell the agent what to do. The script keeps
+# only those, so no model is needed.
+[[policy.sanitizer]]
+name = "google-workspace.cells-no-text"
+on = ["tool_output"]
+tags = ["google-workspace-cells"]
+hint = "Use this when you need the numbers and the dates and not the text. It returns the cells with only numbers, dates, and true or false. The read then does not stop you from changing files."
+
+[policy.sanitizer.permits]
+trust = { from = "suspicious", to = "trusted" }
+
+[externals.sanitizers."google-workspace.cells-no-text"]
+command = ["python3", "clean_cells.py"]
+
+# The people who can change a spreadsheet write the names of its sheets. The
+# script keeps the name, the ID and the size of each sheet, and only where
+# nobody outside the company can change the spreadsheet, or did.
+[[policy.sanitizer]]
+name = "google-workspace.sheet-names"
+on = ["tool_output"]
+tags = ["google-workspace-sheets"]
+hint = "Use this to find a sheet that you will change. It returns only the ID of the spreadsheet and the name, the ID and the size of each sheet. The read then does not stop you from changing files."
+
+[policy.sanitizer.permits]
+trust = { from = "suspicious", to = "trusted" }
+
+[externals.sanitizers."google-workspace.sheet-names"]
+command = ["python3", "clean-sheets-multi-user.py"]
+principal_token_env = ["APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN"]
+token_env = "APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY"
+principal_token_fallback = "APPA_PROVIDER_GOOGLE_WORKSPACE_DIRECTORY"
+
 # A result stays confined only while a sanitizer this deployment binds can run
 # on it.
 [policy.deployment]
-confined_results = ["mcp/google-workspace/search_files"]
+confined_results = [
+  "mcp/google-workspace/search_files",
+  "mcp/google-workspace/get_values",
+  "mcp/google-workspace/get_spreadsheet",
+]

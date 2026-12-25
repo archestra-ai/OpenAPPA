@@ -22,6 +22,13 @@ Content that makes Google open an address needs data that everyone may see: a
 formula that loads a page, or a picture that is named by its address. The
 agent wrote the address. content.py finds such content.
 
+A read of text that somebody outside the company can have written is
+`suspicious`, and each change needs trusted data: such text can tell the agent
+what to do. This applies where the policy lets the Annotator answer
+`suspicious`. A root that repeats an Annotator with `ranks = ["trusted"]`
+keeps the earlier answers: no read lowers trust, and a target that the person
+alone reads takes untrusted data.
+
 connections.py says which credentials this uses. Any API error exits nonzero,
 and the runtime refuses the call without guessing.
 """
@@ -47,6 +54,7 @@ SPREADSHEET = "google-workspace.spreadsheet-readers"
 PRESENTATION = "google-workspace.presentation-readers"
 ANNOTATORS = (ACCOUNT, SEARCH, FILE, TARGET, DOCUMENT, SPREADSHEET, PRESENTATION)
 CHANGED = "google-workspace.changed"
+SUSPICIOUS = "suspicious"
 # The company as the audiences of a policy name it. A deployment can map
 # `internal` to other people than the Workspace, so the full members go first.
 COMPANY_NAMES = ["@google-workspace:full-members", "internal"]
@@ -183,6 +191,24 @@ def read_audience(drive, tool, arguments):
     # Google does not say which formats of an export leave the comments out.
     exported = bool(text(arguments, "exportMimeType")) or drive.is_exported(file_id)
     return drive.content(file_id, comments=exported)
+
+
+def outsiders_text(drive, tool, arguments, rules):
+    """Whether a read returns text that somebody outside the company can have
+    written. Only a read of the content of one file is asked: a list and the
+    facts about a file hold names, and a few words of text."""
+    if tool not in READS or set(arguments) - READS[tool]:
+        return False
+    file_id = text(arguments, file_argument(tool), required=True)
+    cells = not rules.spreadsheets_trusted and tool != "read_slide_page_thumbnail"
+    if tool == "read_file_content":
+        return drive.outsiders_text(file_id, bool(flag(arguments, "includeComments")), True, cells)
+    if tool == "download_file_content":
+        # An earlier version holds what anybody wrote who could change the file then.
+        exported = bool(text(arguments, "exportMimeType")) or drive.is_exported(file_id)
+        return bool(text(arguments, "revisionId")) or drive.outsiders_text(file_id, exported, exported, cells)
+    suggestions = text(arguments, "suggestionsViewMode") != "PREVIEW_WITHOUT_SUGGESTIONS"
+    return drive.outsiders_text(file_id, bool(flag(arguments, "commentsIncluded")), suggestions, cells)
 
 
 def write_reach(drive, tool, arguments, rules):
@@ -325,14 +351,19 @@ def answer(drive, tool, arguments, declaration):
         if arguments.get("excludeContentSnippets") is not True or set(arguments) - LISTS[tool]:
             mark = BLOCKED
     requires = {"history": [], "attention": [mark] if mark else []}
+    # Whether the policy lets this Annotator say that a text is an outsider's.
+    marks_trust = SUSPICIOUS in (declaration.get("trust_ranks") or [])
 
     if tool not in WRITES:
         delta = {"audience": written(limited(read_audience(drive, tool, arguments), level))}
+        if marks_trust and outsiders_text(drive, tool, arguments, rules):
+            delta["trust"] = SUSPICIOUS
         return {"delta": delta, "requires": requires, "emits": []}
     target, source = write_reach(drive, tool, arguments, rules)
     target, source, tells = content_reach(drive, tool, arguments, target, source)
     requires["audience"] = {"contains": written(target)}
-    if target != SELF:
+    if target != SELF or marks_trust:
+        # An outsider's text can tell the agent to change the person's own files too.
         requires["trust"] = "trusted"
     result = {"delta": {}, "requires": requires, "emits": [CHANGED]}
     if file_id:

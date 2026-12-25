@@ -2,6 +2,7 @@
 
   label <label ID>[/<choice ID>]: self | company | review | blocked
   new files: private
+  spreadsheets: trusted
 """
 
 import re
@@ -17,12 +18,16 @@ class Rules:
     def __init__(self, hint):
         self.labels = []
         self.new_files_private = False
+        # Whether the cells of a spreadsheet count as text of its editors only.
+        self.spreadsheets_trusted = False
         for line in filter(None, map(str.strip, (hint or "").splitlines())):
             rule = LABEL.fullmatch(line)
             if rule:
                 self.labels.append(rule.groups())
             elif line == "new files: private":
                 self.new_files_private = True
+            elif line == "spreadsheets: trusted":
+                self.spreadsheets_trusted = True
             else:
                 # A rule that is not understood may be one that forbids the call.
                 raise ValueError(f"the hint has an unknown rule: {line!r}")
