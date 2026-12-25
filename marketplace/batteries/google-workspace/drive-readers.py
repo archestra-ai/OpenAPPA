@@ -18,6 +18,17 @@ alone reads takes untrusted data: nobody else is reached through it. A copy or
 a move also forwards the people who already read the source, because its
 content reaches the target on Google's side.
 
+Content that makes Google open an address needs data that everyone may see: a
+formula that loads a page, or a picture that is named by its address. The
+agent wrote the address. content.py finds such content.
+
+A read of text that somebody outside the company can have written is
+`suspicious`, and each change needs trusted data: such text can tell the agent
+what to do. This applies where the policy lets the Annotator answer
+`suspicious`. A root that repeats an Annotator with `ranks = ["trusted"]`
+keeps the earlier answers: no read lowers trust, and a target that the person
+alone reads takes untrusted data.
+
 connections.py says which credentials this uses. Any API error exits nonzero,
 and the runtime refuses the call without guessing.
 """
@@ -26,9 +37,12 @@ import json
 import os
 import sys
 
+from changes import KINDS, Changes, addresses
 from connections import Connections
-from drive_labels import BLOCKED, Rules
-from drive_sharing import CHAIN, COMPANY, PUBLIC, ROOT, SELF, widest
+from content import PLAIN, upload_kind, values_kind
+from content import READS as READS_THE_FILE
+from drive_labels import BLOCKED, REVIEW, Rules
+from drive_sharing import CHAIN, COMPANY, GOOGLE_FORMATS, PUBLIC, ROOT, SELF, SPREADSHEET, widest
 from google_client import rest_api
 
 ACCOUNT = "google-workspace.drive-account"
@@ -40,6 +54,7 @@ SPREADSHEET = "google-workspace.spreadsheet-readers"
 PRESENTATION = "google-workspace.presentation-readers"
 ANNOTATORS = (ACCOUNT, SEARCH, FILE, TARGET, DOCUMENT, SPREADSHEET, PRESENTATION)
 CHANGED = "google-workspace.changed"
+SUSPICIOUS = "suspicious"
 # The company as the audiences of a policy name it. A deployment can map
 # `internal` to other people than the Workspace, so the full members go first.
 COMPANY_NAMES = ["@google-workspace:full-members", "internal"]
@@ -120,7 +135,11 @@ WRITES = {
     },
     "upload_file_revision": {"fileId", "contentMimeType", "textContent", "base64Content", "etag"},
     "copy_sheet_to_another_spreadsheet": {"spreadsheetId", "sheetId", "destinationSpreadsheetId"},
+    # A reply is text in the file, for everyone who can open it.
+    "add_comment_reply": {"fileId", "commentId", "replyContent"},
+    "resolve_comment_thread": {"fileId", "commentId", "operation"},
 }
+COMMENTS = ("add_comment_reply", "resolve_comment_thread")
 # Changes inside one Google Doc, Sheet or Slides file.
 EDITS = {
     "update_doc": {"documentId", "requests", "writeControl"},
@@ -178,6 +197,27 @@ def read_audience(drive, tool, arguments):
     return drive.content(file_id, comments=exported)
 
 
+def outsiders_text(drive, tool, arguments, rules):
+    """Whether a read returns text that somebody outside the company can have
+    written. Only a read of the content of one file is asked: a list and the
+    facts about a file hold names, and a few words of text."""
+    if tool not in READS:
+        return False
+    if set(arguments) - READS[tool]:
+        # The script does not know what such a read returns.
+        return True
+    file_id = text(arguments, file_argument(tool), required=True)
+    cells = not rules.spreadsheets_trusted and tool != "read_slide_page_thumbnail"
+    if tool == "read_file_content":
+        return drive.outsiders_text(file_id, bool(flag(arguments, "includeComments")), True, cells)
+    if tool == "download_file_content":
+        # An earlier version holds what anybody wrote who could change the file then.
+        exported = bool(text(arguments, "exportMimeType")) or drive.is_exported(file_id)
+        return bool(text(arguments, "revisionId")) or drive.outsiders_text(file_id, exported, exported, cells)
+    suggestions = text(arguments, "suggestionsViewMode") != "PREVIEW_WITHOUT_SUGGESTIONS"
+    return drive.outsiders_text(file_id, bool(flag(arguments, "commentsIncluded")), suggestions, cells)
+
+
 def write_reach(drive, tool, arguments, rules):
     """Everyone who can read a write's target, and everyone who can already
     open the content that a copy or a move carries, or None without one."""
@@ -214,6 +254,143 @@ def write_reach(drive, tool, arguments, rules):
     return drive.named_readers(file_id) or drive.readers(file_id), None
 
 
+class Refusal(Exception):
+    """The call cannot be right as it is. The agent is told which arguments to
+    change, and the session stays as it was."""
+
+    def __init__(self, *arguments):
+        super().__init__(f"the call names nothing that the person can open in {', '.join(arguments)}")
+        self.arguments = list(arguments)
+
+
+def narrowest(*audiences):
+    """The audience that is inside each of these, without the ones that are
+    None. A list of readers and a level can overlap in a way that only the
+    person is sure to be in."""
+    known = [audience for audience in audiences if audience is not None]
+    lists = {audience for audience in known if audience not in CHAIN}
+    levels = [audience for audience in known if audience in CHAIN]
+    if not lists:
+        return min(levels, key=CHAIN.index) if levels else None
+    return lists.pop() if len(lists) == 1 and set(levels) <= {PUBLIC} else SELF
+
+
+def label_of(drive, rules, file_id):
+    """The level and the mark that the label rules give one file."""
+    shortcut = drive.is_shortcut(file_id)
+    applied = None if shortcut else drive.labels(file_id)
+    if applied is not None:
+        return rules.verdict(applied)
+    if shortcut:
+        # The file that it opens could have any of the labels, whoever owns the shortcut.
+        return SELF, rules.verdict(None)[1]
+    # The company's own file could have any of the labels.
+    return SELF, None if drive.owned_outside(file_id) else rules.verdict(None)[1]
+
+
+def strictest(*marks):
+    """The mark that asks for most, or None."""
+    return BLOCKED if BLOCKED in marks else REVIEW if REVIEW in marks else None
+
+
+class Reach:
+    """What a write does besides changing its target."""
+
+    def __init__(self, target, source):
+        self.target = target  # Everyone who can read the target.
+        self.source = source  # Everyone who can already open stored content that the write sends on, or None.
+        self.tells = False  # The answer holds the comments of the file.
+        self.outsiders = False  # Stored text that the write sends on can be an outsider's.
+        self.marks = []  # What the label rules ask for other files that the call names.
+
+
+def content_reach(drive, tool, arguments, target, source, rules, marks_trust):
+    """The reach of a write, with what its content does: see content.py.
+
+    The agent wrote each address that the content opens, so the session may
+    hold only what everyone may read. Content that can read the file it is in
+    sends what is there too, also what a later call writes. The readers of that
+    file are therefore forwarded, and the call passes only for a file that
+    everyone may read.
+
+    A copy, and a change that puts the content of another file into this one,
+    send stored text on. The person owns the result, so a later read of it
+    says nothing about who wrote that text. The call therefore forwards it as
+    an outsider's where it can be one."""
+    reach = Reach(target, source)
+    file_id = None if tool == "create_file" else text(arguments, file_argument(tool))
+    cells = not rules.spreadsheets_trusted
+    kind = PLAIN
+    # Who can already open the file that such content is in.
+    inside = None
+
+    def other(name, text, title):
+        """Another file whose content the call sends on: its readers, as its labels limit them.
+        `text` says that its text shows up in this file, and `title` that only its title does:
+        the people who can change a spreadsheet write its title, and no stranger does."""
+        level, mark = label_of(drive, rules, name) if rules.labels else (PUBLIC, None)
+        reach.marks.append(mark)
+        if (text or title) and marks_trust and drive.outsiders_text(name, cells=cells and text):
+            reach.outsiders = True
+        return limited(drive.content_readers(name), level)
+
+    if tool in ("update_values", "append_values", "update_formulas"):
+        kind = values_kind(arguments)
+    elif tool == "create_file":
+        kind = upload_kind(arguments)
+    elif tool == "upload_file_revision":
+        # Google turns an upload into a document again only when the file is one. A file that
+        # Drive does not show counts as a spreadsheet, the kind that does most with an upload.
+        kept = (drive.format(file_id) or GOOGLE_FORMATS).startswith(GOOGLE_FORMATS)
+        kind = upload_kind(arguments, drive.format(file_id) or SPREADSHEET) if kept else PLAIN
+    elif tool == "copy_file":
+        kind = READS_THE_FILE if drive.copies_formulas(file_id) else PLAIN
+        # A copy of a spreadsheet stays one, and each read of its cells is an outsider's text again.
+        # A copy can keep the suggestions of a document. Google's server copies no comments.
+        reach.outsiders = marks_trust and drive.outsiders_text(file_id, suggestions=True, cells=False)
+    elif tool == "copy_sheet_to_another_spreadsheet":
+        destination = text(arguments, "destinationSpreadsheetId", required=True)
+        # The formulas of the sheet can read the other sheets of the spreadsheet that it lands in.
+        kind = READS_THE_FILE if drive.copies_formulas(file_id) else PLAIN
+        inside = drive.content_readers(destination) if kind else None
+        # The sheet lands in a spreadsheet, whose cells are an outsider's text again at each read.
+        # Its name is not, and neither are its cells where the company trusts its spreadsheets.
+        reach.outsiders = marks_trust and drive.outsiders_text(file_id, cells=False)
+        if rules.labels:
+            reach.marks.append(label_of(drive, rules, destination)[1])
+    elif tool in COMMENTS:
+        # Google answers with the thread, and sends a reply to each address in it.
+        reach.tells = True
+        named = addresses(arguments.get("replyContent"))
+        if named and not drive.all_read(file_id, named):
+            reach.target = PUBLIC
+    elif tool in KINDS:
+        changes = Changes(tool, arguments.get("requests", []))
+        kind, reach.tells = changes.kind, changes.tells
+        # The content of another file goes into this one, as in a copy.
+        sent = (other(name, name in changes.texts, name in changes.titles) for name in sorted(changes.sources))
+        reach.source = narrowest(reach.source, *sent)
+        if changes.from_elsewhere:
+            # The call does not name the place, so nobody looked at who wrote what comes from it.
+            reach.source = SELF
+            reach.outsiders = reach.outsiders or marks_trust
+        if changes.accepts_suggestion:
+            # The people who only view the file do not see a suggestion before it is accepted.
+            reach.source = narrowest(reach.source, drive.content(file_id, suggestions=True))
+            reach.outsiders = reach.outsiders or (marks_trust and drive.outsiders_comment(file_id))
+        if changes.people and not drive.all_read(file_id, changes.people):
+            # Google sends the text to each address in it. For somebody who cannot open the file, that is sharing.
+            reach.target = PUBLIC
+    if kind == READS_THE_FILE:
+        if inside is None:
+            # A new file and a copy have the readers of the place that they land in.
+            inside = reach.target if tool in ("create_file", "copy_file") else drive.content(file_id)
+        reach.source = narrowest(reach.source, inside)
+    if kind:
+        reach.target = PUBLIC
+    return reach
+
+
 def limited(audience, level):
     """An audience that a label narrows. A list of readers fits inside no level
     but `public`."""
@@ -242,45 +419,58 @@ def answer(drive, tool, arguments, declaration):
     if rules.labels and unknown:
         # It may name another file than the one whose labels are checked.
         raise ValueError(f"{tool} arguments {sorted(unknown)} are not ones the label rules can check")
-    level, mark = PUBLIC, None
-    if rules.labels and file_id:
-        shortcut = drive.is_shortcut(file_id)
-        applied = None if shortcut else drive.labels(file_id)
-        if applied is not None:
-            level, mark = rules.verdict(applied)
-        elif shortcut:
-            # The file that it opens could have any of the labels, whoever owns the shortcut.
-            level, mark = SELF, rules.verdict(None)[1]
-        else:
-            # The company's own file could have any of the labels.
-            level, mark = SELF, None if drive.owned_outside(file_id) else rules.verdict(None)[1]
+    level, mark = label_of(drive, rules, file_id) if rules.labels and file_id else (PUBLIC, None)
     if tool in LISTS and rules.limits_files():
         # A list quotes the text of many files, and labels are checked file by file.
         if arguments.get("excludeContentSnippets") is not True or set(arguments) - LISTS[tool]:
             mark = BLOCKED
     requires = {"history": [], "attention": [mark] if mark else []}
+    # Whether the policy lets this Annotator say that a text is an outsider's.
+    marks_trust = SUSPICIOUS in (declaration.get("trust_ranks") or [])
+    if file_id and (tool in READS or tool in WRITES):
+        drive.prepare(file_id, versions=marks_trust and tool in READS)
+    if file_id and (tool in READS or tool in WRITES) and not drive.as_key and not drive.found(file_id):
+        # Google would refuse the call too. Without this, a read of a file ID with a typing
+        # error would first make the session the person's alone.
+        raise Refusal(file_argument(tool))
 
     if tool not in WRITES:
         delta = {"audience": written(limited(read_audience(drive, tool, arguments), level))}
+        if marks_trust and outsiders_text(drive, tool, arguments, rules):
+            delta["trust"] = SUSPICIOUS
         return {"delta": delta, "requires": requires, "emits": []}
-    target, source = write_reach(drive, tool, arguments, rules)
+    reach = content_reach(drive, tool, arguments, *write_reach(drive, tool, arguments, rules), rules, marks_trust)
+    target, source, tells = reach.target, reach.source, reach.tells
+    mark = strictest(mark, *reach.marks)
+    requires["attention"] = [mark] if mark else []
     requires["audience"] = {"contains": written(target)}
-    if target != SELF:
+    if target != SELF or marks_trust:
+        # An outsider's text can tell the agent to change the person's own files too.
         requires["trust"] = "trusted"
     result = {"delta": {}, "requires": requires, "emits": [CHANGED]}
     if file_id:
         # Drive answers with the title and a part of the text of the file. The
         # editors say how often a text occurs in it.
-        shown = drive.content(file_id) if source is None else source
+        shown = drive.content(file_id, comments=tells) if source is None else source
+        if tells and source is not None:
+            shown = narrowest(shown, drive.content_readers(file_id, comments=True))
         result["delta"] = {"audience": written(limited(shown, level))}
+        if marks_trust and (reach.outsiders or (tells and drive.outsiders_text(file_id, comments=True, cells=False))):
+            # The comments in the answer, or the text of a copy, can be an outsider's.
+            result["delta"]["trust"] = SUSPICIOUS
     if source is not None:
         result["forwards"] = {"audience": written(limited(source, level))}
+        if reach.outsiders:
+            result["forwards"]["trust"] = SUSPICIOUS
     return result
 
 
-def stays_with_the_person(tool, marks=()):
-    """The answer that needs no check of a file."""
+def stays_with_the_person(tool, marks=(), declaration=None):
+    """The answer that needs no check of a file. Nobody looked at who wrote the content of a file,
+    so it counts as an outsider's where the policy lets the Annotator say so."""
     delta = {"audience": [SELF]}
+    if tool in READS and SUSPICIOUS in ((declaration or {}).get("trust_ranks") or []):
+        delta["trust"] = SUSPICIOUS
     return {"delta": delta, "requires": {"history": [], "attention": list(marks)}, "emits": []}
 
 
@@ -327,10 +517,10 @@ def respond(consult, environ, connect=rest_api, shared=False):
     connections = Connections(environ, shared, connect)
     if not shared and not connections.credential and tool not in WRITES and not Rules(declaration.get("hint")).labels:
         # Such a read needs no check, so it also works before the person signs in.
-        return stays_with_the_person(tool)
+        return stays_with_the_person(tool, declaration=declaration)
     drive = connections.drive()
     if shared and not is_the_members_own(drive, connections):
-        return stays_with_the_person(tool, [BLOCKED])
+        return stays_with_the_person(tool, [BLOCKED], declaration)
     return answer(drive, tool, arguments, declaration)
 
 
@@ -338,6 +528,10 @@ def main(shared=False):
     try:
         result = respond(json.load(sys.stdin), os.environ, shared=shared)
         json.dump({"version": 1, "answer": result}, sys.stdout)
+        sys.stdout.write("\n")
+    except Refusal as refusal:
+        print(f"google-workspace: {refusal}", file=sys.stderr)
+        json.dump({"version": 1, "refusal": {"retry": "revise", "arguments": refusal.arguments}}, sys.stdout)
         sys.stdout.write("\n")
     except Exception as error:
         print(f"google-workspace: {error}", file=sys.stderr)
