@@ -189,6 +189,7 @@ class Scripts(StandIn):
             "=A1 & B1",
             "=round(Average(A1:A9), 2)",
             "=SUM(A:A) + $B$2 * 1.5",
+            "=SUM(1:9) + MAX(A1:B2)",
             "=IF(TRUE, 1, 2)",
             # A name in quotes calls nothing, and `""` is a quote inside the text.
             '=IF(LEN(A1) > 3, "IMAGE(", "say ""IMPORT(x)""")',
@@ -202,8 +203,7 @@ class Scripts(StandIn):
         for text in (
             FIXED,
             '=IMPORT("https://example.com/prices")',
-            # Files does not have this function yet. What is not listed counts as one that loads.
-            '=FETCH("https://example.com")',
+            '=IF(1 > 0, IMAGE("https://example.com/a.png"), IMAGE("https://example.com/b.png"))',
             # A character that shows nothing in front does not hide the equals sign.
             "\u200b" + FIXED,
             f"Total\t{FIXED}",
@@ -222,6 +222,15 @@ class Scripts(StandIn):
             '=SUM(1, IMAGE("https://example.com/?" & A1))',
             # A wide quotation mark is a character of the text. It ends no text, and hides no function.
             '=CONCAT("\uff02", IMAGE("https://example.com/?" & A1), "\uff02")',
+            # Files does not have this function yet. What is not listed can load, and can read a cell
+            # that the formula names only in a text.
+            '=FETCH("https://example.com")',
+            '=IMAGE("https://example.com/?" & INDIRECT("A1"))',
+            # Whole rows and whole columns are cells too.
+            '=IMAGE("https://example.com/?" & CONCAT(1:9))',
+            '=IMAGE("https://example.com/?" & CONCAT(A:C))',
+            # A colon that names no range is a part that the script does not know.
+            '=IMAGE("https://example.com/"):A1',
             # The names on both sides of a text do not join into `SUM`.
             '=SU""M(A1)',
             # A quote that does not end hides the rest.

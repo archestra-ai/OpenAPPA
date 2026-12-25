@@ -160,7 +160,7 @@ command = ["python3", "refund_limit.py"]
 
 ### Who may approve what a data rule stops
 
-A battery stops a call in three ways:
+A battery stops a call in four ways:
 
 | What stops the call | Who can let it run |
 |---|---|
@@ -321,11 +321,14 @@ cell that the session never read, each time the service calculates the record.
   wide quotation mark end a text, and then removes a real function with it.
 - Accept only what the script can read to the end: the listed functions, references to cells, numbers,
   and operators. Any other character counts as content that asks, such as a character that shows
-  nothing, a name in single quotes, or a reference to another record.
+  nothing, a name in single quotes, or a reference to another record. A function that is not listed
+  counts as one that loads an address and reads the record: it can name a cell in a text. Whole rows and
+  whole columns are references to cells too.
 - Content stays in the record. A formula that reads a cell also reads what a later call writes there.
   So it counts as content that can read the record in a new record too: `forwards` names the readers of
-  the new record, and the call passes only where everyone may read it. A formula with a fixed address
-  and no reference to a cell needs public data only.
+  the new record, and the call passes only where everyone may read it. A formula needs public data
+  only when it has a fixed address, no reference to a cell, and no function but those that are known to
+  load an address and to read nothing else.
 - A record can already hold such content, which somebody else wrote. The script sees only the call. Say
   so in the README, or read the stored content where the key can.
 - When a parser tells the script that content is plain, check that the parser read all of it. A parser can
