@@ -1,5 +1,42 @@
 # Changelog
 
+## [0.53.0](https://github.com/archestra-ai/OpenAPPA/compare/v0.52.0...v0.53.0) (2026-12-25)
+
+
+### ⚠ BREAKING CHANGES
+
+* **google-workspace:** check what a write holds and whose text a read returns ([#1182](https://github.com/archestra-ai/OpenAPPA/issues/1182))
+* **google-workspace:** the service account key checks everyone's files where it is set ([#1169](https://github.com/archestra-ai/OpenAPPA/issues/1169))
+
+### Features
+
+* **appa-battery:** make data rules final and catch content that loads an address ([#1172](https://github.com/archestra-ai/OpenAPPA/issues/1172)) ([f34f7da](https://github.com/archestra-ai/OpenAPPA/commit/f34f7da00d6224cf504c57361a7b968a2e0bdd36))
+* **google-workspace:** cover Docs, Sheets and Slides, and keep trust on reads ([#1166](https://github.com/archestra-ai/OpenAPPA/issues/1166)) ([c022f59](https://github.com/archestra-ai/OpenAPPA/commit/c022f595933eea5187b3a5bc74ddd69b5be2fd5d))
+* **google-workspace:** tag every rule with its Google server ([#1168](https://github.com/archestra-ai/OpenAPPA/issues/1168)) ([b7d7be2](https://github.com/archestra-ai/OpenAPPA/commit/b7d7be2ad93f8088e55dd5bf15bf0dad74d6d668))
+* **runtime:** add MCP schema and validation checks to appa battery check ([#1170](https://github.com/archestra-ai/OpenAPPA/issues/1170)) ([32889e8](https://github.com/archestra-ai/OpenAPPA/commit/32889e801f35cfa342dd7cdd7aeb0fea6fa1c499))
+
+
+### Bug Fixes
+
+* **amp:** stop the sandboxed command when a SafeBash call is cancelled ([#1180](https://github.com/archestra-ai/OpenAPPA/issues/1180)) ([81ab2d7](https://github.com/archestra-ai/OpenAPPA/commit/81ab2d7d5d0efbb4acc6e18be253c71a4e78a6ca))
+* **appa-agent-python:** release the session lock before raising a refusal ([#1178](https://github.com/archestra-ai/OpenAPPA/issues/1178)) ([f4185a8](https://github.com/archestra-ai/OpenAPPA/commit/f4185a87c464995ab596cf5e0a43b74d6e959e9b))
+* **ci:** compile and lint cleanly on Rust beta ([#1177](https://github.com/archestra-ai/OpenAPPA/issues/1177)) ([be3d7f9](https://github.com/archestra-ai/OpenAPPA/commit/be3d7f9851544a0117c6b5cbfef33e7b913274b9))
+* **file-tracker:** label writes through dangling links and into oversized directories ([#1175](https://github.com/archestra-ai/OpenAPPA/issues/1175)) ([c7fd3fe](https://github.com/archestra-ai/OpenAPPA/commit/c7fd3fe37e99a1090d6129ada133f1089b3bad66))
+* **google-workspace:** agents keep write access to a shared file they read ([#1162](https://github.com/archestra-ai/OpenAPPA/issues/1162)) ([82e1e2e](https://github.com/archestra-ai/OpenAPPA/commit/82e1e2e2d5afe03faee3f203477272f8ffe9dfd1))
+* **google-workspace:** check what a write holds and whose text a read returns ([#1182](https://github.com/archestra-ai/OpenAPPA/issues/1182)) ([da48386](https://github.com/archestra-ai/OpenAPPA/commit/da48386ef4a626ae9279c31acab31ce39b3c02c2))
+* **google-workspace:** the service account key checks everyone's files where it is set ([#1169](https://github.com/archestra-ai/OpenAPPA/issues/1169)) ([35ffdbe](https://github.com/archestra-ai/OpenAPPA/commit/35ffdbee910bce7fa161dc6c9fb85ea5a869ba02))
+* **install:** finish when SHELL or HOME is unset ([#1174](https://github.com/archestra-ai/OpenAPPA/issues/1174)) ([5eae538](https://github.com/archestra-ai/OpenAPPA/commit/5eae538d5339e3f85a16132998ad85089bf1e219))
+* **kagent-adk:** close only the run whose runner ended ([#1179](https://github.com/archestra-ai/OpenAPPA/issues/1179)) ([a348477](https://github.com/archestra-ai/OpenAPPA/commit/a34847707f8acd3bafe25151f284f977463c68df))
+* **playground:** keep a chat usable after Stop and release its tool server ([#1173](https://github.com/archestra-ai/OpenAPPA/issues/1173)) ([6584f29](https://github.com/archestra-ai/OpenAPPA/commit/6584f290bf346077c3c9ee044e2ca656374aaae7))
+* **runtime:** keep loopback [externals.llm] requests off the proxy and refuse redirects ([#1176](https://github.com/archestra-ai/OpenAPPA/issues/1176)) ([cda7e22](https://github.com/archestra-ai/OpenAPPA/commit/cda7e22a5e85cb22ed1091a2dd71f568e06254cc))
+
+
+### Documentation
+
+* **google-workspace:** a loading formula in a table counts as reading the file ([#1183](https://github.com/archestra-ai/OpenAPPA/issues/1183)) ([1a5870a](https://github.com/archestra-ai/OpenAPPA/commit/1a5870a1966bf96c8a3867be3831913efa2d56e3))
+* **website:** simplify google-workspace battery page ([#1163](https://github.com/archestra-ai/OpenAPPA/issues/1163)) ([2c1abaa](https://github.com/archestra-ai/OpenAPPA/commit/2c1abaac0a8c009f5a47c87563a0a08c5c7c0066))
+* **website:** streamline custom battery guide and add visual figures ([#1171](https://github.com/archestra-ai/OpenAPPA/issues/1171)) ([0549a36](https://github.com/archestra-ai/OpenAPPA/commit/0549a36e6b9a293a2dadbe00e12761cf25c1f86f))
+
 ## [0.52.0](https://github.com/archestra-ai/OpenAPPA/compare/v0.51.0...v0.52.0) (2026-12-23)
 
 
