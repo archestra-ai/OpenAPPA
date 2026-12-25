@@ -1,0 +1,22 @@
+# A formula that loads an address can carry what the session holds. This session has read nothing, so
+# nothing private can be in the address, and the file is made. The script reads only the call, so it
+# runs here without a key.
+mcp/files/create_file {
+  title: "Logo"
+  text: "=IMAGE(\"https://example.com/logo.png\")"
+}
+expect allow
+
+# A formula that only calculates is ordinary text.
+mcp/files/create_file {
+  title: "Totals"
+  text: "1\t2\t=SUM(A1:B1)"
+}
+expect allow
+
+# A text of another kind is refused: the script cannot read it, and it must not count as plain text.
+mcp/files/create_file {
+  title: "Logo"
+  text: ["=IMAGE(\"https://example.com/logo.png\")"]
+}
+expect deny

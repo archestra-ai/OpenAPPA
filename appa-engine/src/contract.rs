@@ -220,7 +220,7 @@ impl SelectorPlaceholder {
     }
 
     /// The call arguments this placeholder reads, in written order.
-    pub(crate) fn arguments(&self) -> impl Iterator<Item = &str> {
+    pub fn arguments(&self) -> impl Iterator<Item = &str> {
         self.segments.iter().filter_map(|segment| match segment {
             Segment::Argument(argument) => Some(argument.as_str()),
             Segment::Literal(_) => None,
