@@ -188,15 +188,22 @@ content of one file is `suspicious` in these cases:
 |---|---|
 | Somebody outside the company can change the file | They write its text |
 | Somebody outside the company can comment, and the read returns comments or suggestions | They wrote those |
-| Somebody outside the company saved an earlier version, or Drive does not list the versions | A part of the text is theirs |
+| Google lists who can change the file, and somebody outside the company saved an earlier version, or Drive does not list the versions | A part of the text is theirs |
 | The file is a Google Sheet | A form writes the answers of strangers into cells, and a formula loads web pages. Drive tells neither |
-| Google does not list who can change the file, and its owner is not the person or a colleague | Nobody knows who wrote it |
+| Google does not list who can change the file, and its owner is not the person or a colleague | Nobody knows who wrote it. For such a file the owner alone decides: the script cannot see its other editors or its versions |
+| Google does not list who can change the file, and the read returns comments | Nobody knows who can comment |
 | An earlier revision | Anybody wrote it who could change the file then |
 | The read has an argument that the script does not know, or the person has not signed in yet | Nobody looked at who wrote the text |
 
 - A colleague is an active user of the company's Directory. Without a
   Directory, a colleague counts as an outsider.
 - A search, a list and the facts about a file keep the trust of the session.
+- A copy of a file sends its text on, and so does a change that puts the
+  content of another file into this one: slides, a chart, a link that shows a
+  title, or an accepted suggestion. The person owns the result, so a later read
+  of it does not tell who wrote that text. Where the text can be an outsider's,
+  the call forwards it as `suspicious`, and is blocked as a change after such a
+  read is.
 - Two sanitizers return a part of a spreadsheet as `trusted`. The battery binds
   them to its own scripts, and they need no model. The agent chooses between the
   whole result and the reduced one.
@@ -215,10 +222,12 @@ content of one file is `suspicious` in these cases:
   person can read takes untrusted data. Add `suspicious` to the `ranks` to get
   these rules.
 
-A call that names a file that the person cannot open is refused, and the agent
-is told which argument to change. The session stays as it was. This does not
-apply where a service account key acts as itself: it sees only the files that
-are shared with it.
+A read of the content of a file that the person cannot open is refused, and so
+is a change to such a file. The agent is told which argument to change, and the
+session stays as it was. This applies to the file that the call reads or
+changes, not to a folder or to another file that it names. It does not apply
+where a service account key acts as itself: it sees only the files that are
+shared with it.
 
 These results stay `self`:
 
@@ -323,13 +332,15 @@ write needs trusted `public` data, whoever can read its target.
   check does not apply.
 - An upload that replaces a Google Sheet can become cells, whatever its kind
   is. Only CSV and TSV are read. Each other kind counts as content that reads
-  the file.
+  the file. So does an upload into a file that Drive does not show to the
+  script, and an upload without a `contentMimeType`.
 - In `update_doc`, `update_spreadsheet` and `update_presentation`, a change of
   a kind that the script does not know refuses the call. So does a field name
   with an underscore: Google reads `content_url` as `contentUrl`, and the script
   knows only the second.
 - A change that puts the content of another file into this one, such as a
   chart from a spreadsheet, forwards the audience of that file, as a copy does.
+  The label rules apply to that file too.
 - A change that mentions a person who cannot open the file needs `public` data.
   Google sends the text to that person.
 - A copy of a spreadsheet keeps its formulas. If an outsider can change the
@@ -470,6 +481,9 @@ A root rule for a tool takes precedence over the battery's rule, and a root rule
 - For a file that anyone with the link can open, the ID is enough to open the
   file. After `google-workspace.one-file`, the agent can write that ID where
   other people read.
+- Only the people who can comment now count for comments and suggestions. A
+  comment stays in a file after its author loses access, and Drive does not
+  say in a list of versions who wrote it.
 - The scripts read no cell of a spreadsheet. A formula that another person
   wrote there can load an address, and it also reads what the agent writes
   later.

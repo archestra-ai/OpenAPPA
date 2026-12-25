@@ -91,6 +91,24 @@ class ReadTests(unittest.TestCase):
         google = Google({"F": None}, users=None, facts={"F": {"owners": [{"emailAddress": "bob@corp.com"}]}})
         self.assertEqual(trust(google), "suspicious")
 
+    def test_comments_of_a_file_without_a_list_of_people_are_suspicious(self):
+        google = Google({"F": None}, facts={"F": {"owners": [{"emailAddress": "bob@corp.com"}]}})
+        self.assertEqual(trust(google), "trusted")
+        self.assertEqual(trust(google, includeComments=True), "suspicious")
+
+    def test_a_suggestion_counts_for_viewers_who_come_later(self):
+        suggested = {"body": [{"textRun": {"suggestedInsertionIds": ["s1"]}}]}
+        grants = [ME, user("bob@corp.com", "commenter")]
+        google = Google({"F": grants}, facts={"F": doc()}, documents={"F": suggested})
+        # The list of readers is read again later, and a viewer who is added then does not see the suggestion.
+        self.assertEqual(ask(google, "read_doc", {"documentId": "F"})["delta"]["audience"], ["self"])
+        clean = Google({"F": grants}, facts={"F": doc()}, documents={"F": {}})
+        self.assertEqual(ask(clean, "read_doc", {"documentId": "F"})["delta"]["audience"], base.file("F"))
+        # A file that only the person reads needs no look at the document.
+        mine = Google({"F": [ME]}, facts={"F": doc()}, documents={"F": suggested})
+        self.assertEqual(ask(mine, "read_doc", {"documentId": "F"})["delta"]["audience"], ["self"])
+        self.assertFalse([url for url in mine.asked if url.startswith("https://docs.googleapis.com/")])
+
     def test_the_cells_of_a_spreadsheet_are_suspicious(self):
         google = Google({"F": [ME]}, facts={"F": SHEET})
         for tool, name, arguments in [
@@ -138,6 +156,57 @@ class ReadTests(unittest.TestCase):
         mine = Google({"F": [ME]})
         self.assertNotIn("trust", ask(mine, "update_file", {"fileId": "F"}, ranks=["trusted"])["requires"])
         self.assertNotIn("trust", base.ask(mine, "update_file", {"fileId": "F"})["requires"])
+
+
+class SentOnTests(unittest.TestCase):
+    """A copy, and a change that puts the content of another file into this one, send stored text on."""
+
+    SLIDES = {"mimeType": "application/vnd.google-apps.presentation"}
+
+    def forwarded(self, google, tool, arguments, hint=None):
+        answer = ask(google, tool, arguments, hint=hint)
+        return answer.get("forwards", {}).get("trust", "trusted"), answer["delta"].get("trust", "trusted")
+
+    def test_a_copy_of_an_outsiders_file_stays_an_outsiders_text(self):
+        for grants, facts, expected in [
+            ([ME], doc(), "trusted"),
+            ([ME, user(EVE)], doc(), "suspicious"),
+            ([ME, user(EVE, "commenter")], doc(), "suspicious"),
+            ([user(ALICE), user(EVE, "owner")], doc(), "suspicious"),
+            # A copy of a spreadsheet stays one, and a read of its cells is suspicious again.
+            ([ME], SHEET, "trusted"),
+        ]:
+            with self.subTest(grants=grants, facts=facts):
+                google = Google({"F": grants, "P": [ME]}, facts={"F": facts}, documents={"F": {}})
+                self.assertEqual(self.forwarded(google, "copy_file", {"fileId": "F", "parentId": "P"}), (expected, expected))
+
+    def test_content_of_an_outsiders_file_stays_an_outsiders_text_in_another_file(self):
+        files = {"F": [ME], "S": [ME, user(EVE)], "M": [ME], "C": [ME]}
+        google = Google(files, facts={"F": self.SLIDES, "S": self.SLIDES, "M": self.SLIDES, "C": SHEET})
+        for change, hint, expected in [
+            ({"importSlides": {"sourcePresentationId": "S"}}, None, "suspicious"),
+            ({"importSlides": {"sourcePresentationId": "M"}}, None, "trusted"),
+            # A chart shows the text of cells.
+            ({"createSheetsChart": {"spreadsheetId": "C", "chartId": 1}}, None, "suspicious"),
+            ({"createSheetsChart": {"spreadsheetId": "C", "chartId": 1}}, "spreadsheets: trusted", "trusted"),
+            # A sound has no words.
+            ({"createAudio": {"sourceAudioId": "S"}}, None, "trusted"),
+        ]:
+            with self.subTest(change=change, hint=hint):
+                arguments = {"presentationId": "F", "requests": [change]}
+                self.assertEqual(self.forwarded(google, "update_presentation", arguments, hint)[0], expected)
+
+    def test_an_accepted_suggestion_of_an_outsider_is_an_outsiders_text(self):
+        accept = {"documentId": "F", "requests": [{"acceptSuggestion": {"suggestionId": "s1"}}]}
+        for grants, expected in [([ME, user("bob@corp.com", "commenter")], "trusted"), ([ME, user(EVE, "commenter")], "suspicious")]:
+            with self.subTest(grants=grants):
+                google = Google({"F": grants}, facts={"F": doc()}, documents={"F": {}})
+                self.assertEqual(self.forwarded(google, "update_doc", accept)[0], expected)
+
+    def test_a_policy_that_admits_only_trusted_forwards_no_trust(self):
+        google = Google({"F": [ME, user(EVE)], "P": [ME]}, facts={"F": doc()}, documents={"F": {}})
+        answer = ask(google, "copy_file", {"fileId": "F", "parentId": "P"}, ranks=["trusted"])
+        self.assertNotIn("trust", answer["forwards"])
 
 
 class WriteTests(unittest.TestCase):

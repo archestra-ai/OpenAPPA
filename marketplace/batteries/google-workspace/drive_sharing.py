@@ -154,12 +154,13 @@ class Drive:
         """Everyone who can already open what a read of the file returns: a
         level, or the file itself where its sharing list names them."""
         level = self.content_readers(file_id, comments, suggestions)
-        file = self._file(file_id)
+        file, named = self._file(file_id), self.named_readers(file_id)
         # The list also counts viewers who are added later, and they do not see
-        # all that such a read returns.
-        if file is None or self._roles_not_shown(file_id, file, comments, suggestions):
+        # all that such a read returns. So a suggestion counts here also while
+        # nobody can only view the document.
+        if file is None or named is None or self._roles_not_shown(file_id, file, comments, suggestions, later=True):
             return level
-        return self.named_readers(file_id) or level
+        return named
 
     def named_readers(self, file_id):
         """`file/<id>`, or None where a level says it as well or nobody can."""
@@ -203,8 +204,9 @@ class Drive:
         if cells and file.get("mimeType") == SPREADSHEET:
             return True
         if listed is None:
-            # Drive does not say who can change the file. Its owner is then the one who is known.
-            return listed_only or not self._owned_inside(file)
+            # Drive does not say who can change the file or who can comment on it. Its owner is
+            # then the one who is known, and only for the text of the file.
+            return listed_only or comments or not self._owned_inside(file)
         authors = {role: [grant for grant in listed if grant.get("role") == role and not grant.get("view")] for role in (*WRITERS, "commenter")}
         writers = [grant for role in WRITERS for grant in authors[role]]
         if widest(SELF, *each(self._level, writers)) == PUBLIC:
@@ -214,6 +216,14 @@ class Drive:
             if comments or (suggestions and file.get("mimeType") == DOCUMENT and self._suggested(file_id)):
                 return True
         return self._outsider_saved(file_id)
+
+    def outsiders_comment(self, file_id):
+        """Whether somebody outside the company can have made a suggestion in the file."""
+        listed = self._permissions(file_id)
+        if listed is None:
+            return True
+        commenters = [grant for grant in listed if grant.get("role") == "commenter" and not grant.get("view")]
+        return widest(SELF, *each(self._level, commenters)) == PUBLIC
 
     def _outsider_saved(self, file_id):
         """Whether somebody outside the company saved a version of the file.
@@ -243,7 +253,7 @@ class Drive:
             try:
                 # As the owner, `me` is the owner, who is a colleague.
                 listing = list(paginated(self._owner_call(file_id), url, "revisions", pageSize=200, fields=REVISION_FIELDS))
-            except GoogleError:
+            except CLOSED:
                 return None
         return [author for author in (revision.get("lastModifyingUser") or {} for revision in listing) if not author.get("me")]
 
@@ -374,9 +384,9 @@ class Drive:
                 # Somebody always reads a file. An empty list does not say who, also
                 # for a file of the key's own.
                 return people or None
-            except GoogleError as error:
-                if not isinstance(error, CLOSED) and call is self.call:
-                    raise
+            except CLOSED:
+                # Another error says nothing about who can open the file, so the check then fails.
+                continue
         return None
 
     def _open_as_owner(self, file_id):
@@ -468,15 +478,16 @@ class Drive:
             return self.directory.active_members(address) or [f"{SOURCE}:group-{address}"]
         return None
 
-    def _roles_not_shown(self, file_id, file, comments, suggestions):
-        """The roles that do not see all that a read of the file returns."""
+    def _roles_not_shown(self, file_id, file, comments, suggestions, later=False):
+        """The roles that do not see all that a read of the file returns.
+        `later` also counts the people who can be given such a role afterwards."""
         if file.get("copyRequiresWriterPermission"):
             # Only editors may pass the content on.
             return ("reader", "commenter")
         if comments:
             return ("reader",)
         # Only where somebody can only view the document does a suggestion change who sees all.
-        viewers = any(grant.get("role") == "reader" for grant in self._permissions(file_id) or [])
+        viewers = later or any(grant.get("role") == "reader" for grant in self._permissions(file_id) or [])
         if suggestions and viewers and file.get("mimeType") == DOCUMENT and self._suggested(file_id):
             return ("reader",)
         return ()

@@ -224,7 +224,8 @@ async fn drive_reads_stay_private_and_writes_reach_only_readers_the_session_allo
         let decision = propose(&runtime, call(tool, args)).await;
         assert!(denied(&decision, Outcome::HardBlock), "{tool}: {decision:?}");
     }
-    // The Annotator of the file labels a reply and a resolved thread, as it labels a change.
+    // The target opens a reply and a resolved thread: the Annotator of the file is asked, and
+    // its answer decides. This stand-in answers them as it answers a read.
     for (tool, args) in [
         (
             "add_comment_reply",

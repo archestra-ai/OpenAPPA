@@ -8,7 +8,7 @@ import unittest.mock
 FOLDER = Path(__file__).resolve().parent
 sys.path.insert(0, str(FOLDER))
 import test_drive_readers as base  # noqa: E402
-from google_client import SignInRefused  # noqa: E402
+from google_client import GoogleError, SignInRefused  # noqa: E402
 from test_fake_google import ALICE, Google, doc, domain, user  # noqa: E402
 from test_trust import ask as ask_with_trust  # noqa: E402
 
@@ -63,6 +63,22 @@ class OwnerTests(unittest.TestCase):
         grants = [user(BOB, "owner"), user(ALICE, "reader")]
         refused = self.ask("read_file_content", {"fileId": "F"}, BOB, grants, delegates=False)["delta"]
         self.assertEqual(refused, {"audience": ["self"]})
+
+    def test_an_error_of_the_owners_call_fails_the_check(self):
+        grants = [user(BOB, "owner"), user(ALICE, "reader"), user(EVE)]
+        with unittest.mock.patch.object(Google, "__call__", self.failing(Google.__call__)), self.assertRaises(GoogleError):
+            self.ask("read_file_content", {"fileId": "F"}, BOB, grants)
+
+    @staticmethod
+    def failing(call):
+        """Google as it is, but the owner's requests for one file's list of people fail."""
+
+        def answer(google, url, **params):
+            if google.me == BOB and url.endswith("/permissions"):
+                raise GoogleError("GET failed: 503")
+            return call(google, url, **params)
+
+        return answer
 
     def test_a_person_with_their_own_sign_in_asks_as_nobody_else(self):
         google = Google({"F": None}, facts={"F": {"owners": [{"emailAddress": BOB}]}})

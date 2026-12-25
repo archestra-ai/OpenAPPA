@@ -60,7 +60,7 @@ These results are always `self`:
 - Searches, metadata, and every read other than the content of one file.
 - A file that the person can only view or comment on. Google shows who can open a file only to people who can edit it. A service account key with domain-wide delegation asks as the owner of the file, if the owner is a colleague. The file then gets the label of its readers.
 
-A call that names a file that the person cannot open is refused, and the agent is told which argument to change.
+A read of the content of a file that the person cannot open is refused, and so is a change to such a file. The agent is told which argument to change.
 
 Viewers of a file do not count as its readers for comments, open suggestions, or content that the owner stops viewers from copying. A download of a Google Doc, Sheet or other Google format can hold comments, so viewers do not count for it either.
 
@@ -74,6 +74,8 @@ Text that somebody outside the company can have written is `suspicious`. Such te
 - Somebody outside the company can comment on the file, and the read returns comments or suggestions.
 - The file is a Google Sheet. A form writes the answers of strangers into cells, and a formula loads web pages. Drive tells neither.
 - Google does not list who can change the file, and its owner is not the person or a colleague.
+
+A copy of such a file, and a change that puts its content into another file, are blocked in the same way. The person owns the result, so a later read of it does not tell who wrote the text.
 
 Searches, lists and the facts about a file keep the trust of the session. Two sanitizers return a part of a spreadsheet as `trusted`. The battery binds them to its own scripts, and they need no model:
 
@@ -110,7 +112,7 @@ A formula can use the functions that only calculate. A function that the battery
 
 ### What a person decides
 
-Sharing a file, asking for access to one, and moving one to the trash need the `google-workspace-review` mark, which an Authority in your root permits. Sharing and asking for access also need trusted `public` data.
+On Google's server, sharing a file, asking for access to one, and moving one to the trash need the `google-workspace-review` mark, which an Authority in your root permits. Sharing and asking for access also need trusted `public` data. On the claude.ai connector, sharing needs the mark and `public` data, and moving a file to the trash needs trusted `internal` data and no mark. The connector has no tool that asks for access.
 
 ## Follow sensitivity labels
 
