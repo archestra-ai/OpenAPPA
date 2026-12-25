@@ -202,10 +202,12 @@ class WriteTests(unittest.TestCase):
                 self.assertNotIn("forwards", answer)
 
     def test_a_company_can_open_new_files_to_everyone_in_it(self):
-        self.assertEqual(needed(ask(Google({}), "create_file", {})), COMPANY)
-        self.assertEqual(needed(ask(Google({}, users=None), "create_file", {})), "public")
+        # Google keeps a new file private to its owner, unless the company's administrator changed that.
+        self.assertEqual(needed(ask(Google({}), "create_file", {})), ["self"])
         self.assertEqual(needed(ask(Google({}), "create_file", {}, "new files: private")), ["self"])
-        self.assertEqual(needed(ask(Google({}, **GMAIL), "create_file", {})), ["self"])
+        self.assertEqual(needed(ask(Google({}), "create_file", {}, "new files: company")), COMPANY)
+        self.assertEqual(needed(ask(Google({}, users=None), "create_file", {}, "new files: company")), "public")
+        self.assertEqual(needed(ask(Google({}, **GMAIL), "create_file", {}, "new files: company")), ["self"])
 
     def test_a_change_to_a_file_needs_its_own_readers(self):
         me = user(ALICE, "owner")
@@ -690,7 +692,7 @@ class PolicyTests(unittest.TestCase):
         for target in ["single-user", "multi-user"]:
             policy = tomllib.loads((FOLDER / f"{target}.toml").read_text(encoding="utf-8"))["policy"]
             tools = [tool for tool in policy["tool"] if tool["name"].startswith("mcp/google-workspace/")]
-            self.assertEqual(len(tools), 31)
+            self.assertEqual(len(tools), 36)
             rules.append((policy["annotator"], tools, policy["sanitizer"]))
         self.assertEqual(rules[0], rules[1])
 

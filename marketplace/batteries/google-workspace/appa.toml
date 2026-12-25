@@ -1,6 +1,6 @@
 # Google's Drive, Docs, Sheets and Slides MCP servers with every tool blocked.
-# Each target opens the reads and writes that its scripts check. In Drive,
-# sharing, comments, access requests and trashing stay blocked.
+# Each target opens the reads and writes that its scripts check. In Drive, a
+# share, an access request and a trashing wait for a person there.
 [policy]
 version = 2
 

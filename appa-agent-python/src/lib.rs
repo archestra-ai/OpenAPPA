@@ -1227,10 +1227,13 @@ fn return_schema_value(return_schema: Option<&Bound<'_, PyAny>>) -> PyResult<Opt
 }
 
 fn with<T>(inner: &Arc<Mutex<SessionInner>>, act: impl FnOnce(&mut SessionInner) -> Result<T, Failure>) -> PyResult<T> {
-    let mut inner = inner
+    let mut guard = inner
         .lock()
         .map_err(|_| AppaError::new_err("the session lock is poisoned"))?;
-    act(&mut inner).map_err(raised)
+    let result = act(&mut guard);
+    // Raising a refusal takes the GIL, which another caller may hold while it waits for this lock.
+    drop(guard);
+    result.map_err(raised)
 }
 
 /// The `AppaError` a failure raises. A refusal carries its class as

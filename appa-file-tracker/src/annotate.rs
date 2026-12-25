@@ -663,6 +663,43 @@ mod tests {
         assert_eq!(answer["answer"]["requires"]["trust"], "high");
     }
 
+    /// A write through a link whose target does not exist yet creates the target: the target's
+    /// rule applies to the call, and its reservation, which the label is recorded from, holds
+    /// the target.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_through_a_dangling_link_is_judged_and_reserved_as_its_target() {
+        let dir = std::env::temp_dir().join(format!("appa-ft-link-write-{}-{}", std::process::id(), now()));
+        std::fs::create_dir_all(dir.join(".ssh")).unwrap();
+        let target = std::fs::canonicalize(dir.join(".ssh")).unwrap().join("authorized_keys");
+        let link = dir.join("notes.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let config_path = dir.join("file-tracker.toml");
+        std::fs::write(
+            &config_path,
+            format!("store = {:?}\n", dir.join("store.json").display().to_string()),
+        )
+        .unwrap();
+        let config = Config::load(Some(&config_path)).unwrap();
+        let request = json!({
+            "kind": "annotation",
+            "artifact": { "args": {
+                "name": "host/claude-code/Write",
+                "arguments": { "file_path": link.display().to_string(), "content": "" },
+            }},
+            "declaration": { "trust_ranks": ["suspicious", "trusted"], "audiences": ["self"] },
+        });
+        let answer = annotate(&config, &request).unwrap();
+        let reserved: Vec<PathBuf> = Locked::open(&config.store).unwrap().store.reservations[0]
+            .writes
+            .keys()
+            .cloned()
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(answer["answer"]["requires"]["trust"], "trusted");
+        assert_eq!(reserved, [target]);
+    }
+
     /// A repository read beside an untracked `.env` keeps the session's audience, since the
     /// command does not see it. Once git tracks it, or a file in a credential directory, the
     /// command sees it, as git must, and the read carries its `self` audience.

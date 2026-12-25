@@ -5,6 +5,7 @@ No key and no network: python3 -m unittest discover -s <this folder>
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -14,6 +15,9 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 HERE = Path(__file__).parent
+# A test run leaves nothing in the battery's folder. No import and no script writes bytecode there.
+sys.dont_write_bytecode = True
+shutil.rmtree(HERE / "__pycache__", ignore_errors=True)  # Python wrote this file's own before it ran.
 ANA, BEN = "ana@corp.example", "ben@corp.example"
 # Each event with the people who are invited. Planner shows it to nobody else.
 EVENTS = {"/api/events/E-1": [ANA, "guest@other.example"], "/api/events/E-2": [BEN]}
@@ -49,7 +53,8 @@ class Readers(unittest.TestCase):
         cls.server.server_close()
 
     def ask(self, selector, person=None, **keys):
-        env = {"PATH": os.environ["PATH"], "APPA_PROVIDER_PLANNER_URL": f"http://127.0.0.1:{self.server.server_port}"}
+        env = {"PATH": os.environ["PATH"], "PYTHONDONTWRITEBYTECODE": "1"}
+        env["APPA_PROVIDER_PLANNER_URL"] = f"http://127.0.0.1:{self.server.server_port}"
         env.update({f"APPA_PROVIDER_PLANNER_{name}": key for name, key in keys.items()})
         if person:
             env["APPA_PRINCIPAL"] = person

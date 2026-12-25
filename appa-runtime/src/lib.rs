@@ -1,5 +1,9 @@
 //! appa-runtime — the process that gates a harness's flows.
 
+// The gating path nests async calls deeper than the default 128 levels that rustc
+// follows to prove a handler `Send`; Rust is making a deeper proof an error.
+#![recursion_limit = "256"]
+
 #[cfg(feature = "daemon")]
 mod annotate;
 pub mod api;

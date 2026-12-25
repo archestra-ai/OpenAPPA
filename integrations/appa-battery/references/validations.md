@@ -32,6 +32,10 @@ expect deny
 | `expect authority payments.refund-limit declined` | be declined by that authority; the call does not run |
 | `expect sanitizer crm.remove-customers` | be cleaned first, and then continue |
 
+A script that labels a call can refuse it, with `revise` or `later`. The line then fails with "cannot
+run", and no `expect` line matches that. Prove a refusal in `test_<battery>.py`: for the script alone, look
+at the answer; through `appa`, look for "cannot run" in what the check prints.
+
 If a script and a person can approve the same call, write the call with `declined` for the script, and
 stop there. The battery does not know the person, so only the copy in `traces/` can show the person's
 approval. "In an Archestra repository" below says how.
@@ -65,6 +69,15 @@ Write one file for each promise that you made to the user, with both sides of it
 - **Suspicious text cannot start a change.** Read it, then show that each kind of change is blocked.
 - **An approval.** The call waits for it. For a script, use the limit itself and a value just above it.
 - **A tool that must never run.** `expect deny`.
+- **Content that makes the service open an address.** After a private read, such a formula or picture is
+  blocked, also in a record that only the user reads. In a session that read nothing, content with a
+  fixed address passes. Content that can read the record is blocked in every record that is not open to
+  everyone, a new one too. See "Content that makes the service open an address" in [rules.md](rules.md).
+- **Ordinary work still runs.** For each kind of reader: read a record, then write its text back into the
+  same record, and into a place with the same readers or fewer. Each must run without a person. A battery
+  that stops these is safe and of no use, and the files with `expect deny` do not show it.
+- **A risky call in a session that read nothing:** a share, a move into a place with more readers, a
+  delete. The session holds no private data, so only the rule of that call can stop it.
 - **Every rule with a selector.** One call that it matches, and one that it must not match.
 
 A file with only `expect allow`, or only `expect deny`, proves little: a battery that blocks everything
@@ -77,11 +90,26 @@ battery's folder. So copy each file that is directly in `validations/` there, as
 `traces/<battery>-<name>.appa`, in the same change that adds the battery. Archestra refuses more than
 32 files in `traces/`: ask the user which to leave out.
 
+When the battery is made for Archestra and is not in that repository yet, make no `traces/` folder beside
+it. Prove the copies as described below, with the root policy of the user, or with a person who may approve
+every mark and every call that a data rule stops, as Archestra's first policy has. Then say in the README
+which files to copy, and which lines change in the copy.
+
 Archestra runs them with the whole policy, and not only the battery. Read the root `appa.toml` first.
 If a person there may approve calls that break a data rule (`trust_below` or `audience_missing` in
-`permits`), that person can still approve a call that the battery blocks. In the copy, write
-`expect authority` for it, and not `expect deny`, and say so in the comment. A call with the mark
-`blocked` stays `deny`.
+`permits`), the root policy needs the line that keeps that person away from the battery: see "Who may
+approve what a data rule stops" in [rules.md](rules.md). With the line, the copies keep `expect deny` for
+the battery's own calls. `appa/do_something` stands for a tool of another server and has no tag, so write
+`expect authority` for it in the copy, and say so in the comment. A call with the mark `blocked` stays
+`deny`.
+
+A copy that gets `authority` where it wants `deny`, for a call of the battery, means that the line is
+missing. Do not change the copy to make it pass: add the line. Write `expect authority` there only when
+the user chose that a person may approve such calls, and say that in the comment. A copy with
+`expect deny` also guards the line: when somebody takes it out later, that file fails.
+
+Prove both sides in `test_<battery>.py`, with a root policy that has such a person: without the line the
+call waits for that person, and with the line it is refused. `examples/files/test_files.py` does this.
 
 If a person there may also approve a call that a script declines, write the call once more in the copy,
 after the one with `declined`:
@@ -125,9 +153,10 @@ APPA_BATTERY_TARGET=multi-user appa replay --live-remedies=programs \
   --config <temporary folder>/appa.toml traces/taskboard-*.appa
 ```
 
-`got authority ..., want deny` means that a person can approve the call there. Change that line in the
-copy, and never in the battery's own validation. Each file stops at the first line that fails, so run
-the command again until all files pass.
+`got authority ..., want deny` means that a person can approve the call there. For a call of the battery,
+add the line to the root policy, as described above. Change the copy only for `appa/do_something`, or
+when the user chose that a person may approve such calls, and never change the battery's own validation.
+Each file stops at the first line that fails, so run the command again until all files pass.
 
 ## Lookups and models
 
@@ -148,7 +177,10 @@ Write a session for each kind of reader that the service has: a named person, a 
 and everyone. Read such a record, and then check where its text may go: back into the same record, into a
 record with other readers, and to the public. If the text is suspicious, that alone blocks every write and
 hides a wrong list of readers. So take `trust = "trusted"` out of every write rule in the copy, also where
-the rule has an `audience` next to it. A write that returns the record limits the session like a read, so
+the rule has an `audience` next to it. That is for a battery where every read is suspicious. Where a script
+decides it, leave the rules as they are, and read records that the script trusts. Where a setting decides
+it, set it in the copy, so that each test names the setting that it proves, whatever the file says later.
+A write that returns the record limits the session like a read, so
 start a new session for each write of that kind. The tests skip when `appa` is not on the PATH: say in
 your report whether they ran.
 

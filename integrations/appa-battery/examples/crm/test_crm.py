@@ -1,12 +1,17 @@
 """Runs the scripts of this battery as OpenAPPA does: python3 -m unittest discover -s <this folder>"""
 
 import json
+import os
+import shutil
 import subprocess
 import sys
 import unittest
 from pathlib import Path
 
 HERE = Path(__file__).parent
+# A test run leaves nothing in the battery's folder. No import and no script writes bytecode there.
+sys.dont_write_bytecode = True
+shutil.rmtree(HERE / "__pycache__", ignore_errors=True)  # Python wrote this file's own before it ran.
 
 
 def run(script, name, on, body):
@@ -18,7 +23,12 @@ def run(script, name, on, body):
         "artifact": {"tool": "mcp/crm/any", "body": body},
     }
     done = subprocess.run(
-        [sys.executable, script], cwd=HERE, input=json.dumps(request), capture_output=True, text=True
+        [sys.executable, script],
+        cwd=HERE,
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        input=json.dumps(request),
+        capture_output=True,
+        text=True,
     )
     return json.loads(done.stdout)["answer"]["body"] if done.returncode == 0 else None
 

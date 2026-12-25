@@ -220,8 +220,8 @@ async fn moving_an_issue_is_bounded_by_the_destination_teams_readers() {
     ran(&runtime, mv).await;
 
     let asked = reads.0.lock().unwrap().clone();
-    assert!(asked.contains(&"team/SEC/readers".to_string()), "{asked:?}");
-    assert!(!asked.contains(&"issue/ENG-2/readers".to_string()), "{asked:?}");
+    assert!(asked.iter().any(|read| read == "team/SEC/readers"), "{asked:?}");
+    assert!(!asked.iter().any(|read| read == "issue/ENG-2/readers"), "{asked:?}");
 }
 
 /// A private team's issues are read by the team, a narrower audience than `internal`. The
