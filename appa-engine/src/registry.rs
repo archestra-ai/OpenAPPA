@@ -315,6 +315,16 @@ pub(crate) fn respelled_argument(arguments: &BTreeMap<String, String>, argument:
     Ok(target.clone())
 }
 
+/// The argument names a tool declaration's selector clauses match on, in sorted order.
+/// Returns an empty list for a bare declaration with no selector.
+pub fn selector_arguments(authored: &str) -> Result<Vec<String>, RespellError> {
+    let (_, matcher) = parse_tool_selector(authored).map_err(|_| RespellError::Malformed(authored.to_string()))?;
+    let ToolMatcher::Arguments(ArgumentPatterns(clauses)) = matcher else {
+        return Ok(Vec::new());
+    };
+    Ok(clauses.into_keys().collect())
+}
+
 /// `authored` for the tool `tool`, each selector argument renamed through `arguments`: the
 /// same matcher over another tool's spelling of one call.
 pub fn respell_declaration(
@@ -3644,6 +3654,19 @@ mod tests {
                 "{malformed:?}"
             );
         }
+    }
+
+    #[test]
+    fn selector_arguments_returns_exact_engine_clause_keys() {
+        assert_eq!(selector_arguments("mcp/shop/read"), Ok(Vec::new()));
+        assert_eq!(
+            selector_arguments(r"mcp/shop/fetch(url:https://a/*\,https://b/*,filter.id:7, b:2)"),
+            Ok(vec![" b".to_string(), "filter.id".to_string(), "url".to_string()])
+        );
+        assert!(matches!(
+            selector_arguments("mcp/shop/read(a:1,a:2)"),
+            Err(RespellError::Malformed(_))
+        ));
     }
 
     #[test]

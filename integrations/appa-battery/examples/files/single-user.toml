@@ -27,15 +27,18 @@ token_env = ["APPA_PROVIDER_FILES_URL", "APPA_PROVIDER_FILES_TOKEN"]
 
 [[policy.tool]]
 name = "mcp/files/get_file(id:*)"
+tags = ["files"]
 annotator = "files.file-label"
 delta = { trust = "suspicious" }
 
 [[policy.tool]]
 name = "mcp/files/update_file(id:*)"
+tags = ["files"]
 annotator = "files.file-label"
 requires = { trust = "trusted" }
 
-# Makes a file that the readers of the folder can open. Without a folder, `appa.toml` decides.
+# Makes a file that the readers of the folder can open. Without a folder, the rule with
+# `files.new-file-label` below decides.
 [[policy.annotator]]
 name = "files.create-label"
 ranks = ["suspicious"]
@@ -49,7 +52,31 @@ token_env = ["APPA_PROVIDER_FILES_URL", "APPA_PROVIDER_FILES_TOKEN"]
 
 [[policy.tool]]
 name = "mcp/files/create_file(folder:*)"
+tags = ["files"]
 annotator = "files.create-label"
+requires = { trust = "trusted" }
+
+# Without a folder, only the person can open the new file, so private text may go into it. Its text
+# can still hold a formula that loads an address, so a script reads it. All that it reads is in the
+# call: it gets no key. It answers with everyone, or with the person alone for a formula that can read
+# the file, and nothing else.
+[[policy.annotator]]
+name = "files.new-file-label"
+ranks = []
+audiences = ["self"]
+marks = []
+effects = []
+
+[externals.annotators."files.new-file-label"]
+command = ["python3", "label_file.py"]
+
+# The rule before this one selects a folder that is text. `parameters` stops any other kind, such as a
+# number, which would end up here.
+[[policy.tool]]
+name = "mcp/files/create_file"
+tags = ["files"]
+annotator = "files.new-file-label"
+parameters = { type = "object", properties = { folder = { type = "string" }, title = { type = "string" }, text = { type = "string" } } }
 requires = { trust = "trusted" }
 
 # Puts the text of the file `id` into the file `to`. A rule can look up one file, and this needs two.
@@ -66,6 +93,7 @@ token_env = ["APPA_PROVIDER_FILES_URL", "APPA_PROVIDER_FILES_TOKEN"]
 
 [[policy.tool]]
 name = "mcp/files/copy_text(id:*,to:*)"
+tags = ["files"]
 annotator = "files.copy-label"
 requires = { trust = "trusted" }
 
@@ -75,7 +103,7 @@ requires = { trust = "trusted" }
 # of the same file, and `appa.toml` cannot run a script.
 [[policy.tool]]
 name = "mcp/files/list_files"
-tags = ["files-list"]
+tags = ["files", "files-list"]
 delta = { trust = "suspicious", audience = ["self"] }
 
 # One script serves both. A sanitizer can change who may read a result or whether it is trusted,
