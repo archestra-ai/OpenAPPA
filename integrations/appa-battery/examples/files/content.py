@@ -32,7 +32,9 @@ CALCULATING = frozenset(
 LOADING = frozenset("IMAGE IMPORT".split())
 # A text in quotes, as Files reads it: `""` is a quote inside the text.
 QUOTED = re.compile(r'"(?:[^"]|"")*"')
-# The parts of a formula without its texts. Letters and digits are the plain ones only.
+# The parts of a formula without its texts. Letters and digits are the plain ones only. A reference or
+# a number ends where a name ends, and no bracket follows it. Without that, `A:SUM` would hide the start
+# of `SUMIF(`, and `A:GET(` would pass as two columns and a bracket.
 PART = re.compile(
     r"""
       [ ]+
@@ -41,9 +43,9 @@ PART = re.compile(
           \$?[A-Za-z]{1,3}\$?[0-9]{1,7} (?: [ ]*:[ ]* \$?[A-Za-z]{1,3}\$?[0-9]{1,7} )?   # A1, A1:B2
         | \$?[A-Za-z]{1,3} [ ]*:[ ]* \$?[A-Za-z]{1,3}                                    # A:C, whole columns
         | \$?[0-9]{1,7} [ ]*:[ ]* \$?[0-9]{1,7}                                          # 1:9, whole rows
-      )
-    | (?: TRUE | FALSE ) (?! [A-Za-z0-9_.] )
-    | [0-9]+ (?: \.[0-9]+ )?
+      ) (?! [A-Za-z0-9_.$] | [ ]*\( )
+    | (?: TRUE | FALSE ) (?! [A-Za-z0-9_.$] | [ ]*\( )
+    | [0-9]+ (?: \.[0-9]+ )? (?! [A-Za-z0-9_.$] | [ ]*\( )
     | [-+*/^&=<>%,()]
     """,
     re.VERBOSE | re.IGNORECASE | re.ASCII,

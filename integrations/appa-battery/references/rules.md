@@ -326,8 +326,9 @@ cell that the session never read, each time the service calculates the record.
   whole columns are references to cells too.
 - Content stays in the record. A formula that reads a cell also reads what a later call writes there.
   So it counts as content that can read the record in a new record too: `forwards` names the readers of
-  the new record, and the call passes only where everyone may read it. A formula needs public data
-  only when it has a fixed address, no reference to a cell, and no function but those that are known to
+  the new record, and the call passes only where everyone may read it. Each formula that loads an
+  address needs public data. It needs no `forwards` only when it has a fixed address, no reference to a
+  cell, and no function other than the listed ones: those that calculate, and those that are known to
   load an address and to read nothing else.
 - A record can already hold such content, which somebody else wrote. The script sees only the call. Say
   so in the README, or read the stored content where the key can.
