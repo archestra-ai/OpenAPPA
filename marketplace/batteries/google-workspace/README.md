@@ -204,7 +204,8 @@ content of one file is `suspicious` in these cases:
   of it does not tell who wrote that text. Where the text can be an outsider's,
   the call forwards it as `suspicious`, and is blocked as a change after such a
   read is. A chart shows the text of cells, so a chart from a Google Sheet
-  counts, and so does a chart that is refreshed. A copy of a Google Sheet that
+  counts. A chart that is refreshed counts also with `spreadsheets: trusted`,
+  because the call does not name its spreadsheet. A copy of a Google Sheet that
   only the company changed passes: the copy is a Sheet, and each read of its
   cells is `suspicious` again. A copy carries no comments.
 - Two sanitizers return a part of a spreadsheet as `trusted`. The battery binds

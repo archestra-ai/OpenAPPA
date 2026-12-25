@@ -9,7 +9,9 @@ sys.path.insert(0, str(FOLDER))
 import test_drive_readers as base  # noqa: E402
 import clean_cells  # noqa: E402
 import clean_sheets  # noqa: E402
+from drive_sharing import Drive, Person  # noqa: E402
 from test_fake_google import ALICE, Google, doc, domain, group, link, user  # noqa: E402
+from workspace_directory import Directory  # noqa: E402
 
 SHEET = {"mimeType": "application/vnd.google-apps.spreadsheet"}
 ME = user(ALICE, "owner")
@@ -123,6 +125,17 @@ class ReadTests(unittest.TestCase):
         open_by_link = Google({"F": [ME, link()]}, facts={"F": doc()}, documents={"F": {}})
         ask(open_by_link, "read_doc", {"documentId": "F", "commentsIncluded": True})
         self.assertFalse([url for url in open_by_link.asked if url.endswith("/directory/v1/users")])
+
+    def test_a_key_that_asks_as_itself_does_not_say_what_the_person_sees(self):
+        # The key has the document as a viewer, so Drive lists no people and Google shows it no suggestion.
+        owned = {**doc(), "owners": [{"emailAddress": ALICE}], "capabilities": {"canComment": False}}
+        google = Google({"F": None}, facts={"F": owned})
+        person = Person(ALICE, ALICE, "corp.com")
+        as_itself = Drive(google, person, Directory(google), as_key=True)
+        self.assertTrue(as_itself.outsiders_text("F", suggestions=True, cells=False))
+        self.assertFalse(as_itself.outsiders_text("F", suggestions=False, cells=False))
+        as_the_person = Drive(google, person, Directory(google))
+        self.assertFalse(as_the_person.outsiders_text("F", suggestions=True, cells=False))
 
     def test_the_cells_of_a_spreadsheet_are_suspicious(self):
         google = Google({"F": [ME]}, facts={"F": SHEET})

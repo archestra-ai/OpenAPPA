@@ -209,13 +209,10 @@ class Drive:
         if listed is None:
             # Drive does not say who can change the file or who can comment on it. Its owner is
             # then the one who is known, and only for the text of the file. A person who can
-            # comment sees the suggestions in a document, and nobody says who made them.
-            suggested = (
-                suggestions
-                and file.get("mimeType") == DOCUMENT
-                and (file.get("capabilities") or {}).get("canComment")
-                and self._suggested(file_id)
-            )
+            # comment sees the suggestions in a document, and nobody says who made them. Where
+            # a service account asks as itself, Drive says what the key can do, not the person.
+            sees = self.as_key or (file.get("capabilities") or {}).get("canComment")
+            suggested = suggestions and file.get("mimeType") == DOCUMENT and sees and self._suggested(file_id)
             return bool(listed_only or comments or suggested or not self._owned_inside(file))
         authors = {role: [grant for grant in listed if grant.get("role") == role and not grant.get("view")] for role in (*WRITERS, "commenter")}
         writers = [grant for role in WRITERS for grant in authors[role]]
