@@ -7,15 +7,18 @@ version = 2
 
 [[policy.tool]]
 name = "mcp/planner/get_event"
+tags = ["planner"]
 delta = { trust = "suspicious", audience = ["self"] }
 
 # A list can hold any event that the account can see, and names none of them.
 [[policy.tool]]
 name = "mcp/planner/list_events"
+tags = ["planner"]
 delta = { trust = "suspicious", audience = ["self"] }
 
 [[policy.tool]]
 name = "mcp/planner/update_event"
+tags = ["planner"]
 requires = { trust = "trusted", audience = { contains = ["public"] } }
 delta = {}
 effects = ["planner.changed"]
