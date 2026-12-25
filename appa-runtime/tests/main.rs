@@ -79,6 +79,9 @@ mod sentry_policy;
 mod session_principal;
 mod settings_hooks;
 mod spawn_declaration;
+// Drives the `appa` binary: without `daemon` there is nothing to drive.
+#[cfg(feature = "daemon")]
+mod temporal;
 mod tool_aliases;
 mod ui_runtime;
 mod unbound_authority;
