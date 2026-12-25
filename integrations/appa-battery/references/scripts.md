@@ -74,11 +74,17 @@ return {
   `emits`, and `requires` must have `history`. All three can be empty lists.
 - Answer only with what the annotator lists. `declaration` holds those lists, with the real id in a
   lookup.
+- `args.name` holds the server's name in that deployment, which the root policy can change. Decide by the
+  tool's own name only: `args["name"].rpartition("/")[2]`.
 - **Say what the agent can do.** Without an answer, the agent reads that the same call will not help until a
   person fixes something. Where that is not true, raise `CannotAnswer(reason, retry="revise",
   arguments=["id"])` for a wrong argument, such as a record that does not exist, or `retry="later"` when the
   service is busy or slow. `consult.py` already does the second one. Only a script that labels a call can do
   this.
+- **The agent never reads your reason.** It goes to the log. The agent gets only the names in `arguments`:
+  "Declare or fix `id`, then make the call again." So name the one argument whose change lets the call
+  through, and no other. When you refuse a value that is not wrong, such as a default that returns too
+  much, the agent cannot learn which value passes. Say in the README which one does.
 - `context` holds the facts, by name: `{"tickets": {"answer": …}}` or `{"tickets": {"error": "…"}}`. A
   missing or failed fact means "unknown": use the stricter label.
 
@@ -115,6 +121,10 @@ return {
   possible.
 - **Python only,** with the standard library. Nothing gets installed. Write code that Python 3.9 runs:
   no `match`, and no `X | None` in annotations.
+- **Any Python from 3.9 on.** A deployment can run the scripts with a much newer `python3` than yours, as
+  Archestra does. The standard library changes between versions. For example, `html.parser` gives a tag
+  that does not end as text in Python 3.9, and drops it without a word in a newer one. So never rely on
+  what a module does with input that is broken. Decide it in the script.
 - **Read only.** Use `GET`, or a query that changes nothing. The one other call is the exchange of a key for a
   short-lived token: see "Keys that expire" in [package.md](package.md).
 - **Keep no state.** Each question starts a new process, and files do not stay.
@@ -130,7 +140,9 @@ return {
 ## Test each script
 
 Write `test_<battery>.py` beside the scripts. Use `examples/tickets/test_tickets.py` as a reference: it
-runs each script as OpenAPPA does, against a small stand-in for the service. Test at least:
+runs each script as OpenAPPA does, against a small stand-in for the service. Run the tests with every Python
+that the machine has, and at least with the oldest and the newest: `python3.9`, `python3.14`, or
+`uv python list`. A test that passes with one of them proves nothing about the other. Test at least:
 
 - a normal answer;
 - a record that does not exist, a wrong key, and a response of another shape: no answer;
@@ -140,8 +152,14 @@ runs each script as OpenAPPA does, against a small stand-in for the service. Tes
 - for a shared key: it opens no record for a person who has a key; with `principal_token_fallback`, a record
   that does not list a person without a key is never called theirs; one that belongs to a person is refused; one
   that acts for people never asks without a person;
-- for a label: a wrong id answers with `"revise"`;
+- for a label: a wrong id answers with `"revise"`, and the same call under another server name gets the
+  same label;
+- for content that makes the service open an address: what only calculates passes, each kind that asks is
+  found, also behind a comma or a text in quotes, and a kind that the script does not know counts as one
+  that asks;
 - for a copy: it reaches only people who can read the record, also when the session has read nothing;
+- with a root policy that lets a person approve what a data rule stops: such a call of the battery waits
+  for that person without the line of "What the root policy adds", and is refused with it;
 - a record open by link has the link as a reader, and only a record that anyone can find is `public`;
 - for an approval: the limit itself, just above it, a wrong type, and a second broken rule;
 - for cleaning: a new field that nobody listed is gone;

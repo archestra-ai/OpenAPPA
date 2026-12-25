@@ -235,9 +235,6 @@ jobs:
             marketplace:
               - 'marketplace/**'
               - 'integrations/appa-battery/**'
-              - 'website/content/docs/battery-*.md'
-              - 'website/components/BatteryCatalog.tsx'
-              - 'website/public/images/batteries/**'
               - 'appa-package/**'
               - 'appa-runtime-api/**'
               - 'scripts/lint_batteries.py'
