@@ -49,8 +49,11 @@ battery sanitizer except `coding.strip-secrets` and
 `opencode.strip-instructions`; of the `coding` sanitizers it binds only
 `coding.strip-instructions`. `archestra` and
 `xmemory` ship none: their reads keep the session's trust, and their records
-have no public core to release. Reads of `google-workspace` keep it too; its one
-sanitizer, `google-workspace.one-file`, runs the battery's own script. `claude-code` ships none either: Claude Code's
+have no public core to release. A read of `google-workspace` is `suspicious`
+where somebody outside the company can have written the text, and for the cells
+of each spreadsheet. Its three sanitizers, `google-workspace.one-file`,
+`google-workspace.cells-no-text` and `google-workspace.sheet-names`, run the
+battery's own scripts. `claude-code` ships none either: Claude Code's
 replacement of a result is not verified live for the `suspicious` tools it
 names, so it cannot confine them.
 

@@ -1,6 +1,9 @@
 //! Tool annotators over real boundaries: a loopback HTTP annotator, a fake `claude`
 //! executable behind the command override, a real store, the real hook path.
 
+// See the same limit in `src/lib.rs`: a suite that spawns the gating path needs it too.
+#![recursion_limit = "256"]
+
 mod common;
 #[cfg(unix)]
 use common::fake_claude;

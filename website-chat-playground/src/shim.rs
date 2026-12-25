@@ -20,6 +20,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::post;
 use serde::{Deserialize, Serialize};
+use tokio::task::JoinHandle;
 
 use crate::approvals::Approvals;
 use crate::derive::Derivations;
@@ -40,9 +41,23 @@ pub struct World {
     pub derivations: Arc<Derivations>,
 }
 
+/// A session's running tool server. Dropping it stops the accept loop: a
+/// detached one would hold its socket and its world for the life of the
+/// process, one more per chat opened.
+pub struct Server {
+    pub address: SocketAddr,
+    task: JoinHandle<()>,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 /// Serve the tools and session-hosted external resolvers on an ephemeral
-/// loopback port; the task lives with the process. Returns the bound address.
-pub async fn serve(world: World) -> std::io::Result<SocketAddr> {
+/// loopback port, for as long as the returned [`Server`] is held.
+pub async fn serve(world: World) -> std::io::Result<Server> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let app = Router::new()
@@ -51,10 +66,10 @@ pub async fn serve(world: World) -> std::io::Result<SocketAddr> {
         .route(&format!("{SANITIZER_PATH}/{{name}}"), post(sanitize))
         .route(ANNOTATOR_PATH, post(annotator))
         .with_state(Arc::new(world));
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    Ok(address)
+    Ok(Server { address, task })
 }
 
 /// One released call as the agent posts it: the tool, and the arguments

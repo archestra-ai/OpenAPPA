@@ -26,7 +26,11 @@ pub struct Named {
 
 /// How many entries a directory a call names may hold. A larger tree is refused: walking it
 /// for its label and version on every call would stall the agent.
-const TREE_LIMIT: usize = 250_000;
+#[cfg(not(test))]
+pub(crate) const TREE_LIMIT: usize = 250_000;
+/// Low enough for a test to fill a directory past it.
+#[cfg(test)]
+pub(crate) const TREE_LIMIT: usize = 1_000;
 
 /// Every entry under `root`, without following symbolic links, with its metadata. `root`
 /// itself is not listed. A tree past [`TREE_LIMIT`] entries is refused.
@@ -98,9 +102,13 @@ pub fn covers(dir: &Path, path: &Path) -> bool {
     path.starts_with(dir)
 }
 
+/// How many links to absent files one path may lead through, so a loop of links is refused.
+const LINK_LIMIT: usize = 40;
+
 /// An absolute path with every existing component resolved: an existing file resolves
 /// whole, an absent one through its nearest existing directory, so an output may lie in a
-/// directory the command creates. A relative path is refused: the plugin does not know the
+/// directory the command creates. A link to an absent file resolves to that file, which a
+/// write through the link creates. A relative path is refused: the plugin does not know the
 /// harness's working directory.
 pub fn resolve(written: &str) -> Result<PathBuf, String> {
     let path = Path::new(written);
@@ -108,16 +116,30 @@ pub fn resolve(written: &str) -> Result<PathBuf, String> {
         return Err(format!("{written:?} is not an absolute path"));
     }
     let mut absent = Vec::new();
-    let mut existing = path;
+    let mut existing = path.to_path_buf();
+    let mut links = 0;
     loop {
-        if let Ok(resolved) = std::fs::canonicalize(existing) {
+        if let Ok(resolved) = std::fs::canonicalize(&existing) {
             return Ok(absent.iter().rev().fold(resolved, |path, name| path.join(name)));
         }
         let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
             return Err(format!("{written:?} names no file"));
         };
-        absent.push(name);
-        existing = parent;
+        // Joined anew, since a trailing slash would make the system look past the link.
+        if let Ok(target) = std::fs::read_link(parent.join(name)) {
+            links += 1;
+            if links > LINK_LIMIT {
+                return Err(format!("{written:?} goes through too many symbolic links"));
+            }
+            // The store keys files by path and is JSON, which cannot hold any other name.
+            let Some(target) = target.to_str() else {
+                return Err(format!("{written:?} links to a name that is not UTF-8"));
+            };
+            existing = parent.join(target);
+            continue;
+        }
+        absent.push(name.to_os_string());
+        existing = parent.to_path_buf();
     }
 }
 
@@ -307,4 +329,92 @@ pub fn named(role: &ToolRole, arguments: &serde_json::Value) -> Result<Named, Pa
             }
         }
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("appa-ft-{name}-{}-{}", std::process::id(), crate::store::now()));
+        std::fs::create_dir_all(dir.join("links")).unwrap();
+        std::fs::create_dir_all(dir.join("files")).unwrap();
+        std::fs::canonicalize(dir).unwrap()
+    }
+
+    /// A write through a link to an absent file creates the target, so the target is what the
+    /// call names, however the link is spelled or reached.
+    #[test]
+    fn a_dangling_link_resolves_to_its_target() {
+        let dir = temp("dangling");
+        let links = dir.join("links");
+        let target = dir.join("files/absent");
+        symlink(&target, links.join("absolute")).unwrap();
+        symlink("../files/absent", links.join("relative")).unwrap();
+        symlink("relative", links.join("chain")).unwrap();
+        let resolved = ["absolute", "absolute/", "relative", "chain", "absolute/below/child"]
+            .map(|link| (link, resolve(&format!("{}/{link}", links.display()))));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (link, path) in resolved {
+            let expected = match link.strip_prefix("absolute/below/") {
+                Some(child) => target.join("below").join(child),
+                None => target.clone(),
+            };
+            assert_eq!(path, Ok(expected), "{link}");
+        }
+    }
+
+    #[test]
+    fn a_link_loop_is_refused() {
+        let dir = temp("loop");
+        symlink("b", dir.join("a")).unwrap();
+        symlink("a", dir.join("b")).unwrap();
+        let resolved = resolve(&dir.join("a").display().to_string());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(resolved.is_err(), "{resolved:?}");
+    }
+
+    #[test]
+    fn a_dangling_link_to_a_name_the_store_cannot_hold_is_refused() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = temp("bytes");
+        let link = dir.join("links/bytes");
+        symlink(std::ffi::OsStr::from_bytes(b"absent-\xff"), &link).unwrap();
+        let resolved = resolve(&link.display().to_string());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(resolved.is_err(), "{resolved:?}");
+    }
+
+    /// A shell call sees a dangling link as the absent file it leads to: an input that is not
+    /// there is no read, and an output that is not there is only written.
+    #[test]
+    fn a_run_names_a_dangling_link_as_its_absent_target() {
+        let dir = temp("run");
+        let link = dir.join("links/out");
+        let target = dir.join("files/absent");
+        symlink(&target, &link).unwrap();
+        let role = ToolRole {
+            name: "shell".to_string(),
+            role: Role::Run,
+            path: None,
+        };
+        let input = named(
+            &role,
+            &serde_json::json!({ "input_files": [link], "output_files": [], "network_hosts": [] }),
+        );
+        let output = named(
+            &role,
+            &serde_json::json!({ "input_files": [], "output_files": [link], "network_hosts": [] }),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(input, Ok(Named::default()));
+        assert_eq!(
+            output,
+            Ok(Named {
+                writes: vec![target],
+                ..Named::default()
+            })
+        );
+    }
 }

@@ -119,7 +119,16 @@ class Connections:
         directory = Directory(self.directory_call() if person.domain or self.shared_key else None)
         keys = map(service_account, (self.credential, self.shared_key))
         addresses = {key["client_email"].lower() for key in keys if key}
-        return Drive(self.person_call(), person, directory, addresses, bool(self.asks_as), self.own)
+        # Only a service account that acts for the company's people can ask as one of them.
+        as_owner = self.colleague_call if service_account(self.credential) and not self.asks_as else None
+        return Drive(self.person_call(), person, directory, addresses, bool(self.asks_as), self.own, as_owner)
+
+    def colleague_call(self, address):
+        """Drive as one colleague, or None where Google does not let the key act for them."""
+        try:
+            return self._open(self.credential, DRIVE_SCOPES, address)
+        except SignInRefused:
+            return None
 
     def _open(self, credential, scopes, principal=None):
         return self.connect(access_token(credential, scopes, principal, self.timeout), self.timeout)

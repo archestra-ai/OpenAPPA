@@ -5,6 +5,9 @@
 //! keeps its own binary (see the package manifest), because every suite here
 //! would reach what it sets or add to what it counts.
 
+// See the same limit in `src/lib.rs`: a suite that spawns the gating path needs it too.
+#![recursion_limit = "256"]
+
 mod common;
 
 // Drives the server stack: without `daemon` there is nothing to drive.

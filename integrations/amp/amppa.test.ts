@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { resolve } from 'node:path'
@@ -187,6 +187,59 @@ describe('decision enforcement', () => {
     const result = await plugin.emit('tool.result', { ...call('Read'), status: 'done', output: 'PRIVATE' })
     expect(result.status).toBe('error')
     expect(JSON.stringify(result)).not.toContain('PRIVATE')
+  })
+})
+
+/** Wait until a started command has written `path`: an abort before that would prove nothing. */
+async function written(path: string) {
+  for (let attempt = 0; attempt < 200; attempt++) {
+    if (await readFile(path, 'utf8').catch(() => '')) return
+    await Bun.sleep(50)
+  }
+  throw new Error(`Nothing was written to ${path}`)
+}
+
+describe('SafeBash cancellation', () => {
+  const originalBinary = process.env.APPA_AMP_BINARY
+  let directory: string
+
+  beforeEach(async () => {
+    directory = await mkdtemp(`${tmpdir()}/amppa-cancel-`)
+    // Stands in for `appa file-tracker run`: it waits on a command it started and forwards no signal.
+    await writeFile(`${directory}/appa`, `#!/bin/sh
+cat > /dev/null
+sh -c 'echo ready > "$0/ready"; sleep 1; echo survived > "$0/survived"' '${directory}'
+echo '"done"'
+`, { mode: 0o755 })
+    process.env.APPA_AMP_BINARY = `${directory}/appa`
+  })
+
+  afterEach(async () => {
+    if (originalBinary === undefined) delete process.env.APPA_AMP_BINARY
+    else process.env.APPA_AMP_BINARY = originalBinary
+    await rm(directory, { recursive: true, force: true })
+  })
+
+  const run = (signal: AbortSignal): Promise<string> => host('http://127.0.0.1:1').tools.get('appa_safebash')
+    .execute({ command: 'true', input_files: [], output_files: [], network_hosts: [] }, { signal })
+    .catch((error: Error) => error.message)
+
+  test('an abort stops the command, not only the process that supervises it', async () => {
+    const controller = new AbortController()
+    const outcome = run(controller.signal)
+    await written(`${directory}/ready`)
+    controller.abort()
+    const message = await outcome
+    await Bun.sleep(1500)
+    expect(await Bun.file(`${directory}/survived`).exists()).toBe(false)
+    expect(message).toBe('[amppa] SafeBash was cancelled.')
+  })
+
+  test('a call cancelled before it starts runs nothing', async () => {
+    const message = await run(AbortSignal.abort())
+    await Bun.sleep(300)
+    expect(await Bun.file(`${directory}/ready`).exists()).toBe(false)
+    expect(message).toBe('[amppa] SafeBash was cancelled.')
   })
 })
 
@@ -499,6 +552,22 @@ builtin = "redact-email"
     expect(await readFile(readme, 'utf8')).toBe('public readme\n')
     expect(await plugin.emit('tool.result', { ...write, status: 'done', output: failed })).toBeUndefined()
   }, 60_000)
+
+  test.skipIf(!Bun.which('srt'))('an abort stops the sandboxed command', async () => {
+    const [ready, late] = [`${workspace}/ready.txt`, `${workspace}/late.txt`]
+    const controller = new AbortController()
+    const outcome = host(url, 'T-safebash-abort').tools.get('appa_safebash').execute({
+      command: `echo ready > ${ready}; sleep 2; echo survived > ${late}`,
+      input_files: [], output_files: [ready, late], network_hosts: [],
+    }, { signal: controller.signal }).catch((error: Error) => error.message)
+    await written(ready)
+    controller.abort()
+    const message = await outcome
+    await Bun.sleep(3000)
+    // The runner creates each declared output empty, so only its contents show a late write.
+    expect(await readFile(late, 'utf8').catch(() => '')).toBe('')
+    expect(message).toBe('[amppa] SafeBash was cancelled.')
+  }, 30_000)
 
   test('the session cannot rewrite amppa or the agent\'s instructions on its own', async () => {
     const plugin = host(url, 'T-guarded-writes')

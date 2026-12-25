@@ -13,6 +13,7 @@ import httpx
 import pytest
 from conftest import (
     DOWN,
+    INVENTORY,
     FakeAgent,
     FakeConfirmation,
     FakeContent,
@@ -33,7 +34,7 @@ from google.adk.models.llm_response import LlmResponse
 from google.adk.runners import InMemoryRunner
 from google.genai import types
 
-from appa_kagent_adk.plugin import RETURN_TOOL, AppaFailClosed, _cause
+from appa_kagent_adk.plugin import RETURN_TOOL, AppaFailClosed, AppaPluginKagent, _cause
 from appa_kagent_adk.wire import RESERVED_TOOL
 
 ACK = {"protocol": 1, "decision": "ack"}
@@ -1245,7 +1246,61 @@ async def test_the_plugin_survives_a_runner_closing_it_between_requests():
     assert len(hook.events) == 2, "both requests crossed the gate"
 
 
-async def test_runner_close_cancels_its_held_and_queued_stable_adk_calls():
+async def test_a_runner_close_leaves_the_call_in_flight_of_another_run():
+    """Concurrent runs share one client. The server is a real socket,
+    because a mock transport has no connection for a close to break."""
+    tool_call_arrived = asyncio.Event()
+    answer_tool_call = asyncio.Event()
+
+    async def runtime(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        head = (await reader.readuntil(b"\r\n\r\n")).decode().lower()
+        length = next(int(line.split(":")[1]) for line in head.splitlines() if line.startswith("content-length:"))
+        event = json.loads(await reader.readexactly(length))
+        answer = {}
+        if event["event"] == "tool_call":
+            tool_call_arrived.set()
+            await answer_tool_call.wait()
+            answer = ALLOW
+        body = json.dumps(answer).encode()
+        writer.write(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+        writer.close()
+
+    server = await asyncio.start_server(runtime, "127.0.0.1", 0)
+    host, port = server.sockets[0].getsockname()
+    plugin = AppaPluginKagent(
+        f"http://{host}:{port}",
+        inventory=INVENTORY,
+        client_factory=lambda: httpx.AsyncClient(trust_env=False),
+    )
+
+    async def calling_run() -> None:
+        session = FakeSession("calling")
+        await plugin.before_run_callback(invocation_context=FakeInvocationContext(session, "calling-run"))
+        call = dispatch(session, invocation_id="calling-run")
+        assert await plugin.before_tool_callback(tool=FakeTool("first"), tool_args={}, tool_context=call) is None
+        assert not plugin._client.is_closed
+        await asyncio.create_task(plugin.close())
+        assert plugin._client.is_closed, "the last run closes the client"
+
+    async def finishing_run() -> None:
+        await plugin.before_run_callback(
+            invocation_context=FakeInvocationContext(FakeSession("finishing"), "finishing-run")
+        )
+        await tool_call_arrived.wait()
+        await asyncio.create_task(plugin.close())
+        answer_tool_call.set()
+
+    try:
+        await asyncio.wait_for(asyncio.gather(calling_run(), finishing_run()), timeout=10)
+    finally:
+        answer_tool_call.set()
+        server.close()
+
+
+@pytest.mark.parametrize("close_in_new_task", [False, True])
+async def test_runner_close_cancels_its_held_and_queued_stable_adk_calls(close_in_new_task):
+    """kagent closes the runner from a cleanup task it spawns, not from
+    the task that ran the invocation."""
     hook = Hook(ACK, ALLOW, ACK, ALLOW, ACK)
     plugin = plugin_over(hook)
     session = FakeSession("s1")
@@ -1259,15 +1314,19 @@ async def test_runner_close_cancels_its_held_and_queued_stable_adk_calls():
     )
     await asyncio.sleep(0)
     assert not waiting.done()
-    await plugin.close()
+    if close_in_new_task:
+        await asyncio.create_task(plugin.close())
+    else:
+        await plugin.close()
     with pytest.raises(AppaFailClosed, match="runner ended"):
-        await waiting
+        await asyncio.wait_for(waiting, timeout=5)
     assert plugin._dispatch_leases == plugin._dispatch_waiters == {}
     assert plugin._dispatch_locks == plugin._dispatch_users == {}
 
     later = dispatch(session, "fc-3", invocation_id="i2")
     await plugin.before_run_callback(invocation_context=FakeInvocationContext(session, "i2"))
-    assert await plugin.before_tool_callback(tool=FakeTool("second"), tool_args={}, tool_context=later) is None
+    proceeding = plugin.before_tool_callback(tool=FakeTool("second"), tool_args={}, tool_context=later)
+    assert await asyncio.wait_for(proceeding, timeout=5) is None
     await plugin.after_tool_callback(tool=FakeTool("second"), tool_args={}, tool_context=later, result={})
     assert [event.get("tool") for event in hook.events if event["event"] == "tool_call"] == [
         "mcp:server-08e41db0f96ead55c0f5060212bbab69ea691ef7ca97123f038d72b7294acee7/first",
@@ -1306,6 +1365,33 @@ async def test_unrelated_runner_close_does_not_release_an_active_branch():
     assert await waiting is None
     await plugin.after_tool_callback(tool=FakeTool("second"), tool_args={}, tool_context=second, result={})
     await unrelated
+
+
+async def test_a_run_started_inside_another_does_not_release_its_branch():
+    """A task inherits the context of the run that creates it, and a run
+    of its own must still close as itself."""
+    plugin = plugin_over(Hook(ACK, ALLOW, ACK, ACK, ALLOW, ACK))
+    session = FakeSession("s1")
+    await plugin.before_run_callback(invocation_context=FakeInvocationContext(session, "outer-run"))
+    first = dispatch(session, "fc-1", invocation_id="outer-run")
+    second = dispatch(session, "fc-2", invocation_id="outer-run")
+    await plugin.before_tool_callback(tool=FakeTool("first"), tool_args={}, tool_context=first)
+    waiting = asyncio.create_task(
+        plugin.before_tool_callback(tool=FakeTool("second"), tool_args={}, tool_context=second)
+    )
+    await asyncio.sleep(0)
+
+    async def inner_runner() -> None:
+        await plugin.before_run_callback(invocation_context=FakeInvocationContext(FakeSession("other"), "inner-run"))
+        await asyncio.create_task(plugin.close())
+
+    await asyncio.create_task(inner_runner())
+    await asyncio.sleep(0)
+    assert not waiting.done()
+    assert not plugin._client.is_closed
+    await plugin.after_tool_callback(tool=FakeTool("first"), tool_args={}, tool_context=first, result={})
+    assert await asyncio.wait_for(waiting, timeout=5) is None
+    await plugin.after_tool_callback(tool=FakeTool("second"), tool_args={}, tool_context=second, result={})
 
 
 # -- the installed ADK ------------------------------------------------
