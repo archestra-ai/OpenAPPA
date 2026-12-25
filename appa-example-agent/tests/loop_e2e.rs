@@ -654,7 +654,7 @@ context_control = true
     };
     let requests = provider.requests();
     assert!(
-        advertised(&requests[0]).contains(&"delegate".to_string()),
+        advertised(&requests[0]).iter().any(|name| name == "delegate"),
         "the root may spawn"
     );
     assert_eq!(
