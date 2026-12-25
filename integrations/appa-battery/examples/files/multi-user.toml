@@ -37,7 +37,8 @@ tags = ["files"]
 annotator = "files.file-label"
 requires = { trust = "trusted" }
 
-# Makes a file that the readers of the folder can open. Without a folder, `appa.toml` decides.
+# Makes a file that the readers of the folder can open. Without a folder, the rule with
+# `files.new-file-label` below decides.
 [[policy.annotator]]
 name = "files.create-label"
 ranks = ["suspicious"]
@@ -58,11 +59,12 @@ requires = { trust = "trusted" }
 
 # Without a folder, only the person can open the new file, so private text may go into it. Its text
 # can still hold a formula that loads an address, so a script reads it. All that it reads is in the
-# call: it gets no key. `audiences = []` lets it answer with everyone, and nothing else.
+# call: it gets no key. It answers with everyone, or with the person alone for a formula that can read
+# the file, and nothing else.
 [[policy.annotator]]
 name = "files.new-file-label"
 ranks = []
-audiences = []
+audiences = ["self"]
 marks = []
 effects = []
 

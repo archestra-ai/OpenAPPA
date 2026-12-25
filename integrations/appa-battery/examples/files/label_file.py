@@ -8,7 +8,7 @@ file is public: when anyone can find it. A file that is open to whoever has its 
 
 from account import Account
 from consult import CannotAnswer, NotFound, serve
-from content import opens_an_address
+from content import PLAIN, READS, kind_of
 from readers import file_of, link_of
 
 NEW_FILE = "files.new-file-label"
@@ -21,13 +21,18 @@ def answer(request):
     label = {"delta": {}, "requires": {}, "emits": []}
     # The root policy can give the server another name, so only the tool's own name decides.
     tool = call["name"].rpartition("/")[2]
-    loads = tool in ("create_file", "update_file") and opens_an_address(call["arguments"])
+    # What the text of the call can make Files do: see content.py.
+    kind = kind_of(call["arguments"]) if tool in ("create_file", "update_file") else PLAIN
     if request["name"] == NEW_FILE:
         # Without a folder, only the person can open the new file, so private text may go into it. All
         # that decides is in the call: this asks Files nothing, and the policy gives it no key.
         if tool != "create_file" or "folder" in call["arguments"]:
             raise CannotAnswer("this label is only for a new file without a folder")
-        label["requires"] = ONLY_PUBLIC_DATA if loads else {}
+        label["requires"] = ONLY_PUBLIC_DATA if kind else {}
+        if kind == READS:
+            # The formula stays in the file, and reads what a later call writes there. Only the person
+            # reads this file, and `forwards` says so. Public data is required too, so the call stops.
+            label["forwards"] = {"audience": ["self"]}
         return label
     account = Account()
 
@@ -48,8 +53,11 @@ def answer(request):
         label["delta"] = {"audience": ["self"]} if shows_a_link(account, call["arguments"]["id"]) else may_read(readers)
     elif tool == "create_file":
         folder = who_reads("folder")
-        # A formula in a new file can read only its own text, and that is in the call.
-        label["requires"] = ONLY_PUBLIC_DATA if loads else {"audience": {"contains": folder}}
+        label["requires"] = ONLY_PUBLIC_DATA if kind else {"audience": {"contains": folder}}
+        if kind == READS:
+            # The formula stays in the new file, and reads what a later call writes there. The file is
+            # as open as its folder, so the call passes only in a folder that anyone can find.
+            label["forwards"] = may_read(folder)
         # A new file is open to the same people as its folder. When a link opens the folder, the id
         # in the result is a link too, so only they may get it.
         if folder != "public" and link_of(account, call["arguments"]["folder"]) == "open":
@@ -57,11 +65,12 @@ def answer(request):
     elif tool == "update_file":
         readers = who_reads("id")
         label["requires"] = {"audience": {"contains": readers}}
-        if loads:
-            # `update_file` changes a part of the file, and a formula in that part can read the rest.
-            # The rest is not in the call. `forwards` says who may read it, so OpenAPPA lets the call
-            # through only for a file that everyone may read.
+        if kind:
             label["requires"] = ONLY_PUBLIC_DATA
+        if kind == READS:
+            # `update_file` changes a part of the file, and a formula in that part can read the rest,
+            # now and later. The rest is not in the call. `forwards` says who may read it, so OpenAPPA
+            # lets the call through only for a file that everyone may read.
             label["forwards"] = may_read(readers)
     elif tool == "copy_text":
         # The text that is copied is not in the call. `forwards` says who may read it, so OpenAPPA

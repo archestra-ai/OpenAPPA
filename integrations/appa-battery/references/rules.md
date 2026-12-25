@@ -165,6 +165,7 @@ A battery stops a call in three ways:
 | What stops the call | Who can let it run |
 |---|---|
 | A data rule: the readers or the trust that the call needs, and that the session does not have | Nobody, when the root policy has the line below |
+| A rule about what happened before: `effects` in `requires` | Nobody, unless the root policy has an authority for it. The line below ends that too |
 | A mark of the battery in `attention` | A person, each time |
 | The mark `blocked` | Nobody |
 
@@ -181,6 +182,9 @@ The battery cannot do that alone. It prepares it, and one line of the root polic
 - The root policy adds `except_tags = ["taskboard"]` to each authority that has `trust_below` or
   `audience_missing`. That person then approves the battery's marks, and no longer what its data rules
   stop. A call that breaks a data rule and also needs a mark is refused, and the person is not asked.
+  The line also ends what that authority may approve of the battery's rules about what happened before
+  (`effects_containing`, `prior_effects_containing`). If the user wants a person to keep one of those,
+  it goes into a second authority with the battery's tag in `tags`.
   "What the root policy adds" in [package.md](package.md) has the lines.
 - It is a question for the user, with three answers. Suggest the first:
   1. **Nobody approves what a data rule of this battery stops.** The line above.
@@ -312,7 +316,18 @@ cell that the session never read, each time the service calculates the record.
   stop: a service adds functions, and such a list misses the new one.
 - Find the content exactly as the service does. If the service splits a text into cells, split it at the
   same places, and treat quotes as it does. A script that also splits at a comma cuts
-  `=SUM(1, IMAGE(…))` in two, and finds no formula in the second part.
+  `=SUM(1, IMAGE(…))` in two, and finds no formula in the second part. Take the quoted texts out of the
+  text as it is, before any other step: a script that first turns wide characters into plain ones makes a
+  wide quotation mark end a text, and then removes a real function with it.
+- Accept only what the script can read to the end: the listed functions, references to cells, numbers,
+  and operators. Any other character counts as content that asks, such as a character that shows
+  nothing, a name in single quotes, or a reference to another record.
+- Content stays in the record. A formula that reads a cell also reads what a later call writes there.
+  So it counts as content that can read the record in a new record too: `forwards` names the readers of
+  the new record, and the call passes only where everyone may read it. A formula with a fixed address
+  and no reference to a cell needs public data only.
+- A record can already hold such content, which somebody else wrote. The script sees only the call. Say
+  so in the README, or read the stored content where the key can.
 - When a parser tells the script that content is plain, check that the parser read all of it. A parser can
   skip what it does not understand, and say nothing. Count what it read against the text, such as each
   `<` against each tag. What it skipped counts as content that asks.
@@ -325,12 +340,13 @@ cell that the session never read, each time the service calculates the record.
   key cannot read the content, every such copy counts as content that asks. Say what that stops. A key
   that can read more is the user's choice, as for text that only some readers see.
 
-`examples/files` does this. `content.py` finds the formulas, and `label_file.py` labels `update_file` and
-`create_file` with it. A new file without a folder gets a label of its own, from a script that needs no
-key. Prove it in the tests of the script, as `test_files.py` does: a formula that calculates passes, each
-kind that asks is found, a formula with a quote that does not end is found, and a kind that the script
-does not know counts as one that asks. Then prove through the engine that such a formula is blocked in
-a session that read nothing, when the record is not open to everyone.
+`examples/files` does this. `content.py` says what a text can do: nothing, load a fixed address, or also
+read the file. `label_file.py` labels `update_file` and `create_file` with it. A new file without a
+folder gets a label of its own, from a script that needs no key. Prove it in the tests of the script, as
+`test_files.py` does: a formula that calculates passes, each kind that asks is found, a formula with a
+quote that does not end is found, and what the script does not know counts as the worst kind. Then prove
+through the engine that a formula that reads a cell is blocked in a session that read nothing, in a new
+record too, when the record is not open to everyone.
 
 ### Stop a call by what is in it
 

@@ -42,8 +42,7 @@ Name only the scopes that the scripts need, and only for reading.
 
 ## Server names
 
-A rule names a server as `namespaces` does. The person who installs a server chooses its name, and can
-install it twice.
+A rule names a server as `namespaces` does. The person who installs a server chooses its name.
 
 - When the name differs from the one in the rules, the root policy binds it with `[aliases.mcp]`. The rules
   for `mcp/tickets/…` then hold for each server in the list. Only the root policy can say this. Write the
@@ -53,6 +52,10 @@ install it twice.
   `namespaces` when their names are fixed. When the user chooses the names, write the rules for one name,
   and let the alias list the servers. That works only while no two of them have a tool of the same name.
   Check it, and say it in the README.
+- **Two installs of the same service,** such as one for each region, have the same tool names and
+  separate records. One battery with a lookup must not cover both: a lookup names a record and no server,
+  and the script has one address. The readers of a record in one install would then count for a record
+  with the same id in the other. Say that each install needs a battery of its own.
 - A script gets each call under the name that the server has in that deployment, and not under the name in
   the rule. So compare only the tool's own name: `call["name"].rpartition("/")[2]`. A script that compares
   the whole name gives no answer under an alias, and every call stops. A script that adds facts is the
@@ -350,7 +353,8 @@ servers:
 
 ```toml
 [aliases.mcp]
-tickets = ["tickets-eu", "tickets-us"]
+tickets = ["team-tickets"]
+workspace = ["team-docs", "team-sheets"]
 ```
 
 The line that makes the data rules of the battery final. Read the root policy for each authority with

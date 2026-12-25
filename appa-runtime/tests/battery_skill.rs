@@ -76,7 +76,6 @@ fn every_example_passes_its_own_tests() {
     }
 }
 
-/// `consult.py` is copied into each battery that runs a script. A fix in one copy belongs in all.
 /// The skill tells a builder that one line of the root policy makes a battery's data rules final,
 /// that a mark stays a person's decision, and that a second authority can leave a change after an
 /// outsider's text to a person. A root policy with a person who may approve everything, as
@@ -88,13 +87,13 @@ fn the_root_policy_decides_who_approves_what_a_data_rule_stops() {
         &skill().join("examples/taskboard"),
         &folder.path().join("batteries/taskboard"),
     );
-    let replay = |line: &str, more: &str, session: &str| -> (Option<i32>, String) {
+    let replay = |line: &str, permits: &str, more: &str, session: &str| -> (Option<i32>, String) {
         fs::write(
             folder.path().join("appa.toml"),
             format!(
                 "include = [\"./batteries/taskboard/appa.toml\"]\n\n[policy]\nversion = 2\n\n\
                  [[policy.authority]]\nname = \"human-approval\"\n{line}\n\
-                 [policy.authority.permits]\ntrust_below = \"trusted\"\naudience_missing = [\"public\"]\nattention = [\"*\"]\n\n\
+                 [policy.authority.permits]\ntrust_below = \"trusted\"\naudience_missing = [\"public\"]\nattention = [\"*\"]\n{permits}\n\
                  [externals.authorities.human-approval]\nbuiltin = \"hitl\"\n{more}"
             ),
         )
@@ -135,16 +134,25 @@ fn the_root_policy_decides_who_approves_what_a_data_rule_stops() {
 
     // Without the line, each data rule is a question to the person.
     for session in [leak, steered, steered_decision] {
-        let (_, said) = replay("", "", session);
+        let (_, said) = replay("", "", "", session);
         assert!(said.contains("got authority human-approval, want deny"), "{said}");
     }
 
     // With the line, nobody approves what a data rule stops, and a mark is still the person's.
     let line = "except_tags = [\"taskboard\"]\n";
     for session in [leak, steered, steered_decision, decision] {
-        let (code, said) = replay(line, "", session);
+        let (code, said) = replay(line, "", "", session);
         assert_eq!(code, Some(0), "{said}");
     }
+
+    // The line also ends that person's approvals of a rule about what happened before. Here the
+    // person may let a delete run without the export that the battery asks for.
+    let unsaved = "mcp/taskboard/delete_board {\n  board: \"old\"\n}\nexpect deny\n";
+    let without_export = "prior_effects_containing = [\"taskboard.exported\"]\n";
+    let (_, said) = replay("", without_export, "", unsaved);
+    assert!(said.contains("got authority human-approval, want deny"), "{said}");
+    let (code, said) = replay(line, without_export, "", unsaved);
+    assert_eq!(code, Some(0), "{said}");
 
     // A second authority for this battery, with `trust_below` alone: the person decides after an
     // outsider's text, and private data still goes to nobody on a "yes".
@@ -152,15 +160,16 @@ fn the_root_policy_decides_who_approves_what_a_data_rule_stops() {
                   hint = \"This session read text that an outsider can write.\"\n\n\
                   [policy.authority.permits]\ntrust_below = \"trusted\"\n\n\
                   [externals.authorities.taskboard-outsider-text]\nbuiltin = \"hitl\"\n";
-    let (code, said) = replay(line, second, leak);
+    let (code, said) = replay(line, "", second, leak);
     assert_eq!(code, Some(0), "{said}");
-    let (_, said) = replay(line, second, steered);
+    let (_, said) = replay(line, "", second, steered);
     assert!(
         said.contains("got authority taskboard-outsider-text, want deny"),
         "{said}"
     );
 }
 
+/// `consult.py` is copied into each battery that runs a script. A fix in one copy belongs in all.
 #[test]
 fn every_example_ships_the_same_consult_module() {
     let copies: Vec<(PathBuf, String)> = examples()

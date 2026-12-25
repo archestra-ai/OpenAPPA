@@ -70,9 +70,9 @@ Write one file for each promise that you made to the user, with both sides of it
 - **An approval.** The call waits for it. For a script, use the limit itself and a value just above it.
 - **A tool that must never run.** `expect deny`.
 - **Content that makes the service open an address.** After a private read, such a formula or picture is
-  blocked, also in a record that only the user reads. In a session that read nothing, the same content
-  passes in a new record. In a record that is not open to everyone, it is blocked when it can read the
-  rest of that record. See "Content that makes the service open an address" in [rules.md](rules.md).
+  blocked, also in a record that only the user reads. In a session that read nothing, content with a
+  fixed address passes. Content that can read the record is blocked in every record that is not open to
+  everyone, a new one too. See "Content that makes the service open an address" in [rules.md](rules.md).
 - **Ordinary work still runs.** For each kind of reader: read a record, then write its text back into the
   same record, and into a place with the same readers or fewer. Each must run without a person. A battery
   that stops these is safe and of no use, and the files with `expect deny` do not show it.
@@ -153,9 +153,10 @@ APPA_BATTERY_TARGET=multi-user appa replay --live-remedies=programs \
   --config <temporary folder>/appa.toml traces/taskboard-*.appa
 ```
 
-`got authority ..., want deny` means that a person can approve the call there. Change that line in the
-copy, and never in the battery's own validation. Each file stops at the first line that fails, so run
-the command again until all files pass.
+`got authority ..., want deny` means that a person can approve the call there. For a call of the battery,
+add the line to the root policy, as described above. Change the copy only for `appa/do_something`, or
+when the user chose that a person may approve such calls, and never change the battery's own validation.
+Each file stops at the first line that fails, so run the command again until all files pass.
 
 ## Lookups and models
 
