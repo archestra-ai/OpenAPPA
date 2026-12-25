@@ -88,7 +88,9 @@ Catch MCP tool coverage or schema drift, invalid configs, or unintended policy c
   shell: bash
   run: |
     appa battery check batteries/<name> --validations
-    python3 -m unittest discover -s batteries/<name> -p 'test_*.py'
+    if compgen -G "batteries/<name>/test_*.py" > /dev/null; then
+      python3 -m unittest discover -s batteries/<name> -p 'test_*.py'
+    fi
 ```
 
 `appa battery check` tests:

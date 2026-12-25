@@ -1594,6 +1594,7 @@ samp {
   text-decoration: none;
 }
 
+.prose a.battery-path-card code,
 .battery-path-card code {
   align-self: flex-start;
   margin-bottom: 14px;
@@ -1602,12 +1603,14 @@ samp {
   color: var(--text-weak);
 }
 
+.prose a.battery-path-card strong,
 .battery-path-card strong {
   font-family: var(--font-mono);
   font-size: 12px;
   color: var(--text-strong);
 }
 
+.prose a.battery-path-card span,
 .battery-path-card span {
   margin-top: 6px;
   color: var(--text-weak);
@@ -1615,11 +1618,14 @@ samp {
   line-height: 1.5;
 }
 
+.prose a.battery-path-featured,
 .battery-path-featured {
   border-color: var(--accent-border);
   background: var(--accent-bg);
 }
 
+.prose a.battery-path-featured code,
+.prose a.battery-path-featured strong,
 .battery-path-featured code,
 .battery-path-featured strong {
   color: var(--accent);

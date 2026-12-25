@@ -1,9 +1,7 @@
 /* Copy behind the :::name::: directives that carry content rather than
    decoration. The site renders it through the components in
    components/DocContent.tsx; /llms.txt and the MCP server render the same
-   data as text through lib/mcp-content.ts, so the two cannot drift. Inline
-   code is written as `backticks` and each renderer turns it into its own
-   form. */
+   data as text through lib/mcp-content.ts, so the two cannot drift. */
 
 export const BATTERY_PATHS = [
   {

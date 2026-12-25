@@ -2,7 +2,7 @@ import { BATTERY_PATHS } from "@/lib/directive-content";
 
 export function BatteryPaths() {
   return (
-    <div className="battery-paths" aria-label="Choose a battery path">
+    <nav className="battery-paths" aria-label="Choose a battery path">
       {BATTERY_PATHS.map((path) => (
         <a
           key={path.href}
@@ -14,6 +14,6 @@ export function BatteryPaths() {
           <span>{path.note}</span>
         </a>
       ))}
-    </div>
+    </nav>
   );
 }

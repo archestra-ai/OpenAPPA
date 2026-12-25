@@ -214,7 +214,7 @@ function draw(ctx: CanvasRenderingContext2D, t: number, th: Theme) {
   /* Decision readout at bottom of center panel */
   ctx.textAlign = "left";
   if (blocked) {
-    chip(ctx, ENGINE.x + ENGINE.w / 2, ENGINE.y + 232, "self ⊄ team + contractor", th.danger, th.dangerBg, th.mono);
+    chip(ctx, ENGINE.x + ENGINE.w / 2, ENGINE.y + 232, "team + contractor ⊄ self", th.danger, th.dangerBg, th.mono);
   } else if (narrowed) {
     chip(ctx, ENGINE.x + ENGINE.w / 2, ENGINE.y + 232, "allowed · narrowed to self", th.warn, th.warnBg, th.mono);
   } else {
