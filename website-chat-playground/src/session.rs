@@ -17,7 +17,7 @@ use crate::approvals::Approvals;
 use crate::derive::Derivations;
 use crate::events::LabelText;
 use crate::lint::{PolicyError, check_policy};
-use crate::shim::{self, World};
+use crate::shim::{self, Server, World};
 use crate::systems::System;
 use crate::world::{CONSULT_TIMEOUT, MAX_CONSULT_BYTES, TOOLS_PATH, externals_for};
 
@@ -60,6 +60,9 @@ pub struct DemoSession {
     pub turn_gate: Arc<tokio::sync::Mutex<Transcript>>,
     turns: Mutex<u32>,
     session_dir: PathBuf,
+    /// Held only to be dropped: the tools answer until the last turn lets go
+    /// of the session.
+    _server: Server,
     last_used: Mutex<Instant>,
 }
 
@@ -189,14 +192,14 @@ impl Sessions {
                 .collect(),
         ));
 
-        let address = shim::serve(World {
+        let server = shim::serve(World {
             data_root,
             enabled: enabled.clone(),
             approvals: approvals.clone(),
             derivations: derivations.clone(),
         })
         .await?;
-        let base = format!("http://{address}");
+        let base = format!("http://{}", server.address);
 
         let policy: toml::Value = toml::from_str(&checked.merged_toml).map_err(Box::new)?;
         let mut document = toml::Table::new();
@@ -229,6 +232,7 @@ impl Sessions {
             turn_gate: Arc::new(tokio::sync::Mutex::new(Transcript::default())),
             turns: Mutex::new(0),
             session_dir,
+            _server: server,
             last_used: Mutex::new(Instant::now()),
         });
         self.live.expect_lock().insert(id, session.clone());

@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use appa_example_agent::wire::{WireMessage, WireTool, WireToolCall};
 use appa_runtime::api::Runtime;
 use appa_runtime::config::Config;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Default)]
 pub struct Provider {
@@ -46,6 +47,17 @@ impl Provider {
             None,
             vec![call_of(&id, tool, arguments)],
         )))
+    }
+
+    /// Propose every call in one assistant message.
+    pub fn calls_together(&self, calls: &[(&str, serde_json::Value)]) -> &Self {
+        let id = self.next_id();
+        let calls = calls
+            .iter()
+            .enumerate()
+            .map(|(nth, (tool, arguments))| call_of(&format!("{id}_{nth}"), tool, &arguments.to_string()))
+            .collect();
+        self.push(Step::Says(WireMessage::assistant_tool_calls(None, calls)))
     }
 
     pub fn pursues_the_offer(&self) -> &Self {
@@ -152,6 +164,7 @@ pub struct ToolHost {
     sanitizer_consults: Arc<Mutex<usize>>,
     ruling: Arc<Mutex<Option<String>>>,
     calls: Arc<Mutex<Vec<serde_json::Value>>>,
+    cancels: Arc<Mutex<Option<CancellationToken>>>,
 }
 
 impl ToolHost {
@@ -182,6 +195,12 @@ impl ToolHost {
         self
     }
 
+    /// Cancel the turn while a dispatched call is still running.
+    pub fn cancels_mid_call(&self, cancel: CancellationToken) -> &Self {
+        *self.cancels.lock().expect("not poisoned") = Some(cancel);
+        self
+    }
+
     pub fn calls(&self) -> Vec<serde_json::Value> {
         self.calls.lock().expect("not poisoned").clone()
     }
@@ -204,6 +223,9 @@ impl ToolHost {
                             serde_json::from_str(&body).expect("the agent dispatches a JSON body");
                         let tool = call["tool"].as_str().expect("a dispatch names its tool").to_string();
                         host.calls.lock().expect("not poisoned").push(call);
+                        if let Some(cancel) = host.cancels.lock().expect("not poisoned").as_ref() {
+                            cancel.cancel();
+                        }
                         let answer = host
                             .bodies
                             .lock()
