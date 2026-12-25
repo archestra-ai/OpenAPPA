@@ -26,7 +26,11 @@ pub struct Named {
 
 /// How many entries a directory a call names may hold. A larger tree is refused: walking it
 /// for its label and version on every call would stall the agent.
-const TREE_LIMIT: usize = 250_000;
+#[cfg(not(test))]
+pub(crate) const TREE_LIMIT: usize = 250_000;
+/// Low enough for a test to fill a directory past it.
+#[cfg(test)]
+pub(crate) const TREE_LIMIT: usize = 1_000;
 
 /// Every entry under `root`, without following symbolic links, with its metadata. `root`
 /// itself is not listed. A tree past [`TREE_LIMIT`] entries is refused.
