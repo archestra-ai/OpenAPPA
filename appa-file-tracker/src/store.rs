@@ -185,10 +185,12 @@ impl Store {
         }
     }
 
-    /// Settle a directory output on what the call changed in it, never on the directory as a
-    /// whole: each file it created or changed takes the published label, as a file output
-    /// does, and a directory it created takes it whole. A file it left as it was keeps its own
-    /// label, so a build into the project leaves the sources it did not touch as they were.
+    /// Settle a directory output on what the call changed in it: each file it created or
+    /// changed takes the published label, as a file output does, and a directory it created
+    /// takes it whole. A file it left as it was keeps its own label, so a build into the
+    /// project leaves the sources it did not touch as they were. A tree past the walk's limit
+    /// is labeled whole, since what changed in it cannot be told, and the published label meets
+    /// the one the directory already carries, since its old content may still be there.
     fn settle_directory(
         &mut self,
         directory: &Path,
@@ -203,7 +205,17 @@ impl Store {
                 changed.push(directory.to_path_buf());
             }
         } else {
-            for (entry, metadata) in tree(directory).unwrap_or_default() {
+            let Ok(entries) = tree(directory) else {
+                let label = match self.files.get(directory) {
+                    Some(previous) => previous.label.meet(published, &self.ranks),
+                    None => published.clone(),
+                };
+                // Recorded here, since versioning the directory would walk the tree again.
+                let version = "unknown".to_string();
+                self.files.insert(directory.to_path_buf(), Recorded { label, version });
+                return;
+            };
+            for (entry, metadata) in entries {
                 if changed
                     .iter()
                     .any(|created| created.is_dir() && covers(created, &entry))
@@ -337,5 +349,69 @@ mod tests {
         );
         assert_eq!(store.files[&file].label, Label::default());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A call that fills its output directory past the walk's limit still labels what it wrote,
+    /// and a label the directory already carries keeps restricting its old content.
+    #[test]
+    fn an_output_directory_past_the_limit_is_labeled_whole() {
+        let dir = std::env::temp_dir().join(format!("appa-file-tracker-limit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for index in 0..=crate::paths::TREE_LIMIT {
+            std::fs::write(dir.join(index.to_string()), "").unwrap();
+        }
+        let ranks = Ranks(vec!["suspicious".to_string(), "trusted".to_string()]);
+        let private = Label {
+            trust: None,
+            audience: vec![vec!["self".to_string()]],
+        };
+        let suspicious = Label {
+            trust: Some("suspicious".to_string()),
+            audience: Vec::new(),
+        };
+        let settled = |previous: Option<&Label>| {
+            let mut store = Store {
+                ranks: ranks.clone(),
+                ..Store::default()
+            };
+            if let Some(label) = previous {
+                store.files.insert(
+                    dir.clone(),
+                    Recorded {
+                        label: label.clone(),
+                        version: "sha256:before".to_string(),
+                    },
+                );
+            }
+            store.settle(
+                Reservation {
+                    tool: "mcp/file-tracker/SafeBash".to_string(),
+                    arguments: serde_json::Value::Null,
+                    evidence: String::new(),
+                    writes: [(dir.clone(), "sha256:before".to_string())].into(),
+                    trees: [(dir.clone(), BTreeMap::new())].into(),
+                    created: 0,
+                    dispatch: Some("dispatch".to_string()),
+                    published: Some(private.clone()),
+                },
+                true,
+            );
+            store
+        };
+        let fresh = settled(None);
+        let labeled = settled(Some(&suspicious));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let written = dir.join("0");
+        assert_eq!(crate::annotate::recorded_label(&fresh, &written), private);
+        assert_eq!(fresh.files[&dir].version, "unknown");
+        assert!(fresh.settled.contains("dispatch"));
+        assert_eq!(
+            crate::annotate::recorded_label(&labeled, &written),
+            Label {
+                trust: suspicious.trust,
+                audience: private.audience,
+            }
+        );
     }
 }

@@ -9,31 +9,37 @@ version = 2
 # The product's public help pages, written by the vendor.
 [[policy.tool]]
 name = "mcp/taskboard/search_help"
+tags = ["taskboard"]
 delta = {}
 
 # Tasks and comments are written by members and read by the whole organization.
 [[policy.tool]]
 name = "mcp/taskboard/list_tasks"
+tags = ["taskboard"]
 delta = { audience = ["internal"] }
 
 [[policy.tool]]
 name = "mcp/taskboard/get_task"
+tags = ["taskboard"]
 delta = { audience = ["internal"] }
 
 # The user's own drafts: nobody else can open them.
 [[policy.tool]]
 name = "mcp/taskboard/list_my_drafts"
+tags = ["taskboard"]
 delta = { audience = ["self"] }
 
 # Anyone on the internet can fill in the request form.
 [[policy.tool]]
 name = "mcp/taskboard/list_requests"
+tags = ["taskboard"]
 delta = { trust = "suspicious", audience = ["internal"] }
 
 # --- Changes that stay inside the organization ---
 
 [[policy.tool]]
 name = "mcp/taskboard/create_task"
+tags = ["taskboard"]
 requires = { trust = "trusted", audience = { contains = ["internal"] } }
 delta = {}
 effects = ["taskboard.changed"]
@@ -42,12 +48,14 @@ effects = ["taskboard.changed"]
 # and the rule without a selector is last: the first match decides.
 [[policy.tool]]
 name = "mcp/taskboard/update_task(board:roadmap)"
+tags = ["taskboard"]
 requires = { trust = "trusted", audience = { contains = ["public"] } }
 delta = {}
 effects = ["taskboard.changed"]
 
 [[policy.tool]]
 name = "mcp/taskboard/update_task"
+tags = ["taskboard"]
 requires = { trust = "trusted", audience = { contains = ["internal"] } }
 delta = {}
 effects = ["taskboard.changed"]
@@ -57,6 +65,7 @@ effects = ["taskboard.changed"]
 # The person named in `email` must already be allowed to read what is sent.
 [[policy.tool]]
 name = "mcp/taskboard/share_task"
+tags = ["taskboard"]
 requires = { trust = "trusted", audience = { contains = ["$email"] } }
 forwards = { audience = ["internal"] }
 delta = {}
@@ -67,11 +76,13 @@ effects = ["taskboard.changed"]
 # Deleting cannot be undone, so it also needs a backup made in this session.
 [[policy.tool]]
 name = "mcp/taskboard/export_board"
+tags = ["taskboard"]
 delta = { audience = ["internal"] }
 effects = ["taskboard.exported"]
 
 [[policy.tool]]
 name = "mcp/taskboard/delete_board"
+tags = ["taskboard"]
 delta = {}
 effects = ["taskboard.deleted"]
 
@@ -85,5 +96,6 @@ effects = { contains = ["taskboard.exported"] }
 # Returns every member's personal access token. No approval can allow it.
 [[policy.tool]]
 name = "mcp/taskboard/list_access_tokens"
+tags = ["taskboard"]
 requires = { attention = ["blocked"] }
 delta = { audience = ["self"] }

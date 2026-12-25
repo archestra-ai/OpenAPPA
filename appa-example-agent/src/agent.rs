@@ -27,6 +27,7 @@ const VOID_CHILD_COMPLETION: &str = "[appa] the child trajectory ended and retur
 const BLOCKED_CHILD_COMPLETION_CONTEXT: &str = "[appa] the child trajectory ended, but its return value was not admitted. This does not roll back child side effects; they may already have committed. Do not repeat the delegated task merely because its return was blocked.";
 const REFUSED_CALL_CONTEXT: &str = "This is an operational refusal, not a policy decision: nothing was judged and no remedy is offered. Propose the call again or finish without it.";
 const BUDGET_SKIPPED_CALL: &str = "[appa] this proposed call was not run because the execution budget was reached.";
+const STOPPED_CALL: &str = "[appa] The turn stopped before this call completed; it may have run.";
 const BUDGET_FINALIZATION_PROMPT: &str = "The execution budget is reached. Do not call tools. Briefly report only work evidenced by this parent transcript and clearly name anything unresolved. Do not claim that a child task or side effect succeeded unless an admitted result says so.";
 
 /// The transcript's opening messages: the host's own configuration,
@@ -47,6 +48,24 @@ pub struct Transcript(Vec<WireMessage>);
 impl Transcript {
     pub fn messages(&self) -> &[WireMessage] {
         &self.0
+    }
+
+    /// Answer the calls a stopped turn left open: providers reject a request whose
+    /// tool calls are not all answered, so one open call would fail every later turn.
+    ///
+    /// Calls are answered in proposal order, so the count of trailing results says
+    /// which are open. Matching ids would not: a provider may repeat one.
+    fn answer_open_calls(&mut self) {
+        let answered = self.0.iter().rev().take_while(|message| message.role == "tool").count();
+        let batch = self.0.iter().rev().nth(answered);
+        let open: Vec<WireMessage> = batch
+            .and_then(|message| message.tool_calls.as_deref())
+            .unwrap_or_default()
+            .iter()
+            .skip(answered)
+            .map(|call| WireMessage::tool_result(&call.id, STOPPED_CALL))
+            .collect();
+        self.0.extend(open);
     }
 }
 
@@ -242,7 +261,7 @@ impl Agent {
                     transcript.0.push(WireMessage::assistant(answer.clone()));
                 }
             }
-            Outcome::Stopped(_) => {}
+            Outcome::Stopped(_) => transcript.answer_open_calls(),
         }
         outcome
     }
@@ -1010,6 +1029,32 @@ fn unexpected(event: &str, decision: &HookDecision) -> StopReason {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire::WireFunctionCall;
+
+    #[test]
+    fn open_calls_are_answered_once_each_even_when_a_provider_repeats_an_id() {
+        let call = WireToolCall {
+            id: "call_x".to_string(),
+            kind: "function".to_string(),
+            function: WireFunctionCall {
+                name: "read_hr".to_string(),
+                arguments: "{}".to_string(),
+            },
+        };
+        let answered = vec![
+            WireMessage::user("Who is Alice?"),
+            WireMessage::assistant_tool_calls(None, vec![call.clone(), call]),
+            WireMessage::tool_result("call_x", "Alice Chen"),
+        ];
+        let mut transcript = Transcript(answered.clone());
+
+        transcript.answer_open_calls();
+        let closed = [answered, vec![WireMessage::tool_result("call_x", STOPPED_CALL)]].concat();
+        assert_eq!(transcript.messages(), closed);
+
+        transcript.answer_open_calls();
+        assert_eq!(transcript.messages(), closed, "a fully answered batch is left alone");
+    }
 
     /// The agent recognizes its own spawn by comparing the stored name against the name a
     /// proposal carries, and every proposal carries the canonicalized name. A spawn tool

@@ -5,6 +5,7 @@ No key and no network: python3 -m unittest discover -s <this folder>
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -13,6 +14,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 HERE = Path(__file__).parent
+# A test run leaves nothing in the battery's folder. No import and no script writes bytecode there.
+sys.dont_write_bytecode = True
+shutil.rmtree(HERE / "__pycache__", ignore_errors=True)  # Python wrote this file's own before it ran.
 ANA = {"id": 1, "email": "ana@example.com", "email_verified": True, "active": True, "guest": False}
 BEN = {"id": 2, "email": "ben@example.com", "email_verified": False, "active": True, "guest": False}
 GUEST = {"id": 3, "email": "guest@example.org", "email_verified": True, "active": True, "guest": True}
@@ -71,7 +75,7 @@ class ScriptTest(unittest.TestCase):
 
     def run_script(self, script, request=None, key="ana", person=None, shared=None, url=None):
         url = url or f"http://127.0.0.1:{self.server.server_port}"
-        env = {"PATH": os.environ["PATH"], "APPA_PROVIDER_TICKETS_URL": url}
+        env = {"PATH": os.environ["PATH"], "PYTHONDONTWRITEBYTECODE": "1", "APPA_PROVIDER_TICKETS_URL": url}
         given = {
             "APPA_PROVIDER_TICKETS_TOKEN": key,
             "APPA_PRINCIPAL": person,

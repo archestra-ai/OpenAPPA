@@ -40,6 +40,35 @@ policy = "multi-user.toml"
 
 Name only the scopes that the scripts need, and only for reading.
 
+## Server names
+
+A rule names a server as `namespaces` does. The person who installs a server chooses its name.
+
+- When the name differs from the one in the rules, the root policy binds it with `[aliases.mcp]`. The rules
+  for `mcp/tickets/…` then hold for each server in the list. Only the root policy can say this. Write the
+  lines in the README, and say there that without them the rules match no tool. "What the root policy
+  adds" below has them.
+- **Several servers of one service,** such as one for documents and one for spreadsheets: list each in
+  `namespaces` when their names are fixed. When the user chooses the names, write the rules for one name,
+  and let the alias list the servers. That works only while no two of them have a tool of the same name.
+  Check it, and say it in the README.
+- **Two installs of the same service,** such as one for each region, have the same tool names and
+  separate records. One battery with a lookup must not cover both: a lookup names a record and no server,
+  and the script has one address. The readers of a record in one install would then count for a record
+  with the same id in the other. Say that each install needs a battery of its own.
+- A script gets each call under the name that the server has in that deployment, and not under the name in
+  the rule. So compare only the tool's own name: `call["name"].rpartition("/")[2]`. A script that compares
+  the whole name gives no answer under an alias, and every call stops. A script that adds facts is the
+  one exception: OpenAPPA asks it about the calls of every server, so it compares the whole name. Keep that
+  name in `settings.py`, and say in the README that it changes with the alias.
+- **In Archestra,** nobody writes the alias by hand. An administrator attaches the battery to a server on
+  the Batteries tab of Guardrails, and Archestra adds that server's name to the alias. One battery can be
+  attached to several servers. The README still shows the lines, for OpenAPPA on its own.
+- **In Archestra,** a person connects their own account to each server. A question that names a tool is
+  asked with that server's connection. A question that names no tool, such as `full-members`, has no one
+  connection to use, so only a shared key can answer it. Give a battery for several servers a shared key
+  that answers such questions, or leave them out.
+
 A person who runs OpenAPPA alone may be signed in to the service's own command-line program. A script
 can then use that program in place of a key. Declare it like this, and list the program in
 `required_executables` too if it is always needed:
@@ -64,6 +93,15 @@ token_env = ["APPA_PROVIDER_TICKETS_URL", "APPA_PROVIDER_TICKETS_TOKEN"]
 
 Put the service's address there too when it differs from company to company. A variable that is not set
 is not there for the script. Never write a key in a file.
+
+Give each variable a human-readable name in `appa-package.toml` so hosts can label the field (one line each;
+for `optional_credentials`, say in `description` what is lost without it, and leave out whose key it is):
+
+```toml
+[battery.credentials.APPA_PROVIDER_TICKETS_TOKEN]
+label = "Tickets API token"
+description = "Reads who can open each ticket."
+```
 
 In `multi-user.toml`, a script can also ask with the key of the person whose agent makes the call:
 
@@ -266,6 +304,20 @@ Tell the user before you write it, and say it in the README: what a person reads
 A write that other people can see takes only public data, unless the root policy lets a person approve
 the call.
 
+The opposite case has the same answer. Sometimes the only key is a shared one that acts for each person,
+and people have none of their own. Only a deployment for many people names the person, so one person
+alone has no key that works. Write a `single-user.toml` without a lookup then, with the rules and the
+scripts that need no key, and give that target the two empty lists:
+
+```toml
+[battery.targets.single-user]
+policy = "single-user.toml"
+readiness = []
+setup = []
+```
+
+Say in the README that one person alone gets the strict rules.
+
 ## The connection check
 
 `check.py` tells the user if the key works. It makes the cheapest calls that the scripts make, and
@@ -279,7 +331,8 @@ prints one object:
 - `authentication`: `token`, `cli`, or `none`.
 - `reason`: `verified` with `ready`, and only then. Else `missing_configuration`,
   `missing_credential`, `cli_not_authenticated`, `missing_executable`, `invalid_credential`,
-  `other_account`, `insufficient_access`, `provider_unavailable`, or `check_failed`.
+  `other_account`, `insufficient_access`, `not_an_installation`, `no_repositories`,
+  `provider_unavailable`, `check_failed`, or `check_timed_out`.
 
 When a person connects their own key, the check gets that key and `APPA_PRINCIPAL`. It must compare them
 as the scripts do, and answer `other_account` with `needs_configuration` when the scripts would refuse
@@ -305,6 +358,50 @@ builtin = "hitl"
 
 One entry with `attention = ["*"]` covers every battery. If the root policy has one, add nothing.
 
+What the servers are called, when a name differs from the one in the rules or one battery covers several
+servers:
+
+```toml
+[aliases.mcp]
+tickets = ["team-tickets"]
+workspace = ["team-docs", "team-sheets"]
+```
+
+The line that makes the data rules of the battery final. Read the root policy for each authority with
+`trust_below` or `audience_missing` in its `permits`. If there is one, a person can approve what the
+battery stops, one call at a time. Add this line to each such authority, in the same change that adds the
+battery, unless the user chose otherwise. It needs the tag on the battery's tools: see "Who may approve
+what a data rule stops" in [rules.md](rules.md).
+
+```toml
+[[policy.authority]]
+name = "human-approval"
+except_tags = ["tickets"]        # the one new line
+
+[policy.authority.permits]       # this table stays as it is
+trust_below = "trusted"
+audience_missing = ["public"]
+```
+
+The authority is in the root policy already: write no second one with the same name. Put the one line
+`except_tags` into its table, above `[policy.authority.permits]`. Below that header the policy does not
+load. Keep the tags that the list holds for other batteries. In the README, show the whole table as it has
+to read. If the user wants a person to approve a change after an outsider's text, and nothing
+else, add a second authority for this battery too:
+
+```toml
+[[policy.authority]]
+name = "tickets-outsider-text"
+tags = ["tickets"]
+hint = "This session read text that an outsider can write. Approve this exact call only if you would make it yourself."
+
+[policy.authority.permits]
+trust_below = "trusted"
+
+[externals.authorities.tickets-outsider-text]
+builtin = "hitl"
+```
+
 Where the members of the organization are listed, when the battery finds them:
 
 ```toml
@@ -314,7 +411,9 @@ internal = ["tickets:full-members"]
 ```
 
 `self` for one person is also needed when a script answers `self` in `forwards` or `requires`. Without it,
-OpenAPPA cannot compare `self` with that person's address, and blocks the call. Say so in the README.
+OpenAPPA cannot compare `self` with that person's address, and blocks the call. Say so in the README. A
+script that answers `self` in `forwards` and `"public"` in `requires`, only to stop a call, needs no such
+line: the call stops with it and without it.
 
 A root policy can have this from another service already. Do not replace it without asking.
 
@@ -351,9 +450,24 @@ Written for Tickets MCP server 2.4 (commit 1a2b3c4).
 
 The steps, the variables, and what the root policy must have.
 
+## What nobody can approve
+
+- The calls that a data rule stops: private data to more readers, and a change after an outsider's text.
+  The line of the root policy that makes this so, and what a person can approve while it is missing.
+- The calls that never run.
+
+## What a person decides
+
+- The calls that always wait for a person.
+
+## What stops for good
+
+- Each stop of ordinary work that has no way on once nobody approves a data rule, with why, and with
+  what still runs without it.
+
 ## Not confirmed
 
-- What I could not confirm, and the strict rule that I chose.
+- What I could not confirm, the strict rule that I chose, and the ordinary work that it stops.
 ```
 
 Every tool of the server is in the table. Add a short list of what each script asks the service.

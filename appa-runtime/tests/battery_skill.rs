@@ -76,6 +76,99 @@ fn every_example_passes_its_own_tests() {
     }
 }
 
+/// The skill tells a builder that one line of the root policy makes a battery's data rules final,
+/// that a mark stays a person's decision, and that a second authority can leave a change after an
+/// outsider's text to a person. A root policy with a person who may approve everything, as
+/// Archestra's first one has, shows each of these on the Taskboard example.
+#[test]
+fn the_root_policy_decides_who_approves_what_a_data_rule_stops() {
+    let folder = tempfile::tempdir().expect("a temporary folder");
+    copy_tree(
+        &skill().join("examples/taskboard"),
+        &folder.path().join("batteries/taskboard"),
+    );
+    let replay = |line: &str, permits: &str, more: &str, session: &str| -> (Option<i32>, String) {
+        fs::write(
+            folder.path().join("appa.toml"),
+            format!(
+                "include = [\"./batteries/taskboard/appa.toml\"]\n\n[policy]\nversion = 2\n\n\
+                 [[policy.authority]]\nname = \"human-approval\"\n{line}\n\
+                 [policy.authority.permits]\ntrust_below = \"trusted\"\naudience_missing = [\"public\"]\nattention = [\"*\"]\n{permits}\n\
+                 [externals.authorities.human-approval]\nbuiltin = \"hitl\"\n{more}"
+            ),
+        )
+        .expect("the root config is written");
+        let file = folder.path().join("session.appa");
+        fs::write(&file, session).expect("the session is written");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_appa"));
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("APPA_") {
+                command.env_remove(name);
+            }
+        }
+        let output = command
+            .env("APPA_BATTERY_TARGET", "multi-user")
+            .args(["replay", "--live-remedies=programs", "--config"])
+            .arg(folder.path().join("appa.toml"))
+            .arg(&file)
+            .output()
+            .expect("the command runs");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        (output.status.code(), said)
+    };
+    // Task text onto the public roadmap, and a change after text from the public form.
+    let leak = "mcp/taskboard/get_task {\n  id: \"T-1\"\n}\nexpect allow\n\n\
+                mcp/taskboard/update_task {\n  board: \"roadmap\"\n  title: \"Follow-up\"\n}\nexpect deny\n";
+    let steered = "mcp/taskboard/list_requests {}\nexpect allow\n\n\
+                   mcp/taskboard/create_task {\n  title: \"Requested by a stranger\"\n}\nexpect deny\n";
+    // A delete needs a person. After the public form, it also breaks a data rule.
+    let decision = "mcp/taskboard/export_board {\n  board: \"old\"\n}\nexpect allow\n\n\
+                    mcp/taskboard/delete_board {\n  board: \"old\"\n}\nexpect authority\n";
+    let steered_decision = "mcp/taskboard/list_requests {}\nexpect allow\n\n\
+                            mcp/taskboard/export_board {\n  board: \"old\"\n}\nexpect allow\n\n\
+                            mcp/taskboard/delete_board {\n  board: \"old\"\n}\nexpect deny\n";
+
+    // Without the line, each data rule is a question to the person.
+    for session in [leak, steered, steered_decision] {
+        let (_, said) = replay("", "", "", session);
+        assert!(said.contains("got authority human-approval, want deny"), "{said}");
+    }
+
+    // With the line, nobody approves what a data rule stops, and a mark is still the person's.
+    let line = "except_tags = [\"taskboard\"]\n";
+    for session in [leak, steered, steered_decision, decision] {
+        let (code, said) = replay(line, "", "", session);
+        assert_eq!(code, Some(0), "{said}");
+    }
+
+    // The line also ends that person's approvals of a rule about what happened before. Here the
+    // person may let a delete run without the export that the battery asks for.
+    let unsaved = "mcp/taskboard/delete_board {\n  board: \"old\"\n}\nexpect deny\n";
+    let without_export = "prior_effects_containing = [\"taskboard.exported\"]\n";
+    let (_, said) = replay("", without_export, "", unsaved);
+    assert!(said.contains("got authority human-approval, want deny"), "{said}");
+    let (code, said) = replay(line, without_export, "", unsaved);
+    assert_eq!(code, Some(0), "{said}");
+
+    // A second authority for this battery, with `trust_below` alone: the person decides after an
+    // outsider's text, and private data still goes to nobody on a "yes".
+    let second = "\n[[policy.authority]]\nname = \"taskboard-outsider-text\"\ntags = [\"taskboard\"]\n\
+                  hint = \"This session read text that an outsider can write.\"\n\n\
+                  [policy.authority.permits]\ntrust_below = \"trusted\"\n\n\
+                  [externals.authorities.taskboard-outsider-text]\nbuiltin = \"hitl\"\n";
+    let (code, said) = replay(line, "", second, leak);
+    assert_eq!(code, Some(0), "{said}");
+    let (_, said) = replay(line, "", second, steered);
+    assert!(
+        said.contains("got authority taskboard-outsider-text, want deny"),
+        "{said}"
+    );
+}
+
 /// `consult.py` is copied into each battery that runs a script. A fix in one copy belongs in all.
 #[test]
 fn every_example_ships_the_same_consult_module() {
@@ -101,6 +194,7 @@ fn every_file_the_skill_names_exists() {
         "references/scripts.md",
         "references/package.md",
         "references/validations.md",
+        "references/check.md",
     ] {
         let text = fs::read_to_string(skill().join(document)).expect("the document reads");
         for quoted in text
@@ -124,8 +218,8 @@ fn every_file_the_skill_names_exists() {
     assert!(named > 10, "only {named} files are named");
 }
 
-/// The skill and the website tell people to download the skill's folder from the source archive. A
-/// moved folder makes `tar` fail, or strip the wrong number of folders.
+/// The skill and the website point people to the skill's folder in the repository. A moved folder
+/// makes the `tar` command in `SKILL.md` fail or leaves the website pointing at the wrong path.
 #[test]
 fn every_download_command_names_the_folder_of_the_skill() {
     let folder = skill();
@@ -133,16 +227,29 @@ fn every_download_command_names_the_folder_of_the_skill() {
         .strip_prefix(repo_root())
         .expect("the skill is in the repository");
     let parents = folder.components().count();
-    let expected = format!("--strip-components={parents} OpenAPPA-main/{}\n", folder.display());
-    for document in [
-        skill().join("SKILL.md"),
-        repo_root().join("website/content/docs/write-a-battery.md"),
-    ] {
-        let text = fs::read_to_string(&document).expect("the document reads");
+    let expected_tar = format!("--strip-components={parents} OpenAPPA-main/{}\n", folder.display());
+    let skill_doc = skill().join("SKILL.md");
+    let skill_text = fs::read_to_string(&skill_doc).expect("the document reads");
+    assert!(
+        skill_text.contains(&expected_tar),
+        "{} does not name {expected_tar}",
+        skill_doc.display()
+    );
+
+    let site_doc = repo_root().join("website/content/docs/write-a-battery.md");
+    let site_text = fs::read_to_string(&site_doc).expect("the document reads");
+    if site_text.contains("tar -xzf") {
         assert!(
-            text.contains(&expected),
-            "{} does not name {expected}",
-            document.display()
+            site_text.contains(&expected_tar),
+            "{} does not name {expected_tar}",
+            site_doc.display()
+        );
+    } else {
+        let folder_ref = folder.display().to_string();
+        assert!(
+            site_text.contains(&folder_ref),
+            "{} does not name {folder_ref}",
+            site_doc.display()
         );
     }
 }
