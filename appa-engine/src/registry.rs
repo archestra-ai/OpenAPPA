@@ -315,6 +315,16 @@ pub(crate) fn respelled_argument(arguments: &BTreeMap<String, String>, argument:
     Ok(target.clone())
 }
 
+/// The argument names a tool declaration's selector clauses match on, in sorted order.
+/// Returns an empty list for a bare declaration with no selector.
+pub fn selector_arguments(authored: &str) -> Result<Vec<String>, RespellError> {
+    let (_, matcher) = parse_tool_selector(authored).map_err(|_| RespellError::Malformed(authored.to_string()))?;
+    let ToolMatcher::Arguments(ArgumentPatterns(clauses)) = matcher else {
+        return Ok(Vec::new());
+    };
+    Ok(clauses.into_keys().collect())
+}
+
 /// `authored` for the tool `tool`, each selector argument renamed through `arguments`: the
 /// same matcher over another tool's spelling of one call.
 pub fn respell_declaration(

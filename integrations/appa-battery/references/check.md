@@ -33,23 +33,30 @@ appa battery check <path>... [--validations] [--tools <path>] [--target <target>
 - Unwrapped `tools/list` result object: `{"tools": [...]}`
 - Bare JSON array of tool objects or tool name strings: `[...]`
 
-Each tool object reads `name` (either bare `"get_task"`, mapped across `battery.namespaces` as
-`mcp/<namespace>/get_task`, or canonical `"mcp/taskboard/get_task"`) and optional
-`inputSchema.properties` (or `input_schema.properties`).
+Each tool object reads `name` and optional `inputSchema.properties` (or `input_schema.properties`).
+For a single-namespace battery, `name` may be bare (`"get_task"`, mapped as
+`mcp/<namespace>/get_task`) or canonical (`"mcp/taskboard/get_task"`). When a battery declares
+multiple `namespaces`, each entry must use its canonical `mcp/<namespace>/<tool>` name so coverage
+and stale-rule checks apply unambiguously.
 
-When `--tools` is passed, `appa battery check`:
+Paginated `tools/list` files that contain a non-empty `nextCursor` are rejected; fetch every page
+and merge the `tools` arrays before running `--tools`.
 
-- **Fails** if any tool in the file has no `[[policy.tool]]` rule in the battery.
-- **Fails** if a rule's argument selector (`mcp/srv/tool(arg:val)`), `$arg` placeholder in
-  `requires`, `delta`, or `forwards`, or annotator input (`$tool_call.arguments.<arg>`) names an
-  argument absent from that tool's `inputSchema.properties`.
+When `--tools` is passed, `appa battery check` validates every checked target (`single-user` and
+`multi-user`, or the `--target` selected):
+
+- **Fails** if any tool in the file has no `[[policy.tool]]` rule in a checked target.
+- **Fails** if a rule's argument selector (`mcp/srv/tool(arg:val)`), `$arg` or
+  `@provider:.../$arg` placeholder in `requires` or `delta`, or annotator `audiences` /
+  `$tool_call.arguments.<arg>` input names an argument absent from that tool's
+  `inputSchema.properties`.
 - **Warns** if the battery rules a tool under a checked namespace that is absent from the file.
 
 ## Warnings
 
 Warnings are printed on lines prefixed with `!` (and listed in `battery.warnings` under `--json`).
-Warnings do not change the exit code, but every shipped battery and `appa-battery` example is
-expected to pass with zero warnings:
+Warnings do not change the exit code, but every `appa-battery` example is expected to pass with zero
+warnings:
 
 - Missing `multi-user` target (required by multi-user deployments such as Archestra).
 - Rules no MCP tool and declares no standalone annotator.
@@ -105,7 +112,7 @@ omits `battery` and sets `error`:
   "batteries": [
     {
       "path": "batteries/taskboard",
-      "error": "the server lists tools with no rule in this battery: mcp/taskboard/archive_board"
+      "error": "the server lists tools with no rule in this battery (single-user): mcp/taskboard/archive_board"
     }
   ]
 }

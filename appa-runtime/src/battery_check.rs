@@ -12,7 +12,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use appa_engine::contract::SelectorPlaceholder;
+use appa_engine::label::ReaderId;
 use appa_engine::names::MarkName;
+use appa_engine::registry::selector_arguments;
 use appa_package::reach::{entries, reaches_beyond, strings};
 use appa_package::{
     Battery, BatteryTarget, Host, MANIFEST_FILE, Package, PackageName, Role, bundled_batteries, check_ownership,
@@ -25,7 +28,6 @@ use crate::api::{Remedies, Runtime};
 use crate::config::{Config, ConfigError};
 use crate::replay::{self, Check as StepCheck, Expect, StepTool, Summary};
 use crate::style::{Mark, Style};
-use appa_engine::label::ReaderId;
 
 /// The folder of a battery's trace files. A file at its top runs for every target the battery
 /// supports; one in a folder named after a target runs for that target alone.
@@ -440,11 +442,11 @@ fn check(
             .filter(|target| battery.targets.supports(*target))
             .collect(),
     };
-    let documents = policy_documents(&dir, battery)?;
-    let tools = tool_names(&documents);
-    let mut warnings = warnings(&dir, battery, &documents, &tools, &targets);
+    let docs = PolicyDocs::load(&dir, battery)?;
+    let tools = tool_names(&docs.all);
+    let mut warnings = warnings(&dir, battery, &docs, &tools, &targets);
     if let Some(inventory) = server_tools {
-        warnings.extend(check_tools_inventory(battery, &documents, &tools, inventory)?);
+        warnings.extend(check_tools_inventory(battery, &docs, &targets, inventory)?);
     }
     let mut checked = Vec::new();
     for target in targets {
@@ -456,7 +458,7 @@ fn check(
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
-            validations: check_target(&dir, &beside, &package.name, battery, &documents, target, validations)?,
+            validations: check_target(&dir, &beside, &package.name, battery, &docs.all, target, validations)?,
         });
     }
 
@@ -487,32 +489,73 @@ fn siblings(beside: &Path, name: &PackageName) -> Vec<Package> {
         .collect()
 }
 
-/// Every policy the battery can compose, its base first.
-fn policy_documents(dir: &Path, battery: &Battery) -> Result<Vec<toml::Table>, CheckError> {
-    let targets = battery.targets.policies().into_iter().flat_map(|targets| {
-        targets
-            .iter()
-            .map(|(_, policy)| policy.policy.as_str())
-            .collect::<Vec<_>>()
-    });
-    std::iter::once(battery.base.as_str())
-        .chain(targets)
-        .map(|policy| {
-            let path = dir.join(policy);
+/// The parsed policy tables a battery composes: all of them together, plus the exact
+/// base + target-file slice composed for each supported target.
+struct PolicyDocs {
+    all: Vec<toml::Table>,
+    by_target: BTreeMap<BatteryTarget, Vec<toml::Table>>,
+}
+
+impl PolicyDocs {
+    fn load(dir: &Path, battery: &Battery) -> Result<PolicyDocs, CheckError> {
+        let read_table = |relative: &str| -> Result<toml::Table, CheckError> {
+            let path = dir.join(relative);
             let text = fs::read_to_string(&path).map_err(read_error(&path))?;
             // `validate_package` parsed the same text.
             Ok(toml::from_str(&text).unwrap_or_default())
-        })
-        .collect()
+        };
+        let base = read_table(battery.base.as_str())?;
+        let mut all = vec![base.clone()];
+        let mut by_target = BTreeMap::new();
+        match battery.targets.policies() {
+            Some(policies) => {
+                for (target, policy) in policies.iter() {
+                    let target_table = read_table(policy.policy.as_str())?;
+                    all.push(target_table.clone());
+                    by_target.insert(target, vec![base.clone(), target_table]);
+                }
+            }
+            None => {
+                for target in BatteryTarget::ALL
+                    .into_iter()
+                    .filter(|target| battery.targets.supports(*target))
+                {
+                    by_target.insert(target, vec![base.clone()]);
+                }
+            }
+        }
+        Ok(PolicyDocs { all, by_target })
+    }
+
+    fn for_target(&self, target: BatteryTarget) -> &[toml::Table] {
+        self.by_target.get(&target).map(Vec::as_slice).unwrap_or(&[])
+    }
 }
 
-/// The tools the rules name, each once, without its argument pattern.
+/// Canonicalize a `[[policy.tool]]` rule name, combining `server = "..."` with `name` the same
+/// way `appa-package` and `appa-policy` do.
+fn canonical_rule_name(tool: &toml::Table) -> Option<String> {
+    let raw = tool.get("name").and_then(toml::Value::as_str)?;
+    let Some(server) = tool.get("server").and_then(toml::Value::as_str) else {
+        return Some(raw.to_owned());
+    };
+    let (bare, suffix) = raw.find('(').map_or((raw, ""), |index| (&raw[..index], &raw[index..]));
+    let canonical = CanonicalTool::of("mcp", server, bare).ok()?;
+    Some(format!("{}{suffix}", canonical.as_str()))
+}
+
+/// Canonical tool name without any `(arg:pattern)` selector suffix.
+fn canonical_bare_name(tool: &toml::Table) -> Option<String> {
+    let full = canonical_rule_name(tool)?;
+    Some(full.split_once('(').map_or(full.as_str(), |(bare, _)| bare).to_owned())
+}
+
+/// The tools the rules name, each once, canonicalized and without its argument pattern.
 fn tool_names(documents: &[toml::Table]) -> Vec<String> {
     let names: BTreeSet<String> = documents
         .iter()
         .flat_map(|document| entries(document, "tool"))
-        .filter_map(|tool| tool.get("name").and_then(toml::Value::as_str))
-        .map(|name| name.split_once('(').map_or(name, |(bare, _)| bare).to_owned())
+        .filter_map(canonical_bare_name)
         .collect();
     names.into_iter().collect()
 }
@@ -535,7 +578,7 @@ fn servers(battery: &Battery, tools: &[String]) -> Vec<String> {
 fn warnings(
     dir: &Path,
     battery: &Battery,
-    documents: &[toml::Table],
+    docs: &PolicyDocs,
     tools: &[String],
     targets: &[BatteryTarget],
 ) -> Vec<String> {
@@ -546,7 +589,8 @@ fn warnings(
                 .to_owned(),
         );
     }
-    let has_annotator = documents
+    let has_annotator = docs
+        .all
         .iter()
         .any(|document| entries(document, "annotator").next().is_some());
     if !tools.iter().any(|tool| is_mcp_tool(tool)) && (!tools.is_empty() || !has_annotator) {
@@ -555,7 +599,7 @@ fn warnings(
                 .to_owned(),
         );
     }
-    warnings.extend(reaches_beyond(documents));
+    warnings.extend(reaches_beyond(&docs.all));
     let personal = targets
         .iter()
         .find(|target| !battery.principal_credentials_for(**target).is_empty());
@@ -588,13 +632,7 @@ fn warnings(
             "{VALIDATIONS_DIR}/{stray} does not run: only `.appa` files do, in {VALIDATIONS_DIR}/ itself or in the folder of a target that the battery supports"
         ));
     }
-    warnings.extend(validation_coverage_warnings(
-        &validations,
-        battery,
-        documents,
-        tools,
-        targets,
-    ));
+    warnings.extend(validation_coverage_warnings(&validations, battery, docs, targets));
     warnings
 }
 
@@ -607,10 +645,23 @@ struct ServerTool {
 
 /// Read an MCP `tools/list` JSON file. Accepts a JSON-RPC response (`{"result":{"tools":[...]}}`),
 /// a `tools/list` result object (`{"tools":[...]}`), or a bare JSON array of tool objects or names.
+/// Refuses paginated results with a non-empty `nextCursor` so incomplete pages are not checked as
+/// full coverage.
 fn load_server_tools(path: &Path) -> Result<Vec<ServerTool>, String> {
     let text = fs::read_to_string(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
     let value: serde_json::Value =
         serde_json::from_str(&text).map_err(|error| format!("cannot parse {}: {error}", path.display()))?;
+    let next_cursor = value
+        .get("nextCursor")
+        .or_else(|| value.get("result").and_then(|result| result.get("nextCursor")))
+        .and_then(serde_json::Value::as_str)
+        .filter(|cursor| !cursor.trim().is_empty());
+    if next_cursor.is_some() {
+        return Err(format!(
+            "{} has a non-empty `nextCursor`, so it is only one page of `tools/list`; fetch every page and merge the `tools` arrays first",
+            path.display()
+        ));
+    }
     let list = value
         .as_array()
         .or_else(|| value.get("tools").and_then(serde_json::Value::as_array))
@@ -670,192 +721,204 @@ fn load_server_tools(path: &Path) -> Result<Vec<ServerTool>, String> {
     Ok(tools)
 }
 
-/// Verify that the battery covers every tool in `inventory` and that every argument selector,
-/// `$arg` placeholder, and annotator argument input matches `inputSchema.properties`.
-/// Returns warnings for battery rules that name tools absent from `inventory`.
-fn check_tools_inventory(
-    battery: &Battery,
-    documents: &[toml::Table],
-    ruled_tools: &[String],
-    inventory: &[ServerTool],
-) -> Result<Vec<String>, CheckError> {
-    let ruled: BTreeSet<&str> = ruled_tools.iter().map(String::as_str).collect();
+struct ResolvedInventory<'a> {
+    tools: Vec<(String, Option<&'a BTreeSet<String>>)>,
+    checked_namespaces: BTreeSet<String>,
+}
+
+/// Resolve each inventory tool to its canonical `mcp/<namespace>/<tool>` name and the set of
+/// namespaces being checked. Bare tool names are accepted only when the battery declares a single
+/// namespace; multi-namespace batteries require canonical `mcp/<namespace>/<tool>` names so each
+/// server/alias is checked unambiguously.
+fn resolve_inventory<'a>(battery: &Battery, inventory: &'a [ServerTool]) -> Result<ResolvedInventory<'a>, CheckError> {
     let namespaces: Vec<&str> = battery.namespaces.iter().map(|ns| ns.as_str()).collect();
-    let mut covered_canonical = BTreeSet::new();
-    let mut schemas: BTreeMap<String, &BTreeSet<String>> = BTreeMap::new();
-    let mut missing = Vec::new();
+    let mut tools = Vec::with_capacity(inventory.len());
     let mut checked_namespaces = BTreeSet::new();
 
     for tool in inventory {
-        let candidates: Vec<String> = if tool.name.starts_with("mcp/") {
+        let canonical = if tool.name.starts_with("mcp/") {
             if let Some(ns) = tool.name.split('/').nth(1) {
                 checked_namespaces.insert(ns.to_owned());
             }
-            vec![tool.name.clone()]
-        } else if namespaces.is_empty() {
-            return Err(CheckError::Tools(format!(
-                "the battery declares no `namespaces`, so `--tools` entry `{}` cannot be mapped to `mcp/<server>/<tool>`",
-                tool.name
-            )));
+            tool.name.clone()
         } else {
-            for ns in &namespaces {
-                checked_namespaces.insert((*ns).to_owned());
-            }
-            namespaces.iter().map(|ns| format!("mcp/{ns}/{}", tool.name)).collect()
-        };
-
-        let matched: Vec<String> = candidates
-            .iter()
-            .filter(|candidate| ruled.contains(candidate.as_str()))
-            .cloned()
-            .collect();
-
-        if matched.is_empty() {
-            missing.push(candidates[0].clone());
-        } else {
-            for canonical in matched {
-                if let Some(props) = &tool.properties {
-                    schemas.insert(canonical.clone(), props);
-                }
-                covered_canonical.insert(canonical);
-            }
-        }
-    }
-
-    if !missing.is_empty() {
-        missing.sort();
-        missing.dedup();
-        return Err(CheckError::Tools(format!(
-            "the server lists tools with no rule in this battery: {}",
-            missing.join(", ")
-        )));
-    }
-
-    // Collect annotator argument mandates and `$tool_call.arguments.<name>` inputs.
-    let annotator_args = annotator_argument_refs(documents);
-
-    // Check every `[[policy.tool]]` rule whose base tool has a known `inputSchema.properties`.
-    for document in documents {
-        for tool in entries(document, "tool") {
-            let Some(raw_name) = tool.get("name").and_then(toml::Value::as_str) else {
-                continue;
-            };
-            let (base_name, selector_part) = raw_name
-                .split_once('(')
-                .map_or((raw_name, None), |(base, rest)| (base, rest.strip_suffix(')')));
-            let Some(props) = schemas.get(base_name) else {
-                continue;
-            };
-
-            let mut referenced = BTreeSet::new();
-            if let Some(selectors) = selector_part {
-                for key in selector_arg_names(selectors) {
-                    referenced.insert(key);
-                }
-            }
-            for section in ["requires", "delta", "forwards"] {
-                if let Some(val) = tool.get(section) {
-                    collect_placeholder_args(val, &mut referenced);
-                }
-            }
-            if let Some(annotator) = tool.get("annotator").and_then(toml::Value::as_str)
-                && let Some(args) = annotator_args.get(annotator)
-            {
-                for arg in args {
-                    referenced.insert(arg.clone());
-                }
-            }
-
-            for arg in referenced {
-                if !props.contains(&arg) {
-                    let known = if props.is_empty() {
-                        "none".to_owned()
-                    } else {
-                        props.iter().cloned().collect::<Vec<_>>().join(", ")
-                    };
+            match namespaces.as_slice() {
+                [] => {
                     return Err(CheckError::Tools(format!(
-                        "rule `{raw_name}` references argument `{arg}`, which is not in `{base_name}`'s inputSchema.properties ({known})"
+                        "the battery declares no `namespaces`, so `--tools` entry `{}` cannot be mapped to `mcp/<server>/<tool>`",
+                        tool.name
+                    )));
+                }
+                [ns] => {
+                    checked_namespaces.insert((*ns).to_owned());
+                    format!("mcp/{ns}/{}", tool.name)
+                }
+                many => {
+                    return Err(CheckError::Tools(format!(
+                        "this battery covers multiple namespaces ({}), so `--tools` entry `{}` must use its canonical `mcp/<namespace>/<tool>` name",
+                        many.join(", "),
+                        tool.name
                     )));
                 }
             }
+        };
+        tools.push((canonical, tool.properties.as_ref()));
+    }
+    Ok(ResolvedInventory {
+        tools,
+        checked_namespaces,
+    })
+}
+
+/// Verify that every checked target covers every tool in `inventory` and that every argument
+/// selector, `$arg` placeholder, and annotator argument input matches `inputSchema.properties`.
+/// Returns warnings for battery rules under checked namespaces that are absent from `inventory`.
+fn check_tools_inventory(
+    battery: &Battery,
+    docs: &PolicyDocs,
+    targets: &[BatteryTarget],
+    inventory: &[ServerTool],
+) -> Result<Vec<String>, CheckError> {
+    let ResolvedInventory {
+        tools: resolved,
+        checked_namespaces,
+    } = resolve_inventory(battery, inventory)?;
+    let covered_canonical: BTreeSet<&str> = resolved.iter().map(|(name, _)| name.as_str()).collect();
+    let mut schemas: BTreeMap<&str, &BTreeSet<String>> = BTreeMap::new();
+    for (name, props) in &resolved {
+        if let Some(props) = props {
+            schemas.insert(name.as_str(), props);
         }
     }
 
-    // Warn about rules under the checked namespace(s) that are absent from the server's tool list.
-    let mut warnings = Vec::new();
-    for canonical in ruled_tools {
-        if let Some(ns) = canonical.split('/').nth(1)
-            && checked_namespaces.contains(ns)
-            && !covered_canonical.contains(canonical)
-        {
-            warnings.push(format!(
-                "the battery rules `{canonical}`, which is not in the server's tool list"
-            ));
+    let mut stale_rules = BTreeSet::new();
+    for target in targets {
+        let target_docs = docs.for_target(*target);
+        let ruled_tools = tool_names(target_docs);
+        let ruled: BTreeSet<&str> = ruled_tools.iter().map(String::as_str).collect();
+
+        let mut missing: Vec<String> = resolved
+            .iter()
+            .filter(|(canonical, _)| !ruled.contains(canonical.as_str()))
+            .map(|(canonical, _)| canonical.clone())
+            .collect();
+        if !missing.is_empty() {
+            missing.sort();
+            missing.dedup();
+            return Err(CheckError::Tools(format!(
+                "the server lists tools with no rule in this battery ({}): {}",
+                target.as_str(),
+                missing.join(", ")
+            )));
+        }
+
+        // Collect target-scoped annotator argument mandates and `$tool_call.arguments.<name>` inputs.
+        let annotator_args = annotator_argument_refs(target_docs);
+
+        // Check every `[[policy.tool]]` rule in this target whose base tool has known properties.
+        for document in target_docs {
+            for tool in entries(document, "tool") {
+                let Some(raw_name) = tool.get("name").and_then(toml::Value::as_str) else {
+                    continue;
+                };
+                let Some(full_canonical) = canonical_rule_name(tool) else {
+                    continue;
+                };
+                let base_name = full_canonical
+                    .split_once('(')
+                    .map_or(full_canonical.as_str(), |(base, _)| base);
+                let Some(props) = schemas.get(base_name) else {
+                    continue;
+                };
+
+                let mut referenced = BTreeSet::new();
+                if let Ok(selector_args) = selector_arguments(&full_canonical) {
+                    referenced.extend(selector_args);
+                }
+                collect_tool_placeholders(tool, &mut referenced);
+                if let Some(fallback) = tool.get("on_no_answer").and_then(toml::Value::as_table) {
+                    collect_tool_placeholders(fallback, &mut referenced);
+                }
+                if let Some(annotator) = tool.get("annotator").and_then(toml::Value::as_str)
+                    && let Some(args) = annotator_args.get(annotator)
+                {
+                    referenced.extend(args.iter().cloned());
+                }
+
+                for arg in referenced {
+                    if !props.contains(&arg) {
+                        let known = if props.is_empty() {
+                            "none".to_owned()
+                        } else {
+                            props.iter().cloned().collect::<Vec<_>>().join(", ")
+                        };
+                        return Err(CheckError::Tools(format!(
+                            "rule `{raw_name}` ({}) references argument `{arg}`, which is not in `{base_name}`'s inputSchema.properties ({known})",
+                            target.as_str()
+                        )));
+                    }
+                }
+            }
+        }
+
+        for canonical in ruled_tools {
+            if let Some(ns) = canonical.split('/').nth(1)
+                && checked_namespaces.contains(ns)
+                && !covered_canonical.contains(canonical.as_str())
+            {
+                stale_rules.insert(canonical);
+            }
         }
     }
+
+    let warnings = stale_rules
+        .into_iter()
+        .map(|canonical| format!("the battery rules `{canonical}`, which is not in the server's tool list"))
+        .collect();
     Ok(warnings)
 }
 
-/// Extract top-level argument keys from a tool selector list such as `board:roadmap, owner:acme`.
-fn selector_arg_names(selectors: &str) -> Vec<String> {
-    let mut keys = Vec::new();
-    for part in selectors.split(',') {
-        let Some((key, _)) = part.split_once(':') else {
-            continue;
-        };
-        let key = key.trim();
-        let top = key.split('.').next().unwrap_or(key);
-        if !top.is_empty() {
-            keys.push(top.to_owned());
+/// Extract argument names from `@provider:.../$arg` selector placeholders in an audience list.
+fn collect_selector_placeholder_args(list: Option<&toml::Value>, out: &mut BTreeSet<String>) {
+    for entry in strings(list) {
+        if let Some(after_at) = entry.strip_prefix('@')
+            && let Some(placeholder) = SelectorPlaceholder::parse(after_at)
+        {
+            out.extend(placeholder.arguments().map(str::to_owned));
         }
-    }
-    keys
-}
-
-/// Collect top-level `$arg` names from any string inside a TOML value (such as `"$to"` or
-/// `"@github:repo/$owner/$repo/collaborators"`). Ignores `$tool_call` reserved prefixes.
-fn collect_placeholder_args(value: &toml::Value, out: &mut BTreeSet<String>) {
-    match value {
-        toml::Value::String(text) => extract_dollar_args(text, out),
-        toml::Value::Array(items) => {
-            for item in items {
-                collect_placeholder_args(item, out);
-            }
-        }
-        toml::Value::Table(map) => {
-            for val in map.values() {
-                collect_placeholder_args(val, out);
-            }
-        }
-        _ => {}
     }
 }
 
-fn extract_dollar_args(text: &str, out: &mut BTreeSet<String>) {
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'$' {
-            let start = i + 1;
-            let mut end = start;
-            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
-                end += 1;
-            }
-            if end > start {
-                let ident = &text[start..end];
-                if ident != "tool_call" {
-                    out.insert(ident.to_owned());
+/// Extract argument names referenced by a `[[policy.tool]]` (or `on_no_answer`) table using the
+/// engine's exact placeholder grammar: sole `$arg` recipient specs in `requires.audience.contains`
+/// and `@provider:.../$arg` selector placeholders in `requires.audience.contains`,
+/// `delta.audience`, and `forwards.audience`.
+fn collect_tool_placeholders(table: &toml::Table, out: &mut BTreeSet<String>) {
+    if let Some(contains) = table
+        .get("requires")
+        .and_then(|requires| requires.get("audience"))
+        .and_then(|audience| audience.get("contains"))
+    {
+        for entry in strings(Some(contains)) {
+            if let Some(arg) = entry.strip_prefix('$') {
+                if !arg.is_empty() {
+                    out.insert(arg.to_owned());
                 }
-                i = end;
-                continue;
+            } else if let Some(after_at) = entry.strip_prefix('@')
+                && let Some(placeholder) = SelectorPlaceholder::parse(after_at)
+            {
+                out.extend(placeholder.arguments().map(str::to_owned));
             }
         }
-        i += 1;
+    }
+    for section in ["delta", "forwards"] {
+        let audience = table.get(section).and_then(|value| value.get("audience"));
+        collect_selector_placeholder_args(audience, out);
     }
 }
 
 /// Argument names referenced by each declared `[[policy.annotator]]` via its `audiences` mandate
-/// or `$tool_call.arguments.<name>` `inputs`.
+/// (`@provider:.../$arg`) or `$tool_call.arguments.<name>` `inputs`.
 fn annotator_argument_refs(documents: &[toml::Table]) -> BTreeMap<String, BTreeSet<String>> {
     let mut map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for document in documents {
@@ -864,18 +927,15 @@ fn annotator_argument_refs(documents: &[toml::Table]) -> BTreeMap<String, BTreeS
                 continue;
             };
             let entry = map.entry(name.to_owned()).or_default();
-            if let Some(audiences) = annotator.get("audiences") {
-                collect_placeholder_args(audiences, entry);
-            }
+            collect_selector_placeholder_args(annotator.get("audiences"), entry);
             if let Some(inputs) = annotator.get("inputs").and_then(toml::Value::as_table) {
                 for val in inputs.values() {
                     if let Some(source) = val.as_str()
                         && let Some(arg) = source.strip_prefix("$tool_call.arguments.")
+                        && !arg.is_empty()
+                        && !arg.contains('.')
                     {
-                        let top = arg.split('.').next().unwrap_or(arg);
-                        if !top.is_empty() {
-                            entry.insert(top.to_owned());
-                        }
+                        entry.insert(arg.to_owned());
                     }
                 }
             }
@@ -885,25 +945,27 @@ fn annotator_argument_refs(documents: &[toml::Table]) -> BTreeMap<String, BTreeS
 }
 
 /// Tools whose static `delta` narrows audience (anything other than empty or `["public"]`)
-/// or sets trust.
+/// or lowers trust below the top rank (`trusted`).
 fn narrowing_tools(documents: &[toml::Table]) -> BTreeSet<String> {
     let mut result = BTreeSet::new();
     for document in documents {
         for tool in entries(document, "tool") {
-            let Some(raw_name) = tool.get("name").and_then(toml::Value::as_str) else {
+            let Some(bare) = canonical_bare_name(tool) else {
                 continue;
             };
             let Some(delta) = tool.get("delta").and_then(toml::Value::as_table) else {
                 continue;
             };
-            let lowers_trust = delta.get("trust").is_some();
+            let lowers_trust = delta
+                .get("trust")
+                .and_then(toml::Value::as_str)
+                .is_some_and(|rank| rank != "trusted");
             let narrows_audience = delta
                 .get("audience")
                 .and_then(toml::Value::as_array)
                 .is_some_and(|list| !list.is_empty() && !list.iter().all(|item| item.as_str() == Some("public")));
             if lowers_trust || narrows_audience {
-                let bare = raw_name.split_once('(').map_or(raw_name, |(base, _)| base);
-                result.insert(bare.to_owned());
+                result.insert(bare);
             }
         }
     }
@@ -920,20 +982,17 @@ fn is_restrictive(check: &StepCheck) -> bool {
 }
 
 /// Deterministic checks on `.appa` files under `validations/`:
-/// - calls to tools in this battery's own namespaces that have no rule;
+/// - calls to tools in this battery's own namespaces that have no rule for that target;
 /// - one-sided validation suites (never asserting `expect allow`, or never asserting a block/remedy);
 /// - narrowing reads with no validation proving a later call is restricted (or sanitized/withheld).
 fn validation_coverage_warnings(
     validations: &Path,
     battery: &Battery,
-    documents: &[toml::Table],
-    ruled_tools: &[String],
+    docs: &PolicyDocs,
     targets: &[BatteryTarget],
 ) -> Vec<String> {
     let mut warnings = Vec::new();
-    let ruled: BTreeSet<&str> = ruled_tools.iter().map(String::as_str).collect();
     let namespaces: BTreeSet<&str> = battery.namespaces.iter().map(|ns| ns.as_str()).collect();
-    let narrowing = narrowing_tools(documents);
     let mut unruled_seen = BTreeSet::new();
 
     for target in targets {
@@ -941,6 +1000,11 @@ fn validation_coverage_warnings(
         if files.is_empty() {
             continue;
         }
+        let target_docs = docs.for_target(*target);
+        let target_tools = tool_names(target_docs);
+        let ruled: BTreeSet<&str> = target_tools.iter().map(String::as_str).collect();
+        let narrowing = narrowing_tools(target_docs);
+
         let mut parsed_any = false;
         let mut has_allow = false;
         let mut has_restrictive = false;
@@ -978,6 +1042,10 @@ fn validation_coverage_warnings(
                     has_restrictive = true;
                 }
 
+                if saw_narrowing_read && is_restrictive(&step.check) {
+                    has_narrowing_flow = true;
+                }
+
                 let is_narrowing_call = canonical.is_some_and(|name| narrowing.contains(name));
                 if is_narrowing_call {
                     if matches!(step.check, StepCheck::Expect(Expect::Sanitizer(_) | Expect::Withhold)) {
@@ -985,8 +1053,6 @@ fn validation_coverage_warnings(
                     } else if matches!(step.check, StepCheck::Expect(Expect::Allow) | StepCheck::Observe) {
                         saw_narrowing_read = true;
                     }
-                } else if saw_narrowing_read && is_restrictive(&step.check) {
-                    has_narrowing_flow = true;
                 }
             }
         }

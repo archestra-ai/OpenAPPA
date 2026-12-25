@@ -145,12 +145,20 @@ fn every_download_command_names_the_folder_of_the_skill() {
 
     let site_doc = repo_root().join("website/content/docs/write-a-battery.md");
     let site_text = fs::read_to_string(&site_doc).expect("the document reads");
-    let folder_ref = folder.display().to_string();
-    assert!(
-        site_text.contains(&folder_ref),
-        "{} does not name {folder_ref}",
-        site_doc.display()
-    );
+    if site_text.contains("tar -xzf") {
+        assert!(
+            site_text.contains(&expected_tar),
+            "{} does not name {expected_tar}",
+            site_doc.display()
+        );
+    } else {
+        let folder_ref = folder.display().to_string();
+        assert!(
+            site_text.contains(&folder_ref),
+            "{} does not name {folder_ref}",
+            site_doc.display()
+        );
+    }
 }
 
 /// Where no shared key can tell who may read a record, the skill gives many people the strict rules
