@@ -28,6 +28,9 @@ UNSEEN = object()
 # Google's own formats, such as Docs and Sheets. A download exports them.
 GOOGLE_FORMATS = "application/vnd.google-apps."
 DOCUMENT = f"{GOOGLE_FORMATS}document"
+SPREADSHEET = f"{GOOGLE_FORMATS}spreadsheet"
+# The roles that can change the content of a file.
+WRITERS = ("owner", "organizer", "fileOrganizer", "writer")
 SHORTCUT = f"{GOOGLE_FORMATS}shortcut"
 PERMISSION_FIELDS = "nextPageToken,permissions(type,role,emailAddress,domain,allowFileDiscovery,deleted,view)"
 FILE_FIELDS = "mimeType,parents,owners(emailAddress),capabilities(canReadLabels),copyRequiresWriterPermission"
@@ -170,6 +173,31 @@ class Drive:
     def is_shortcut(self, file_id):
         """Whether the file only opens another one, whose labels it does not have."""
         return (self._file(file_id) or {}).get("mimeType") == SHORTCUT
+
+    def all_read(self, file_id, addresses):
+        """Whether each of these addresses can open the file already."""
+        people = self._people(file_id)
+        return people is not None and {address.lower() for address in addresses} <= {name.lower() for name in people}
+
+    def copies_formulas(self, file_id):
+        """Whether a copy of the file can carry a formula that sends the cells
+        of the copy to a website, also what is written there later.
+
+        Only a spreadsheet calculates. Such a formula comes from somebody who
+        can change the spreadsheet, or from an agent: content.py lets an agent
+        write one only where anyone can find the file. So a spreadsheet has
+        none if only the person and the company can change it, and not
+        everyone can find it. The script reads no cell, so any other
+        spreadsheet counts as one that has."""
+        file, listed = self._file(file_id), self._permissions(file_id)
+        if file is None:
+            return True
+        if file.get("mimeType") != SPREADSHEET:
+            return False
+        if listed is None or self.content_readers(file_id) == PUBLIC:
+            return True
+        writers = [grant for grant in listed if grant.get("role") in WRITERS]
+        return widest(SELF, *each(self._level, writers)) == PUBLIC
 
     def is_exported(self, file_id):
         """Whether a download converts the file, and so can add its comments."""

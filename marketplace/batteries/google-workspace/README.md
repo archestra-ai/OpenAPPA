@@ -235,6 +235,47 @@ If the agent reads only the partner's file, it can change that file.
 - `writersCanShare` needs `public` data, because each writer can then share the
   file with anyone.
 
+### Content that makes Google open an address
+
+Some content does more than hold text. Google acts on it without the agent and
+without a person:
+
+- a formula that loads a page or a picture, such as `=IMPORTDATA(…)` or
+  `=IMAGE(…)`
+- a picture that a document or a slide names by its address
+- a web page or a table that Google converts, with its pictures and formulas
+
+The agent wrote the address, so all that the session holds can be in it. Such a
+write needs trusted `public` data, whoever can read its target.
+
+| Content | Requirement |
+|---|---|
+| It opens an address that is fixed in the call | trusted `public` data |
+| It can also read the file that it is in, as `=IMAGE("https://…" & A1)` does | trusted `public` data, and a file that anyone can find |
+
+- A formula can use the functions that only calculate, such as `SUM` and
+  `VLOOKUP`. `content.py` lists them. A function that is not in the list counts
+  as one that loads an address and reads the file.
+- `=HYPERLINK("https://…")` loads nothing, if its address is a fixed text.
+- Google reads a cell that starts with `+`, `-` or `@` as a formula. A text
+  such as `- call Ana (home)` then counts as a formula with an unknown
+  function. An apostrophe in front of the text prevents this.
+- A table is split into cells in each way that Google can split it. The worst
+  cell counts.
+- An upload is checked when Google converts it: HTML, Markdown, CSV and TSV. An
+  Office file is not read, so it counts as content that reads the file. With
+  `disableConversionToGoogleType`, Google keeps the bytes as they are, and the
+  check does not apply.
+- In `update_doc`, `update_spreadsheet` and `update_presentation`, a change of
+  a kind that the script does not know refuses the call.
+- A change that puts the content of another file into this one, such as a
+  chart from a spreadsheet, forwards the audience of that file, as a copy does.
+- A change that mentions a person who cannot open the file needs `public` data.
+  Google sends the text to that person.
+- A copy of a spreadsheet keeps its formulas. If an outsider can change the
+  spreadsheet, or anyone can find it, the copy counts as content that reads the
+  file. The same applies to `copy_sheet_to_another_spreadsheet`.
+
 A company can open each new file to all its people, and Google's server cannot
 turn this off for one file. For a company account, a new file therefore needs
 `@google-workspace:full-members` data. If your company keeps new files private,
@@ -361,6 +402,9 @@ A root rule for a tool takes precedence over the battery's rule, and a root rule
 - For a file that anyone with the link can open, the ID is enough to open the
   file. After `google-workspace.one-file`, the agent can write that ID where
   other people read.
+- The scripts read no cell of a spreadsheet. A formula that another person
+  wrote there can load an address, and it also reads what the agent writes
+  later.
 - The battery does not cover Gmail and Calendar servers.
 - A company with many users needs a larger `externals.timeout_ms` and
   `externals.max_body_bytes`, because `full-members` lists each account.

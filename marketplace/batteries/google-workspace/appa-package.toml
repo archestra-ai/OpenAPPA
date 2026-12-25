@@ -6,7 +6,7 @@ description = "Prevents data leaks from files accessed by agents using Google Dr
 policy = "appa.toml"
 hosts = ["claude-code"]
 namespaces = ["google-workspace", "claude_ai_Google_Drive"]
-helpers = ["audience-source.py", "audience-source-multi-user.py", "drive-readers.py", "drive-readers-multi-user.py", "check.py", "check-multi-user.py", "sign_in.py", "connections.py", "drive_labels.py", "drive_sharing.py", "google_client.py", "one_file.py", "saved_sign_in.py", "workspace_directory.py"]
+helpers = ["audience-source.py", "audience-source-multi-user.py", "drive-readers.py", "drive-readers-multi-user.py", "check.py", "check-multi-user.py", "sign_in.py", "changes.py", "connections.py", "content.py", "drive_labels.py", "drive_sharing.py", "google_client.py", "one_file.py", "saved_sign_in.py", "workspace_directory.py"]
 benefit = "Prevents data leaks from files accessed by agents using Google Drive file permissions and sharing settings."
 setup = [
   "In a Google Cloud project, enable the Google Drive API and the Google Docs API.",

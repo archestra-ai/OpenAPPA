@@ -18,6 +18,10 @@ alone reads takes untrusted data: nobody else is reached through it. A copy or
 a move also forwards the people who already read the source, because its
 content reaches the target on Google's side.
 
+Content that makes Google open an address needs data that everyone may see: a
+formula that loads a page, or a picture that is named by its address. The
+agent wrote the address. content.py finds such content.
+
 connections.py says which credentials this uses. Any API error exits nonzero,
 and the runtime refuses the call without guessing.
 """
@@ -26,7 +30,10 @@ import json
 import os
 import sys
 
+from changes import KINDS, Changes
 from connections import Connections
+from content import PLAIN, upload_kind, values_kind
+from content import READS as READS_THE_FILE
 from drive_labels import BLOCKED, Rules
 from drive_sharing import CHAIN, COMPANY, PUBLIC, ROOT, SELF, widest
 from google_client import rest_api
@@ -214,6 +221,65 @@ def write_reach(drive, tool, arguments, rules):
     return drive.named_readers(file_id) or drive.readers(file_id), None
 
 
+def narrowest(*audiences):
+    """The audience that is inside each of these, without the ones that are
+    None. A list of readers and a level can overlap in a way that only the
+    person is sure to be in."""
+    known = [audience for audience in audiences if audience is not None]
+    lists = {audience for audience in known if audience not in CHAIN}
+    levels = [audience for audience in known if audience in CHAIN]
+    if not lists:
+        return min(levels, key=CHAIN.index) if levels else None
+    return lists.pop() if len(lists) == 1 and set(levels) <= {PUBLIC} else SELF
+
+
+def content_reach(drive, tool, arguments, target, source):
+    """The reach of a write, with what its content does: see content.py.
+
+    The agent wrote each address that the content opens, so the session may
+    hold only what everyone may read. Content that can read the file it is in
+    sends what is there too, also what a later call writes. The readers of that
+    file are therefore forwarded, and the call passes only for a file that
+    everyone may read. The third answer says that the result tells what the
+    comments of the file say."""
+    file_id = None if tool == "create_file" else text(arguments, file_argument(tool))
+    kind, tells = PLAIN, False
+    # Who can already open the file that such content is in.
+    inside = None
+    if tool in ("update_values", "append_values", "update_formulas"):
+        kind = values_kind(arguments)
+    elif tool == "create_file":
+        kind = upload_kind(arguments)
+    elif tool == "upload_file_revision":
+        # Google turns an upload into a document again only when the file is one.
+        kind = upload_kind(arguments) if drive.is_exported(file_id) else PLAIN
+    elif tool == "copy_file":
+        kind = READS_THE_FILE if drive.copies_formulas(file_id) else PLAIN
+    elif tool == "copy_sheet_to_another_spreadsheet":
+        # The formulas of the sheet can read the other sheets of the spreadsheet that it lands in.
+        kind = READS_THE_FILE if drive.copies_formulas(file_id) else PLAIN
+        inside = drive.content_readers(text(arguments, "destinationSpreadsheetId", required=True)) if kind else None
+    elif tool in KINDS:
+        changes = Changes(tool, arguments.get("requests", []))
+        kind, tells = changes.kind, changes.tells
+        # The content of another file goes into this one, as in a copy.
+        source = narrowest(source, *(drive.content_readers(other) for other in sorted(changes.sources)))
+        if changes.from_elsewhere:
+            source = SELF
+        if changes.accepts_suggestion:
+            # The people who only view the file do not see a suggestion before it is accepted.
+            source = narrowest(source, drive.content(file_id, suggestions=True))
+        if changes.people and not drive.all_read(file_id, changes.people):
+            # Google sends the text to each address in it. For somebody who cannot open the file, that is sharing.
+            target = PUBLIC
+    if kind == READS_THE_FILE:
+        if inside is None:
+            # A new file and a copy have the readers of the place that they land in.
+            inside = target if tool in ("create_file", "copy_file") else drive.content(file_id)
+        source = narrowest(source, inside)
+    return (PUBLIC if kind else target), source, tells
+
+
 def limited(audience, level):
     """An audience that a label narrows. A list of readers fits inside no level
     but `public`."""
@@ -264,6 +330,7 @@ def answer(drive, tool, arguments, declaration):
         delta = {"audience": written(limited(read_audience(drive, tool, arguments), level))}
         return {"delta": delta, "requires": requires, "emits": []}
     target, source = write_reach(drive, tool, arguments, rules)
+    target, source, tells = content_reach(drive, tool, arguments, target, source)
     requires["audience"] = {"contains": written(target)}
     if target != SELF:
         requires["trust"] = "trusted"
@@ -271,7 +338,9 @@ def answer(drive, tool, arguments, declaration):
     if file_id:
         # Drive answers with the title and a part of the text of the file. The
         # editors say how often a text occurs in it.
-        shown = drive.content(file_id) if source is None else source
+        shown = drive.content(file_id, comments=tells) if source is None else source
+        if tells and source is not None:
+            shown = narrowest(shown, drive.content_readers(file_id, comments=True))
         result["delta"] = {"audience": written(limited(shown, level))}
     if source is not None:
         result["forwards"] = {"audience": written(limited(source, level))}
