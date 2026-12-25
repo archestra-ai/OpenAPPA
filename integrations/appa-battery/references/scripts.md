@@ -139,9 +139,9 @@ return {
 
 ## Test each script
 
-Write `test_<battery>.py` beside the scripts. Copy `examples/tickets/test_tickets.py`: it runs each
-script as OpenAPPA does, against a small stand-in for the service. Run the tests with every Python that
-the machine has, and at least with the oldest and the newest: `python3.9`, `python3.14`, or
+Write `test_<battery>.py` beside the scripts. Use `examples/tickets/test_tickets.py` as a reference: it
+runs each script as OpenAPPA does, against a small stand-in for the service. Run the tests with every Python
+that the machine has, and at least with the oldest and the newest: `python3.9`, `python3.14`, or
 `uv python list`. A test that passes with one of them proves nothing about the other. Test at least:
 
 - a normal answer;

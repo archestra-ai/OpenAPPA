@@ -835,3 +835,100 @@ fn a_battery_loads_only_under_the_targets_it_lists() {
         })
     ));
 }
+
+/// Internal host/builtin building blocks that are composed by adapters or root policies rather
+/// than listed as standalone MCP server cards on `/available-batteries`.
+const INTERNAL_BATTERIES: [&str; 4] = ["coding", "file-tracker", "jev", "opencode"];
+
+/// Every battery PR to `marketplace/batteries/` is checked automatically for its `README.md`,
+/// its documentation page under `website/content/docs/battery-<name>.md`, its card in
+/// `website/components/BatteryCatalog.tsx`, and its logo file under `website/public/`.
+#[test]
+fn every_published_battery_has_a_readme_docs_page_and_catalog_card() {
+    use std::collections::BTreeSet;
+
+    let repo = repository();
+    let docs_dir = repo.join("website/content/docs");
+    let public_dir = repo.join("website/public");
+    let catalog_tsx = std::fs::read_to_string(repo.join("website/components/BatteryCatalog.tsx"))
+        .expect("BatteryCatalog.tsx is readable");
+
+    let mut card_slugs = BTreeSet::new();
+    for line in catalog_tsx.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("href: \"/battery-")
+            && let Some((slug, _)) = rest.split_once('"')
+        {
+            assert!(
+                card_slugs.insert(slug.to_owned()),
+                "BatteryCatalog.tsx lists `/battery-{slug}` more than once"
+            );
+        }
+        if let Some(rest) = trimmed.strip_prefix("logo: \"")
+            && let Some((logo, _)) = rest.split_once('"')
+        {
+            let logo_path = public_dir.join(logo.trim_start_matches('/'));
+            assert!(
+                logo_path.is_file(),
+                "BatteryCatalog.tsx references missing logo {}",
+                logo_path.display()
+            );
+        }
+    }
+
+    let mut battery_names = BTreeSet::new();
+    for (entry, role) in packages() {
+        if !matches!(role, Role::Battery(_)) {
+            continue;
+        }
+        let name = entry.name.as_str();
+        battery_names.insert(name.to_owned());
+
+        let readme = marketplace_root().join(entry.path.as_str()).join("README.md");
+        let readme_text = std::fs::read_to_string(&readme).unwrap_or_else(|_| panic!("missing {}", readme.display()));
+        assert!(!readme_text.trim().is_empty(), "{} is empty", readme.display());
+
+        if INTERNAL_BATTERIES.contains(&name) {
+            continue;
+        }
+
+        let doc_path = docs_dir.join(format!("battery-{name}.md"));
+        let doc_text = std::fs::read_to_string(&doc_path)
+            .unwrap_or_else(|_| panic!("published battery `{name}` is missing {}", doc_path.display()));
+        for required in ["title:", "category: Batteries", "description:", "breadcrumb:"] {
+            assert!(
+                doc_text.contains(required),
+                "{} is missing frontmatter `{required}`",
+                doc_path.display()
+            );
+        }
+        assert!(
+            card_slugs.contains(name),
+            "published battery `{name}` has no `/battery-{name}` card in website/components/BatteryCatalog.tsx"
+        );
+    }
+
+    for entry in std::fs::read_dir(&docs_dir).expect("website/content/docs is readable") {
+        let file_name = entry.expect("dir entry").file_name().to_string_lossy().into_owned();
+        if let Some(slug) = file_name
+            .strip_prefix("battery-")
+            .and_then(|rest| rest.strip_suffix(".md"))
+        {
+            assert!(
+                battery_names.contains(slug),
+                "website/content/docs/{file_name} has no matching marketplace/batteries/{slug} package"
+            );
+            assert!(
+                card_slugs.contains(slug),
+                "website/content/docs/{file_name} has no card in website/components/BatteryCatalog.tsx"
+            );
+        }
+    }
+
+    for slug in &card_slugs {
+        assert!(
+            battery_names.contains(slug),
+            "BatteryCatalog.tsx links to `/battery-{slug}`, which is not in marketplace/batteries/"
+        );
+    }
+}
