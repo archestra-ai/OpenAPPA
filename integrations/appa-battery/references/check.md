@@ -49,8 +49,11 @@ When `--tools` is passed, `appa battery check` validates every checked target (`
 - **Fails** if a rule's argument selector (`mcp/srv/tool(arg:val)`), `$arg` or
   `@provider:.../$arg` placeholder in `requires` or `delta`, or annotator `audiences` /
   `$tool_call.arguments.<arg>` input names an argument absent from that tool's
-  `inputSchema.properties`.
-- **Warns** if the battery rules a tool under a checked namespace that is absent from the file.
+  `inputSchema.properties` (an object schema with `additionalProperties: false` and no `properties`
+  is treated as accepting no arguments).
+- **Warns** if a rule references arguments for a tool entry that omitted `inputSchema.properties`
+  (so those arguments could not be verified), or if the battery rules a tool under a checked
+  namespace that is absent from the file.
 
 ## Warnings
 
@@ -64,7 +67,8 @@ warnings:
 - Uses per-user credentials (`principal_credentials`) without declaring a readiness check.
 - Missing `validations/` folder, a supported target with no `.appa` files, or stray non-`.appa`
   files inside `validations/`.
-- Validation traces call a tool in the battery's own namespaces that has no rule in the battery.
+- Validation traces for a target call a tool in the battery's own namespaces that has no rule for
+  that target.
 - One-sided validations for a target (never asserting `expect allow`, or never asserting a block or
   remedy).
 - The battery defines narrowing reads (lowering `trust` or narrowing `audience`), but no validation

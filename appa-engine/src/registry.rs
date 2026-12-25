@@ -3657,6 +3657,19 @@ mod tests {
     }
 
     #[test]
+    fn selector_arguments_returns_exact_engine_clause_keys() {
+        assert_eq!(selector_arguments("mcp/shop/read"), Ok(Vec::new()));
+        assert_eq!(
+            selector_arguments(r"mcp/shop/fetch(url:https://a/*\,https://b/*,filter.id:7, b:2)"),
+            Ok(vec![" b".to_string(), "filter.id".to_string(), "url".to_string()])
+        );
+        assert!(matches!(
+            selector_arguments("mcp/shop/read(a:1,a:2)"),
+            Err(RespellError::Malformed(_))
+        ));
+    }
+
+    #[test]
     fn a_respelled_selector_matches_the_renamed_arguments_of_the_same_call() {
         let arguments = BTreeMap::from([("command".to_string(), "cmd".to_string())]);
         let authored = r"tool/coding/shell(command:*a\*b\)c\\d\,e\|f*|git push*)";

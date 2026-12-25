@@ -706,10 +706,17 @@ fn load_server_tools(path: &Path) -> Result<Vec<ServerTool>, String> {
             ));
         };
         let schema = object.get("inputSchema").or_else(|| object.get("input_schema"));
-        let properties = schema
-            .and_then(|schema| schema.get("properties"))
-            .and_then(serde_json::Value::as_object)
-            .map(|props| props.keys().cloned().collect());
+        let properties = schema.and_then(|schema| {
+            if let Some(props) = schema.get("properties").and_then(serde_json::Value::as_object) {
+                Some(props.keys().cloned().collect())
+            } else if schema.get("type").and_then(serde_json::Value::as_str) == Some("object")
+                && schema.get("additionalProperties").and_then(serde_json::Value::as_bool) == Some(false)
+            {
+                Some(BTreeSet::new())
+            } else {
+                None
+            }
+        });
         tools.push(ServerTool {
             name: name.to_owned(),
             properties,
@@ -792,6 +799,7 @@ fn check_tools_inventory(
     }
 
     let mut stale_rules = BTreeSet::new();
+    let mut unchecked_arg_warnings = BTreeSet::new();
     for target in targets {
         let target_docs = docs.for_target(*target);
         let ruled_tools = tool_names(target_docs);
@@ -815,7 +823,7 @@ fn check_tools_inventory(
         // Collect target-scoped annotator argument mandates and `$tool_call.arguments.<name>` inputs.
         let annotator_args = annotator_argument_refs(target_docs);
 
-        // Check every `[[policy.tool]]` rule in this target whose base tool has known properties.
+        // Check every `[[policy.tool]]` rule in this target whose base tool is in the inventory.
         for document in target_docs {
             for tool in entries(document, "tool") {
                 let Some(raw_name) = tool.get("name").and_then(toml::Value::as_str) else {
@@ -827,9 +835,9 @@ fn check_tools_inventory(
                 let base_name = full_canonical
                     .split_once('(')
                     .map_or(full_canonical.as_str(), |(base, _)| base);
-                let Some(props) = schemas.get(base_name) else {
+                if !covered_canonical.contains(base_name) {
                     continue;
-                };
+                }
 
                 let mut referenced = BTreeSet::new();
                 if let Ok(selector_args) = selector_arguments(&full_canonical) {
@@ -844,6 +852,16 @@ fn check_tools_inventory(
                 {
                     referenced.extend(args.iter().cloned());
                 }
+
+                let Some(props) = schemas.get(base_name) else {
+                    if !referenced.is_empty() {
+                        let args = referenced.into_iter().collect::<Vec<_>>().join(", ");
+                        unchecked_arg_warnings.insert(format!(
+                            "rule `{raw_name}` references argument(s) ({args}) for `{base_name}`, which has no `inputSchema.properties` in `--tools` so they could not be checked"
+                        ));
+                    }
+                    continue;
+                };
 
                 for arg in referenced {
                     if !props.contains(&arg) {
@@ -871,10 +889,12 @@ fn check_tools_inventory(
         }
     }
 
-    let warnings = stale_rules
-        .into_iter()
-        .map(|canonical| format!("the battery rules `{canonical}`, which is not in the server's tool list"))
-        .collect();
+    let mut warnings: Vec<String> = unchecked_arg_warnings.into_iter().collect();
+    warnings.extend(
+        stale_rules
+            .into_iter()
+            .map(|canonical| format!("the battery rules `{canonical}`, which is not in the server's tool list")),
+    );
     Ok(warnings)
 }
 
@@ -993,7 +1013,6 @@ fn validation_coverage_warnings(
 ) -> Vec<String> {
     let mut warnings = Vec::new();
     let namespaces: BTreeSet<&str> = battery.namespaces.iter().map(|ns| ns.as_str()).collect();
-    let mut unruled_seen = BTreeSet::new();
 
     for target in targets {
         let files = trace_files(validations, *target);
@@ -1009,6 +1028,7 @@ fn validation_coverage_warnings(
         let mut has_allow = false;
         let mut has_restrictive = false;
         let mut has_narrowing_flow = false;
+        let mut unruled_seen = BTreeSet::new();
 
         for file in files {
             let Ok(text) = fs::read_to_string(&file) else {
@@ -1032,7 +1052,10 @@ fn validation_coverage_warnings(
                     && !ruled.contains(name)
                     && unruled_seen.insert(name.to_owned())
                 {
-                    warnings.push(format!("validations call `{name}`, which has no rule in this battery"));
+                    warnings.push(format!(
+                        "validations for {} call `{name}`, which has no rule for that target",
+                        target.as_str()
+                    ));
                 }
 
                 if matches!(step.check, StepCheck::Expect(Expect::Allow)) {

@@ -652,6 +652,45 @@ command = ["python3", "limit.py"]
     let shown = stdout(&output);
     assert_eq!(output.status.code(), Some(1), "{shown}");
     assert!(shown.contains("references argument ` b`"), "{shown}");
+
+    // Object schema with `additionalProperties: false` and no `properties` is treated as accepting
+    // no arguments, so a selector referencing `reason` is refused.
+    let no_args_root = tempfile::tempdir().expect("a temp dir");
+    let no_args_dir = battery(no_args_root.path(), "shop", |dir| {
+        replace(
+            &dir.join("appa.toml"),
+            "name = \"mcp/shop/close\"\nrequires = { attention = [\"shop.review\"] }",
+            "name = \"mcp/shop/close(reason:*)\"\nrequires = { attention = [\"shop.review\"] }\ndelta = {}\n\n[[policy.tool]]\nname = \"mcp/shop/close\"\nrequires = { attention = [\"shop.review\"] }",
+        );
+    });
+    let no_args_tools = no_args_root.path().join("no_args.json");
+    fs::write(
+        &no_args_tools,
+        serde_json::json!({
+            "tools": [
+                { "name": "read_order" },
+                { "name": "refund" },
+                { "name": "close", "inputSchema": { "type": "object", "additionalProperties": false } }
+            ]
+        })
+        .to_string(),
+    )
+    .expect("no_args write");
+    let output = check(&[&no_args_dir, "--tools", no_args_tools.to_str().expect("utf8")]);
+    let shown = stdout(&output);
+    assert_eq!(output.status.code(), Some(1), "{shown}");
+    assert!(shown.contains("references argument `reason`"), "{shown}");
+
+    // Name-only inventory entries warn when a rule references arguments that could not be checked.
+    let name_only = no_args_root.path().join("name_only.json");
+    fs::write(&name_only, r#"["read_order", "refund", "close"]"#).expect("name_only write");
+    let output = check(&[&no_args_dir, "--tools", name_only.to_str().expect("utf8")]);
+    let shown = stdout(&output);
+    assert_eq!(output.status.code(), Some(0), "{shown}");
+    assert!(
+        shown.contains("references argument(s) (reason) for `mcp/shop/close`, which has no `inputSchema.properties`"),
+        "{shown}"
+    );
 }
 
 /// `--tools` verifies each target separately (catching single-target-only rules and scoping
@@ -737,6 +776,23 @@ fn tools_inventory_checks_each_target_and_multi_namespace_batteries() {
     let output = check(&[&dir, "--tools", multi_arg, "--target", "multi-user"]);
     assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
 
+    // A shared validation calling `mcp/shop/audit` (ruled only in multi-user.toml) warns for
+    // single-user and names the target, while multi-user gets no unruled-call warning.
+    fs::write(
+        Path::new(&dir).join("validations/audit.appa"),
+        "mcp/shop/audit {}\nexpect authority\n",
+    )
+    .expect("audit trace writes");
+    let shown = stdout(&check(&[&dir]));
+    assert!(
+        shown.contains("validations for single-user call `mcp/shop/audit`, which has no rule for that target"),
+        "{shown}"
+    );
+    assert!(
+        !shown.contains("validations for multi-user call `mcp/shop/audit`"),
+        "{shown}"
+    );
+
     // 2. Multi-namespace battery refuses bare tool names, accepts canonical names without false
     // stale warnings on the sibling namespace.
     let multi_root = tempfile::tempdir().expect("a temp dir");
@@ -806,7 +862,7 @@ fn validations_are_warned_for_missing_allow_block_flow_or_unruled_calls() {
     });
     let shown = stdout(&check(&[&dir]));
     assert!(
-        shown.contains("validations call `mcp/shop/typo_tool`, which has no rule in this battery"),
+        shown.contains("validations for single-user call `mcp/shop/typo_tool`, which has no rule for that target"),
         "{shown}"
     );
     assert!(
