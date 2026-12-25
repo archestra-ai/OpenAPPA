@@ -328,8 +328,17 @@ write needs trusted `public` data, whoever can read its target.
 - Google reads a cell that starts with `+`, `-` or `@` as a formula. A text
   such as `- call Ana (home)` then counts as a formula with an unknown
   function. An apostrophe in front of the text prevents this.
-- A table is split into cells in each way that Google can split it. The worst
-  cell counts.
+- A table is a CSV or TSV upload, or the `data` of a `pasteData` change in
+  `update_spreadsheet`. The script splits it into cells in each way that Google
+  can split it. The worst cell counts.
+- In a table, a formula that calls a function that loads an address counts as
+  content that reads the file. This applies also where its address is a fixed
+  text. Google can split a table at a character that the script does not try,
+  so the script cannot know what one cell holds. The functions are `IMAGE`,
+  each function whose name starts with `IMPORT` or `GOOGLE`, and
+  `DETECTLANGUAGE`, `AI` and `GEMINI`.
+- `update_values`, `append_values` and `update_formulas` name each cell. There,
+  a formula that loads a fixed address needs only trusted `public` data.
 - An upload is checked when Google converts it: HTML, Markdown, CSV and TSV. An
   Office file is not read, so it counts as content that reads the file. With
   `disableConversionToGoogleType`, Google keeps the bytes as they are, and the

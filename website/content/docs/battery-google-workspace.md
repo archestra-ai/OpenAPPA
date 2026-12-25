@@ -108,7 +108,7 @@ Some content does more than hold text: a formula that loads a page or a picture,
 | It opens an address that is fixed in the call | Trusted `public` data |
 | It can also read the file that it is in, as `=IMAGE("https://…" & A1)` does | Trusted `public` data, and a file that anyone can find |
 
-A formula can use the functions that only calculate. A function that the battery does not list counts as one that loads an address and reads the file. See the [details](https://github.com/archestra-ai/OpenAPPA/tree/main/marketplace/batteries/google-workspace#content-that-makes-google-open-an-address).
+A formula can use the functions that only calculate. A function that the battery does not list counts as one that loads an address and reads the file. In a table, such as a CSV upload, a formula that loads an address counts as content that reads the file. This applies also where its address is fixed. See the [details](https://github.com/archestra-ai/OpenAPPA/tree/main/marketplace/batteries/google-workspace#content-that-makes-google-open-an-address).
 
 ### What a person decides
 
