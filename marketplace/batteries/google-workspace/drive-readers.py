@@ -301,7 +301,8 @@ def content_reach(drive, tool, arguments, target, source):
     elif tool in COMMENTS:
         # Google answers with the thread, and sends a reply to each address in it.
         tells = True
-        if not drive.all_read(file_id, addresses(arguments.get("replyContent"))):
+        named = addresses(arguments.get("replyContent"))
+        if named and not drive.all_read(file_id, named):
             target = PUBLIC
     elif tool in KINDS:
         changes = Changes(tool, arguments.get("requests", []))

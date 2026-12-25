@@ -86,6 +86,9 @@ class CommentTests(unittest.TestCase):
         reply = lambda text: {"fileId": "F", "commentId": "c1", "replyContent": text}  # noqa: E731
         self.assertEqual(base.needed(ask_with_trust(google, "add_comment_reply", reply("+bob@corp.com please check"))), base.file("F"))
         self.assertEqual(base.needed(ask_with_trust(google, "add_comment_reply", reply("+eve@partner.com please check"))), "public")
+        # A reply that names nobody goes to the readers of the file, also where no list names them.
+        closed = Google({"F": [ME]}, facts={"F": {"copyRequiresWriterPermission": True}})
+        self.assertEqual(base.needed(ask_with_trust(closed, "add_comment_reply", reply("Thanks."))), ["self"])
 
     def test_the_answer_holds_the_comments_of_the_file(self):
         outsider = Google({"F": [ME, user(EVE, "commenter")]})
