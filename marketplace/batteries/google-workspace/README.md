@@ -345,8 +345,8 @@ server cannot turn that off for one file. If your company does this, write
 
 ### What a person decides
 
-A share, an access request and a trashing need the `google-workspace-review`
-mark, on Google's server and on the claude.ai connector:
+On Google's server, a share, an access request and a trashing need the
+`google-workspace-review` mark. On the claude.ai connector, a share needs it:
 
 | Tool | Requirement |
 |---|---|
