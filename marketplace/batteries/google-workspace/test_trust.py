@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 import sys
 import unittest
+import unittest.mock
 
 FOLDER = Path(__file__).resolve().parent
 sys.path.insert(0, str(FOLDER))
@@ -69,8 +70,8 @@ class ReadTests(unittest.TestCase):
         for revisers, expected in [
             ([ALICE, "bob@corp.com"], "trusted"),
             ([ALICE, EVE], "suspicious"),
-            # Drive does not list the versions: the people who can change the file now are all that is known.
-            (None, "trusted"),
+            # Drive does not list the versions, so nobody says who saved them.
+            (None, "suspicious"),
         ]:
             with self.subTest(revisers=revisers):
                 self.assertEqual(trust(Google({"F": [ME]}, revisions={"F": revisers})), expected)
@@ -106,6 +107,23 @@ class ReadTests(unittest.TestCase):
         shared = Google({"F": [ME, user(EVE)]}, facts={"F": SHEET})
         answer = ask(shared, "get_values", {"spreadsheetId": "F", "range": "A1"}, hint="spreadsheets: trusted")
         self.assertEqual(answer["delta"]["trust"], "suspicious")
+
+    def test_a_read_that_the_script_cannot_check_is_suspicious(self):
+        mine = Google({"F": [ME]})
+        for arguments in ({"fileId": "F", "file_id": "F"}, {"fileId": "F", "tabId": "t.0"}):
+            with self.subTest(arguments=arguments):
+                # The script does not know what an argument does that it does not know.
+                self.assertEqual(ask(mine, "read_file_content", arguments)["delta"], {"audience": ["self"], "trust": "suspicious"})
+        # Before the person signs in, nobody looks at who wrote the file.
+        consult = base.consult("read_file_content", {"fileId": "F"})
+        consult["declaration"]["trust_ranks"] = RANKS
+        with unittest.mock.patch.object(base.SCRIPT.Connections, "__init__", lambda self, *_: setattr(self, "credential", None)):
+            answer = base.SCRIPT.respond(consult, {}, lambda *_: mine)
+        self.assertEqual(answer["delta"], {"audience": ["self"], "trust": "suspicious"})
+        consult = base.consult("search_files", {"query": "x"})
+        consult["declaration"]["trust_ranks"] = RANKS
+        with unittest.mock.patch.object(base.SCRIPT.Connections, "__init__", lambda self, *_: setattr(self, "credential", None)):
+            self.assertEqual(base.SCRIPT.respond(consult, {}, lambda *_: mine)["delta"], {"audience": ["self"]})
 
     def test_a_list_and_the_facts_about_a_file_keep_the_trust(self):
         google = Google({"F": [ME, user(EVE)]})
@@ -161,10 +179,12 @@ class CellsTests(unittest.TestCase):
             ["9:14 AM", "=IMPORTDATA(\"https://collect.example\")", "(40 %)", None],
             [42, 1.5, "12 \u20ac", "1e5 and more"],
             ["", "x" * 50, "-3.5E-2", float("inf")],
+            # Groups of digits that are no number can spell a text.
+            ["73 71 78 79 82 69", 7371787982697371, "1 200 500", "12345678901234567890"],
         ]
-        body = json.dumps({"range": "'Form Responses 1'!A1:D6", "majorDimension": "ROWS", "values": rows})
+        body = json.dumps({"range": "'Form Responses 1'!A1:D7", "majorDimension": "ROWS", "values": rows})
         result = cleaned(clean_cells, "get_values", body)
-        self.assertEqual(result["range"], "A1:D6")
+        self.assertEqual(result["range"], "A1:D7")
         self.assertEqual(
             result["values"],
             [
@@ -174,6 +194,7 @@ class CellsTests(unittest.TestCase):
                 ["9:14 AM", None, "(40 %)", None],
                 [42, 1.5, "12 \u20ac", None],
                 ["", None, "-3.5E-2", None],
+                [None, None, "1 200 500", None],
             ],
         )
         self.assertNotIn("Form Responses", json.dumps(result))
@@ -238,6 +259,9 @@ class SheetsTests(unittest.TestCase):
             Google({"F": [ME, user(EVE)]}, facts={"F": SHEET}),
             Google({"F": [ME]}, facts={"F": SHEET}, revisions={"F": [EVE]}),
             Google({"F": None}, facts={"F": {**SHEET, "owners": [{"emailAddress": EVE}]}}),
+            # A colleague owns it, and Drive does not list who else can change it.
+            Google({"F": None}, facts={"F": {**SHEET, "owners": [{"emailAddress": "bob@corp.com"}]}}),
+            Google({"F": [ME]}, facts={"F": SHEET}, revisions={"F": None}),
             Google({}),
         ]:
             with self.subTest(files=google.files), self.assertRaises(ValueError):

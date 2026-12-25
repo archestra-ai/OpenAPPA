@@ -188,10 +188,11 @@ content of one file is `suspicious` in these cases:
 |---|---|
 | Somebody outside the company can change the file | They write its text |
 | Somebody outside the company can comment, and the read returns comments or suggestions | They wrote those |
-| Somebody outside the company saved an earlier version | A part of the text is theirs |
+| Somebody outside the company saved an earlier version, or Drive does not list the versions | A part of the text is theirs |
 | The file is a Google Sheet | A form writes the answers of strangers into cells, and a formula loads web pages. Drive tells neither |
 | Google does not list who can change the file, and its owner is not the person or a colleague | Nobody knows who wrote it |
 | An earlier revision | Anybody wrote it who could change the file then |
+| The read has an argument that the script does not know, or the person has not signed in yet | Nobody looked at who wrote the text |
 
 - A colleague is an active user of the company's Directory. Without a
   Directory, a colleague counts as an outsider.
@@ -304,6 +305,13 @@ write needs trusted `public` data, whoever can read its target.
   `VLOOKUP`. `content.py` lists them. A function that is not in the list counts
   as one that loads an address and reads the file.
 - `=HYPERLINK("https://…")` loads nothing, if its address is a fixed text.
+- A text in quotes calls nothing, in a formula of plain characters. With another
+  character, such as `ä`, nobody says where Google ends a text. The script then
+  reads the whole formula, and `"bezahlt (spät)"` counts as a call of a function
+  that is not listed.
+- A name of the formula's own, in `LET` or `LAMBDA`, cannot be the name of a
+  function that the formula calls. A call of what another call returns, as in
+  `IF(TRUE, SUM)(1)`, counts as a function that is not listed.
 - Google reads a cell that starts with `+`, `-` or `@` as a formula. A text
   such as `- call Ana (home)` then counts as a formula with an unknown
   function. An apostrophe in front of the text prevents this.
@@ -313,8 +321,13 @@ write needs trusted `public` data, whoever can read its target.
   Office file is not read, so it counts as content that reads the file. With
   `disableConversionToGoogleType`, Google keeps the bytes as they are, and the
   check does not apply.
+- An upload that replaces a Google Sheet can become cells, whatever its kind
+  is. Only CSV and TSV are read. Each other kind counts as content that reads
+  the file.
 - In `update_doc`, `update_spreadsheet` and `update_presentation`, a change of
-  a kind that the script does not know refuses the call.
+  a kind that the script does not know refuses the call. So does a field name
+  with an underscore: Google reads `content_url` as `contentUrl`, and the script
+  knows only the second.
 - A change that puts the content of another file into this one, such as a
   chart from a spreadsheet, forwards the audience of that file, as a copy does.
 - A change that mentions a person who cannot open the file needs `public` data.

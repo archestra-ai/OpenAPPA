@@ -186,7 +186,7 @@ class Drive:
 
     # --- whose text ---
 
-    def outsiders_text(self, file_id, comments=False, suggestions=False, cells=True):
+    def outsiders_text(self, file_id, comments=False, suggestions=False, cells=True, listed_only=False):
         """Whether somebody outside the company can have written what a read
         of the file returns. Such text can tell an agent what to do.
 
@@ -195,7 +195,8 @@ class Drive:
         who changed the file earlier wrote a part of it too. `cells` says that
         the cells of a spreadsheet count as such text: a form writes the
         answers of strangers into them, and a formula loads web pages, and
-        Drive tells neither."""
+        Drive tells neither. With `listed_only`, the owner of a file does not
+        stand for the people who can change it, where Drive does not list them."""
         file, listed = self._file(file_id), self._permissions(file_id)
         if file is None or file.get("mimeType") == SHORTCUT:
             return True
@@ -203,7 +204,7 @@ class Drive:
             return True
         if listed is None:
             # Drive does not say who can change the file. Its owner is then the one who is known.
-            return not self._owned_inside(file)
+            return listed_only or not self._owned_inside(file)
         authors = {role: [grant for grant in listed if grant.get("role") == role and not grant.get("view")] for role in (*WRITERS, "commenter")}
         writers = [grant for role in WRITERS for grant in authors[role]]
         if widest(SELF, *each(self._level, writers)) == PUBLIC:
@@ -212,7 +213,13 @@ class Drive:
             # The document is read for suggestions only where an outsider can have made one.
             if comments or (suggestions and file.get("mimeType") == DOCUMENT and self._suggested(file_id)):
                 return True
-        return any(self._level({"type": "user", **author}) == PUBLIC for author in self._revisers(file_id) or [])
+        return self._outsider_saved(file_id)
+
+    def _outsider_saved(self, file_id):
+        """Whether somebody outside the company saved a version of the file.
+        Also where Drive does not list the versions: nobody then says who did."""
+        revisers = self._revisers(file_id)
+        return revisers is None or any(self._level({"type": "user", **author}) == PUBLIC for author in revisers)
 
     def prepare(self, file_id, versions=False):
         """Asks Drive at once for what a check of one file needs."""
@@ -256,14 +263,20 @@ class Drive:
         everyone can find it. The script reads no cell, so any other
         spreadsheet counts as one that has."""
         file, listed = self._file(file_id), self._permissions(file_id)
-        if file is None:
+        # A shortcut opens another file, and Drive does not say which of the two a copy takes.
+        if file is None or file.get("mimeType") == SHORTCUT:
             return True
         if file.get("mimeType") != SPREADSHEET:
             return False
         if listed is None or self.content_readers(file_id) == PUBLIC:
             return True
         writers = [grant for grant in listed if grant.get("role") in WRITERS]
-        return widest(SELF, *each(self._level, writers)) == PUBLIC
+        # Somebody who changed the spreadsheet earlier can have left a formula in it.
+        return widest(SELF, *each(self._level, writers)) == PUBLIC or self._outsider_saved(file_id)
+
+    def format(self, file_id):
+        """The kind of the file, as Drive names it."""
+        return (self._file(file_id) or {}).get("mimeType")
 
     def is_exported(self, file_id):
         """Whether a download converts the file, and so can add its comments."""

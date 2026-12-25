@@ -36,18 +36,21 @@ CALCULATING = frozenset(
     CEILING.MATH CELL CHAR CHOOSE CHOOSECOLS CHOOSEROWS CLEAN CODE COLUMN COLUMNS COMBIN CONCAT CONCATENATE
     CONFIDENCE CONVERT CORREL COS COSH COUNT COUNTA COUNTBLANK COUNTIF COUNTIFS COUNTUNIQUE COUNTUNIQUEIFS COVAR
     CUMIPMT CUMPRINC DATE DATEDIF DATEVALUE DAY DAYS DAYS360 DB DDB DECIMAL DEGREES DELTA DEVSQ DISC DIVIDE DOLLAR
-    DOLLARDE DOLLARFR EDATE EFFECT EOMONTH EQ ERF ERROR.TYPE EVEN EXACT EXP EXPAND EXPON.DIST FACT FALSE FILTER FIND
+    DOLLARDE DOLLARFR EDATE EFFECT ENCODEURL EOMONTH EQ ERF ERROR.TYPE EVEN EXACT EXP EXPAND EXPON.DIST FACT FALSE
+    FILTER FIND
     FISHER FIXED FLATTEN FLOOR FLOOR.MATH FORECAST FORECAST.LINEAR FREQUENCY FV GCD GEOMEAN GROWTH GT GTE HARMEAN
     HLOOKUP HOUR HSTACK IF IFERROR IFNA IFS INDEX INDIRECT INT INTERCEPT IPMT IRR ISBLANK ISDATE ISEMAIL ISERR
-    ISERROR ISEVEN ISFORMULA ISLOGICAL ISNA ISNONTEXT ISNUMBER ISODD ISOWEEKNUM ISREF ISTEXT ISURL JOIN KURT LAMBDA
+    ISBETWEEN ISERROR ISEVEN ISFORMULA ISLOGICAL ISNA ISNONTEXT ISNUMBER ISODD ISOWEEKNUM ISREF ISTEXT ISURL JOIN KURT LAMBDA
     LARGE LCM LEFT LEN LET LINEST LN LOG LOG10 LOGEST LOOKUP LOWER LT LTE MATCH MAX MAXA MAXIFS MDETERM MEDIAN MID
-    MIN MINA MINIFS MINUS MINUTE MINVERSE MMULT MOD MODE MONTH MROUND MULTIPLY MUNIT N NA NE NETWORKDAYS
-    NETWORKDAYS.INTL NORM.DIST NORM.INV NORMDIST NOT NOW NPER NPV ODD OFFSET OR PEARSON PERCENTILE PERCENTRANK
-    PERMUT PI PMT POWER PPMT PRICE PROB PRODUCT PROPER PV QUARTILE QUERY QUOTIENT RADIANS RAND RANDARRAY RANDBETWEEN
+    MIN MINA MINIFS MINUS MINUTE MINVERSE MMULT MOD MODE MODE.MULT MODE.SNGL MONTH MROUND MULTIPLY MUNIT N NA NE
+    NETWORKDAYS NETWORKDAYS.INTL NORM.DIST NORM.INV NORM.S.DIST NORM.S.INV NORMDIST NOT NOW NPER NPV ODD OFFSET OR
+    PEARSON PERCENTILE PERCENTRANK
+    PERCENTILE.EXC PERCENTILE.INC PERMUT PI PMT POW POWER PPMT PRICE PROB PRODUCT PROPER PV QUARTILE QUARTILE.EXC
+    QUARTILE.INC QUERY QUOTIENT RADIANS RAND RANDARRAY RANDBETWEEN
     RANK RANK.AVG RANK.EQ RATE REGEXEXTRACT REGEXMATCH REGEXREPLACE REPLACE REPT RIGHT ROMAN ROUND ROUNDDOWN ROUNDUP
     ROW ROWS RSQ SEARCH SECOND SEQUENCE SIGN SIN SINH SKEW SLN SLOPE SMALL SORT SORTN SPARKLINE SPLIT SQRT
     STANDARDIZE STDEV STDEV.P STDEV.S STDEVP SUBSTITUTE SUBTOTAL SUM SUMIF SUMIFS SUMPRODUCT SUMSQ SWITCH SYD T TAN
-    TANH TEXT TEXTJOIN TIME TIMEVALUE TO_DATE TO_DOLLARS TO_PERCENT TO_PURE_NUMBER TO_TEXT TOCOL TODAY TOROW
+    TANH T.TEST TEXT TEXTJOIN TIME TIMEVALUE TO_DATE TO_DOLLARS TO_PERCENT TO_PURE_NUMBER TO_TEXT TOCOL TODAY TOROW
     TRANSPOSE TREND TRIM TRIMMEAN TRUE TRUNC TYPE UMINUS UNICHAR UNICODE UNIQUE UPLUS UPPER VALUE VAR VAR.P VAR.S
     VARP VLOOKUP VSTACK WEEKDAY WEEKNUM WORKDAY WORKDAY.INTL WRAPCOLS WRAPROWS XIRR XLOOKUP XMATCH XNPV XOR YEAR
     YEARFRAC YIELD Z.TEST
@@ -55,27 +58,40 @@ CALCULATING = frozenset(
 )
 # They load the address that they are given, and read no cell by themselves.
 LOADING = frozenset("IMAGE IMPORTDATA IMPORTFEED IMPORTHTML IMPORTXML".split())
-LOADER = re.compile(rf"\b(?:{'|'.join(sorted(LOADING))})\b", re.IGNORECASE | re.ASCII)
-# A name in front of a bracket: a call of a function.
-CALL = re.compile(r"([^\W\d][\w.]*)\s*\(")
-# A link with a fixed address loads nothing by itself, and holds no cell.
-LINK = re.compile(r'\bHYPERLINK\s*\(\s*"[ !#-~]*"\s*(?=[,;)])', re.IGNORECASE | re.ASCII)
+# A call of one of them. The name alone can be a range that somebody named so.
+LOADER = re.compile(rf"\b(?:{'|'.join(sorted(LOADING))})\b(?=\s*\()", re.IGNORECASE | re.ASCII)
+# A name, and the bracket behind it where the name is called.
+NAME = re.compile(r"([^\W\d][\w.]*)(\s*\()?")
+# A call of what another call returns, as in `IF(TRUE, IMAGE)("…")`.
+RESULT_CALL = re.compile(r"\)\s*\(")
+# A text in quotes, and the name of a sheet in quotes, as Google reads them.
+QUOTES = re.compile(r"\"(?:[^\"]|\"\")*\"|'(?:[^']|'')*'")
 # A text in quotes that holds only plain characters, so it ends where it seems to.
 FIXED_TEXT = re.compile(r'"[ !#-~]*"')
+# They stand for a text in quotes that was taken out: a plain one, and any other.
+PLAIN_MARK, OTHER_MARK = "\ue000", "\ue001"
+# A link with a fixed address loads nothing by itself, and holds no cell.
+LINK = re.compile(rf"\bHYPERLINK\s*\(\s*{PLAIN_MARK}\s*(?=[,;)])", re.IGNORECASE | re.ASCII)
 # What is left of a formula that only loads fixed addresses.
 FIXED = re.compile(r"[-+*/&,;() 0-9.]*")
 STARTS = ("=", "+", "-", "@")
 SEPARATORS = (",", ";", "\t", "|")
-# Functions that load, by name. Only for a table whose separator is unknown.
-KNOWN_LOADERS = re.compile(r"(?i)\b(IMAGE|IMPORT\w+|GOOGLE\w+|DETECTLANGUAGE|AI|GEMINI)\s*\(")
+# A known function that loads, behind a character that can start a formula in the same line. Only
+# for a table: Google can split it at a separator that is not tried here.
+TABLE_LOADER = re.compile(
+    r"(?<!\w)[=+\-@][^\r\n]*?\b(?:IMAGE|IMPORT\w+|GOOGLE\w+|DETECTLANGUAGE|AI|GEMINI)\s*\(", re.IGNORECASE
+)
+# Marks that attach to the character before them, and show nothing by themselves.
+ATTACHED = ("Cc", "Cf", "Mn", "Me")
 
 
 def shown(text):
-    """The text as a reader that forgives much sees it: wide characters are
-    plain ones, and the characters that show nothing are gone. Such a reader
-    finds a formula or a function in more places, never in fewer."""
-    plain = unicodedata.normalize("NFKC", text)
-    return "".join(mark for mark in plain if mark in "\t\n\r" or unicodedata.category(mark) not in ("Cc", "Cf"))
+    """The text as a reader that forgives much sees it: each character is taken
+    apart, wide characters are plain ones, and the marks that show nothing or
+    attach to another character are gone. Such a reader finds a formula or a
+    function in more places, never in fewer."""
+    apart = unicodedata.normalize("NFKD", text)
+    return "".join(mark for mark in apart if mark in "\t\n\r" or unicodedata.category(mark) not in ATTACHED)
 
 
 def cell_kind(cell, formula=False):
@@ -89,11 +105,25 @@ def cell_kind(cell, formula=False):
     if not isinstance(cell, str):
         return READS
     text = shown(cell)
-    if not formula and text.lstrip()[:1] not in STARTS:
+    lead = text.lstrip()[:1]
+    if not formula and lead not in STARTS:
         return PLAIN
-    called = [name.upper() if name.isascii() else name for name in CALL.findall(text)]
-    if called.count("HYPERLINK") == len(LINK.findall(text)):
+    links = 0
+    if cell.isascii() and (formula or lead == "="):
+        # With plain characters only, a text in quotes ends where it seems to, and what is in it calls
+        # nothing. With any other character nobody says where Google ends a text, so all of it counts.
+        text = QUOTES.sub(lambda quoted: PLAIN_MARK if FIXED_TEXT.fullmatch(quoted.group()) else OTHER_MARK, text)
+        if '"' in text or "'" in text:
+            return READS  # A quote that does not end: the rest cannot be read.
+        links = len(LINK.findall(text))
+    if RESULT_CALL.search(text):
+        return READS
+    names = [(name.upper() if name.isascii() else name, bool(called)) for name, called in NAME.findall(text)]
+    called = [name for name, is_called in names if is_called]
+    if called.count("HYPERLINK") == links:
         called = [name for name in called if name != "HYPERLINK"]
+    if {"LET", "LAMBDA"} & set(called) and set(called) & {name for name, is_called in names if not is_called}:
+        return READS  # A name of the formula's own can stand for any function, also under a listed name.
     asking = set(called) - CALCULATING
     if not asking:
         return PLAIN
@@ -130,9 +160,8 @@ def table_kind(text, delimiter=None):
     text is split in each way that Google may use, and the worst cell counts."""
     if not isinstance(text, str) or not isinstance(delimiter, (str, type(None))):
         return READS
-    plain = shown(text)
-    if "=" in plain and KNOWN_LOADERS.search(plain):
-        # With a separator that is not tried here, this would be a formula.
+    if TABLE_LOADER.search(shown(text)):
+        # With a separator that is not tried here, this can be a formula.
         return READS
     try:
         return max((cell_kind(cell) for cell in cells_of(text, [delimiter] if delimiter else SEPARATORS)), default=PLAIN)
@@ -161,21 +190,29 @@ def cells_of(text, separators):
 # Google keeps these as they are: it has no format of its own for them.
 KEPT = ("application/pdf", "application/json", "application/zip", "application/gzip", "application/octet-stream")
 KEPT_FAMILIES = ("image/", "audio/", "video/", "font/")
+TABLES = {"text/tab-separated-values": "\t", "text/csv": None}  # Google finds the separator of the second itself.
+SPREADSHEET = "application/vnd.google-apps.spreadsheet"
 
 
-def upload_kind(arguments):
+def upload_kind(arguments, into=None):
     """What Google can do when it turns an upload into a document or a
     spreadsheet. A web page can name pictures, which Google fetches. A table
     can hold formulas. An Office file is not read here, so it counts as the
     worst kind. With `disableConversionToGoogleType`, Google keeps the bytes
-    as they are."""
+    as they are.
+
+    `into` is the format of a Google file that the upload replaces. Google
+    then turns the upload into that format, whatever its own kind is: in a
+    spreadsheet, each text can become a cell."""
     given = [arguments[name] for name in ("textContent", "base64Content", "content") if arguments.get(name)]
-    if not given or arguments.get("disableConversionToGoogleType") is True:
+    if not given or (into is None and arguments.get("disableConversionToGoogleType") is True):
         return PLAIN
     if arguments.get("mimeType") or len(given) > 1:
         return READS
     kind = str(arguments.get("contentMimeType") or "").partition(";")[0].strip().lower()
-    if kind == "text/plain" or kind in KEPT or kind.startswith(KEPT_FAMILIES):
+    if into is None and (kind in KEPT or kind.startswith(KEPT_FAMILIES)):
+        return PLAIN
+    if kind == "text/plain" and into != SPREADSHEET:
         return PLAIN
     if arguments.get("textContent"):
         content = given[0]
@@ -186,10 +223,10 @@ def upload_kind(arguments):
             return READS
     if not isinstance(content, str):
         return READS
-    if kind == "text/tab-separated-values":
-        return table_kind(content, "\t")
-    if kind == "text/csv":
-        return table_kind(content)  # Google finds the separator itself.
+    if kind in TABLES:
+        return table_kind(content, TABLES[kind])
+    if into == SPREADSHEET:
+        return READS
     if kind in ("text/markdown", "text/x-markdown"):
         return LOADS if "![" in content or "<" in content else PLAIN
     if kind == "text/html":
@@ -201,16 +238,28 @@ class Page(HTMLParser):
     """Finds out whether a web page holds only text, tables and links."""
 
     TAGS = frozenset(
-        """html head title body p div span br hr h1 h2 h3 h4 h5 h6 ul ol li table thead tbody tfoot tr td th caption
-        b strong i em u s sub sup code pre blockquote a""".split()
+        """html head title body p div span br hr h1 h2 h3 h4 h5 h6 ul ol li dl dt dd table thead tbody tfoot tr td th
+        caption col colgroup b strong i em u s sub sup small big tt code pre blockquote center font a""".split()
     )
-    ATTRIBUTES = frozenset("href colspan rowspan align lang dir title id class".split())
+    ATTRIBUTES = frozenset(
+        """href colspan rowspan align valign width height border cellpadding cellspacing bgcolor color face size lang
+        dir title id class style""".split()
+    )
+    # What a style needs to name an address or another style sheet.
+    STYLE_LOADS = re.compile(r"url|@|\\|/\*|expression|image|src", re.IGNORECASE)
     plain = True
     read = 0  # How many `<` the parser took for a tag.
 
+    def __init__(self):
+        # A character that is written as `&lt;` is text, and no start of a tag.
+        super().__init__(convert_charrefs=False)
+
     def handle_starttag(self, tag, attrs):
         self.read += 1
-        self.plain = self.plain and tag in self.TAGS and all(name in self.ATTRIBUTES for name, _ in attrs)
+        self.plain = self.plain and tag in self.TAGS and all(self.harmless(name, value) for name, value in attrs)
+
+    def harmless(self, name, value):
+        return name in self.ATTRIBUTES and not (name == "style" and self.STYLE_LOADS.search(shown(value or "")))
 
     def handle_startendtag(self, tag, attrs):
         self.handle_starttag(tag, attrs)

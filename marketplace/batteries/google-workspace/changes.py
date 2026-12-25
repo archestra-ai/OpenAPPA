@@ -6,14 +6,14 @@ later cannot go by unnoticed.
 """
 
 import re
+import urllib.parse
 
 from content import LOADS, PLAIN, READS, cell_kind, table_kind
 
 EMAIL = re.compile(r"[\w.!#$%&'*+/=?^`{|}~-]+@[\w-]+(?:\.[\w-]+)+")
 FILE_ID = re.compile(r"[\w-]{1,200}")
-DRIVE_LINK = re.compile(
-    r"https://(?:docs|drive)\.google\.com/(?:[^?#]*/d/|[^?#]*/folders/|(?:open|uc)\?(?:[^#]*&)?id=)([\w-]+)"
-)
+# The places in an address of Google that name a file in Drive.
+IN_PATH = re.compile(r"/(?:d|folders)/([^/]+)")
 
 # Only formatting, layout, and text that is in the call.
 DOCUMENT_PLAIN = frozenset(
@@ -48,10 +48,11 @@ PRESENTATION_PLAIN = frozenset(
     deleteCommentReply""".split()
 )
 
-# Google answers with stored text: what a comment says, or the name of a copy.
+# Google answers with stored text: what a comment says, the name of a copy, or a rule with its formula.
 TELLING = frozenset(
     """addCommentReply updateCommentPost insertComment duplicateSheet duplicateFilterView updateDeveloperMetadata
-    deleteDeveloperMetadata addDataSource updateDataSource refreshDataSource findReplace""".split()
+    deleteDeveloperMetadata addDataSource updateDataSource refreshDataSource findReplace
+    updateConditionalFormatRule deleteConditionalFormatRule""".split()
 )
 # Sends an email to a person that the text names.
 NOTIFYING = frozenset("insertComment addCommentReply updateCommentPost insertPerson".split())
@@ -99,9 +100,13 @@ KINDS = {
 
 
 def keys_in(value):
-    """Every field name in a change, however deep."""
+    """Every field name in a change, however deep. Google also reads a field under the name with
+    underscores, such as `content_url`. The script knows the other names, so such a name refuses the
+    call."""
     if isinstance(value, dict):
         for name, part in value.items():
+            if "_" in name:
+                raise ValueError("a change names a field in a way this annotator does not know")
             yield name
             yield from keys_in(part)
     elif isinstance(value, list):
@@ -164,8 +169,10 @@ class Changes:
         if kind == "createVideo":
             if change.get("source") == "DRIVE":
                 self.source(change.get("id"))
-            else:
+            elif change.get("source") == "YOUTUBE":
                 self.kind = max(self.kind, LOADS)
+            else:
+                raise ValueError("a change names a video in a way this annotator does not know")
         if kind == "insertRichLink":
             self.rich_link(change)
         if kind in NOTIFYING:
@@ -194,12 +201,31 @@ class Changes:
         self.sources.add(file_id)
 
     def rich_link(self, change):
-        """The link shows the title of what it points to."""
-        found = DRIVE_LINK.match(str((change.get("richLinkProperties") or {}).get("uri")))
-        if found:
-            self.source(found.group(1))
+        """The link shows the title of what it points to: a file in Drive, or a page on the web."""
+        about = change.get("richLinkProperties")
+        address = about.get("uri") if isinstance(about, dict) else None
+        file_id = drive_file(address) if isinstance(address, str) else None
+        if file_id:
+            self.source(file_id)
         else:
             self.kind = max(self.kind, LOADS)
+
+
+def drive_file(address):
+    """The file in Drive that an address of Google names, or None for an address of another site.
+    An address of Google that names no file, or more than one, cannot be read here."""
+    try:
+        parts = urllib.parse.urlsplit(address.strip())
+        host = (parts.hostname or "").rstrip(".").lower()
+    except ValueError:
+        raise ValueError("a change holds an address this annotator cannot read") from None
+    if host != "google.com" and not host.endswith(".google.com"):
+        return None
+    query = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+    named = IN_PATH.findall(parts.path) + [value for name, value in query if name.lower() == "id"]
+    if len(named) != 1:
+        raise ValueError("a change holds an address of Google this annotator cannot read")
+    return named[0]
 
 
 def unknown(tool):

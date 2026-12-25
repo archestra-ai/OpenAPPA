@@ -201,8 +201,11 @@ def outsiders_text(drive, tool, arguments, rules):
     """Whether a read returns text that somebody outside the company can have
     written. Only a read of the content of one file is asked: a list and the
     facts about a file hold names, and a few words of text."""
-    if tool not in READS or set(arguments) - READS[tool]:
+    if tool not in READS:
         return False
+    if set(arguments) - READS[tool]:
+        # The script does not know what such a read returns.
+        return True
     file_id = text(arguments, file_argument(tool), required=True)
     cells = not rules.spreadsheets_trusted and tool != "read_slide_page_thumbnail"
     if tool == "read_file_content":
@@ -291,7 +294,7 @@ def content_reach(drive, tool, arguments, target, source):
         kind = upload_kind(arguments)
     elif tool == "upload_file_revision":
         # Google turns an upload into a document again only when the file is one.
-        kind = upload_kind(arguments) if drive.is_exported(file_id) else PLAIN
+        kind = upload_kind(arguments, drive.format(file_id)) if drive.is_exported(file_id) else PLAIN
     elif tool == "copy_file":
         kind = READS_THE_FILE if drive.copies_formulas(file_id) else PLAIN
     elif tool == "copy_sheet_to_another_spreadsheet":
@@ -406,9 +409,12 @@ def answer(drive, tool, arguments, declaration):
     return result
 
 
-def stays_with_the_person(tool, marks=()):
-    """The answer that needs no check of a file."""
+def stays_with_the_person(tool, marks=(), declaration=None):
+    """The answer that needs no check of a file. Nobody looked at who wrote the content of a file,
+    so it counts as an outsider's where the policy lets the Annotator say so."""
     delta = {"audience": [SELF]}
+    if tool in READS and SUSPICIOUS in ((declaration or {}).get("trust_ranks") or []):
+        delta["trust"] = SUSPICIOUS
     return {"delta": delta, "requires": {"history": [], "attention": list(marks)}, "emits": []}
 
 
@@ -455,10 +461,10 @@ def respond(consult, environ, connect=rest_api, shared=False):
     connections = Connections(environ, shared, connect)
     if not shared and not connections.credential and tool not in WRITES and not Rules(declaration.get("hint")).labels:
         # Such a read needs no check, so it also works before the person signs in.
-        return stays_with_the_person(tool)
+        return stays_with_the_person(tool, declaration=declaration)
     drive = connections.drive()
     if shared and not is_the_members_own(drive, connections):
-        return stays_with_the_person(tool, [BLOCKED])
+        return stays_with_the_person(tool, [BLOCKED], declaration)
     return answer(drive, tool, arguments, declaration)
 
 

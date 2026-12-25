@@ -4,8 +4,9 @@ the name, the ID and the size of each sheet stay.
 The people who can change a spreadsheet write the names of its sheets. A form
 or a formula puts text into cells, and never into a name. So the names count as
 trusted when nobody outside the company can change the spreadsheet, and nobody
-outside did. The script asks Google Drive for that. For any other spreadsheet
-it gives no answer, and the agent gets no cleaned result.
+outside did. The script asks Google Drive for that. For any other spreadsheet,
+and for one whose editors Drive does not list, it gives no answer, and the
+agent gets no cleaned result.
 
 Nothing else of the structure stays: a filter, a chart or a named range can
 hold text from a cell.
@@ -70,7 +71,7 @@ def respond(consult, environ, connect=rest_api, shared=False):
         if not isinstance(file_id, str) or not file_id:
             return False
         drive = Connections(environ, shared, connect).drive()
-        return not drive.outsiders_text(file_id, cells=False)
+        return not drive.outsiders_text(file_id, cells=False, listed_only=True)
 
     return answer(consult, NAME, ("get_spreadsheet",), clean, written_inside)
 

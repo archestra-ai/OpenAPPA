@@ -20,8 +20,10 @@ from cleaning import answer, serve
 
 NAME = "google-workspace.cells-no-text"
 MAX_LENGTH = 40
-# Digits in groups, with a sign, a percent sign, and an exponent. No letter but the `e` of an exponent.
-NUMBER = re.compile(r"[+-]?\d+(?:[ ,.'\u00a0\u202f]\d+)*(?:[eE][+-]?\d+)?(?:\s?%)?")
+# Digits, or groups of three behind a first group, with a fraction, an exponent, and a percent sign.
+# No letter but the `e` of an exponent. Other groups of digits could spell a text in numbers.
+NUMBER = re.compile(r"(?:\d{1,3}(?:[ ,.'\u00a0\u202f]\d{3})+|\d+)(?:[.,]\d+)?(?:[eE][+-]?\d{1,3})?(?:\s?%)?")
+MAX_DIGITS = 15  # A spreadsheet keeps no more of a number.
 DATE = r"\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}"
 TIME = r"\d{1,4}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:\s?[AaPp][Mm])?"
 MOMENT = re.compile(rf"(?:{DATE}|{TIME}|{DATE}[ T]{TIME}(?:Z|[+-]\d{{2}}:?\d{{2}})?)")
@@ -40,14 +42,14 @@ def is_number(text):
         rest = rest[1:].strip()
     elif rest[-1:] and unicodedata.category(rest[-1]) == "Sc":
         rest = rest[:-1].strip()
-    return bool(NUMBER.fullmatch(rest))
+    return bool(NUMBER.fullmatch(rest)) and sum(mark.isdigit() for mark in rest) <= MAX_DIGITS + 3
 
 
 def clean_cell(cell):
     if cell is None or isinstance(cell, bool):
         return cell
     if isinstance(cell, (int, float)):
-        return cell if math.isfinite(cell) else None
+        return cell if math.isfinite(cell) and abs(cell) < 10**MAX_DIGITS else None
     if not isinstance(cell, str) or len(cell) > MAX_LENGTH:
         return None
     text = cell.strip()
