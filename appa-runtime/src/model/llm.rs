@@ -20,7 +20,7 @@ use rig_core::operation::Completion;
 use rig_core::providers::{anthropic, gemini, ollama, openai};
 
 use super::consult_with_retries;
-use crate::config::{LlmProfile, LlmProvider, ProfileKey, Token};
+use crate::config::{Endpoint, EndpointHost, LlmProfile, LlmProvider, ProfileKey, Token};
 use crate::consult::ModelPrompt;
 use crate::external::{ConsultGates, NoAnswerReason, Transcript};
 use appa_policy::AnnotatorBuiltin;
@@ -89,7 +89,21 @@ impl LlmBackend {
         let client = match token {
             None => None,
             Some(token) => {
-                let http = reqwest::Client::builder().build().map_err(|error| LlmClientError {
+                // A request to loopback must not leave this machine, so it never goes through
+                // a proxy. Without a `url`, rig sends Ollama's to localhost.
+                let host = match &profile.url {
+                    Some(url) => Endpoint::new(url.clone(), None).host(),
+                    None if profile.provider == LlmProvider::Ollama => EndpointHost::Loopback,
+                    None => EndpointHost::Remote,
+                };
+                // A redirect would carry the prompt, and a key header reqwest does not know
+                // to strip, to a host the profile never named.
+                let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+                let builder = match host {
+                    EndpointHost::Loopback => builder.no_proxy(),
+                    EndpointHost::Remote => builder,
+                };
+                let http = builder.build().map_err(|error| LlmClientError {
                     provider: profile.provider.as_str(),
                     detail: error.to_string(),
                 })?;
@@ -216,6 +230,7 @@ mod tests {
     use axum::Router;
     use axum::extract::State;
     use axum::http::HeaderMap;
+    use axum::response::IntoResponse;
     use axum::routing::post;
 
     use super::*;
@@ -225,6 +240,8 @@ mod tests {
     enum StubAnswer {
         Text(String),
         Status(u16),
+        /// A 307 to this URL.
+        Redirect(String),
         Stall,
     }
 
@@ -316,14 +333,18 @@ mod tests {
                         let scripted = stub.script.lock().unwrap().pop_front();
                         let answer = scripted.unwrap_or_else(|| stub.answer.lock().unwrap().clone());
                         let response = match answer {
-                            StubAnswer::Text(text) => (axum::http::StatusCode::OK, reply(&text)),
+                            StubAnswer::Text(text) => (axum::http::StatusCode::OK, reply(&text)).into_response(),
                             StubAnswer::Status(status) => (
                                 axum::http::StatusCode::from_u16(status).expect("a valid status"),
                                 "boom".to_string(),
-                            ),
+                            )
+                                .into_response(),
+                            StubAnswer::Redirect(location) => {
+                                axum::response::Redirect::temporary(&location).into_response()
+                            }
                             StubAnswer::Stall => {
                                 tokio::time::sleep(Duration::from_secs(5)).await;
-                                (axum::http::StatusCode::OK, reply("{}"))
+                                (axum::http::StatusCode::OK, reply("{}")).into_response()
                             }
                         };
                         stub.in_flight.fetch_sub(1, Ordering::SeqCst);
@@ -678,6 +699,27 @@ mod tests {
             );
             assert_eq!(stub.requests().len(), requests, "{answered:?}");
         }
+    }
+
+    /// The key and the prompt go only to the configured endpoint: a redirect is a failed
+    /// consult, and the host it names is never asked.
+    #[tokio::test]
+    async fn a_redirect_is_not_followed() {
+        let (elsewhere, other) = serve("/v1/messages", anthropic_reply, Duration::ZERO).await;
+        other.answering(StubAnswer::Text(APPROVE.to_string()));
+        let redirect = StubAnswer::Redirect(format!("http://{elsewhere}/v1/messages"));
+        let (backend, stub) = scripted(vec![redirect], Duration::from_secs(5)).await;
+
+        let answered = backend.consult(&prompt(), "judge", None).await;
+        assert_eq!(other.requests().len(), 0, "the redirect target received the consult");
+        assert_eq!(
+            answered,
+            Err(NoAnswerReason::NonSuccess {
+                status: 307,
+                detail: None
+            })
+        );
+        assert_eq!(stub.requests().len(), 1);
     }
 
     /// With one permit, a consult waiting out its backoff does not hold it: another consult
