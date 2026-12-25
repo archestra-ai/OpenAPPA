@@ -319,6 +319,53 @@ parameters = { type = "object", properties = { fileId = { type = "string", minLe
 annotator = "google-workspace.file-readers"
 tags = ["google-workspace", "google-drive"]
 
+# --- comments: a reply is text in the file ---
+
+# Google sends a reply to each address in it. The script needs public data for
+# an address that cannot open the file.
+[[policy.tool]]
+name = "mcp/google-workspace/add_comment_reply"
+parameters = { type = "object", properties = { fileId = { type = "string", minLength = 1 }, commentId = { type = "string", minLength = 1 }, replyContent = { type = "string" } }, required = ["fileId", "commentId", "replyContent"], additionalProperties = false }
+annotator = "google-workspace.file-readers"
+tags = ["google-workspace", "google-drive"]
+
+[[policy.tool]]
+name = "mcp/google-workspace/resolve_comment_thread"
+parameters = { type = "object", properties = { fileId = { type = "string", minLength = 1 }, commentId = { type = "string", minLength = 1 }, operation = { type = "string" } }, required = ["fileId", "commentId", "operation"], additionalProperties = false }
+annotator = "google-workspace.file-readers"
+tags = ["google-workspace", "google-drive"]
+
+# --- sharing, trashing and access requests: a person decides ---
+
+# Each needs the `google-workspace-review` mark, which an Authority of the root
+# permits. A share shows the whole content of a file, which is not a value the
+# policy tracks, so it also needs public data. So does an access request: its
+# message goes to the owner of the file, who can be anyone.
+[[policy.tool]]
+name = "mcp/google-workspace/share_file"
+parameters = { type = "object", properties = { fileId = { type = "string", minLength = 1 }, role = { type = "string" }, emailAddress = { type = "string" }, chatSpaceId = { type = "string" }, permissionId = { type = "string" }, expirationTime = { type = "string" } }, required = ["fileId", "role"], additionalProperties = false }
+delta = {}
+requires = { trust = "trusted", audience = { contains = ["public"] }, attention = ["google-workspace-review"] }
+effects = ["google-workspace.sensitive"]
+tags = ["google-workspace", "google-drive"]
+
+[[policy.tool]]
+name = "mcp/google-workspace/request_access"
+parameters = { type = "object", properties = { fileId = { type = "string", minLength = 1 }, role = { type = "string" }, emailMessage = { type = "string" } }, required = ["fileId", "role"], additionalProperties = false }
+delta = {}
+requires = { trust = "trusted", audience = { contains = ["public"] }, attention = ["google-workspace-review"] }
+effects = ["google-workspace.sensitive"]
+tags = ["google-workspace", "google-drive"]
+
+# A trashed file can be restored.
+[[policy.tool]]
+name = "mcp/google-workspace/trash_file"
+parameters = { type = "object", properties = { fileId = { type = "string", minLength = 1 } }, required = ["fileId"], additionalProperties = false }
+delta = {}
+requires = { trust = "trusted", attention = ["google-workspace-review"] }
+effects = ["google-workspace.changed"]
+tags = ["google-workspace", "google-drive"]
+
 # === Google's Docs, Sheets and Slides MCP servers ===
 
 # The ID of a document, a spreadsheet or a presentation is its ID in Drive, so

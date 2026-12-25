@@ -1,8 +1,10 @@
 """The deployment's rules for Drive, one on each line of an Annotator's hint:
 
   label <label ID>[/<choice ID>]: self | company | review | blocked
-  new files: private
+  new files: company
   spreadsheets: trusted
+
+`new files: private` says what is the rule without it, and stays accepted.
 """
 
 import re
@@ -17,7 +19,8 @@ LABEL = re.compile(r"label ([A-Za-z0-9]+(?:/[A-Za-z0-9_]+)?): (self|company|revi
 class Rules:
     def __init__(self, hint):
         self.labels = []
-        self.new_files_private = False
+        # Google keeps a new file private to its owner, unless the company's administrator changed that.
+        self.new_files_private = True
         # Whether the cells of a spreadsheet count as text of its editors only.
         self.spreadsheets_trusted = False
         for line in filter(None, map(str.strip, (hint or "").splitlines())):
@@ -26,6 +29,8 @@ class Rules:
                 self.labels.append(rule.groups())
             elif line == "new files: private":
                 self.new_files_private = True
+            elif line == "new files: company":
+                self.new_files_private = False
             elif line == "spreadsheets: trusted":
                 self.spreadsheets_trusted = True
             else:

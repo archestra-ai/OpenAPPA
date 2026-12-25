@@ -55,33 +55,66 @@ The content of a file gets the label of the people who can already open it:
 | Everyone in the company's domain | `@google-workspace:full-members` |
 | Anyone, and the file can be found in search | `public` |
 
-A read does not change the trust of the session.
-
 These results are always `self`:
 
 - Searches, metadata, and every read other than the content of one file.
-- A file that the person can only view or comment on. Google shows who can open a file only to people who can edit it.
+- A file that the person can only view or comment on. Google shows who can open a file only to people who can edit it. A service account key with domain-wide delegation asks as the owner of the file, if the owner is a colleague. The file then gets the label of its readers.
+
+A call that names a file that the person cannot open is refused, and the agent is told which argument to change.
 
 Viewers of a file do not count as its readers for comments, open suggestions, or content that the owner stops viewers from copying. A download of a Google Doc, Sheet or other Google format can hold comments, so viewers do not count for it either.
 
 If the battery can read the company's Directory, the readers of a file that anyone with the link can open also include every active colleague.
 
+### Whose text a read returns
+
+Text that somebody outside the company can have written is `suspicious`. Such text can tell the agent what to do. After the agent reads it, each change to a file is blocked, and an Authority in your root can approve it. The content of a file is `suspicious` in these cases:
+
+- Somebody outside the company can change the file, or saved an earlier version of it.
+- Somebody outside the company can comment on the file, and the read returns comments or suggestions.
+- The file is a Google Sheet. A form writes the answers of strangers into cells, and a formula loads web pages. Drive tells neither.
+- Google does not list who can change the file, and its owner is not the person or a colleague.
+
+Searches, lists and the facts about a file keep the trust of the session. Two sanitizers return a part of a spreadsheet as `trusted`. The battery binds them to its own scripts, and they need no model:
+
+| Sanitizer | On | What stays |
+|---|---|---|
+| `google-workspace.cells-no-text` | `get_values` | Numbers, dates, times, and true or false |
+| `google-workspace.sheet-names` | `get_spreadsheet` | The name, the ID and the size of each sheet, only where nobody outside the company can change the spreadsheet |
+
+If your company's spreadsheets hold no text of strangers, write `spreadsheets: trusted` in the `hint` of the battery's Annotators.
+
 ## What a write needs
 
 Before the agent creates, copies or changes a file, the battery checks who can read the target:
 
-- A target that only the person can read accepts any data that the person can see.
+- A target that only the person can read needs trusted data that the person can see.
 - A target that only the company can read needs trusted `@google-workspace:full-members` data.
 - A change to a file that is shared with other people needs trusted `@google-workspace:file/<file-id>` data.
 - Any other target needs trusted `public` data.
 
 For example, an agent reads a private launch plan. It can save a summary in a private folder. It cannot add the launch date to a file that is shared with a partner. If it reads only the partner's file, it can change that file.
 
-On Google's server, the battery blocks sharing, access requests, comments and moving files to the trash. On the claude.ai connector, sharing a file needs public data and the `google-workspace-review` mark.
+A reply to a comment is checked as a change to its file.
+
+### Content that makes Google open an address
+
+Some content does more than hold text: a formula that loads a page or a picture, such as `=IMPORTDATA(…)` or `=IMAGE(…)`, a picture that a document or a slide names by its address, and a web page or a table that Google converts. Google opens the address without the agent and without a person. The agent wrote the address, so all that the session holds can be in it.
+
+| Content | Requirement |
+|---|---|
+| It opens an address that is fixed in the call | Trusted `public` data |
+| It can also read the file that it is in, as `=IMAGE("https://…" & A1)` does | Trusted `public` data, and a file that anyone can find |
+
+A formula can use the functions that only calculate. A function that the battery does not list counts as one that loads an address and reads the file. See the [details](https://github.com/archestra-ai/OpenAPPA/tree/main/marketplace/batteries/google-workspace#content-that-makes-google-open-an-address).
+
+### What a person decides
+
+Sharing a file, asking for access to one, and moving one to the trash need the `google-workspace-review` mark, which an Authority in your root permits. Sharing and asking for access also need trusted `public` data.
 
 ## Follow sensitivity labels
 
-The checks can follow your Google Drive labels. For each label, a rule can keep the content `self`, ask a person to review each call, or block the call. On the claude.ai connector, sharing a file and moving it to the trash do not check labels. A label only makes a check stricter. Write the rules in the `hint` of the battery's seven Annotators. See the [rule format](https://github.com/archestra-ai/OpenAPPA/tree/main/marketplace/batteries/google-workspace#follow-sensitivity-labels).
+The checks can follow your Google Drive labels. For each label, a rule can keep the content `self`, ask a person to review each call, or block the call. Sharing a file, asking for access to one, and moving one to the trash do not check labels. A label only makes a check stricter. Write the rules in the `hint` of the battery's seven Annotators. See the [rule format](https://github.com/archestra-ai/OpenAPPA/tree/main/marketplace/batteries/google-workspace#follow-sensitivity-labels).
 
 ## Find one file by its title
 
@@ -96,10 +129,11 @@ A root rule for a tool takes precedence over the battery's rule, and a root rule
 ## Limits
 
 - A search that lists several files keeps the session `self`. To change a shared file, the agent must find it by its exact, full title.
-- A copy or a change of a file returns its title and a part of its text. The session gets them as it gets a read of the file.
+- A copy or a change of a file returns its title and a part of its text. The session gets them for the readers of the file, and as `trusted`: a few words of an outsider can reach the agent in this way.
+- The scripts read no cell of a spreadsheet. A formula that another person wrote there can load an address, and it also reads what the agent writes later.
 - An agent can test whether the person has a file with a given title.
 - For a file that anyone with the link can open, the ID is enough to open the file. After `google-workspace.one-file`, the agent can write that ID where other people read.
-- In a company account, an agent can save private data to an existing private file, but not to a new file. Google can open each new file to the whole company. If your company keeps new files private, write `new files: private` in the `hint` of the battery's Annotators.
+- Google keeps a new file private to its owner, and the battery counts on that. If your company's administrator opens each new file to the whole company, write `new files: company` in the `hint` of the battery's Annotators. A new file then needs data that the whole company may see.
 - In a deployment for many people, the Google account that a person connects counts as that person, also when it is not their work account. An agent can then save private work data there. To allow only work accounts, set your Google sign-in app to *Internal*.
 - Sharing that changes after a check does not affect that check.
 

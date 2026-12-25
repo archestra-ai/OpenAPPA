@@ -6,7 +6,7 @@ will not list could be anyone for a write, and could be the person alone for a
 read.
 """
 
-from google_client import CLOSED, GoogleError, each, paginated, quote
+from google_client import CLOSED, GoogleError, NotFound, each, paginated, quote
 from workspace_directory import Once
 
 DRIVE = "https://www.googleapis.com/drive/v3"
@@ -96,10 +96,14 @@ class Drive:
     is shared with one only to be checked, so it is no reader. `as_key` says that
     `call` asks as such an account, which sees less than the person does.
     Without `own`, the checks have no sign-in of the person, so nobody says that
-    the Drive tools use the person's account and not one that others share."""
+    the Drive tools use the person's account and not one that others share.
+    `as_owner` gives Drive as a colleague sees it, where a service account may
+    act for the people of the company."""
 
-    def __init__(self, call, person, directory, keys=(), as_key=False, own=True):
+    def __init__(self, call, person, directory, keys=(), as_key=False, own=True, as_owner=None):
         self.own = own
+        self.as_owner = as_owner
+        self._owner_call = Once(self._open_as_owner)
         self.call = call
         self.keys = keys
         self.as_key = as_key
@@ -172,6 +176,10 @@ class Drive:
         session that read the file."""
         return self._people(file_id) or [self.person.email, f"{SOURCE}:unlisted-{file_id}"]
 
+    def found(self, file_id):
+        """Whether Drive shows the file to the person at all."""
+        return self._file(file_id) is not None
+
     def is_shortcut(self, file_id):
         """Whether the file only opens another one, whose labels it does not have."""
         return (self._file(file_id) or {}).get("mimeType") == SHORTCUT
@@ -196,12 +204,19 @@ class Drive:
         if listed is None:
             # Drive does not say who can change the file. Its owner is then the one who is known.
             return not self._owned_inside(file)
-        suggested = suggestions and file.get("mimeType") == DOCUMENT and self._suggested(file_id)
-        roles = WRITERS + (("commenter",) if comments or suggested else ())
-        authors = [grant for grant in listed if grant.get("role") in roles and not grant.get("view")]
-        if widest(SELF, *each(self._level, authors)) == PUBLIC:
+        authors = {role: [grant for grant in listed if grant.get("role") == role and not grant.get("view")] for role in (*WRITERS, "commenter")}
+        writers = [grant for role in WRITERS for grant in authors[role]]
+        if widest(SELF, *each(self._level, writers)) == PUBLIC:
             return True
+        if widest(SELF, *each(self._level, authors["commenter"])) == PUBLIC:
+            # The document is read for suggestions only where an outsider can have made one.
+            if comments or (suggestions and file.get("mimeType") == DOCUMENT and self._suggested(file_id)):
+                return True
         return any(self._level({"type": "user", **author}) == PUBLIC for author in self._revisers(file_id) or [])
+
+    def prepare(self, file_id, versions=False):
+        """Asks Drive at once for what a check of one file needs."""
+        each(lambda look: look(file_id), [self._file, self._permissions, *([self._revisers] if versions else [])])
 
     def _owned_inside(self, file):
         """True where each owner is the person or an active colleague. A file
@@ -214,13 +229,16 @@ class Drive:
     def _list_revisers(self, file_id):
         """Who saved each version of the file, without the person. None where
         Drive does not list the versions."""
+        url = f"{DRIVE}/files/{quote(file_id)}/revisions"
         try:
-            listing = paginated(
-                self.call, f"{DRIVE}/files/{quote(file_id)}/revisions", "revisions", pageSize=200, fields=REVISION_FIELDS
-            )
-            return [author for author in (revision.get("lastModifyingUser") or {} for revision in listing) if not author.get("me")]
+            listing = list(paginated(self.call, url, "revisions", pageSize=200, fields=REVISION_FIELDS))
         except CLOSED:
-            return None
+            try:
+                # As the owner, `me` is the owner, who is a colleague.
+                listing = list(paginated(self._owner_call(file_id), url, "revisions", pageSize=200, fields=REVISION_FIELDS))
+            except GoogleError:
+                return None
+        return [author for author in (revision.get("lastModifyingUser") or {} for revision in listing) if not author.get("me")]
 
     def all_read(self, file_id, addresses):
         """Whether each of these addresses can open the file already."""
@@ -325,25 +343,45 @@ class Drive:
 
     def _list_permissions(self, file_id):
         """Every live permission, published views included. None where Drive
-        does not list them for this person."""
-        try:
-            listing = paginated(
-                self.call,
-                f"{DRIVE}/files/{quote(file_id)}/permissions",
-                "permissions",
-                supportsAllDrives="true",
-                includePermissionsForView="published",
-                pageSize=100,
-                fields=PERMISSION_FIELDS,
-            )
-            # A deleted account reads nothing.
-            grants = [grant for grant in listing if not grant.get("deleted")]
-            people = [grant for grant in grants if (grant.get("emailAddress") or "").lower() not in self.keys]
-            # Somebody always reads a file. An empty list does not say who, also
-            # for a file of the key's own.
-            return people or None
-        except CLOSED:
-            return None
+        does not list them for this person, nor for the owner of the file."""
+        for call in (self.call, lambda *path, **query: self._owner_call(file_id)(*path, **query)):
+            try:
+                listing = paginated(
+                    call,
+                    f"{DRIVE}/files/{quote(file_id)}/permissions",
+                    "permissions",
+                    supportsAllDrives="true",
+                    includePermissionsForView="published",
+                    pageSize=100,
+                    fields=PERMISSION_FIELDS,
+                )
+                # A deleted account reads nothing.
+                grants = [grant for grant in listing if not grant.get("deleted")]
+                people = [grant for grant in grants if (grant.get("emailAddress") or "").lower() not in self.keys]
+                # Somebody always reads a file. An empty list does not say who, also
+                # for a file of the key's own.
+                return people or None
+            except GoogleError as error:
+                if not isinstance(error, CLOSED) and call is self.call:
+                    raise
+        return None
+
+    def _open_as_owner(self, file_id):
+        """Drive as the owner of the file sees it. Google shows who can open a
+        file only to the people who can change it, so a file that the person
+        can only view has no list for them. Where the service account may act
+        for the company's people, it asks as the owner, if the owner is a
+        colleague. It asks who can open the file, who saved its versions, and
+        whether a document has open suggestions."""
+
+        def closed(*_path, **_query):
+            raise NotFound("nobody can list this for the person")
+
+        owners = [(owner.get("emailAddress") or "").lower() for owner in (self._file(file_id) or {}).get("owners") or []]
+        colleague = self.directory.active_user(owners[0]) if self.as_owner and owners else None
+        if not colleague or colleague.lower() in self.person.addresses:
+            return closed
+        return self.as_owner(colleague) or closed
 
     def _look_up_file(self, file_id):
         try:
@@ -422,20 +460,25 @@ class Drive:
         if file.get("copyRequiresWriterPermission"):
             # Only editors may pass the content on.
             return ("reader", "commenter")
-        if comments or (suggestions and file.get("mimeType") == DOCUMENT and self._suggested(file_id)):
+        if comments:
+            return ("reader",)
+        # Only where somebody can only view the document does a suggestion change who sees all.
+        viewers = any(grant.get("role") == "reader" for grant in self._permissions(file_id) or [])
+        if suggestions and viewers and file.get("mimeType") == DOCUMENT and self._suggested(file_id):
             return ("reader",)
         return ()
 
     def _look_for_suggestions(self, file_id):
         """Whether a Google Doc has pending suggestions, which its viewers do
         not see. True where Google does not say."""
-        try:
-            document = self.call(
-                f"{DOCS}/{quote(file_id)}", suggestionsViewMode="SUGGESTIONS_INLINE", includeTabsContent="true"
-            )
-        except GoogleError:
-            return True
-        return holds_suggestion(document)
+        for call in (lambda: self.call, lambda: self._owner_call(file_id)):
+            try:
+                document = call()(f"{DOCS}/{quote(file_id)}", suggestionsViewMode="SUGGESTIONS_INLINE", includeTabsContent="true")
+            except GoogleError:
+                # Google shows suggestions only to the people who can comment. The owner can.
+                continue
+            return holds_suggestion(document)
+        return True
 
 
 def holds_suggestion(document):

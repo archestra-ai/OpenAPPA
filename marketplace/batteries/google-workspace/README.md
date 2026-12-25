@@ -214,6 +214,11 @@ content of one file is `suspicious` in these cases:
   person can read takes untrusted data. Add `suspicious` to the `ranks` to get
   these rules.
 
+A call that names a file that the person cannot open is refused, and the agent
+is told which argument to change. The session stays as it was. This does not
+apply where a service account key acts as itself: it sees only the files that
+are shared with it.
+
 These results stay `self`:
 
 - Searches, metadata and the other reads. They mix many files, and they hold
@@ -221,7 +226,9 @@ These results stay `self`:
 - An earlier revision, which only editors can open.
 - A shortcut, because its sharing is not that of the file it opens.
 - A file that the person can only view or comment on. Google shows a file's
-  sharing only to people who can change it.
+  sharing only to people who can change it. A service account key that acts as
+  each person asks as the owner of the file, if the owner is a colleague. The
+  file then gets the label of its readers.
 
 People who can only view a file do not count for what they do not see:
 
@@ -240,7 +247,8 @@ it, and `self` if not.
 
 The checked writes are:
 
-- Drive: `create_file`, `copy_file`, `update_file` and `upload_file_revision`
+- Drive: `create_file`, `copy_file`, `update_file`, `upload_file_revision`,
+  `add_comment_reply` and `resolve_comment_thread`
 - Docs: `update_doc`
 - Sheets: `update_spreadsheet`, `update_values`, `update_formulas`,
   `append_values`, `batch_clear_values`, `insert_dimension` and
@@ -266,6 +274,9 @@ If the agent reads only the partner's file, it can change that file.
 - `copy_sheet_to_another_spreadsheet` counts as a copy into the other
   spreadsheet. If people outside the company can read that one, it needs
   `public` data.
+- A reply to a comment is text in the file. If it names an address that cannot
+  open the file, it needs `public` data: Google sends the reply to that address.
+  The answer holds the comments of the file.
 - An argument that the script does not know refuses the write. It could change
   who can read the file.
 - `writersCanShare` needs `public` data, because each writer can then share the
@@ -312,19 +323,26 @@ write needs trusted `public` data, whoever can read its target.
   spreadsheet, or anyone can find it, the copy counts as content that reads the
   file. The same applies to `copy_sheet_to_another_spreadsheet`.
 
-A company can open each new file to all its people, and Google's server cannot
-turn this off for one file. For a company account, a new file therefore needs
-`@google-workspace:full-members` data. If your company keeps new files private,
-write `new files: private` as one line of the `hint` (see
-[Follow sensitivity labels](#follow-sensitivity-labels)).
+Google keeps a new file private to its owner. The administrator of a company
+can change this, so that each new file is open to all its people, and Google's
+server cannot turn that off for one file. If your company does this, write
+`new files: company` as one line of the `hint` (see
+[Follow sensitivity labels](#follow-sensitivity-labels)). A new file then needs
+`@google-workspace:full-members` data.
 
-On Google's server, sharing, access requests, comments and trashing stay
-blocked. On the claude.ai connector:
+### What a person decides
 
-- `trash_file` needs trusted `internal` data. A trashed file can be restored.
-- `share_file` needs `public` data and the `google-workspace-review` mark. It
-  records `google-workspace.sensitive`. The default policy of the Claude Code
-  plugin lets a person permit each mark. Another root must permit it:
+A share, an access request and a trashing need the `google-workspace-review`
+mark, on Google's server and on the claude.ai connector:
+
+| Tool | Requirement |
+|---|---|
+| `share_file` | Trusted `public` data and the mark. A share shows the whole content of a file, which the policy does not track. It records `google-workspace.sensitive` |
+| `request_access` | Trusted `public` data and the mark. Its message goes to the owner of the file, who can be anyone. Only on Google's server |
+| `trash_file` | Trusted data and the mark. A trashed file can be restored. On the claude.ai connector it needs trusted `internal` data and no mark |
+
+- The default policy of the Claude Code plugin lets a person permit each mark.
+  Another root must permit it:
 
   ```toml
   [[policy.authority]]
@@ -366,9 +384,9 @@ label <other label ID>: blocked
 | `review` | As `self`, and each call needs `google-workspace-review`. |
 | `blocked` | Every checked call that names the file is refused. |
 
-- `share_file` and `trash_file` of the claude.ai connector do not check labels.
-  They need the data and the mark that
-  [What a write needs](#what-a-write-needs) gives.
+- `share_file`, `request_access` and `trash_file` do not check labels. They need
+  the data and the mark that [What a person decides](#what-a-person-decides)
+  gives.
 - With a label rule, a call that names a file is refused if it has an argument
   that the script does not know. It could name another file.
 - A label only makes a check stricter. The strictest matching rule applies.

@@ -211,15 +211,33 @@ async fn drive_reads_stay_private_and_writes_reach_only_readers_the_session_allo
             ("upload_file_revision", json!({"fileId": target, "textContent": "text"})),
         ]
     };
-    for tool in [
-        "share_file",
-        "trash_file",
-        "add_comment_reply",
-        "resolve_comment_thread",
-        "request_access",
+    // A share, an access request and a trashing wait for a person. This root has no Authority
+    // that permits their mark, so nothing lifts the block.
+    for (tool, args) in [
+        (
+            "share_file",
+            json!({"fileId": "mine", "role": "reader", "emailAddress": "bob@corp.example"}),
+        ),
+        ("request_access", json!({"fileId": "mine", "role": "reader"})),
+        ("trash_file", json!({"fileId": "mine"})),
     ] {
-        let decision = propose(&runtime, call(tool, json!({"fileId": "mine"}))).await;
+        let decision = propose(&runtime, call(tool, args)).await;
         assert!(denied(&decision, Outcome::HardBlock), "{tool}: {decision:?}");
+    }
+    // The Annotator of the file labels a reply and a resolved thread, as it labels a change.
+    for (tool, args) in [
+        (
+            "add_comment_reply",
+            json!({"fileId": "mine", "commentId": "c1", "replyContent": "Thanks."}),
+        ),
+        (
+            "resolve_comment_thread",
+            json!({"fileId": "mine", "commentId": "c1", "operation": "RESOLVE"}),
+        ),
+    ] {
+        let decision = propose(&runtime, call(tool, args)).await;
+        assert!(!denied(&decision, Outcome::HardBlock), "{tool}: {decision:?}");
+        assert!(!denied(&decision, Outcome::Integrity), "{tool}: {decision:?}");
     }
     // An argument that can change who reads the file is not the readers check's to answer.
     for (tool, args) in [

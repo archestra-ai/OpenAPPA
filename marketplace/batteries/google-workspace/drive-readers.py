@@ -37,7 +37,7 @@ import json
 import os
 import sys
 
-from changes import KINDS, Changes
+from changes import KINDS, Changes, addresses
 from connections import Connections
 from content import PLAIN, upload_kind, values_kind
 from content import READS as READS_THE_FILE
@@ -135,7 +135,11 @@ WRITES = {
     },
     "upload_file_revision": {"fileId", "contentMimeType", "textContent", "base64Content", "etag"},
     "copy_sheet_to_another_spreadsheet": {"spreadsheetId", "sheetId", "destinationSpreadsheetId"},
+    # A reply is text in the file, for everyone who can open it.
+    "add_comment_reply": {"fileId", "commentId", "replyContent"},
+    "resolve_comment_thread": {"fileId", "commentId", "operation"},
 }
+COMMENTS = ("add_comment_reply", "resolve_comment_thread")
 # Changes inside one Google Doc, Sheet or Slides file.
 EDITS = {
     "update_doc": {"documentId", "requests", "writeControl"},
@@ -247,6 +251,15 @@ def write_reach(drive, tool, arguments, rules):
     return drive.named_readers(file_id) or drive.readers(file_id), None
 
 
+class Refusal(Exception):
+    """The call cannot be right as it is. The agent is told which arguments to
+    change, and the session stays as it was."""
+
+    def __init__(self, *arguments):
+        super().__init__(f"the call names nothing that the person can open in {', '.join(arguments)}")
+        self.arguments = list(arguments)
+
+
 def narrowest(*audiences):
     """The audience that is inside each of these, without the ones that are
     None. A list of readers and a level can overlap in a way that only the
@@ -285,6 +298,11 @@ def content_reach(drive, tool, arguments, target, source):
         # The formulas of the sheet can read the other sheets of the spreadsheet that it lands in.
         kind = READS_THE_FILE if drive.copies_formulas(file_id) else PLAIN
         inside = drive.content_readers(text(arguments, "destinationSpreadsheetId", required=True)) if kind else None
+    elif tool in COMMENTS:
+        # Google answers with the thread, and sends a reply to each address in it.
+        tells = True
+        if not drive.all_read(file_id, addresses(arguments.get("replyContent"))):
+            target = PUBLIC
     elif tool in KINDS:
         changes = Changes(tool, arguments.get("requests", []))
         kind, tells = changes.kind, changes.tells
@@ -353,6 +371,12 @@ def answer(drive, tool, arguments, declaration):
     requires = {"history": [], "attention": [mark] if mark else []}
     # Whether the policy lets this Annotator say that a text is an outsider's.
     marks_trust = SUSPICIOUS in (declaration.get("trust_ranks") or [])
+    if file_id and (tool in READS or tool in WRITES):
+        drive.prepare(file_id, versions=marks_trust and tool in READS)
+    if file_id and (tool in READS or tool in WRITES) and not drive.as_key and not drive.found(file_id):
+        # Google would refuse the call too. Without this, a read of a file ID with a typing
+        # error would first make the session the person's alone.
+        raise Refusal(file_argument(tool))
 
     if tool not in WRITES:
         delta = {"audience": written(limited(read_audience(drive, tool, arguments), level))}
@@ -373,6 +397,9 @@ def answer(drive, tool, arguments, declaration):
         if tells and source is not None:
             shown = narrowest(shown, drive.content_readers(file_id, comments=True))
         result["delta"] = {"audience": written(limited(shown, level))}
+        if tells and marks_trust and drive.outsiders_text(file_id, comments=True, cells=False):
+            # The comments in the answer can be an outsider's.
+            result["delta"]["trust"] = SUSPICIOUS
     if source is not None:
         result["forwards"] = {"audience": written(limited(source, level))}
     return result
@@ -438,6 +465,10 @@ def main(shared=False):
     try:
         result = respond(json.load(sys.stdin), os.environ, shared=shared)
         json.dump({"version": 1, "answer": result}, sys.stdout)
+        sys.stdout.write("\n")
+    except Refusal as refusal:
+        print(f"google-workspace: {refusal}", file=sys.stderr)
+        json.dump({"version": 1, "refusal": {"retry": "revise", "arguments": refusal.arguments}}, sys.stdout)
         sys.stdout.write("\n")
     except Exception as error:
         print(f"google-workspace: {error}", file=sys.stderr)
