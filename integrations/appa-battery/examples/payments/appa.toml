@@ -9,21 +9,25 @@ version = 2
 
 [[policy.tool]]
 name = "mcp/payments/get_payment"
+tags = ["payments"]
 delta = { audience = ["internal"] }
 
 # The payer writes the note, so the text can come from anyone.
 [[policy.tool]]
 name = "mcp/payments/get_payment_note"
+tags = ["payments"]
 delta = { trust = "suspicious", audience = ["internal"] }
 
 [[policy.tool]]
 name = "mcp/payments/refund"
+tags = ["payments"]
 requires = { trust = "trusted", audience = { contains = ["internal"] }, attention = ["payments.refund"] }
 delta = {}
 effects = ["payments.refunded"]
 
 [[policy.tool]]
 name = "mcp/payments/close_account"
+tags = ["payments"]
 requires = { trust = "trusted", audience = { contains = ["internal"] }, attention = ["payments.close"] }
 delta = {}
 

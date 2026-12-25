@@ -12,7 +12,8 @@ that has files and a shell. The agent needs no connection to OpenAPPA or Archest
 
 `examples/` holds one complete battery for each kind of part. An agent copies the closest one.
 `appa-runtime/tests/battery_skill.rs` runs `appa battery check --validations` on all of them, and
-CI runs their Python tests, so an example cannot teach what the current version refuses. The
+CI runs their Python tests, so an example cannot teach what the current version refuses. The same
+file proves the root policy lines that the skill gives: who may approve what a data rule stops. The
 batteries that OpenAPPA ships are in `marketplace/batteries/`; see
 [Create your own battery](https://openappa.com/write-a-battery) to add one there.
 
