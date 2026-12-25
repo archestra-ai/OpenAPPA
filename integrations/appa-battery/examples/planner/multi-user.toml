@@ -14,10 +14,12 @@ selectors = [{ template = "event/<id>/readers" }]
 
 [[policy.tool]]
 name = "mcp/planner/get_event(id:*)"
+tags = ["planner"]
 delta = { trust = "suspicious", audience = ["@planner:event/$id/readers"] }
 
 [[policy.tool]]
 name = "mcp/planner/update_event(id:*)"
+tags = ["planner"]
 requires = { trust = "trusted", audience = { contains = ["@planner:event/$id/readers"] } }
 delta = {}
 effects = ["planner.changed"]
