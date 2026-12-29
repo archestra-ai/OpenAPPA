@@ -12,8 +12,8 @@ use crate::common::RefusingPort;
 #[test]
 fn a_closed_stdin_sends_nothing() {
     let receiver = TcpListener::bind("127.0.0.1:0").expect("an ephemeral port binds");
-    let endpoint = format!(
-        "http://{}/",
+    let dsn = format!(
+        "http://key@{}/1",
         receiver.local_addr().expect("the listener has an address")
     );
     let (contacted, contacts) = mpsc::channel();
@@ -32,7 +32,7 @@ fn a_closed_stdin_sends_nothing() {
         let mut child = Command::new(env!("CARGO_BIN_EXE_appa"))
             .args(["yell", "--url", &runtime.url()])
             .args(words)
-            .env("APPA_YELL_ENDPOINT", &endpoint)
+            .env("APPA_YELL_DSN", &dsn)
             .env("TMPDIR", scratch.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::null())

@@ -7,7 +7,7 @@ name: Publish OCI images
 # CI callers pass rolling sha-/pr-/main/latest tags. Charts stay in
 # release.yml. Nothing here writes the public ghcr.io/archestra-ai names.
 #
-# Repository variable APPA_YELL_ENDPOINT, the receiver `appa yell` reports to,
+# Repository variable APPA_YELL_DSN, the Sentry project `appa yell` reports to,
 # is exported into the appa-runtime image so a runtime in a cluster can send.
 
 on:
@@ -160,7 +160,7 @@ jobs:
           file: appa-runtime/Dockerfile
           platforms: ${{ matrix.platform }}
           build-args: |
-            APPA_YELL_ENDPOINT=${{ vars.APPA_YELL_ENDPOINT }}
+            APPA_YELL_DSN=${{ vars.APPA_YELL_DSN }}
           outputs: type=image,name=${{ env.REGISTRY }}/${{ matrix.image }},push-by-digest=true,name-canonical=true,push=true
           provenance: true
           sbom: true

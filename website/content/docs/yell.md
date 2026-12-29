@@ -29,7 +29,7 @@ The agent reads this before it retries or asks the user to approve another call,
 
 The agent describes the problem in `message`. Set `with_trajectory = true` to include session decisions. Set it to `false` to include only policy information.
 
-The normal tool proposal check still controls each agent report. An approved call sends directly and returns a receipt. It does not add a confirmation prompt or a local file.
+The normal tool proposal check still controls each agent report. An approved call sends directly and returns a reference for the report. It does not add a confirmation prompt or a local file.
 
 To report manually, use the CLI:
 
@@ -62,15 +62,25 @@ Example report excerpt, with build details, policy configuration, and decision r
 
 ## Choose where reports go
 
-### Send to your own report receiver
+### What the OpenAPPA team receives
 
-Release builds send reports to the OpenAPPA team receiver by default. To use your own receiver, set this in runtime and CLI environments:
+Release builds send reports to a Sentry project that the OpenAPPA team reads. APPA sends each report as one event. The event contains the report message and these labels from the report: the harness, the author kind, the build kind, the APPA version, the report ID, and the hostname that an embedding host supplies. The full filtered report is the event's `report.json.gz` attachment.
+
+The event contains no user, no machine name, and no operating-system details. APPA instructs Sentry not to store the sender's IP address.
+
+A gzipped report can be at most 16 MiB. APPA rebuilds a larger report with fewer decision records until it fits. If the receiver refuses a report, the CLI keeps the report file and prints its path.
+
+### Send to your own Sentry project
+
+To send reports to your own project, set its DSN in runtime and CLI environments:
 
 ```sh
-export APPA_YELL_ENDPOINT="https://reports.example.com/report"
+export APPA_YELL_DSN="https://<public-key>@<sentry-host>/<project-id>"
 ```
 
-The URL must accept APPA's report protocol. Remote receivers require HTTPS. This setting does not configure OpenTelemetry export.
+A remote DSN MUST use HTTPS. The DSN MUST contain the public key and MUST NOT contain a secret key. This setting does not configure OpenTelemetry export.
+
+`APPA_YELL_ENDPOINT` is deprecated. APPA still sends the signed report to that URL when `APPA_YELL_DSN` is unset, and prints a deprecation warning. A later release will not read it.
 
 ### Export a bounded report event to OpenTelemetry
 
@@ -80,11 +90,11 @@ Set the OTEL collector base URL on the APPA runtime process:
 export OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:4318"
 ```
 
-The [Observability guide](/observability#configuration) describes exporter settings and collector setup. Do not point `APPA_YELL_ENDPOINT` at an OTEL collector.
+The [Observability guide](/observability#configuration) describes exporter settings and collector setup. Do not point `APPA_YELL_DSN` at an OTEL collector.
 
 After APPA prepares an approved agent report, it exports one `appa.yell.report` event. The event contains the report message, report ID, source, and root trajectory ID. APPA exports it before receiver delivery, so the event remains if delivery fails.
 
-The full filtered report goes only to the existing `APPA_YELL_ENDPOINT` receiver. APPA does not send that report body through OTLP. CLI previews and CLI reports are not exported.
+The full filtered report goes only to the report receiver. APPA does not send that report body through OTLP. CLI previews and CLI reports are not exported.
 
 OTEL export does not change report authorization. It does not enable agent reporting, bypass the tool proposal check, or add a confirmation bypass.
 

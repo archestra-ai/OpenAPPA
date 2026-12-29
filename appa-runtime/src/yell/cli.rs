@@ -78,6 +78,9 @@ async fn yell(
     }
     println!();
     let destination = destination(source);
+    if source == client::Source::DeprecatedEndpoint {
+        println!("{WARN} APPA_YELL_ENDPOINT is deprecated and a later release will not read it. Use APPA_YELL_DSN.");
+    }
     match yes {
         true => println!("Sending it to {destination}."),
         false => {
@@ -118,7 +121,8 @@ async fn yell(
 fn destination(source: client::Source) -> &'static str {
     match source {
         client::Source::CompiledIn => "the OpenAPPA team",
-        client::Source::Environment => "the OpenAPPA team (via APPA_YELL_ENDPOINT)",
+        client::Source::Environment => "the OpenAPPA team (via APPA_YELL_DSN)",
+        client::Source::DeprecatedEndpoint => "the OpenAPPA team (via APPA_YELL_ENDPOINT)",
     }
 }
 

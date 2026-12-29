@@ -79,14 +79,26 @@ class Captured:
     reports: list[bytes] = field(default_factory=list)
 
 
+def attachment(envelope: bytes) -> bytes:
+    """The gzipped report a yell envelope carries: the payload of its attachment item."""
+    _, _, rest = envelope.partition(b"\n")
+    while rest:
+        header, _, rest = rest.partition(b"\n")
+        item = json.loads(header)
+        payload, rest = rest[: item["length"]], rest[item["length"] + 1 :]
+        if item["type"] == "attachment":
+            return payload
+    raise AssertionError("the envelope carries no attachment")
+
+
 class Receiver(http.server.BaseHTTPRequestHandler):
     state: Captured
 
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("content-length", "0")))
-        if self.path == "/yell":
+        if self.path == "/api/1/envelope/":
             with self.state.lock:
-                self.state.reports.append(gzip.decompress(body))
+                self.state.reports.append(gzip.decompress(attachment(body)))
             # Capture the actual receiver payload but refuse delivery.
             self.send_response(400)
             self.send_header("content-length", "0")
@@ -254,12 +266,12 @@ def exercise(
     *,
     graceful: bool,
     captured: Captured | None = None,
-    report_receiver: str = "http://127.0.0.1:1",
+    report_receiver: str = "http://key@127.0.0.1:1/1",
 ) -> dict[str, str]:
     port = free_port()
     url = f"http://127.0.0.1:{port}"
     env.update(
-        APPA_GATE="1", APPA_RUNTIME_URL=url, APPA_YELL_ENDPOINT=report_receiver
+        APPA_GATE="1", APPA_RUNTIME_URL=url, APPA_YELL_DSN=report_receiver
     )
     log_path = root / "runtime.log"
     with log_path.open("w+") as log:
@@ -736,7 +748,7 @@ def main() -> None:
                 binary, snapshot_root,
                 {**enabled_env, "APPA_OTEL_YELL_SNAPSHOT": "true"},
                 graceful=True, captured=captured,
-                report_receiver=f"http://127.0.0.1:{collector.server_port}/yell",
+                report_receiver=f"http://key@127.0.0.1:{collector.server_port}/1",
             )
             assert snapshot == enabled
             verify_telemetry(captured, snapshots=True)
