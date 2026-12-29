@@ -29,10 +29,11 @@ pub(crate) const SCHEMA: &str = "openappa.yell.v1";
 /// The largest body this client puts on the wire, gzipped, and the largest document behind it.
 ///
 /// The gzipped document travels as one attachment of one event, in a request that is not
-/// compressed again. Sentry takes an attachment of up to 200 MiB, but has refused a request
-/// body over 20 MiB, so the gzipped cap sits under that with room for the event beside it. A
-/// document this client is willing to send and the receiver is not willing to take would fail
-/// every attempt forever. The facts alone are bounded well below the plain cap
+/// compressed again. Sentry's ingestion service takes an attachment of up to 200 MiB by
+/// default, but the size of request its hosted edge accepts is not documented, and other
+/// uploads there are capped at 20 MiB and 40 MiB. The gzipped cap sits under the smaller of
+/// those with room for the event beside it. A document this client is willing to send and
+/// the receiver is not willing to take would fail every attempt forever. The facts alone are bounded well below the plain cap
 /// ([`super::diagnostic::MAX_FACT_BYTES`]), and a trajectory large enough to pass either cap
 /// is rebuilt smaller by the size loop rather than refused.
 pub(crate) const MAX_GZIPPED_BYTES: usize = 16 * 1024 * 1024;
