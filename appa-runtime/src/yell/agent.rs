@@ -104,9 +104,14 @@ pub(crate) async fn yell(runtime: &std::sync::Arc<Runtime>, harness: Harness, ar
         return Outcome::Oversize;
     };
     crate::telemetry::yell(&finished, &acting.root);
-    let Some((receiver, _)) = client::Receiver::resolve() else {
+    let Some((receiver, source)) = client::Receiver::resolve() else {
         return Outcome::Undeliverable(SendFailure::NoReceiver);
     };
+    if source == client::Source::DeprecatedEndpoint {
+        tracing::warn!(
+            "APPA_YELL_ENDPOINT is deprecated and a later release will not read it; name the report destination with APPA_YELL_DSN"
+        );
+    }
     match client::send(&finished, &receiver).await {
         Ok(receipt) => Outcome::Sent(receipt),
         Err(failure) => Outcome::Undeliverable(failure),

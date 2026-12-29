@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 fn main() {
     println!("cargo:rerun-if-env-changed=APPA_BATTERIES_SHA256");
     println!("cargo:rerun-if-env-changed=APPA_RELEASE_REF");
-    println!("cargo:rerun-if-env-changed=APPA_YELL_ENDPOINT");
+    println!("cargo:rerun-if-env-changed=APPA_YELL_DSN");
 
     let crate_root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("Cargo sets CARGO_MANIFEST_DIR"));
     let repository = crate_root.parent().expect("appa-runtime is inside the repository");
@@ -67,20 +67,20 @@ fn main() {
     if let Some(reference) = release {
         assert!(!reference.trim().is_empty(), "APPA_RELEASE_REF must not be empty");
         let digest = release_batteries_digest();
-        let endpoint = release_yell_endpoint();
+        let dsn = release_yell_dsn();
         println!("cargo:rustc-env=APPA_RELEASE_REF={reference}");
         println!("cargo:rustc-env=APPA_BATTERIES_SHA256={digest}");
-        println!("cargo:rustc-env=APPA_YELL_COMPILED_ENDPOINT={endpoint}");
+        println!("cargo:rustc-env=APPA_YELL_COMPILED_DSN={dsn}");
         return;
     }
 
     // Emitted rather than left unset, and under a name of its own. A
-    // development build carries no endpoint because this says so, not because
+    // development build carries no DSN because this says so, not because
     // the variable happened to be absent. The name differs from the one the
     // build reads because Cargo also exports a `rustc-env` to the process under
-    // `cargo run`: emitted as APPA_YELL_ENDPOINT, this empty value would
+    // `cargo run`: emitted as APPA_YELL_DSN, this empty value would
     // overwrite the runtime override a developer set in the shell.
-    println!("cargo:rustc-env=APPA_YELL_COMPILED_ENDPOINT=");
+    println!("cargo:rustc-env=APPA_YELL_COMPILED_DSN=");
 
     // A development build can export its own commit from the checkout that
     // built it, without the network, for as long as that checkout has it.
@@ -105,44 +105,54 @@ fn release_batteries_digest() -> String {
     digest
 }
 
-/// Where a release binary sends `appa yell` reports.
+/// Where a release binary sends `appa yell` reports: the DSN of a Sentry project.
 ///
-/// A build without one resolves an empty endpoint and refuses to send, which is
+/// A build without one resolves no destination and refuses to send, which is
 /// right for a development build and silent for a released one: the feature
 /// would ship inert, and the person who learns that is someone whose report
 /// went nowhere. So a release build is refused here instead.
 ///
 /// The check is the client's own, not a cheaper approximation of it. Anything
-/// `Receiver::parse` refuses would ship just as inert as no endpoint at all, so
-/// a prefix test here would let the gate pass and the binary stay silent —
-/// `https://user:secret@host/` is a URL that starts with `https://` and that the
-/// client will not send to.
-fn release_yell_endpoint() -> String {
+/// `Receiver::parse` refuses would ship just as inert as no DSN at all, so a
+/// prefix test here would let the gate pass and the binary stay silent.
+fn release_yell_dsn() -> String {
     // An unset repository variable still reaches the build as an empty string,
     // so both spellings of "missing" have to answer with the same instruction.
-    let present = env::var("APPA_YELL_ENDPOINT")
+    let present = env::var("APPA_YELL_DSN")
         .ok()
-        .map(|endpoint| endpoint.trim().to_owned())
-        .filter(|endpoint| !endpoint.is_empty());
-    let Some(endpoint) = present else {
+        .map(|dsn| dsn.trim().to_owned())
+        .filter(|dsn| !dsn.is_empty());
+    let Some(dsn) = present else {
         panic!(
-            "a release build (APPA_RELEASE_REF is set) requires APPA_YELL_ENDPOINT, \
-             the URL of the receiver that `appa yell` posts to"
+            "a release build (APPA_RELEASE_REF is set) requires APPA_YELL_DSN, \
+             the DSN of the Sentry project that `appa yell` reports to"
         );
     };
 
-    let parsed = url::Url::parse(&endpoint)
-        .unwrap_or_else(|error| panic!("APPA_YELL_ENDPOINT must be a URL, got {endpoint:?}: {error}"));
+    // A DSN is public, but the panic text lands in build logs next to things
+    // that are not, so it names what is wrong and never echoes the value.
+    let parsed = url::Url::parse(&dsn).unwrap_or_else(|error| panic!("APPA_YELL_DSN must be a URL: {error}"));
+    assert!(parsed.scheme() == "https", "APPA_YELL_DSN must be https");
     assert!(
-        parsed.scheme() == "https",
-        "APPA_YELL_ENDPOINT must be https, got {endpoint:?}"
+        !parsed.username().is_empty() && parsed.username().bytes().all(|byte| byte.is_ascii_alphanumeric()),
+        "APPA_YELL_DSN must name the project's public key before the host"
     );
     assert!(
-        parsed.username().is_empty() && parsed.password().is_none(),
-        "APPA_YELL_ENDPOINT must carry no credentials; a receiver needs none, and the host shown \
-         to a person approving a send would not be the host reached"
+        parsed.password().is_none(),
+        "APPA_YELL_DSN must carry no secret; the public DSN is the one a client sends with"
     );
-    endpoint
+    assert!(
+        parsed.query().is_none() && parsed.fragment().is_none(),
+        "APPA_YELL_DSN must carry no query and no fragment"
+    );
+    assert!(
+        parsed
+            .path()
+            .rsplit_once('/')
+            .is_some_and(|(_, project)| !project.is_empty() && project.bytes().all(|byte| byte.is_ascii_digit())),
+        "APPA_YELL_DSN must end with the numeric project id"
+    );
+    dsn
 }
 
 fn batteries_are_dirty(repository: &Path) -> bool {

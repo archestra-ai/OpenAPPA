@@ -89,7 +89,6 @@ jobs:
       taubench: ${{ steps.filter.outputs.taubench }}
       sanitizer_bench: ${{ steps.filter.outputs.sanitizer_bench }}
       marketplace: ${{ steps.filter.outputs.marketplace }}
-      receiver: ${{ steps.filter.outputs.receiver }}
     steps:
       # A pull request reads its file list from the API and needs no
       # checkout. Every other event diffs with git and needs the history.
@@ -112,14 +111,6 @@ jobs:
               - 'integrations/kagent/tests/**'
               - 'marketplace/plugins/kagent/fixtures/**'
               - 'appa-runtime-api/refusal-classes.txt'
-              - '.github/workflows/ci.yml'
-            receiver:
-              - 'receiver/**'
-              # The receiver's checks pin two things about the client: its
-              # decompression cap, and the salt file it compiles in. A change to
-              # either side re-runs them.
-              - 'appa-runtime/src/yell/report.rs'
-              - 'appa-runtime/src/yell/client.rs'
               - '.github/workflows/ci.yml'
             go:
               - 'integrations/kagent/appa-kagent-adk-go/**'
@@ -282,8 +273,6 @@ jobs:
               - 'bench/corp-systems/**'
               - 'website-chat-playground/**'
               - 'website/content/docs/contracts.md'
-              # `appa yell` compiles the salt in.
-              - 'receiver/appa-yell/salt.txt'
               # The published image compiles the appa-guide skill into
               # the binary and digests the batteries tree
               # appa-runtime/src/batteries_layout.rs maps.
@@ -909,32 +898,6 @@ jobs:
 
       - name: Benchmark publisher tests
         run: uv run --project bench/publish pytest bench/publish/tests
-
-  receiver-checks:
-    name: Yell Receiver Checks
-    needs: changes
-    if: needs.changes.outputs.receiver == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Checkout project
-        uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 1
-
-      - name: Setup uv
-        uses: astral-sh/setup-uv@v10.4.2
-        with:
-          enable-cache: true
-
-      - name: appa-yell lint
-        run: |
-          uv run --project receiver/appa-yell ruff check receiver/appa-yell
-          uv run --project receiver/appa-yell ruff format --check receiver/appa-yell
-
-      - name: appa-yell tests
-        run: uv run --project receiver/appa-yell pytest receiver/appa-yell
 
   kagent-python-checks:
     name: kagent Python Checks
