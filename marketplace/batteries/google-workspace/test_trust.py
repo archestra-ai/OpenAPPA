@@ -19,9 +19,9 @@ EVE = "eve@partner.com"
 RANKS = ["suspicious", "trusted"]
 
 
-def ask(google, tool, arguments, ranks=RANKS, hint=None, **environ):
+def ask(google, tool, arguments, ranks=RANKS, **environ):
     """As a policy asks that lets the Annotator say that a text is an outsider's."""
-    consult = base.consult(tool, arguments, hint)
+    consult = base.consult(tool, arguments)
     consult["declaration"]["trust_ranks"] = ranks
     return base.SCRIPT.respond(consult, {base.SCRIPT_TOKEN: "ya29.fixture", **environ}, lambda *_: google)
 
@@ -147,12 +147,9 @@ class ReadTests(unittest.TestCase):
         ]:
             with self.subTest(tool=tool):
                 self.assertEqual(trust(google, tool, name, **arguments), "suspicious")
-                answer = ask(google, tool, {name: "F", **arguments}, hint="spreadsheets: trusted")
+                # A root turns this off for an Annotator with its `ranks`.
+                answer = ask(google, tool, {name: "F", **arguments}, ranks=["trusted"])
                 self.assertNotIn("trust", answer["delta"])
-        # The hint does not make an outsider's spreadsheet trusted.
-        shared = Google({"F": [ME, user(EVE)]}, facts={"F": SHEET})
-        answer = ask(shared, "get_values", {"spreadsheetId": "F", "range": "A1"}, hint="spreadsheets: trusted")
-        self.assertEqual(answer["delta"]["trust"], "suspicious")
 
     def test_a_read_that_the_script_cannot_check_is_suspicious(self):
         mine = Google({"F": [ME]})
@@ -191,8 +188,8 @@ class SentOnTests(unittest.TestCase):
 
     SLIDES = {"mimeType": "application/vnd.google-apps.presentation"}
 
-    def forwarded(self, google, tool, arguments, hint=None):
-        answer = ask(google, tool, arguments, hint=hint)
+    def forwarded(self, google, tool, arguments):
+        answer = ask(google, tool, arguments)
         return answer.get("forwards", {}).get("trust", "trusted"), answer["delta"].get("trust", "trusted")
 
     def test_a_copy_of_an_outsiders_file_stays_an_outsiders_text(self):
@@ -231,20 +228,19 @@ class SentOnTests(unittest.TestCase):
     def test_content_of_an_outsiders_file_stays_an_outsiders_text_in_another_file(self):
         files = {"F": [ME], "S": [ME, user(EVE)], "M": [ME], "C": [ME]}
         google = Google(files, facts={"F": self.SLIDES, "S": self.SLIDES, "M": self.SLIDES, "C": SHEET})
-        for change, hint, expected in [
-            ({"importSlides": {"sourcePresentationId": "S"}}, None, "suspicious"),
-            ({"importSlides": {"sourcePresentationId": "M"}}, None, "trusted"),
+        for change, expected in [
+            ({"importSlides": {"sourcePresentationId": "S"}}, "suspicious"),
+            ({"importSlides": {"sourcePresentationId": "M"}}, "trusted"),
             # A chart shows the text of cells.
-            ({"createSheetsChart": {"spreadsheetId": "C", "chartId": 1}}, None, "suspicious"),
-            ({"createSheetsChart": {"spreadsheetId": "C", "chartId": 1}}, "spreadsheets: trusted", "trusted"),
+            ({"createSheetsChart": {"spreadsheetId": "C", "chartId": 1}}, "suspicious"),
             # A chart that is refreshed takes cells from a place that the call does not name.
-            ({"refreshSheetsChart": {"objectId": "chart"}}, None, "suspicious"),
+            ({"refreshSheetsChart": {"objectId": "chart"}}, "suspicious"),
             # A sound has no words.
-            ({"createAudio": {"sourceAudioId": "S"}}, None, "trusted"),
+            ({"createAudio": {"sourceAudioId": "S"}}, "trusted"),
         ]:
-            with self.subTest(change=change, hint=hint):
+            with self.subTest(change=change):
                 arguments = {"presentationId": "F", "requests": [change]}
-                self.assertEqual(self.forwarded(google, "update_presentation", arguments, hint)[0], expected)
+                self.assertEqual(self.forwarded(google, "update_presentation", arguments)[0], expected)
 
     def test_a_link_shows_only_the_title_of_a_file(self):
         files = {"F": [ME], "C": [ME], "S": [ME, user(EVE)]}

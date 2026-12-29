@@ -84,8 +84,6 @@ Searches, lists and the facts about a file keep the trust of the session. Two sa
 | `google-workspace.cells-no-text` | `get_values` | Numbers, dates, times, and true or false |
 | `google-workspace.sheet-names` | `get_spreadsheet` | The name, the ID and the size of each sheet, only where nobody outside the company can change the spreadsheet |
 
-If your company's spreadsheets hold no text of strangers, write `spreadsheets: trusted` in the `hint` of the battery's Annotators.
-
 ## What a write needs
 
 Before the agent creates, copies or changes a file, the battery checks who can read the target:
@@ -114,10 +112,6 @@ A formula can use the functions that only calculate. A function that the battery
 
 On Google's server, sharing a file, asking for access to one, and moving one to the trash need the `google-workspace-review` mark, which an Authority in your root permits. Sharing and asking for access also need trusted `public` data. On the claude.ai connector, sharing needs the mark and `public` data, and moving a file to the trash needs trusted `internal` data and no mark. The connector has no tool that asks for access.
 
-## Follow sensitivity labels
-
-The checks can follow your Google Drive labels. For each label, a rule can keep the content `self`, ask a person to review each call, or block the call. Sharing a file, asking for access to one, and moving one to the trash do not check labels. A label only makes a check stricter. Write the rules in the `hint` of the battery's seven Annotators. See the [rule format](https://github.com/archestra-ai/OpenAPPA/tree/main/marketplace/batteries/google-workspace#follow-sensitivity-labels).
-
 ## Find one file by its title
 
 A search shows many private files, so its result stays `self`, and the agent can then not change a shared file. `google-workspace.one-file` lets it find one file by its title instead. The battery binds it to its own script. It needs no model and no setting. A search for one full title offers it beside the plain result, and the agent chooses.
@@ -136,7 +130,7 @@ A root rule for a tool takes precedence over the battery's rule, and a root rule
 - Only the people who can comment now count for comments and suggestions. A comment stays in a file after its author loses access.
 - An agent can test whether the person has a file with a given title.
 - For a file that anyone with the link can open, the ID is enough to open the file. After `google-workspace.one-file`, the agent can write that ID where other people read.
-- Google keeps a new file private to its owner, and the battery counts on that. If your company's administrator opens each new file to the whole company, write `new files: company` in the `hint` of the battery's Annotators. A new file then needs data that the whole company may see.
+- Google keeps a new file private to its owner, and the battery counts on that. The battery does not see if your company's administrator opens each new file to the whole company.
 - In a deployment for many people, the Google account that a person connects counts as that person, also when it is not their work account. An agent can then save private work data there. To allow only work accounts, set your Google sign-in app to *Internal*.
 - Sharing that changes after a check does not affect that check.
 
