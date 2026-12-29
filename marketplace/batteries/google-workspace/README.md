@@ -204,10 +204,9 @@ content of one file is `suspicious` in these cases:
   of it does not tell who wrote that text. Where the text can be an outsider's,
   the call forwards it as `suspicious`, and is blocked as a change after such a
   read is. A chart shows the text of cells, so a chart from a Google Sheet
-  counts. A chart that is refreshed counts also with `spreadsheets: trusted`,
-  because the call does not name its spreadsheet. A copy of a Google Sheet that
-  only the company changed passes: the copy is a Sheet, and each read of its
-  cells is `suspicious` again. A copy carries no comments.
+  counts. A copy of a Google Sheet that only the company changed passes: the
+  copy is a Sheet, and each read of its cells is `suspicious` again. A copy
+  carries no comments.
 - Two sanitizers return a part of a spreadsheet as `trusted`. The battery binds
   them to its own scripts, and they need no model. The agent chooses between the
   whole result and the reduced one.
@@ -217,10 +216,6 @@ content of one file is `suspicious` in these cases:
 | `google-workspace.cells-no-text` | `get_values` | Numbers, dates, times, and true or false. Each other cell becomes empty, and the name of the sheet is removed |
 | `google-workspace.sheet-names` | `get_spreadsheet` | The ID of the spreadsheet, and the name, the ID and the size of each sheet. Only where nobody outside the company can change the spreadsheet, or did |
 
-- If your company's spreadsheets hold no text of strangers, write
-  `spreadsheets: trusted` as one line of the `hint` (see
-  [Follow sensitivity labels](#follow-sensitivity-labels)). The cells of a
-  spreadsheet then count as the text of the people who can change it.
 - A root that repeats an Annotator with `ranks = ["trusted"]` keeps the earlier
   behaviour for its tools: no read lowers trust, and a file that only the
   person can read takes untrusted data. Add `suspicious` to the `ranks` to get
@@ -353,7 +348,6 @@ write needs trusted `public` data, whoever can read its target.
   knows only the second.
 - A change that puts the content of another file into this one, such as a
   chart from a spreadsheet, forwards the audience of that file, as a copy does.
-  The label rules apply to that file too.
 - A change that mentions a person who cannot open the file needs `public` data.
   Google sends the text to that person.
 - A copy of a spreadsheet keeps its formulas. If an outsider can change the
@@ -361,11 +355,8 @@ write needs trusted `public` data, whoever can read its target.
   file. The same applies to `copy_sheet_to_another_spreadsheet`.
 
 Google keeps a new file private to its owner. The administrator of a company
-can change this, so that each new file is open to all its people, and Google's
-server cannot turn that off for one file. If your company does this, write
-`new files: company` as one line of the `hint` (see
-[Follow sensitivity labels](#follow-sensitivity-labels)). A new file then needs
-`@google-workspace:full-members` data.
+can change this, so that each new file is open to all its people. The battery
+does not see that setting, and counts each new file as private to its owner.
 
 ### What a person decides
 
@@ -390,57 +381,6 @@ On Google's server, a share, an access request and a trashing need the
   [externals.authorities.google-workspace-operator]
   builtin = "hitl"
   ```
-
-## Follow sensitivity labels
-
-Repeat all seven Annotators of the target's policy in the root, and add the same
-`hint` to each, with one rule on each line. Each Annotator checks other tools
-and sees only its own `hint`, so rules on one of them leave the others open.
-For `review` rules, also add `google-workspace-review` to the `marks` of each,
-and have an Authority permit it. Copy the other fields as they are. This is the
-one that checks the content of a file:
-
-```toml
-[[policy.annotator]]
-name = "google-workspace.file-readers"
-ranks = ["suspicious", "trusted"]
-audiences = ["self", "@google-workspace:full-members", "@google-workspace:file/$fileId"]
-effects = ["google-workspace.changed"]
-marks = ["blocked", "google-workspace-review"]
-hint = """
-label <label ID>/<choice ID>: self
-label <label ID>/<other choice ID>: review
-label <other label ID>: blocked
-"""
-```
-
-| Rule | Effect on a file with that label |
-|---|---|
-| `company` | The content stays in the Workspace: a public file counts as a company file, and a file with named readers as `self`. |
-| `self` | The content stays `self`, even when the company can open the file. |
-| `review` | As `self`, and each call needs `google-workspace-review`. |
-| `blocked` | Every checked call that names the file is refused. |
-
-- `share_file`, `request_access` and `trash_file` do not check labels. They need
-  the data and the mark that [What a person decides](#what-a-person-decides)
-  gives.
-- With a label rule, a call that names a file is refused if it has an argument
-  that the script does not know. It could name another file.
-- A label only makes a check stricter. The strictest matching rule applies.
-- A rule without a choice ID matches every use of the label.
-- If Drive does not let the member read the labels on one of the Workspace's
-  own files, every rule applies to that file.
-- A file that another company owns has that company's labels. It stays `self`
-  if its labels cannot be read.
-- A shortcut does not show the labels of the file it opens, so every rule
-  applies to it.
-- With a `review` or `blocked` rule, a search must set
-  `excludeContentSnippets`. The titles of labelled files still appear, and a
-  search for a word still shows which labelled files contain it.
-- A hint can have 512 characters.
-
-To find the IDs, call `get_file_metadata` with `includeRichMetadata` on a file
-that has the label.
 
 ## Audiences
 
