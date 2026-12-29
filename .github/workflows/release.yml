@@ -561,7 +561,7 @@ jobs:
       id-token: write # sign the image contents attestations (release-publish.yml)
       attestations: write # store them
       packages: read # pull the staged images to scan them
-    uses: archestra-ai/.github/.github/workflows/release-publish.yml@e4b8b7cb0f96d4bc4b66bf76f0ce2d770402ce9b # v2.0.0
+    uses: archestra-ai/.github/.github/workflows/release-publish.yml@e4ce36914b95c934d8fad0bc992a4b4ec47df299 # v2.1.0
     with:
       client-id: ${{ vars.ARCHESTRA_OPENAPPA_RELEASER_GITHUB_APP_CLIENT_ID }}
       # main only: Archestra OpenAPPA Releaser's federation policies trust no other branch.
@@ -831,7 +831,7 @@ jobs:
       id-token: write # sign the image contents attestations (release-publish.yml)
       attestations: write # store them
       packages: read # pull the staged images to scan them
-    uses: archestra-ai/.github/.github/workflows/release-publish.yml@e4b8b7cb0f96d4bc4b66bf76f0ce2d770402ce9b # v2.0.0
+    uses: archestra-ai/.github/.github/workflows/release-publish.yml@e4ce36914b95c934d8fad0bc992a4b4ec47df299 # v2.1.0
     with:
       client-id: ${{ vars.ARCHESTRA_OPENAPPA_RELEASER_GITHUB_APP_CLIENT_ID }}
       # main only: Archestra OpenAPPA Releaser's federation policies trust no other branch.
