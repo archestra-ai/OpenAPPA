@@ -541,7 +541,7 @@ jobs:
     permissions:
       attestations: write # Store the build provenance attestation.
       id-token: write # Sign the build provenance attestation.
-    uses: archestra-ai/.github/.github/workflows/attest-provenance.yml@4bdcab608c379908ba10ad970a9b4c4ad73be342 # v1.50.0
+    uses: archestra-ai/.github/.github/workflows/attest-provenance.yml@e4ce36914b95c934d8fad0bc992a4b4ec47df299 # v2.1.0
     with:
       # Images and charts, then the GitHub release files (none for
       # publish_registry_only).
