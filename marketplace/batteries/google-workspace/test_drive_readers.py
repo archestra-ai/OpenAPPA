@@ -39,7 +39,7 @@ ANNOTATOR = {
 EDITORS = {SCRIPT.DOCUMENT: "documentId", SCRIPT.SPREADSHEET: "spreadsheetId", SCRIPT.PRESENTATION: "presentationId"}
 
 
-def consult(tool, arguments, hint=None, audiences=None):
+def consult(tool, arguments, audiences=None):
     name = ANNOTATOR.get(tool, SCRIPT.ACCOUNT)
     file_id = arguments.get(EDITORS.get(name, "fileId"))
     allowed = ["self"] if name == SCRIPT.SEARCH else ["self", *COMPANY, f"@google-workspace:file/{file_id}"]
@@ -47,14 +47,14 @@ def consult(tool, arguments, hint=None, audiences=None):
         "version": 1,
         "kind": "annotation",
         "name": name,
-        "declaration": {"audiences": audiences or allowed, **({"hint": hint} if hint else {})},
+        "declaration": {"audiences": audiences or allowed},
         "artifact": {"args": {"name": f"mcp/google-workspace/{tool}", "arguments": arguments}, "context": {}},
     }
 
 
-def ask(google, tool, arguments, hint=None, audiences=None, shared=False, **environ):
+def ask(google, tool, arguments, audiences=None, shared=False, **environ):
     environ = {SCRIPT_TOKEN: "ya29.fixture", **environ}
-    return SCRIPT.respond(consult(tool, arguments, hint, audiences), environ, lambda *_: google, shared)
+    return SCRIPT.respond(consult(tool, arguments, audiences), environ, lambda *_: google, shared)
 
 
 SCRIPT_TOKEN = "APPA_PROVIDER_GOOGLE_WORKSPACE_TOKEN"
@@ -194,20 +194,22 @@ class WriteTests(unittest.TestCase):
         ]:
             with self.subTest(grants=grants):
                 users = {ALICE: {}, "bob@corp.com": {}, "carol@corp.com": {}, "left@corp.com": {"suspended": True}}
-                answer = ask(Google({"F": grants}, users=users, groups=crew), "create_file", {"parentId": "F"}, "new files: private")
+                answer = ask(Google({"F": grants}, users=users, groups=crew), "create_file", {"parentId": "F"})
                 self.assertEqual(needed(answer), expected)
                 # Nobody but the person is reached through their own files.
                 self.assertEqual("trust" in answer["requires"], expected != ["self"])
                 self.assertEqual(answer["emits"], ["google-workspace.changed"])
                 self.assertNotIn("forwards", answer)
 
-    def test_a_company_can_open_new_files_to_everyone_in_it(self):
-        # Google keeps a new file private to its owner, unless the company's administrator changed that.
+    def test_a_new_file_is_private_to_the_person(self):
         self.assertEqual(needed(ask(Google({}), "create_file", {})), ["self"])
-        self.assertEqual(needed(ask(Google({}), "create_file", {}, "new files: private")), ["self"])
-        self.assertEqual(needed(ask(Google({}), "create_file", {}, "new files: company")), COMPANY)
-        self.assertEqual(needed(ask(Google({}, users=None), "create_file", {}, "new files: company")), "public")
-        self.assertEqual(needed(ask(Google({}, **GMAIL), "create_file", {}, "new files: company")), ["self"])
+
+    def test_a_hint_does_not_change_an_answer(self):
+        google = Google({"F": [user(ALICE)]})
+        call = consult("read_file_content", {"fileId": "F"})
+        call["declaration"]["hint"] = "Any text."
+        answer = SCRIPT.respond(call, {SCRIPT_TOKEN: "ya29.fixture"}, lambda *_: google)
+        self.assertEqual(answer, ask(google, "read_file_content", {"fileId": "F"}))
 
     def test_a_change_to_a_file_needs_its_own_readers(self):
         me = user(ALICE, "owner")
@@ -324,81 +326,9 @@ class EditorTests(unittest.TestCase):
         answer = ask(google, "copy_sheet_to_another_spreadsheet", copied)
         self.assertEqual((needed(answer), answer["forwards"]), (COMPANY, {"audience": ["self"]}))
 
-    def test_a_label_applies_to_a_document(self):
-        google = Google({"F": [user(ALICE)]}, labels={"F": [{"id": "secret"}]})
-        for tool, arguments in [("read_doc", {}), ("update_doc", {"requests": []})]:
-            answer = ask(google, tool, {"documentId": "F", **arguments}, "label secret: blocked")
-            self.assertEqual(answer["requires"]["attention"], ["blocked"])
-
     def test_a_call_without_its_file_is_refused(self):
         with self.assertRaises(ValueError):
             ask(Google({"F": [user(ALICE)]}), "update_doc", {"fileId": "F"})
-
-
-class LabelTests(unittest.TestCase):
-    HINT = "label secret: self\nlabel level/high: blocked\nlabel level/mid: review\nlabel team: company"
-
-    def test_the_strictest_label_applies(self):
-        grants = [user(ALICE), link(allowFileDiscovery=True)]
-        level = lambda choice: {"id": "level", "fields": {"f": {"selection": [choice]}}}  # noqa: E731
-        for labels, audience, marks in [
-            ([], "public", []),
-            ([{"id": "team"}], COMPANY, []),
-            ([{"id": "team"}, {"id": "secret"}], ["self"], []),
-            ([level("mid")], ["self"], ["google-workspace-review"]),
-            ([level("mid"), level("high")], ["self"], ["blocked"]),
-            ([level("low")], "public", []),
-        ]:
-            with self.subTest(labels=labels):
-                answer = ask(Google({"F": grants}, labels={"F": labels}), "read_file_content", {"fileId": "F"}, self.HINT)
-                self.assertEqual((answer["delta"]["audience"], answer["requires"]["attention"]), (audience, marks))
-
-    def test_labels_that_nobody_shows_count_as_all_of_them(self):
-        for owner, marks in [("bob@corp.com", ["blocked"]), ("sam@partner.com", [])]:
-            google = Google({"F": [user(ALICE)]}, facts={"F": {"owners": [{"emailAddress": owner}]}})
-            answer = ask(google, "read_file_content", {"fileId": "F"}, self.HINT)
-            self.assertEqual((answer["delta"]["audience"], answer["requires"]["attention"]), (["self"], marks))
-
-    def test_a_shortcut_does_not_hide_the_labels_of_the_file_it_opens(self):
-        shortcut = {"mimeType": "application/vnd.google-apps.shortcut", "capabilities": {"canReadLabels": True}}
-        for hint, marks in [(self.HINT, ["blocked"]), ("label level/mid: review", ["google-workspace-review"]), ("label secret: self", [])]:
-            for owner in [ALICE, "sam@partner.com"]:
-                facts = {"S": {**shortcut, "owners": [{"emailAddress": owner}]}}
-                google = Google({"S": [user(ALICE)]}, facts=facts, labels={"S": []})
-                for tool in ["read_file_content", "get_file_metadata", "copy_file"]:
-                    with self.subTest(hint=hint, owner=owner, tool=tool):
-                        answer = ask(google, tool, {"fileId": "S"}, hint)
-                        self.assertEqual((answer["delta"]["audience"], answer["requires"]["attention"]), (["self"], marks))
-
-    def test_a_list_may_not_quote_labelled_files(self):
-        google = Google({})
-        self.assertEqual(ask(google, "search_files", {}, self.HINT)["requires"]["attention"], ["blocked"])
-        self.assertEqual(ask(google, "search_files", {"excludeContentSnippets": True}, self.HINT)["requires"]["attention"], [])
-
-    def test_a_call_that_names_a_file_in_another_way_is_refused(self):
-        # The claude.ai connector also accepts `file_id`, which would dodge the label.
-        blocked = [{"id": "level", "fields": {"f": {"selection": ["high"]}}}]
-        google = Google({"F": [user(ALICE)], "OK": [user(ALICE)]}, labels={"F": blocked, "OK": []})
-        for tool in ["read_file_content", "download_file_content", "get_file_metadata", "get_file_permissions", "list_file_revisions"]:
-            for arguments in [{"file_id": "F"}, {"fileId": "OK", "file_id": "F"}, {}]:
-                with self.subTest(tool=tool, arguments=arguments):
-                    with self.assertRaises(ValueError):
-                        ask(google, tool, arguments, self.HINT)
-            self.assertEqual(ask(google, tool, {"fileId": "F"}, self.HINT)["requires"]["attention"], ["blocked"])
-            self.assertEqual(ask(google, tool, {"fileId": "OK"}, self.HINT)["requires"]["attention"], [])
-        rich = {"fileId": "OK", "includeRichMetadata": True, "includeExternalityState": True, "excludeContentSnippets": True, "snippetVerbosity": "x"}
-        self.assertEqual(ask(google, "get_file_metadata", rich, self.HINT)["requires"]["attention"], [])
-        # Without label rules such a read stays with the person.
-        self.assertEqual(ask(google, "get_file_metadata", {"file_id": "F"})["delta"], {"audience": ["self"]})
-
-    def test_a_list_cannot_ask_for_quotes_in_another_way(self):
-        arguments = {"excludeContentSnippets": True, "exclude_content_snippets": False}
-        for tool in ["search_files", "list_recent_files"]:
-            self.assertEqual(ask(Google({}), tool, arguments, self.HINT)["requires"]["attention"], ["blocked"])
-
-    def test_a_rule_that_is_not_understood_refuses_the_call(self):
-        with self.assertRaises(ValueError):
-            ask(Google({}), "search_files", {}, "lable secret: blocked")
 
 
 class ManyPeopleTests(unittest.TestCase):
@@ -449,7 +379,7 @@ class OneKeyTests(unittest.TestCase):
     """One service account checks everyone's files. `own` is Google as a person's
     own sign-in, which only says whose account it is."""
 
-    def ask(self, tool, arguments, files, principal="ann@gmail.com", delegated=None, own=None, subject=None, facts=None, hint=None):
+    def ask(self, tool, arguments, files, principal="ann@gmail.com", delegated=None, own=None, subject=None, facts=None):
         """`delegated` is Google as the person, where the key may act as them."""
         key = json.dumps({"type": "service_account", "client_email": KEY, "private_key": "", **({"subject": subject} if subject else {})})
         self.signed_in = []
@@ -469,7 +399,7 @@ class OneKeyTests(unittest.TestCase):
         connect = lambda token, _: google.get(token, delegated)  # noqa: E731
         environ = {KEY_VAR: key, "APPA_PRINCIPAL": principal, **({SCRIPT_TOKEN: "personal"} if own else {})}
         with unittest.mock.patch("connections.access_token", access_token):
-            return SCRIPT.respond(consult(tool, arguments, hint), environ, connect, True)
+            return SCRIPT.respond(consult(tool, arguments), environ, connect, True)
 
     def test_a_key_of_any_project_checks_the_files_shared_with_it(self):
         me, key = user("ann@gmail.com", "owner"), user(KEY)
@@ -521,13 +451,12 @@ class OneKeyTests(unittest.TestCase):
         # The Drive tools may use an account that several people share.
         self.assertEqual(needed(self.ask("create_file", {"title": "x"}, {})), "public")
         google = Google({"F": [user(ALICE)]})
-        private = "new files: private"
         for tool, arguments, needs in [("create_file", {"title": "x"}, COMPANY), ("copy_file", {"fileId": "F"}, "public")]:
-            answer = self.ask(tool, arguments, {}, ALICE, google, subject="admin@corp.com", hint=private)
+            answer = self.ask(tool, arguments, {}, ALICE, google, subject="admin@corp.com")
             self.assertEqual(needed(answer), needs)
         # A copy beside a private original can land in that account too.
         google = Google({"F": [user(ALICE)], "D": [user(ALICE)]}, facts={"F": {"parents": ["D"]}})
-        copied = self.ask("copy_file", {"fileId": "F"}, {}, ALICE, google, subject="admin@corp.com", hint=private)
+        copied = self.ask("copy_file", {"fileId": "F"}, {}, ALICE, google, subject="admin@corp.com")
         self.assertEqual(needed(copied), COMPANY)
         folder = {"D": [user("ann@gmail.com", "owner"), user(KEY)]}
         self.assertEqual(needed(self.ask("create_file", {"title": "x", "parentId": "D"}, folder)), ["self"])
@@ -547,9 +476,8 @@ class OneKeyTests(unittest.TestCase):
         # The sign-in is asked for its own address, and for no file.
         self.assertEqual(mine.asked, [USERINFO, f"{DRIVE}/about"])
         # It says whose My Drive the tools use, so a new file there can hold private data.
-        private = "new files: private"
         for tool, arguments in [("create_file", {"title": "x"}), ("copy_file", {"fileId": "F"})]:
-            answer = self.ask(tool, arguments, {}, ALICE, google, mine, "admin@corp.com", hint=private)
+            answer = self.ask(tool, arguments, {}, ALICE, google, mine, "admin@corp.com")
             self.assertEqual(needed(answer), ["self"])
 
     def test_a_sign_in_to_another_persons_company_account_is_blocked(self):
@@ -613,7 +541,7 @@ class OneKeyTests(unittest.TestCase):
     def test_an_expired_sign_in_does_not_stop_the_key(self):
         google = Google({"F": [user(ALICE)]})
         for own in [None, REFUSED]:
-            ask = lambda tool, arguments: self.ask(tool, arguments, {}, ALICE, google, own, "admin@corp.com", hint="new files: private")  # noqa: E731, B023
+            ask = lambda tool, arguments: self.ask(tool, arguments, {}, ALICE, google, own, "admin@corp.com")  # noqa: E731, B023
             self.assertEqual(ask("read_file_content", {"fileId": "F"})["delta"]["audience"], ["self"])
             self.assertEqual(self.signed_in[0], ALICE)
             # Nobody says any more whose My Drive a new file lands in.

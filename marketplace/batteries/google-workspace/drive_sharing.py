@@ -33,7 +33,7 @@ SPREADSHEET = f"{GOOGLE_FORMATS}spreadsheet"
 WRITERS = ("owner", "organizer", "fileOrganizer", "writer")
 SHORTCUT = f"{GOOGLE_FORMATS}shortcut"
 PERMISSION_FIELDS = "nextPageToken,permissions(type,role,emailAddress,domain,allowFileDiscovery,deleted,view)"
-FILE_FIELDS = "mimeType,parents,owners(emailAddress),capabilities(canReadLabels,canComment),copyRequiresWriterPermission"
+FILE_FIELDS = "mimeType,parents,owners(emailAddress),capabilities(canComment),copyRequiresWriterPermission"
 REVISION_FIELDS = "nextPageToken,revisions(lastModifyingUser(emailAddress,me))"
 
 
@@ -184,10 +184,6 @@ class Drive:
         """Whether Drive shows the file to the person at all."""
         return self._file(file_id) is not None
 
-    def is_shortcut(self, file_id):
-        """Whether the file only opens another one, whose labels it does not have."""
-        return (self._file(file_id) or {}).get("mimeType") == SHORTCUT
-
     # --- whose text ---
 
     def outsiders_text(self, file_id, comments=False, suggestions=False, cells=True, listed_only=False):
@@ -302,18 +298,9 @@ class Drive:
 
     # --- places ---
 
-    def new_file(self, folder, private_by_default):
-        """Everyone who can read a file that is made in a folder. A Workspace
-        can open each new file to the whole company, and Drive's MCP server has
-        no way to turn that off for one file."""
-        level = self.readers(folder)
-        if private_by_default or not self.person.domain:
-            return level
-        return widest(level, self._company_or_anyone())
-
-    def copy(self, file_id, private_by_default):
+    def copy(self, file_id):
         """Everyone who can read a copy for which the call names no folder."""
-        level = self.new_file(self.copy_folder(file_id), private_by_default)
+        level = self.readers(self.copy_folder(file_id))
         # Tools of an account that others share may be unable to add to the
         # person's folder. The copy then lands in that account's root.
         return level if self.own else widest(level, self._company_or_anyone())
@@ -343,32 +330,6 @@ class Drive:
         again. A parent that the person cannot see could be open to anyone."""
         parents = (self._file(file_id) or {}).get("parents")
         return widest(*map(self.readers, parents)) if parents else PUBLIC
-
-    # --- sensitivity labels ---
-
-    def labels(self, file_id):
-        """The labels on a file, each with its choices, or None where Drive
-        does not show them."""
-        file = self._file(file_id)
-        if not file or not (file.get("capabilities") or {}).get("canReadLabels"):
-            return None
-        found = set()
-        try:
-            for label in paginated(self.call, f"{DRIVE}/files/{quote(file_id)}/listLabels", "labels", maxResults=100):
-                found.add(label["id"])
-                for field in (label.get("fields") or {}).values():
-                    found.update(f"{label['id']}/{choice}" for choice in field.get("selection") or [])
-        except CLOSED:
-            return None
-        return found
-
-    def owned_outside(self, file_id):
-        """True where another company owns the file, so it has that company's labels."""
-        owners = [owner.get("emailAddress") for owner in (self._file(file_id) or {}).get("owners") or []]
-        return bool(owners) and all(
-            owner and owner.rpartition("@")[2].lower() != self.person.domain and not self.directory.is_account(owner)
-            for owner in owners
-        )
 
     # --- what Drive says, each asked once ---
 

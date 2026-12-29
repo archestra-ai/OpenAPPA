@@ -34,7 +34,7 @@ class Google:
     def __init__(self, files, users=(ALICE, "bob@corp.com", "carol@corp.com"), groups=None, me=ALICE, hd="corp.com", **facts):
         self.files, self.groups, self.me, self.hd = files, groups or {}, me, hd
         self.users = None if users is None else {name: {} for name in users} if not isinstance(users, dict) else users
-        self.facts, self.documents, self.labels = facts.get("facts", {}), facts.get("documents", {}), facts.get("labels", {})
+        self.facts, self.documents = facts.get("facts", {}), facts.get("documents", {})
         # Who saved the versions of a file: addresses, or None where Drive does not list them.
         self.revisions = facts.get("revisions", {})
         self.asked = []
@@ -57,7 +57,7 @@ class Google:
         if not found:
             raise AssertionError(f"unexpected call {url}")
         name, part = found.groups()
-        assert part in ("/listLabels", "/revisions") or params["supportsAllDrives"] == "true"
+        assert part == "/revisions" or params["supportsAllDrives"] == "true"
         if name not in self.files:
             raise NotFound("no such file")
         if part == "/permissions":
@@ -69,13 +69,11 @@ class Google:
             if "pageToken" in params:
                 return {"permissions": self.files[name][half:]}
             return {"permissions": self.files[name][:half], "nextPageToken": "more"}
-        if part == "/listLabels":
-            return {"labels": self.labels[name]}
         if part == "/revisions":
             if self.revisions.get(name, ()) is None:
                 raise Forbidden("the person cannot see the versions")
             return {"revisions": [{"lastModifyingUser": {"emailAddress": address, "me": address == self.me}} for address in self.revisions.get(name, ())]}
-        facts = {"mimeType": "text/plain", "capabilities": {"canAddChildren": True, "canReadLabels": name in self.labels}}
+        facts = {"mimeType": "text/plain", "capabilities": {"canAddChildren": True}}
         return {**facts, **self.facts.get(name, {})}
 
     def directory(self, path, params):
