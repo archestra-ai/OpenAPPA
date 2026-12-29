@@ -39,7 +39,7 @@ jobs:
       actions: write # Read the release run; the sweep dispatches this workflow.
       attestations: read # Verify the published digests' attestations.
       id-token: write # The shared workflow mints the release App token through workload federation.
-    uses: archestra-ai/.github/.github/workflows/release-finalize.yml@e4b8b7cb0f96d4bc4b66bf76f0ce2d770402ce9b # v2.0.0
+    uses: archestra-ai/.github/.github/workflows/release-finalize.yml@e4ce36914b95c934d8fad0bc992a4b4ec47df299 # v2.1.0
     with:
       client-id: ${{ vars.ARCHESTRA_OPENAPPA_RELEASER_GITHUB_APP_CLIENT_ID }}
       # main only: Archestra OpenAPPA Releaser's federation policies trust no other branch.
