@@ -38,7 +38,7 @@ jobs:
     if: ${{ !inputs.publish_existing_release && !inputs.publish_registry_only && !inputs.publisher_smoke_version }}
     permissions:
       id-token: write # The shared workflow mints the release App token through workload federation.
-    uses: archestra-ai/.github/.github/workflows/release-please.yml@e4b8b7cb0f96d4bc4b66bf76f0ce2d770402ce9b # v2.0.0
+    uses: archestra-ai/.github/.github/workflows/release-please.yml@e4ce36914b95c934d8fad0bc992a4b4ec47df299 # v2.1.0
     with:
       client-id: ${{ vars.ARCHESTRA_OPENAPPA_RELEASER_GITHUB_APP_CLIENT_ID }}
       skip-github-pull-request: true
@@ -148,7 +148,7 @@ jobs:
     needs: release-please
     permissions:
       id-token: write # The shared workflow mints the release App token through workload federation.
-    uses: archestra-ai/.github/.github/workflows/release-please.yml@e4b8b7cb0f96d4bc4b66bf76f0ce2d770402ce9b # v2.0.0
+    uses: archestra-ai/.github/.github/workflows/release-please.yml@e4ce36914b95c934d8fad0bc992a4b4ec47df299 # v2.1.0
     with:
       client-id: ${{ vars.ARCHESTRA_OPENAPPA_RELEASER_GITHUB_APP_CLIENT_ID }}
       skip-github-release: true
