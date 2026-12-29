@@ -380,6 +380,7 @@ const TABLE: &[Class] = &[
             ("create_environment", r#"{"id": "x"}"#),
             ("update_environment", r#"{"id": "x"}"#),
             ("update_default_environment", r#"{"id": "x"}"#),
+            ("update_workload_placement", r#"{"id": "x"}"#),
             ("create_model_pool", r#"{"id": "x"}"#),
             ("update_model_pool", r#"{"id": "x"}"#),
             ("create_virtual_key", r#"{"id": "x"}"#),
