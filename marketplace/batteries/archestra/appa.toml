@@ -713,6 +713,10 @@ name = "mcp/archestra/get_service_account"
 delta = { audience = ["internal"] }
 
 [[policy.tool]]
+name = "mcp/archestra/get_service_account_owned_resources"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
 name = "mcp/archestra/list_audit_logs"
 delta = { audience = ["internal"] }
 
