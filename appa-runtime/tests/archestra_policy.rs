@@ -247,6 +247,7 @@ const TABLE: &[Class] = &[
             ("get_role", r#"{"id": "x"}"#),
             ("list_service_accounts", r#"{"id": "x"}"#),
             ("get_service_account", r#"{"id": "x"}"#),
+            ("get_service_account_owned_resources", r#"{"id": "x"}"#),
             ("list_audit_logs", r#"{"id": "x"}"#),
             ("get_audit_log", r#"{"id": "x"}"#),
             ("list_members", r#"{"id": "x"}"#),
