@@ -213,6 +213,7 @@ const TABLE: &[Class] = &[
         calls: &[
             ("search_tools", r#"{"query": "github"}"#),
             ("ask_user", r#"{"question": "Apply?"}"#),
+            ("request_secret", r#"{"key": "stripe-api-key", "name": "Stripe API key", "reason": "r"}"#),
             ("validate_guardrails_policy", r#"{"content": ""}"#),
             ("reload_mcp_server_tools", r#"{"id": "s"}"#),
             ("cancel_agent_run", r#"{"run_id": "r"}"#),
