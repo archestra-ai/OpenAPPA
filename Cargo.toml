@@ -100,10 +100,11 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "http2"] }
 # The one crypto provider behind every rustls client here. reqwest refuses to
 # build a client until a provider is installed, so an entry point installs this one
-# process-wide (appa-runtime/src/tls.rs) rather than each client naming it. aws-lc-rs
-# is deliberately absent: it is a second C and assembly toolchain on the install
-# path for no capability ring lacks.
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
+# process-wide (appa-runtime/src/tls.rs) rather than each client naming it. It is
+# aws-lc-rs because ring has no post-quantum key exchange; `prefer-post-quantum`
+# offers the hybrid X25519MLKEM768 share first. ring stays out of the graph: two
+# providers in one binary are two C and assembly builds.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum"] }
 axum = { version = "0.8", default-features = false, features = ["json", "tokio", "http1"] }
 tokio-util = { version = "0.7", default-features = false }
 appa-engine = { path = "appa-engine" }
