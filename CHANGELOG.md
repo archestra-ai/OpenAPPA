@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.54.1](https://github.com/archestra-ai/OpenAPPA/compare/v0.54.0...v0.54.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* **ci:** move Archestra's ENGINE_VERSION with the pin and test the bridge ([#1211](https://github.com/archestra-ai/OpenAPPA/issues/1211)) ([0946e8c](https://github.com/archestra-ai/OpenAPPA/commit/0946e8c872d65e5c43ff00ff053839ee06bc519c))
+
 ## [0.54.0](https://github.com/archestra-ai/OpenAPPA/compare/v0.53.0...v0.54.0) (2027-01-01)
 
 
