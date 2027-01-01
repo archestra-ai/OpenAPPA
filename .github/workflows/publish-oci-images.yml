@@ -308,6 +308,9 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
+      - name: Put retry on PATH
+        uses: archestra-ai/.github/actions/retry@v2.2.0
+
       - name: Merge and tag image manifests
         id: merge
         env:
@@ -351,7 +354,10 @@ jobs:
             if [ "${#tag_args[@]}" -gt 0 ]; then
               docker buildx imagetools create "${tag_args[@]}" "${sources[@]}"
             fi
-            docker buildx imagetools inspect "${REGISTRY}/${image}:${tags[0]}"
+            # GHCR can answer "not found" for a tag it has just accepted. Wait
+            # here, where nothing reads the output: retry writes its warnings
+            # to stdout, which the reads below pipe or capture.
+            retry docker buildx imagetools inspect "${REGISTRY}/${image}:${tags[0]}"
             docker buildx imagetools inspect --raw \
               "${REGISTRY}/${image}:${tags[0]}" \
               | jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64", "arm64"]'
@@ -525,6 +531,9 @@ jobs:
             org.opencontainers.image.revision=${{ inputs.source_commit }}
             org.opencontainers.image.version=${{ inputs.version_label }}
 
+      - name: Put retry on PATH
+        uses: archestra-ai/.github/actions/retry@v2.2.0
+
       - name: Alias the Go image to the name kagent derives
         id: go-image
         env:
@@ -548,6 +557,10 @@ jobs:
           docker buildx imagetools create \
             "${extra_alias[@]}" \
             "${REGISTRY}/appa-kagent-adk-go@${GO_DIGEST}"
+          # GHCR can answer "not found" for a tag it has just accepted. Wait
+          # here, where nothing reads the output: retry writes its warnings
+          # to stdout, which the reads below capture or pipe.
+          retry docker buildx imagetools inspect "${REGISTRY}/golang-adk:${tags[0]}"
           alias_digest=$(docker buildx imagetools inspect \
             --format '{{.Manifest.Digest}}' \
             "${REGISTRY}/golang-adk:${tags[0]}")
