@@ -51,6 +51,7 @@ jobs:
               - 'appa-adapter-opencode/**'
               - 'appa-adapter-kagent/**'
               - 'appa-adapter-claude-code/**'
+              - 'appa-temporal/**'
               - 'appa-example-agent/**'
               - 'appa-agent-python/**'
               # Workspace members and compiled-in files the runtime image

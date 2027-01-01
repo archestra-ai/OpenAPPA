@@ -6,6 +6,7 @@ members = [
     "appa-builtin",
     "appa-engine",
     "appa-file-tracker",
+    "appa-temporal",
     "appa-package",
     "appa-eventlog",
     "appa-policy",

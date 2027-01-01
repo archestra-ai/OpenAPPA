@@ -1,0 +1,74 @@
+# An example configuration of the temporal plugin, and the reference for its
+# format. The policy routes each gated tool to the plugin as Annotator and
+# recorder, and each tool a rule only counts to it as recorder:
+#
+#   [[policy.annotator]]
+#   name = "temporal"
+#   marks = ["blocked"]
+#
+#   [[policy.tool]]
+#   name = "mcp/ops/deploy"
+#   annotator = "temporal"
+#   recorder = "temporal"
+#
+#   [[policy.tool]]
+#   name = "mcp/ops/backup"
+#   delta = {}
+#   recorder = "temporal"
+#
+#   [externals.annotators.temporal]
+#   command = ["appa", "temporal", "annotate", "--config", "temporal.toml"]
+#
+#   [externals.recorders.temporal]
+#   command = ["appa", "temporal", "record", "--config", "temporal.toml"]
+#
+# A call every rule on its tool allows requires nothing and changes no label;
+# a call any rule forbids requires `blocked`, and the plugin writes the rule's
+# reason to stderr, which the runtime keeps with the consult. Every rule names
+# the `tool` it gates, and a gated tool with no rule is refused.
+#
+#   store = "temporal.json"   # relative to this file; default: $XDG_STATE_HOME/appa/temporal.json
+#   settle_wait_ms = 2000     # how long a call blocked over earlier calls waits for their records
+#
+# A call's time is when the plugin annotated it, or, for a tool it only
+# records, when the call's release record arrived. A window such as "90s",
+# "1h" or "7d" (a day is 24 hours) reaches back from the proposed call and
+# includes both ends. `match` keys name the proposed call's arguments, and
+# each value names the earlier call's argument that must equal it; an
+# argument absent from both counts as equal. Calls the store has not seen
+# released still count: an annotated call whose fate is unknown is assumed to
+# have run, and a refused one stops counting when its record arrives.
+
+# --- a deploy needs a successful backup of the same environment within the hour ---
+[[recency]]
+tool = "mcp/ops/deploy"
+after = "mcp/ops/backup"
+within = "1h"
+match = { env = "env" }
+
+# --- at most two deploys of one environment per hour, whatever their outcome ---
+[[rate]]
+tool = "mcp/ops/deploy"
+at_most = 2
+within = "1h"
+match = { env = "env" }
+
+# --- at most 500 charged per day; `amount` is a number or a string holding one,
+# exact to nine fractional digits, and a negative amount adds nothing ---
+[[total]]
+tool = "mcp/payments/charge"
+sum = "amount"
+at_most = 500
+within = "24h"
+
+# --- deploys only on working days, 09:00 to 17:30 London time, outside the
+# listed dates. Every field is optional; the zone defaults to UTC. `until` is
+# exclusive, and one at or before `from` wraps past midnight. `first_date` and
+# `last_date` are inclusive local dates ---
+[[calendar]]
+tool = "mcp/ops/deploy"
+zone = "Europe/London"
+weekdays = ["mon", "tue", "wed", "thu", "fri"]
+from = "09:00"
+until = "17:30"
+except_dates = ["2026-12-25", "2026-12-28"]
