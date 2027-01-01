@@ -22,7 +22,10 @@ TARGET = "archestra-ai/archestra"
 GIT_URL = f"https://github.com/{SOURCE}.git"
 MANIFEST = "platform/archestra-rs/openappa-rs/Cargo.toml"
 LOCK = "platform/archestra-rs/Cargo.lock"
-FILES = (MANIFEST, LOCK)
+# Names the pinned commit in every replay report. Archestra's test
+# engine_version_names_the_pinned_openappa_rev fails when it lags the manifest.
+ENGINE = "platform/archestra-rs/openappa-rs/src/replay.rs"
+FILES = (MANIFEST, LOCK, ENGINE)
 # Archestra's codegen check requires a byte-for-byte copy of the pinned core.
 GUIDE = "platform/backend/src/skills/appa-guide.core.generated.md"
 CORE = "integrations/appa-guide/references/core.md"
@@ -154,6 +157,13 @@ def updated_manifest(text: str, candidate: dict) -> str:
     return text
 
 
+def updated_engine(text: str, old: str, candidate: dict) -> str:
+    text, count = re.subn(r'(const ENGINE_VERSION: &str =\s*")' + re.escape(old) + ":", lambda m: m[1] + candidate["sha"] + ":", text)
+    if count != 1:
+        raise ValueError("ENGINE_VERSION must name the pinned OpenAPPA revision exactly once")
+    return text
+
+
 def validate_lock(text: str, candidate: dict):
     packages = tomllib.loads(text)["package"]
     appa = [p for p in packages if p.get("source", "").startswith("git+" + GIT_URL)]
@@ -194,6 +204,7 @@ def prepare(args):
         output("changed", "false")
         return
     (args.target / MANIFEST).write_text(updated_manifest(originals[MANIFEST], candidate))
+    (args.target / ENGINE).write_text(updated_engine(originals[ENGINE], old, candidate))
     # A targeted update preserves unrelated locked dependencies; Cargo resolves
     # upstream's changed dependency graph and checksums rather than editing them.
     subprocess.run(["cargo", "update", "--manifest-path", "archestra-rs/Cargo.toml", "-p", "appa"], cwd=args.target / "platform", check=True)
@@ -203,7 +214,7 @@ def prepare(args):
     files = {p: (args.target / p).read_bytes().decode() for p in managed}
     changed = set(git(args.target, "diff", "--name-only").splitlines())
     if changed != set(FILES) | {p for p in managed if p not in FILES and files[p] != originals[p]}:
-        raise ValueError("Cargo update must change only the embedded manifest, workspace lockfile, and generated appa-guide core")
+        raise ValueError("Cargo update must change only the embedded manifest, workspace lockfile, engine version, and generated appa-guide core")
     args.bundle.parent.mkdir(parents=True, exist_ok=True)
     args.bundle.write_text(json.dumps({"release": candidate, "previous": old, "base": git(args.target, "rev-parse", "HEAD"), "original_hashes": {p: digest(t) for p, t in originals.items()}, "files": files}, indent=2) + "\n")
     output("changed", "true")
@@ -245,7 +256,7 @@ def publish(args):
             or set(bundle["original_hashes"]) != set(paths)):
         raise ValueError("prepared update has unexpected release metadata or files")
     if type(bundle.get("compile_passed")) is not bool:
-        raise ValueError("prepared update must record the bridge compilation result")
+        raise ValueError("prepared update must record the bridge test result")
     output("compile_passed", str(bundle["compile_passed"]).lower())
     branch = "chore/openappa-" + candidate["tag"]
     sha(bundle["base"])
@@ -277,6 +288,8 @@ def publish(args):
                 raise ValueError("Archestra's embedded dependencies changed during validation; rerun the workflow")
     if bundle["files"][MANIFEST] != updated_manifest(current_manifest, candidate) or pin(current_manifest) != bundle["previous"]:
         raise ValueError("prepared manifest is not the verified release update")
+    if bundle["files"][ENGINE] != updated_engine(api.content(ENGINE, "main"), bundle["previous"], candidate):
+        raise ValueError("prepared engine version is not the verified release update")
     validate_lock(bundle["files"][LOCK], candidate)
     if GUIDE in paths and bundle["files"][GUIDE] != guide(args.source, candidate["sha"]):
         raise ValueError("prepared appa-guide core is not the verified release's core.md")
@@ -295,9 +308,9 @@ def publish(args):
             raise ValueError("release branch already exists with different content; refusing to overwrite it")
     else:
         api.request(f"/repos/{TARGET}/git/refs", {"ref": "refs/heads/" + branch, "sha": commit["sha"]}, method="POST")
-    check_result = ('**Passed:** `cargo check --locked -p openappa_rs` compiled the embedded bridge.'
+    check_result = ('**Passed:** `cargo test --locked -p openappa_rs` compiled the embedded bridge and passed its tests.'
                     if bundle["compile_passed"] else
-                    '**Failed:** `cargo check --locked -p openappa_rs` found a bridge compatibility error. '
+                    '**Failed:** `cargo test --locked -p openappa_rs` found a bridge compatibility error. '
                     '**This draft requires a compatibility fix before review/merge.**')
     run_link = ""
     if re.fullmatch(r"[0-9]+", os.environ.get("GITHUB_RUN_ID", "")):
@@ -305,7 +318,7 @@ def publish(args):
     body = (f'Adopt OpenAPPA [{candidate["tag"]}]({candidate["url"]}), release ID `{candidate["id"]}`, '
             f'pinned to [`{candidate["sha"]}`](https://github.com/{SOURCE}/commit/{candidate["sha"]}).\n\n'
             f'Previous source: `{bundle["previous"]}`. [Source comparison](https://github.com/{SOURCE}/compare/{bundle["previous"]}...{candidate["sha"]}).\n\n'
-            f'Cargo regenerated the Rust workspace lockfile.{" The generated appa-guide core was copied from the release." if refreshed else ""} {check_result}{run_link} '
+            f'Cargo regenerated the Rust workspace lockfile, and `ENGINE_VERSION` names the new commit.{" The generated appa-guide core was copied from the release." if refreshed else ""} {check_result}{run_link} '
             'Archestra runs its native runtime/PostgreSQL regression suite on this PR.\n\n'
             '**Human review and merge are required.** Review compatibility, transitive dependency changes, and the native test results before marking this draft ready. '
             'This automation does not approve, enable auto-merge, enqueue, or merge the PR.\n\n'
