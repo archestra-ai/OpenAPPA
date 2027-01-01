@@ -1,5 +1,52 @@
 # Changelog
 
+## [0.54.0](https://github.com/archestra-ai/OpenAPPA/compare/v0.53.0...v0.54.0) (2027-01-01)
+
+
+### ⚠ BREAKING CHANGES
+
+* **google-workspace:** drop the commands in the Annotators' hint ([#1196](https://github.com/archestra-ai/OpenAPPA/issues/1196))
+
+### Features
+
+* **archestra:** rule the secret request tool ([#1205](https://github.com/archestra-ai/OpenAPPA/issues/1205)) ([d576e02](https://github.com/archestra-ai/OpenAPPA/commit/d576e02c7a844ae60c374fbe40097ebbb38902a3))
+* **archestra:** rule the service account owned-resources tool ([#1203](https://github.com/archestra-ai/OpenAPPA/issues/1203)) ([49f3d92](https://github.com/archestra-ai/OpenAPPA/commit/49f3d925f8acc6f0b220269ed15e92cb5d21ab53))
+* **runtime:** offer post-quantum key exchange by moving TLS to aws-lc-rs ([#1210](https://github.com/archestra-ai/OpenAPPA/issues/1210)) ([941bf9a](https://github.com/archestra-ai/OpenAPPA/commit/941bf9a051e8900f6d0381c35afa5149202b36eb))
+
+
+### Bug Fixes
+
+* **archestra:** rule update_kubernetes_defaults in the archestra battery ([#1186](https://github.com/archestra-ai/OpenAPPA/issues/1186)) ([969e5a1](https://github.com/archestra-ai/OpenAPPA/commit/969e5a192fa72019be6e5eb4c100e226a09db445))
+* **ci:** retry the read of a just-pushed image in the staging publish ([#1208](https://github.com/archestra-ai/OpenAPPA/issues/1208)) ([5f93aaa](https://github.com/archestra-ai/OpenAPPA/commit/5f93aaa3d1fe51b2f12faed4af028f790ffbece7))
+
+
+### Dependencies
+
+* bump archestra-ai/.github from 1.50.0 to 2.1.0 ([#1192](https://github.com/archestra-ai/OpenAPPA/issues/1192)) ([028acf6](https://github.com/archestra-ai/OpenAPPA/commit/028acf65fcc729ea46541bd4841eb8b3aae2ad43))
+* bump archestra-ai/.github/.github/workflows/attest-provenance.yml from 1.50.0 to 2.1.0 ([#1188](https://github.com/archestra-ai/OpenAPPA/issues/1188)) ([ff9c65c](https://github.com/archestra-ai/OpenAPPA/commit/ff9c65c253ec8c628a8459b185cedc8f8b1e5e61))
+* bump archestra-ai/.github/.github/workflows/release-finalize.yml from 2.0.0 to 2.1.0 ([#1189](https://github.com/archestra-ai/OpenAPPA/issues/1189)) ([688f250](https://github.com/archestra-ai/OpenAPPA/commit/688f250b211ad3c4ce5e7bef514d17a7705251a9))
+* bump archestra-ai/.github/.github/workflows/release-please.yml from 2.0.0 to 2.1.0 ([#1191](https://github.com/archestra-ai/OpenAPPA/issues/1191)) ([bae326b](https://github.com/archestra-ai/OpenAPPA/commit/bae326b23d27f28f53aaea5a0fe72b22e2a04cd1))
+* bump archestra-ai/.github/.github/workflows/release-publish.yml from 2.0.0 to 2.1.0 ([#1187](https://github.com/archestra-ai/OpenAPPA/issues/1187)) ([732cf0c](https://github.com/archestra-ai/OpenAPPA/commit/732cf0c25d62ec8b83e11d2b383a3dd712709166))
+* bump go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc from 0.21.0 to 0.24.0 in /integrations/kagent/appa-kagent-adk-go ([#1197](https://github.com/archestra-ai/OpenAPPA/issues/1197)) ([999bc8a](https://github.com/archestra-ai/OpenAPPA/commit/999bc8a04478394830fb2b041ce3053fee9364a8))
+* bump go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploghttp from 0.23.0 to 0.24.0 in /integrations/kagent/appa-kagent-adk-go ([#1198](https://github.com/archestra-ai/OpenAPPA/issues/1198)) ([f48510b](https://github.com/archestra-ai/OpenAPPA/commit/f48510bf65d7c2715c221733c1068230d518a2c6))
+* bump go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc from 1.45.0 to 1.48.0 in /integrations/kagent/appa-kagent-adk-go ([#1199](https://github.com/archestra-ai/OpenAPPA/issues/1199)) ([959dae4](https://github.com/archestra-ai/OpenAPPA/commit/959dae44c568fabaa6e07ac34ff2ffba9e7108f0))
+* bump go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp from 1.47.0 to 1.48.0 in /integrations/kagent/appa-kagent-adk-go ([#1202](https://github.com/archestra-ai/OpenAPPA/issues/1202)) ([dc829c4](https://github.com/archestra-ai/OpenAPPA/commit/dc829c477231dc3e2e47790156bfcb2f38e002c2))
+* bump google.golang.org/genai from 1.82.0 to 1.85.0 in /integrations/kagent/appa-kagent-adk-go in the go-dependencies group ([#1190](https://github.com/archestra-ai/OpenAPPA/issues/1190)) ([19aef31](https://github.com/archestra-ai/OpenAPPA/commit/19aef3103ccf2d902087a27dd4d8ea8c69d433c0))
+* bump js-yaml from 3.15.2 to 3.15.3 in /website ([#1204](https://github.com/archestra-ai/OpenAPPA/issues/1204)) ([5db59fc](https://github.com/archestra-ai/OpenAPPA/commit/5db59fc64b64a963b07aa975d0204c79acc50586))
+* bump node-forge from 1.4.4 to 1.5.0 in /appa-file-tracker/sandbox-runtime ([#1184](https://github.com/archestra-ai/OpenAPPA/issues/1184)) ([cffc950](https://github.com/archestra-ai/OpenAPPA/commit/cffc95018efb194c5b646965eec08f00d07e7fee))
+* bump the bun-dependencies group across 2 directories with 7 updates ([#1194](https://github.com/archestra-ai/OpenAPPA/issues/1194)) ([9527021](https://github.com/archestra-ai/OpenAPPA/commit/95270217b7371947e861261d6e1f6203f84b3549))
+* bump the rust-dependencies group across 1 directory with 21 updates ([#1193](https://github.com/archestra-ai/OpenAPPA/issues/1193)) ([fc786e8](https://github.com/archestra-ai/OpenAPPA/commit/fc786e80abdacff898a2cadd40ab3d62eb690872))
+
+
+### Code Refactoring
+
+* **google-workspace:** drop the commands in the Annotators' hint ([#1196](https://github.com/archestra-ai/OpenAPPA/issues/1196)) ([43ca830](https://github.com/archestra-ai/OpenAPPA/commit/43ca8302966c98a63f2dfd0b0fceb1b1462fa7b8))
+
+
+### Miscellaneous Chores
+
+* **deps:** bump pyarrow from 25.0.1 to 26.0.1 in /bench/agentthreatbench ([#1201](https://github.com/archestra-ai/OpenAPPA/issues/1201)) ([bbff322](https://github.com/archestra-ai/OpenAPPA/commit/bbff3224c55454b80fbe4aeace2360242750d4e4))
+
 ## [0.53.0](https://github.com/archestra-ai/OpenAPPA/compare/v0.52.0...v0.53.0) (2026-12-29)
 
 
