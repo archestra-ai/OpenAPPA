@@ -4,11 +4,11 @@
 version: 'v0.0.3'
 workflows:
     '.github/workflows/bench-publish.yml':
-        - 'archestra-ai/.github@v2.1.0'
+        - 'archestra-ai/.github@v2.3.1'
     '.github/workflows/build-appa-demo-image.yml':
         - 'actions/checkout@v7.0.1'
-        - 'archestra-ai/.github@v2.1.0'
         - 'archestra-ai/.github@v2.2.0'
+        - 'archestra-ai/.github@v2.3.1'
     '.github/workflows/build-appa-runtime-binaries.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/upload-artifact@v7.0.2'
@@ -18,6 +18,7 @@ workflows:
         - 'actions/upload-artifact@v7.0.2'
         - 'archestra-ai/.github@v2.1.0'
         - 'archestra-ai/.github@v2.2.0'
+        - 'archestra-ai/.github@v2.3.1'
         - 'astral-sh/setup-uv@v10.4.2'
         - 'docker/build-push-action@v7.4.0'
         - 'docker/setup-buildx-action@v4.4.1'
@@ -37,7 +38,7 @@ workflows:
     '.github/workflows/nightly-canary.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/upload-artifact@v7.0.2'
-        - 'archestra-ai/.github@v2.1.0'
+        - 'archestra-ai/.github@v2.3.1'
         - 'astral-sh/setup-uv@v10.4.2'
         - 'google-github-actions/get-secretmanager-secrets@v3.0.0'
         - 'google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db'
@@ -148,6 +149,14 @@ dependencies:
         repo_id: 1192166927
         uses:
             - 'docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550'
+    'archestra-ai/.github@v2.3.1':
+        ref: 'v2.3.1'
+        commit: 'sha1-f6a7798c394a8149edb5884df22fa8ff96a75962'
+        owner_id: 216022683
+        repo_id: 1192166927
+        uses:
+            - 'google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093'
+            - 'google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db'
     'astral-sh/setup-uv@v10.4.2':
         ref: 'v10.4.2'
         commit: 'sha1-36300bab3f61b84e19f32b6bd26b7897f3c7e951'
