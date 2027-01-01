@@ -957,6 +957,11 @@ delta = {}
 requires = { trust = "trusted", audience = { contains = ["internal"] } }
 
 [[policy.tool]]
+name = "mcp/archestra/update_kubernetes_defaults"
+delta = {}
+requires = { trust = "trusted", audience = { contains = ["internal"] } }
+
+[[policy.tool]]
 name = "mcp/archestra/create_model_pool"
 delta = {}
 requires = { trust = "trusted", audience = { contains = ["internal"] } }
