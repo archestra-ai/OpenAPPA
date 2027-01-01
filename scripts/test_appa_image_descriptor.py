@@ -28,6 +28,8 @@ class ImageDescriptorTests(unittest.TestCase):
             body.append(line[10:])
         # The production program runs unchanged except its scratch directories.
         # Only Docker is substituted: publishing to a real registry is not a unit test.
+        # The shared retry command (archestra-ai/.github, on PATH in the workflow) runs
+        # its command once here.
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             binary = root / "docker"
@@ -46,6 +48,9 @@ elif "--raw" in sys.argv:
     print(json.dumps({"manifests": [{"digest": digest, "platform": {"os": "linux", "architecture": arch}} for arch in ["amd64", "arm64"]]}))
 ''')
             binary.chmod(0o755)
+            retry = root / "retry"
+            retry.write_text('#!/bin/sh\nexec "$@"\n')
+            retry.chmod(0o755)
             for image in ("appa-runtime", "appa-kagent-adk", "appa-demo-tools", "appa-demo-mocks"):
                 inputs = root / "digests" / image
                 inputs.mkdir(parents=True)
