@@ -8,16 +8,16 @@
   },
   "trustedDependencies": ["@opencode/cli"],
   "dependencies": {
-    "@opencode/plugin": "2.5.1",
-    "@opencode/schema": "2.5.1",
+    "@opencode/plugin": "2.6.6",
+    "@opencode/schema": "2.6.6",
     "effect": "4.1.0"
   },
   "devDependencies": {
-    "@anthropic-ai/sandbox-runtime": "0.0.83",
-    "@opencode/cli": "2.5.1",
-    "@opencode/client": "2.5.1",
-    "@types/bun": "1.4.5",
-    "typescript": "7.0.2"
+    "@anthropic-ai/sandbox-runtime": "0.0.84",
+    "@opencode/cli": "2.6.6",
+    "@opencode/client": "2.6.6",
+    "@types/bun": "1.5.0",
+    "typescript": "7.1.2"
   },
   "scripts": {
     "check": "tsc --noEmit",

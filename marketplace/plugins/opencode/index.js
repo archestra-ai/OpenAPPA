@@ -145,6 +145,8 @@ __export(exports_model, {
   Settings: () => Settings2,
   Ref: () => Ref3,
   ReasoningField: () => ReasoningField,
+  RealtimeAuth: () => RealtimeAuth,
+  Realtime: () => Realtime,
   Promotion: () => Promotion,
   Overlays: () => Overlays2,
   Model: () => exports_model,
@@ -443,7 +445,12 @@ var ID4 = IntegrationID, MethodID = IntegrationMethodID, OAuthMethod = Schema10.
   name: Schema10.String,
   metadata: optional(Schema10.Record(Schema10.String, Schema10.Any)),
   methods: Schema10.Array(Method),
-  connections: Schema10.Array(exports_connection.Info)
+  connections: Schema10.Array(exports_connection.Info),
+  experimental: optional(Schema10.Struct({
+    status: optional(exports_connection.Status).annotate({
+      description: "Experimental: may change without compatibility guarantees. A problem with the integration itself rather than one of its connections, such as a company identity it signs in through that nobody has signed in to yet."
+    })
+  }))
 }).annotate({ identifier: "Integration.Info" }), AttemptID = Schema10.String.pipe(Schema10.brand("Integration.AttemptID"), Schema10.annotate({ identifier: "Integration.AttemptID" }), statics((schema) => ({ create: () => schema.make("con_" + ascending()) }))), AttemptTime = Schema10.Struct({
   created: Schema10.Number,
   expires: Schema10.Number
@@ -455,6 +462,7 @@ class Attempt extends Schema10.Class("Integration.Attempt")({
   instructions: Schema10.String,
   mode: Schema10.Literals(["auto", "code"]),
   paste: Schema10.optionalKey(Schema10.Literal(!0)),
+  notice: Schema10.optionalKey(Schema10.String),
   time: AttemptTime
 }) {
 }
@@ -646,7 +654,7 @@ var ID6 = Schema15.String.pipe(Schema15.brand("Model.ID")), Updated4 = ephemeral
   }
 })));
 var Family = Schema15.String.pipe(Schema15.brand("Model.Family")), Type = Schema15.Union([
-  Schema15.Literals(["chat", "decision", "image", "video", "realtime", "embedding", "transcription"]),
+  Schema15.Literals(["chat", "decision", "image", "video", "realtime", "embedding", "transcription", "speech"]),
   Schema15.String
 ]).annotate({ identifier: "Model.Type" }), Settings2 = Schema15.StructWithRest(Schema15.Struct(Struct3.pick(exports_provider.Settings.schema.fields, ["compaction", "cache", "encoding"])), [Schema15.Record(Schema15.String, Schema15.Any)]).annotate({ identifier: "Model.Settings" }), VariantSettings = Schema15.StructWithRest(Schema15.Struct(Struct3.omit(Settings2.schema.fields, ["cache"])), Settings2.records).annotate({ identifier: "Model.VariantSettings" }), Overlays2 = {
   settings: Settings2.pipe(optional),
@@ -671,7 +679,13 @@ var Family = Schema15.String.pipe(Schema15.brand("Model.Family")), Type = Schema
     read: exports_money.USDPerMillionTokens,
     write: exports_money.USDPerMillionTokens
   })
-}).annotate({ identifier: "Model.Cost" }), Variant = Schema15.Struct({
+}).annotate({ identifier: "Model.Cost" }), RealtimeAuth = Schema15.Literals(["ephemeral", "none", "direct"]).annotate({
+  identifier: "Model.RealtimeAuth"
+}), Realtime = Schema15.Struct({
+  protocol: Schema15.String,
+  transports: Schema15.Array(Schema15.Literals(["webrtc", "websocket"])).pipe(optional),
+  auth: RealtimeAuth.pipe(optional)
+}).annotate({ identifier: "Model.Realtime" }), Variant = Schema15.Struct({
   id: VariantID,
   ...Overlays2,
   settings: VariantSettings.pipe(optional)
@@ -692,10 +706,15 @@ var Family = Schema15.String.pipe(Schema15.brand("Model.Family")), Type = Schema
   name: Schema15.String,
   compatibility: Compatibility.pipe(optional),
   package: exports_provider.Package.pipe(optional),
+  realtime: Realtime.pipe(optional),
   ...Overlays2,
   capabilities: Capabilities,
   variants: Schema15.Array(Variant),
-  experimental: Schema15.Struct({ speed: Speed.pipe(optional), promotion: Promotion.pipe(optional) }).pipe(optional),
+  experimental: Schema15.Struct({
+    speed: Speed.pipe(optional),
+    promotion: Promotion.pipe(optional),
+    defaultVariant: VariantID.pipe(optional)
+  }).pipe(optional),
   time: Schema15.Struct({
     released: Schema15.Finite
   }),
@@ -1231,6 +1250,7 @@ var ID13 = Schema27.String.check(Schema27.isStartingWith("msg_")).pipe(Schema27.
   type: Schema27.tag("assistant"),
   agent: exports_agent.ID,
   model: exports_model.Ref,
+  credentialID: exports_credential.ID.pipe(optional),
   content: AssistantContent.pipe(Schema27.Array),
   snapshot: Schema27.Struct({
     start: exports_snapshot.ID.pipe(optional),
@@ -1263,6 +1283,7 @@ var ID13 = Schema27.String.check(Schema27.isStartingWith("msg_")).pipe(Schema27.
   status: Schema27.tag("completed"),
   reason: Schema27.Literals(["auto", "manual"]),
   model: exports_model.Ref.pipe(optional),
+  credentialID: exports_credential.ID.pipe(optional),
   native: Native.pipe(optional),
   summary: Schema27.String,
   ...CompactionUsage
