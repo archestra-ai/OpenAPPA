@@ -1,10 +1,10 @@
 //! Request-scoped encryption for an embedded host's retained trajectory content.
 //! A view never falls back to plaintext when its key is absent or incorrect.
-use base64::{Engine, engine::general_purpose::STANDARD};
-use ring::{
+use aws_lc_rs::{
     aead, hmac,
     rand::{SecureRandom, SystemRandom},
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::sync::{Arc, OnceLock};
 

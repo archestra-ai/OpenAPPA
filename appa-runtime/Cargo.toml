@@ -117,8 +117,8 @@ url = "2"
 # a v7, so a host's dataset sorts by time.
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 # Keep the Rig crates on the same minor: they exchange core and HTTP types.
-# Not rig-core's `rustls` feature: it pins reqwest to aws-lc-rs, which would put a
-# second crypto provider beside the workspace's ring. TLS still comes from reqwest.
+# Not rig-core's `rustls` feature: it makes reqwest choose the crypto provider,
+# and the workspace manifest names it once. TLS still comes from reqwest.
 rig-core = { version = "0.47", default-features = false, features = ["reqwest"] }
 rig-agent = { version = "0.47", default-features = false }
 rig-reqwest = { version = "0.47", default-features = false }
