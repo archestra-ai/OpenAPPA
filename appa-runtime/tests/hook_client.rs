@@ -235,7 +235,7 @@ async fn the_runtime_refuses_requests_carrying_a_browser_origin() {
     let runtime = tokio::task::spawn_blocking(move || serve_runtime(&config, &db))
         .await
         .expect("the blocking task joins");
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    appa_runtime::tls::install_crypto_provider();
     let client = reqwest::Client::builder()
         .no_proxy()
         .build()
