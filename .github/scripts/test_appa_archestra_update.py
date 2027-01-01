@@ -2,6 +2,7 @@ import argparse
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -24,6 +25,10 @@ def manifest(commit):
         f'{name} = {{ git = "{updater.GIT_URL}", rev = "{commit}" }}'
         for name in sorted(updater.EMBEDDED)
     ) + '\nother = "1"\n'
+
+
+def engine(commit):
+    return f'pub(crate) const ENGINE_VERSION: &str =\n    "{commit}:archestra-live-v4";\n'
 
 
 def lock(candidate):
@@ -120,12 +125,13 @@ class UpdaterTests(unittest.TestCase):
         subprocess.run(["git", "clone", "--quiet", str(self.origin), str(self.source)], check=True)
         self.candidate = {"tag": "v1.2.2", "sha": current, "id": 22, "url": f"https://github.com/{updater.SOURCE}/releases/tag/v1.2.2"}
         self.future = {"tag": "v1.2.3", "sha": future, "id": 23, "url": f"https://github.com/{updater.SOURCE}/releases/tag/v1.2.3"}
-        self.files = {updater.MANIFEST: manifest(self.old), updater.LOCK: lock({**self.candidate, "tag": "v1.2.1", "sha": self.old})}
+        self.files = {updater.MANIFEST: manifest(self.old), updater.LOCK: lock({**self.candidate, "tag": "v1.2.1", "sha": self.old}), updater.ENGINE: engine(self.old)}
         self.api = API(self.source, self.candidate, self.files)
         self.bundle = self.root / "update.json"
         self.bundle.write_text(json.dumps({"release": self.candidate, "previous": self.old, "compile_passed": True,
             "base": "a" * 40, "original_hashes": {p: updater.digest(t) for p, t in self.files.items()},
-            "files": {updater.MANIFEST: updater.updated_manifest(self.files[updater.MANIFEST], self.candidate), updater.LOCK: lock(self.candidate)}}))
+            "files": {updater.MANIFEST: updater.updated_manifest(self.files[updater.MANIFEST], self.candidate), updater.LOCK: lock(self.candidate),
+                      updater.ENGINE: engine(self.candidate["sha"])}}))
         self.args = argparse.Namespace(source=self.source, bundle=self.bundle, bot_login=BOT)
 
     def publish(self):
@@ -254,7 +260,7 @@ class UpdaterTests(unittest.TestCase):
         bundle = json.loads(self.bundle.read_text())
         del bundle["compile_passed"]
         self.bundle.write_text(json.dumps(bundle))
-        with self.assertRaisesRegex(ValueError, "compilation result"):
+        with self.assertRaisesRegex(ValueError, "test result"):
             self.publish()
         self.assertEqual(self.api.writes, [])
 
@@ -343,6 +349,24 @@ class UpdaterTests(unittest.TestCase):
         self.assertEqual(set(bundle["original_hashes"]), set(updater.FILES))
         self.assertEqual(updater.pin(bundle["files"][updater.MANIFEST]), self.candidate["sha"])
         updater.validate_lock(bundle["files"][updater.LOCK], self.candidate)
+        self.assertEqual(bundle["files"][updater.ENGINE], engine(self.candidate["sha"]))
+        self.assertEqual((target / updater.ENGINE).read_text(), engine(self.candidate["sha"]))
+
+    def test_prepare_refuses_engine_version_that_does_not_name_the_pin(self):
+        for text in (engine("c" * 40), engine(self.old) * 2, "// no constant\n"):
+            with self.subTest(text=text):
+                self.files[updater.ENGINE] = text
+                with self.assertRaisesRegex(ValueError, "ENGINE_VERSION"):
+                    self.run_prepare()
+                shutil.rmtree(self.root / "target")
+
+    def test_publish_refuses_tampered_engine_version(self):
+        bundle = json.loads(self.bundle.read_text())
+        bundle["files"][updater.ENGINE] = engine("c" * 40)
+        self.bundle.write_text(json.dumps(bundle))
+        with self.assertRaisesRegex(ValueError, "engine version"):
+            self.publish()
+        self.assertEqual(self.api.writes, [])
 
     def test_prepare_copies_release_core_byte_for_byte(self):
         target, bundle = self.run_prepare(guide=b"stale\n")

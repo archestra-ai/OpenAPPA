@@ -48,11 +48,12 @@ also passes its source commit, which must match the tag.
 Archestra embeds the Rust runtime.
 The updater changes the four OpenAPPA Git revisions in
 `platform/archestra-rs/openappa-rs/Cargo.toml`, regenerates
-`platform/archestra-rs/Cargo.lock` with Cargo, and compiles `openappa_rs` with the
-locked dependency graph. Release authenticity and lockfile validation failures
-stop before opening a PR or closing older updates. A bridge compilation failure
-appears in the draft PR with a link to the logs, and the updater workflow fails
-after creating it. Humans can repair compatibility on that reproducible update.
+`platform/archestra-rs/Cargo.lock` with Cargo, moves `ENGINE_VERSION` in
+`platform/archestra-rs/openappa-rs/src/replay.rs` to the new commit, and runs
+the `openappa_rs` tests with the locked dependency graph. Release authenticity
+and lockfile validation failures stop before opening a PR or closing older
+updates. A bridge build or test failure appears in the draft PR with a link to
+the logs, and the updater workflow fails after creating it. Humans can repair compatibility on that reproducible update.
 Build jobs receive read-only access. A separate
 publishing job receives the write token and runs no dependency build scripts.
 

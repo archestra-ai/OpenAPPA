@@ -68,16 +68,18 @@ jobs:
           --source openappa --target archestra --tag "$RELEASE_TAG"
           --expected-sha "$SOURCE_COMMIT" --bundle prepared/update.json
 
-      - name: Compile the embedded OpenAPPA bridge
+      # The tests, not only a compile: a bridge can build against a release and
+      # still fail its own checks of it.
+      - name: Test the embedded OpenAPPA bridge
         id: compile
         if: steps.prepare.outputs.changed == 'true'
         # Compatibility failures belong on the draft PR for human repair.
         # The publishing job reports failure after opening that draft.
         continue-on-error: true
         working-directory: archestra/platform
-        run: cargo check --locked --manifest-path archestra-rs/Cargo.toml -p openappa_rs
+        run: cargo test --locked --manifest-path archestra-rs/Cargo.toml -p openappa_rs
 
-      - name: Record compilation result for human review
+      - name: Record test result for human review
         if: steps.prepare.outputs.changed == 'true'
         env:
           COMPILE_OUTCOME: ${{ steps.compile.outcome }}
@@ -165,5 +167,5 @@ jobs:
       - name: Report incompatible bridge after proposing the update
         if: steps.publish.outputs.compile_passed == 'false'
         run: |
-          echo "::error::The release update draft requires an Archestra bridge compatibility fix. See compilation logs and native PR checks."
+          echo "::error::The release update draft requires an Archestra bridge compatibility fix. See the test logs and native PR checks."
           exit 1
