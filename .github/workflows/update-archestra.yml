@@ -133,7 +133,7 @@ jobs:
 
       - name: Create Archestra-only installation token
         id: app-token
-        uses: archestra-ai/.github/actions/github-app-token@v1.54.0
+        uses: archestra-ai/.github/actions/github-app-token@v2.1.0
         with:
           client-id: ${{ vars.APPA_ARCHESTRA_UPDATER_CLIENT_ID }}
           owner: archestra-ai

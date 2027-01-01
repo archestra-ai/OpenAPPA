@@ -131,10 +131,8 @@ tags = ["google-workspace", "google-drive"]
 
 # --- who can see what a call reads or writes ---
 
-# A deployment that repeats all seven Annotators in its root can add the same
-# `hint` to each, with rules for sensitivity labels, and the mark
-# `google-workspace-review` for rules that ask for a review. The company is the
-# Workspace's full members: a deployment can map `internal` to other people.
+# The company is the Workspace's full members: a deployment can map `internal`
+# to other people.
 
 # A read that returns more than one file's content stays with the person.
 [[policy.annotator]]

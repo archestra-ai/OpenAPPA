@@ -4,11 +4,11 @@
 version: 'v0.0.3'
 workflows:
     '.github/workflows/bench-publish.yml':
-        - 'archestra-ai/.github@v1.50.0'
+        - 'archestra-ai/.github@v2.3.1'
     '.github/workflows/build-appa-demo-image.yml':
         - 'actions/checkout@v7.0.1'
-        - 'archestra-ai/.github@v1.50.0'
         - 'archestra-ai/.github@v2.2.0'
+        - 'archestra-ai/.github@v2.3.1'
     '.github/workflows/build-appa-runtime-binaries.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/upload-artifact@v7.0.2'
@@ -16,8 +16,9 @@ workflows:
         - 'actions/checkout@v7.0.1'
         - 'actions/setup-go@v7.1.0'
         - 'actions/upload-artifact@v7.0.2'
-        - 'archestra-ai/.github@v1.50.0'
+        - 'archestra-ai/.github@v2.1.0'
         - 'archestra-ai/.github@v2.2.0'
+        - 'archestra-ai/.github@v2.3.1'
         - 'astral-sh/setup-uv@v10.4.2'
         - 'docker/build-push-action@v7.4.0'
         - 'docker/setup-buildx-action@v4.4.1'
@@ -31,20 +32,20 @@ workflows:
         - 'swatinem/rust-cache@v2.9.3'
     '.github/workflows/deploy-to-vercel.yml':
         - 'actions/checkout@v7.0.1'
-        - 'archestra-ai/.github@v1.50.0'
+        - 'archestra-ai/.github@v2.1.0'
     '.github/workflows/issue-triage.yml':
-        - 'archestra-ai/.github@v1.50.0'
+        - 'archestra-ai/.github@v2.1.0'
     '.github/workflows/nightly-canary.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/upload-artifact@v7.0.2'
-        - 'archestra-ai/.github@v1.50.0'
+        - 'archestra-ai/.github@v2.3.1'
         - 'astral-sh/setup-uv@v10.4.2'
         - 'google-github-actions/get-secretmanager-secrets@v3.0.0'
         - 'google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db'
     '.github/workflows/pr-title-linter.yml':
-        - 'archestra-ai/.github@v1.50.0'
+        - 'archestra-ai/.github@v2.1.0'
     '.github/workflows/previous-release-published.yml':
-        - 'archestra-ai/.github@v1.50.0'
+        - 'archestra-ai/.github@v2.1.0'
     '.github/workflows/publish-ci-images.yml':
         - 'actions/checkout@v7.0.1'
         - 'dorny/paths-filter@v4.0.3'
@@ -62,8 +63,7 @@ workflows:
         - 'actions/checkout@v7.0.1'
         - 'actions/download-artifact@v8.0.2'
         - 'actions/upload-artifact@v7.0.2'
-        - 'archestra-ai/.github@v1.50.0'
-        - 'archestra-ai/.github@v1.54.0'
+        - 'archestra-ai/.github@v2.1.0'
     '.github/workflows/rust-canary.yml':
         - 'actions/checkout@v7.0.1'
         - 'swatinem/rust-cache@v2.9.3'
@@ -71,7 +71,7 @@ workflows:
         - 'actions/checkout@v7.0.1'
         - 'actions/download-artifact@v8.0.2'
         - 'actions/upload-artifact@v7.0.2'
-        - 'archestra-ai/.github@v1.54.0'
+        - 'archestra-ai/.github@v2.1.0'
 dependencies:
     'actions/attest-build-provenance@v4.2.2':
         ref: 'v4.2.2'
@@ -95,11 +95,6 @@ dependencies:
         commit: 'sha1-acaece7d8da19e4b5d04e168913c70a76932682e'
         owner_id: 44036562
         repo_id: 642580244
-    'actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc':
-        ref: 'v3.4.0'
-        commit: 'sha1-f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc'
-        owner_id: 44036562
-        repo_id: 642580244
     'actions/download-artifact@v8.0.2':
         ref: 'v8.0.2'
         commit: 'sha1-9000827ccba6bdab643e8b6fd33ac0654aef8333'
@@ -120,9 +115,9 @@ dependencies:
         commit: 'sha1-cf430e030ddbb5b0abf93d22962f4752f3646cd9'
         owner_id: 44036562
         repo_id: 192625955
-    'archestra-ai/.github@0006eab32bff239580fefb7d14f40c005e584912':
-        ref: 'v1.48.1'
-        commit: 'sha1-0006eab32bff239580fefb7d14f40c005e584912'
+    'archestra-ai/.github@4bdcab608c379908ba10ad970a9b4c4ad73be342':
+        ref: 'v1.50.0'
+        commit: 'sha1-4bdcab608c379908ba10ad970a9b4c4ad73be342'
         owner_id: 216022683
         repo_id: 1192166927
         uses:
@@ -135,25 +130,18 @@ dependencies:
         uses:
             - 'google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093'
             - 'google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db'
-    'archestra-ai/.github@v1.50.0':
-        ref: 'v1.50.0'
-        commit: 'sha1-4bdcab608c379908ba10ad970a9b4c4ad73be342'
-        owner_id: 216022683
-        repo_id: 1192166927
-        uses:
-            - 'actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc'
-            - 'actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5'
-            - 'archestra-ai/.github@0006eab32bff239580fefb7d14f40c005e584912'
-            - 'google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093'
-            - 'google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db'
-            - 'grafana/shared-workflows@70c40e5b6522c854a55334124545261cae3d4c73'
-    'archestra-ai/.github@v1.54.0':
-        ref: 'v1.54.0'
-        commit: 'sha1-a91c5000fe788baa09b4f7761d275f21841e5faf'
+    'archestra-ai/.github@v2.1.0':
+        ref: 'v2.1.0'
+        commit: 'sha1-e4ce36914b95c934d8fad0bc992a4b4ec47df299'
         owner_id: 216022683
         repo_id: 1192166927
         uses:
             - 'actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e'
+            - 'actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5'
+            - 'archestra-ai/.github@4bdcab608c379908ba10ad970a9b4c4ad73be342'
+            - 'google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093'
+            - 'google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db'
+            - 'grafana/shared-workflows@70c40e5b6522c854a55334124545261cae3d4c73'
     'archestra-ai/.github@v2.2.0':
         ref: 'v2.2.0'
         commit: 'sha1-2f31a9a701f4216a87bd0bced579bb9fe22622db'
@@ -161,6 +149,14 @@ dependencies:
         repo_id: 1192166927
         uses:
             - 'docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550'
+    'archestra-ai/.github@v2.3.1':
+        ref: 'v2.3.1'
+        commit: 'sha1-f6a7798c394a8149edb5884df22fa8ff96a75962'
+        owner_id: 216022683
+        repo_id: 1192166927
+        uses:
+            - 'google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093'
+            - 'google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db'
     'astral-sh/setup-uv@v10.4.2':
         ref: 'v10.4.2'
         commit: 'sha1-36300bab3f61b84e19f32b6bd26b7897f3c7e951'

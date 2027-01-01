@@ -213,6 +213,10 @@ const TABLE: &[Class] = &[
         calls: &[
             ("search_tools", r#"{"query": "github"}"#),
             ("ask_user", r#"{"question": "Apply?"}"#),
+            (
+                "request_secret",
+                r#"{"key": "stripe-api-key", "name": "Stripe API key", "reason": "r"}"#,
+            ),
             ("validate_guardrails_policy", r#"{"content": ""}"#),
             ("reload_mcp_server_tools", r#"{"id": "s"}"#),
             ("cancel_agent_run", r#"{"run_id": "r"}"#),
@@ -247,6 +251,7 @@ const TABLE: &[Class] = &[
             ("get_role", r#"{"id": "x"}"#),
             ("list_service_accounts", r#"{"id": "x"}"#),
             ("get_service_account", r#"{"id": "x"}"#),
+            ("get_service_account_owned_resources", r#"{"id": "x"}"#),
             ("list_audit_logs", r#"{"id": "x"}"#),
             ("get_audit_log", r#"{"id": "x"}"#),
             ("list_members", r#"{"id": "x"}"#),

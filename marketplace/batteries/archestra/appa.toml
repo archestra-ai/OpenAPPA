@@ -202,9 +202,10 @@ delta = {}
 requires = { trust = "trusted", audience = { contains = ["internal"] } }
 
 # --- credentials: metadata only, never a secret. A setup request shows the
-# user a card. A transfer can carry a secret into a run's workspace; a
-# link-only transfer declares a key and label every reader of the agent
-# sees ---
+# user a card, and a secret request a masked dialog whose value goes
+# straight to the user's own credential, never into the session. A
+# transfer can carry a secret into a run's workspace; a link-only transfer
+# declares a key and label every reader of the agent sees ---
 
 [[policy.tool]]
 name = "mcp/archestra/list_runtime_credentials"
@@ -220,6 +221,10 @@ delta = {}
 
 [[policy.tool]]
 name = "mcp/archestra/request_battery_credentials"
+delta = {}
+
+[[policy.tool]]
+name = "mcp/archestra/request_secret"
 delta = {}
 
 [[policy.tool]]
@@ -710,6 +715,10 @@ delta = { audience = ["internal"] }
 
 [[policy.tool]]
 name = "mcp/archestra/get_service_account"
+delta = { audience = ["internal"] }
+
+[[policy.tool]]
+name = "mcp/archestra/get_service_account_owned_resources"
 delta = { audience = ["internal"] }
 
 [[policy.tool]]
