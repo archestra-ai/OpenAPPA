@@ -108,11 +108,6 @@ class Directory:
         user = self._user(email.lower()) if self.known else None
         return user["primaryEmail"] if user and is_active(user) else None
 
-    def is_account(self, email):
-        """True for an account of the Workspace, also after its user left.
-        Without a Directory nobody can say that an address is another company's."""
-        return not self.known or self._user(email.lower()) is not None
-
     def everyone(self):
         return self._everyone() if self.known else []
 

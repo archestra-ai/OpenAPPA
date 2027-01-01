@@ -9,7 +9,7 @@
 #   docker run -e APPA_MCP_ALLOWED_HOST=localhost:18787,127.0.0.1:18787 -p 18787:18787 appa-runtime
 #   (build context: the repository root)
 #
-# `appa yell` from inside the image sends to APPA_YELL_ENDPOINT, given as a
+# `appa yell` from inside the image sends to APPA_YELL_DSN, given as a
 # build argument and exported to the running process. The binary itself is a
 # development build with nothing compiled in — a release-style build would
 # also need the release plugin digest and would switch how the binary resolves
@@ -46,9 +46,6 @@ COPY website/content/docs/contracts.md website/content/docs/contracts.md
 # appa ui embeds the brand lockups: the light one as the favicon, the dark one in the header.
 COPY website/public/brand/openappa-lockup-light.svg website/public/brand/openappa-lockup-light.svg
 COPY website/public/brand/openappa-lockup-dark.svg website/public/brand/openappa-lockup-dark.svg
-# The salt `appa yell` signs reports with. Compiled in by client.rs, so the
-# build needs the file even though nothing in the image reads it.
-COPY receiver/appa-yell/salt.txt receiver/appa-yell/salt.txt
 RUN cargo build --release --locked --package appa
 
 FROM dhi.io/python:3.13.18-debian13-dev@sha256:18f6171c15cd8c20ee977114a210b65d699485d62f5b63961a96b8f8f44bd647
@@ -77,8 +74,8 @@ RUN chmod 0755 /usr/local/bin/appa-refresh-batteries /opt/appa/appa-guide-runtim
        done
 
 USER 65532:65532
-ARG APPA_YELL_ENDPOINT=
-ENV APPA_YELL_ENDPOINT=${APPA_YELL_ENDPOINT}
+ARG APPA_YELL_DSN=
+ENV APPA_YELL_DSN=${APPA_YELL_DSN}
 ENV APPA_CONFIG=/etc/appa/appa.toml
 ENV APPA_DB=/var/lib/appa/appa.db
 ENV APPA_BATTERIES_DIR=/opt/appa/batteries

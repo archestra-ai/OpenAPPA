@@ -42,7 +42,7 @@ jobs:
           persist-credentials: false
       # The rules each release applies when it attests the statements.
       - name: Validate the VEX document
-        uses: archestra-ai/.github/actions/validate-vex@v1.50.0
+        uses: archestra-ai/.github/actions/validate-vex@v2.1.0
 
   cargo-release-age:
     name: Cargo Release Age
@@ -57,7 +57,7 @@ jobs:
 
       - name: Check new Cargo dependency release ages
         if: github.event_name == 'pull_request' || github.event_name == 'push'
-        uses: archestra-ai/.github/actions/cargo-release-age@v1.50.0
+        uses: archestra-ai/.github/actions/cargo-release-age@v2.1.0
         with:
           base-sha: ${{ github.event.pull_request.base.sha || github.event.before }}
           lockfiles: |
@@ -89,7 +89,6 @@ jobs:
       taubench: ${{ steps.filter.outputs.taubench }}
       sanitizer_bench: ${{ steps.filter.outputs.sanitizer_bench }}
       marketplace: ${{ steps.filter.outputs.marketplace }}
-      receiver: ${{ steps.filter.outputs.receiver }}
     steps:
       # A pull request reads its file list from the API and needs no
       # checkout. Every other event diffs with git and needs the history.
@@ -112,14 +111,6 @@ jobs:
               - 'integrations/kagent/tests/**'
               - 'marketplace/plugins/kagent/fixtures/**'
               - 'appa-runtime-api/refusal-classes.txt'
-              - '.github/workflows/ci.yml'
-            receiver:
-              - 'receiver/**'
-              # The receiver's checks pin two things about the client: its
-              # decompression cap, and the salt file it compiles in. A change to
-              # either side re-runs them.
-              - 'appa-runtime/src/yell/report.rs'
-              - 'appa-runtime/src/yell/client.rs'
               - '.github/workflows/ci.yml'
             go:
               - 'integrations/kagent/appa-kagent-adk-go/**'
@@ -282,8 +273,6 @@ jobs:
               - 'bench/corp-systems/**'
               - 'website-chat-playground/**'
               - 'website/content/docs/contracts.md'
-              # `appa yell` compiles the salt in.
-              - 'receiver/appa-yell/salt.txt'
               # The published image compiles the appa-guide skill into
               # the binary and digests the batteries tree
               # appa-runtime/src/batteries_layout.rs maps.
@@ -910,32 +899,6 @@ jobs:
       - name: Benchmark publisher tests
         run: uv run --project bench/publish pytest bench/publish/tests
 
-  receiver-checks:
-    name: Yell Receiver Checks
-    needs: changes
-    if: needs.changes.outputs.receiver == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Checkout project
-        uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 1
-
-      - name: Setup uv
-        uses: astral-sh/setup-uv@v10.4.2
-        with:
-          enable-cache: true
-
-      - name: appa-yell lint
-        run: |
-          uv run --project receiver/appa-yell ruff check receiver/appa-yell
-          uv run --project receiver/appa-yell ruff format --check receiver/appa-yell
-
-      - name: appa-yell tests
-        run: uv run --project receiver/appa-yell pytest receiver/appa-yell
-
   kagent-python-checks:
     name: kagent Python Checks
     needs: changes
@@ -1242,7 +1205,7 @@ jobs:
         run: bash integrations/kagent/e2e/ci/kind-up.sh
 
       - name: Authenticate to read the OpenRouter key
-        uses: archestra-ai/.github/actions/google-auth@v1.50.0
+        uses: archestra-ai/.github/actions/google-auth@v2.3.1
         with:
           service_account: ci-appa-canary@friendly-path-465518-r6.iam.gserviceaccount.com
           workload_identity_provider: projects/354887056155/locations/global/workloadIdentityPools/github-actions-pool/providers/github-actions-provider

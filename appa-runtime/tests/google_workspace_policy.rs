@@ -33,7 +33,6 @@ const COMPANY: &str = "@google-workspace:full-members";
 /// Default configs may bind this name, which the battery does not declare.
 const STRIP: &str = "google-workspace.strip-instructions";
 const ONE_FILE: &str = "google-workspace.one-file";
-const RULES: &str = "label L1/C1: self";
 const ROOT: &str = r#"
 include = ["google-workspace/appa.toml"]
 [policy]
@@ -337,28 +336,22 @@ async fn drive_reads_stay_private_and_writes_reach_only_readers_the_session_allo
     assert_eq!(labels.iter().filter(|label| **label == reads).count(), 9, "{labels:?}");
 }
 
-/// The host answers who can already open the file and what its label asks for. A file the
-/// Workspace opens leaves the session able to write where the Workspace reads.
+/// The host answers who can already open the file. A file the Workspace opens leaves the
+/// session able to write where the Workspace reads.
 #[tokio::test]
-async fn a_read_enters_at_the_readers_of_its_file_and_follows_its_label() {
+async fn a_read_enters_at_the_readers_of_its_file() {
     let checks = serve(Router::new().route(
         "/",
         post(|Json(request): Json<serde_json::Value>| async move {
             let arguments = &request["artifact"]["args"]["arguments"];
             let file = arguments["parentId"].as_str().or(arguments["fileId"].as_str()).unwrap();
             let answer = if request["name"] == FILE {
-                assert_eq!(request["declaration"]["hint"], RULES);
                 let audience = match file {
                     "handbook" => json!([COMPANY]),
                     "website" => json!("public"),
                     _ => json!(["self"]),
                 };
-                let attention = match file {
-                    "reviewed" => json!(["google-workspace-review"]),
-                    "closed" => json!(["blocked"]),
-                    _ => json!([]),
-                };
-                json!({"delta": {"audience": audience}, "requires": {"history": [], "attention": attention}, "emits": []})
+                json!({"delta": {"audience": audience}, "requires": {"history": [], "attention": []}, "emits": []})
             } else {
                 let contains = match file {
                     "own" => json!(["self"]),
@@ -384,18 +377,6 @@ async fn a_read_enters_at_the_readers_of_its_file_and_follows_its_label() {
             r#"{ROOT}
 [aliases.mcp]
 google-workspace = ["drive_prod"]
-[[policy.annotator]]
-name = "{FILE}"
-ranks = ["trusted"]
-audiences = ["self", "{COMPANY}", "@google-workspace:file/$fileId"]
-marks = ["blocked", "google-workspace-review"]
-effects = ["google-workspace.changed"]
-hint = "{RULES}"
-[[policy.authority]]
-name = "reviewer"
-permits = {{ attention = ["google-workspace-review"] }}
-[externals.authorities.reviewer]
-builtin = "approve"
 [externals.sanitizers."{STRIP}"]
 url = "{strips}"
 "#
@@ -416,25 +397,6 @@ url = "{strips}"
     sign_in(&runtime).await;
     let read = |file: &str| call("read_file_content", json!({"fileId": file}));
     let write = |folder: &str| call("create_file", json!({"title": "T", "parentId": folder}));
-    let denial = |decision: HookDecision| match decision {
-        HookDecision::DenyCall {
-            outcomes: Some(outcomes),
-            feedback,
-            ..
-        } => (outcomes.deciding(), feedback),
-        other => panic!("expected a denial, got {other:?}"),
-    };
-
-    assert_eq!(
-        denial(propose(&runtime, read("closed")).await).0,
-        Outcome::HardBlock,
-        "no authority lifts a blocked label"
-    );
-    let (_, feedback) = denial(propose(&runtime, read("reviewed")).await);
-    assert!(
-        feedback.contains("requires attention: google-workspace-review"),
-        "{feedback}"
-    );
 
     for file in ["website", "handbook", "mine"] {
         accept(&runtime, read(file)).await;

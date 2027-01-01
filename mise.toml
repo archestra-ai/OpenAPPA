@@ -26,7 +26,6 @@ uv sync --frozen --inexact --no-install-project --no-install-package appa-agent-
 uv sync --frozen --project bench/corp-agent-fides
 uv sync --frozen --project bench/corp
 uv sync --frozen --project integrations/kagent/appa-kagent-adk
-uv sync --frozen --project receiver/appa-yell
 (cd integrations/kagent/appa-kagent-adk-go && go mod download)
 pnpm --dir website install --frozen-lockfile
 """

@@ -8,13 +8,15 @@ use super::{
 use crate::api::{Actor, Runtime};
 use appa_runtime_api::TrajectoryId;
 
-/// Host-supplied context and tool arguments. The receiver and actor must come
+/// Host-supplied context and tool arguments. The destination and actor must come
 /// from the embedding host, never from model-controlled tool arguments.
 pub struct Request {
     pub actor: Actor,
     /// The name the receiver files this host's reports under.
     pub harness: HarnessName,
-    pub endpoint: String,
+    /// The DSN of the Sentry project the report is sent to. A host that keeps its own copy
+    /// names a loopback listener here, in DSN form, and forwards what arrives.
+    pub dsn: String,
     /// Public deployment hostname. Do not supply a machine name or a full URL.
     pub hostname: Option<String>,
     pub message: String,
@@ -30,7 +32,7 @@ pub struct Subject {
     pub root: TrajectoryId,
 }
 
-/// Send a report using the same field classification, size limits, signature,
+/// Send a report using the same field classification, size limits, event
 /// and transport as the standalone runtime. Requires a released yell call from
 /// this actor's hook and the deployment's explicit reporting opt-in.
 #[tracing::instrument(target = "appa_telemetry", name = "appa.yell", skip_all)]
@@ -57,8 +59,8 @@ pub async fn send(runtime: &Arc<Runtime>, request: Request) -> Result<String, St
         session_id,
     };
     let message = YellMessage::new(&args.message).map_err(|error| error.to_string())?;
-    let receiver = client::Receiver::parse(&request.endpoint).ok_or_else(|| {
-        "The reporting receiver must be HTTPS, or HTTP to a loopback address, without credentials".to_string()
+    let receiver = client::Receiver::parse(&request.dsn).ok_or_else(|| {
+        "The reporting destination must be a DSN over HTTPS, or over HTTP to a loopback address".to_string()
     })?;
     let (acting, _) = runtime
         .take_vouched_by(&args.ticket(), &request.actor)
@@ -117,7 +119,7 @@ mod tests {
                 child: None,
             },
             harness: HarnessName::parse("test-platform").expect("a harness name"),
-            endpoint: "http://127.0.0.1:1".into(),
+            dsn: "http://key@127.0.0.1:1/1".into(),
             hostname: Some("platform.example.com".into()),
             message: "The feedback is confusing".into(),
             with_trajectory: true,
@@ -185,9 +187,9 @@ mod tests {
         assert!(send(&runtime, request).await.is_err());
     }
 
-    /// A request refused for its endpoint leaves the release for a correct one.
+    /// A request refused for its destination leaves the release for a correct one.
     #[tokio::test]
-    async fn an_invalid_endpoint_leaves_the_release_unspent() {
+    async fn an_invalid_destination_leaves_the_release_unspent() {
         let runtime = runtime(true);
         let mut request = request();
         release(&runtime, &request).await;
@@ -197,7 +199,7 @@ mod tests {
             session_id: None,
         }
         .ticket();
-        request.endpoint = "http://example.com/".into();
+        request.dsn = "http://key@example.com/1".into();
         assert!(send(&runtime, request).await.is_err());
         assert!(runtime.take_vouched(&ticket).is_ok(), "the release is still there");
     }
@@ -234,11 +236,11 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         let address = listener.local_addr().unwrap();
         let app = axum::Router::new().route(
-            "/",
+            "/api/7/envelope/",
             axum::routing::post(
                 move |headers: axum::http::HeaderMap, body: axum::body::Bytes| async move {
                     tx.send((headers, body)).await.unwrap();
-                    axum::Json(serde_json::json!({"receipt_id":"test-receipt","duplicate":false}))
+                    axum::Json(serde_json::json!({ "id": "ignored" }))
                 },
             ),
         );
@@ -246,12 +248,18 @@ mod tests {
             let listener = tokio::net::TcpListener::from_std(listener).unwrap();
             axum::serve(listener, app).await.unwrap();
         });
-        (format!("http://{address}/"), rx, server)
+        (format!("http://capture@{address}/7"), rx, server)
     }
 
+    /// The document behind an envelope's attachment.
     fn decoded(body: &[u8]) -> serde_json::Value {
+        let sent = client::sent::read_envelope(axum::http::HeaderMap::new(), body);
         let mut plain = String::new();
-        std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(body), &mut plain).unwrap();
+        std::io::Read::read_to_string(
+            &mut flate2::read::GzDecoder::new(sent.attachment.as_slice()),
+            &mut plain,
+        )
+        .unwrap();
         serde_json::from_str(&plain).unwrap()
     }
 
@@ -266,7 +274,7 @@ mod tests {
     /// from one token map; a report naming no session carries no `subject` at all.
     #[tokio::test]
     async fn a_named_subject_is_exported_beside_the_callers_trajectory() {
-        let (endpoint, mut rx, server) = receiver();
+        let (dsn, mut rx, server) = receiver();
         let runtime = runtime(true);
         let mut investigated = request();
         investigated.actor.root = TrajectoryId("investigated-session".into());
@@ -274,7 +282,7 @@ mod tests {
         release(&runtime, &investigated).await;
 
         let mut request = request();
-        request.endpoint = endpoint.clone();
+        request.dsn = dsn.clone();
         request.subject = subject("investigated", "investigated-session");
         release(&runtime, &request).await;
         send(&runtime, request).await.unwrap();
@@ -290,7 +298,7 @@ mod tests {
 
         let mut plain = super::tests::request();
         plain.actor.root = TrajectoryId("plain-session".into());
-        plain.endpoint = endpoint;
+        plain.dsn = dsn;
         release(&runtime, &plain).await;
         send(&runtime, plain).await.unwrap();
         let (_, body) = rx.recv().await.unwrap();
@@ -314,16 +322,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sends_a_filtered_signed_report_and_consumes_the_release() {
-        let (endpoint, mut rx, server) = receiver();
+    async fn sends_a_filtered_report_as_an_event_and_consumes_the_release() {
+        let (dsn, mut rx, server) = receiver();
         let runtime = runtime(true);
         let mut request = request();
-        request.endpoint = endpoint;
+        request.dsn = dsn;
         release(&runtime, &request).await;
-        assert_eq!(send(&runtime, request).await.unwrap(), "test-receipt");
+        let receipt = send(&runtime, request).await.unwrap();
         let (headers, body) = rx.recv().await.unwrap();
-        assert_eq!(headers["content-encoding"], "gzip");
-        assert!(headers["x-appa-signature"].to_str().unwrap().starts_with("v1="));
+        assert!(
+            headers["x-sentry-auth"]
+                .to_str()
+                .unwrap()
+                .contains("sentry_key=capture,")
+        );
+        let sent = client::sent::read_envelope(headers, &body);
+        assert_eq!(sent.event["event_id"], receipt);
+        assert_eq!(sent.event["tags"]["harness"], "test-platform");
+        assert_eq!(sent.event["tags"]["hostname"], "platform.example.com");
+        assert_eq!(sent.event["message"]["formatted"], "The feedback is confusing");
+        assert!(!sent.event.to_string().contains("private-session-id"));
         let document = decoded(&body);
         let plain = document.to_string();
         assert_eq!(document["runtime"]["serving"]["harness"], "test-platform");

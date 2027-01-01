@@ -113,7 +113,7 @@ opentelemetry-otlp = { version = "0.33", default-features = false, features = ["
 opentelemetry_sdk = { version = "0.33", features = ["logs", "metrics", "trace"], optional = true }
 tracing-opentelemetry = { version = "0.34", default-features = false, optional = true }
 url = "2"
-# The report id: a v4 UUID the receiver stores one object under. A consult record's id is
+# The report id: a v4 UUID a reader finds the report by. A consult record's id is
 # a v7, so a host's dataset sorts by time.
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 # Keep the Rig crates on the same minor: they exchange core and HTTP types.
@@ -135,7 +135,7 @@ windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Securi
 appa-package = { workspace = true }
 sha2 = { workspace = true }
 tar = "0.4"
-# The release gate checks the compiled yell endpoint the way the client parses
+# The release gate checks the compiled yell DSN the way the client parses
 # it. A prefix test would pass URLs the client then refuses.
 url = "2"
 

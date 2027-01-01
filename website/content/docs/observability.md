@@ -158,7 +158,7 @@ Export runs on background workers with bounded queues. A failed export cannot ch
 
 An approved agent report exports `appa.yell.report` after APPA prepares the filtered report. The event contains the message, report ID, source, and root trajectory ID. APPA exports this event even if delivery to the report receiver later fails.
 
-By default, the full filtered report goes only to the receiver configured by `APPA_YELL_ENDPOINT`. CLI report previews and CLI reports do not enter OTLP export.
+By default, the full filtered report goes only to the [report receiver](/yell#choose-where-reports-go). CLI report previews and CLI reports do not enter OTLP export.
 
 ### Send diagnostic reports to Grafana
 
