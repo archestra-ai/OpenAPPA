@@ -87,7 +87,7 @@ pub fn run(config: &Config, arguments: &Value) -> Result<String, String> {
     // The call's own scratch directory holds nothing of the user's. Under `srt` the sandbox
     // runtime opens its proxy's sockets, which the command must reach; under `tmp` the
     // command keeps its temporary files, gone when the call ends.
-    let scratch = Removed(unique("appa-safebash"));
+    let scratch = Removed(unique(SCRATCH));
     let (runtime, temporary) = (scratch.0.join("srt"), scratch.0.join("tmp"));
     for dir in [&runtime, &temporary] {
         std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
@@ -390,12 +390,32 @@ pub fn install_runtime(config: &Config) -> Result<Option<PathBuf>, String> {
 /// A call's own scratch directory or settings file, removed however the call returns.
 struct Removed(PathBuf);
 
+/// What a SafeBash call's scratch directory is named for. Short, as the sandbox runtime's
+/// Unix sockets lie under it: macOS takes at most 103 bytes for a socket's path, and its
+/// per-user temporary directory takes 48 of them.
+const SCRATCH: &str = "appa-sb";
+
 /// A path under the temporary directory that no other call names.
 fn unique(prefix: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
-    std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()))
+    let (pid, nanos) = (base36(std::process::id().into()), base36(nanos));
+    std::env::temp_dir().join(format!("{prefix}-{pid}-{nanos}"))
+}
+
+/// `number` in base 36, which spells a path's numbers in the fewest characters that a
+/// case-insensitive file system tells apart.
+fn base36(mut number: u128) -> String {
+    let mut digits = Vec::new();
+    loop {
+        let digit = u32::try_from(number % 36).expect("a remainder of 36 fits in u32");
+        digits.push(char::from_digit(digit, 36).expect("a remainder of 36 is a base-36 digit"));
+        number /= 36;
+        if number == 0 {
+            return digits.iter().rev().collect();
+        }
+    }
 }
 
 fn push(list: &mut Value, path: &Path) {
@@ -1076,6 +1096,18 @@ pub fn serve(config: &Config) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The sandbox runtime binds its proxy's Unix socket in the call's scratch directory, and
+    /// macOS takes at most 103 bytes and a closing NUL for its path, of which the per-user
+    /// temporary directory alone takes 48.
+    #[test]
+    fn the_sandbox_runtimes_socket_path_fits_under_the_macos_temporary_directory() {
+        let temp = Path::new("/var/folders/zz").join("x".repeat(30)).join("T");
+        let scratch = unique(SCRATCH);
+        let socket = temp.join(scratch.file_name().unwrap()).join("srt/srt-mux-99999-0.sock");
+        let length = socket.as_os_str().len();
+        assert!(length <= 103, "{length} bytes: {}", socket.display());
+    }
 
     /// A file output that does not exist but carries a recorded label stays hidden, which
     /// leaves it unwritable, so the confinement names it with the reset that frees it. One that
